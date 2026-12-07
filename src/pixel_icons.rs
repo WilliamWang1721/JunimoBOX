@@ -379,3 +379,212 @@ pub fn draw_pixel_farmer(ui: &mut Ui, px: f32, hair_rgb: [u8; 3], shirt_rgb: [u8
         }
     }
 }
+
+/// 12 hand-crafted 10x10 Stardew pixel-art preset icons that users can assign to Mods.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ModBadgeIcon {
+    Sword,
+    Sprout,
+    Palette,
+    Wand,
+    Crown,
+    Wrench,
+    Music,
+    Fish,
+    Gem,
+    House,
+    Cat,
+    Star,
+}
+
+impl ModBadgeIcon {
+    pub const ALL: &'static [ModBadgeIcon] = &[
+        Self::Sword,
+        Self::Sprout,
+        Self::Palette,
+        Self::Wand,
+        Self::Crown,
+        Self::Wrench,
+        Self::Music,
+        Self::Fish,
+        Self::Gem,
+        Self::House,
+        Self::Cat,
+        Self::Star,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sword => "战斗冒险",
+            Self::Sprout => "农场作物",
+            Self::Palette => "美化贴图",
+            Self::Wand => "魔法功能",
+            Self::Crown => "大型扩展",
+            Self::Wrench => "实用工具",
+            Self::Music => "音效音乐",
+            Self::Fish => "钓鱼水产",
+            Self::Gem => "矿石宝石",
+            Self::House => "建筑内饰",
+            Self::Cat => "动物宠物",
+            Self::Star => "精选收藏",
+        }
+    }
+}
+
+pub fn draw_mod_badge_icon(ui: &mut Ui, icon: ModBadgeIcon, px: f32) {
+    let side = px * 10.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    paint_pixel_grid(ui.painter(), rect.min, px, mod_badge_grid(icon));
+}
+
+fn mod_badge_grid(icon: ModBadgeIcon) -> &'static [&'static str] {
+    match icon {
+        ModBadgeIcon::Sword => &[
+            ".......BB.",
+            "......BCCB",
+            ".....BWCWB",
+            "....BWCWB.",
+            "...BWCWB..",
+            ".BBWCWB...",
+            "..BYYB....",
+            ".BYYB.....",
+            "BMYB......",
+            "BBB.......",
+        ],
+        ModBadgeIcon::Sprout => &[
+            "....BB....",
+            "..BBGGBB..",
+            ".BGHGGHGB.",
+            ".BGGBBGGB.",
+            "..BBGGBB..",
+            "....BG....",
+            "...BMMB...",
+            "..BMMMMB..",
+            ".BMMMMMMB.",
+            "..BBBBBB..",
+        ],
+        ModBadgeIcon::Palette => &[
+            "..BBBBBB..",
+            ".BWWWWWWB.",
+            "BWWRWWGWWB",
+            "BWWWWWWWWB",
+            "BWWPWWCWWB",
+            "BWWWWWWYWB",
+            "BWWWBBWWWB",
+            ".BWWBWWWB.",
+            "..BBBBBB..",
+            "..........",
+        ],
+        ModBadgeIcon::Wand => &[
+            "......BB..",
+            ".....BYYB.",
+            "....BYWWYB",
+            "....BYYPPB",
+            "...BPPB...",
+            "..BMMB....",
+            ".BMMB.....",
+            "BMMB......",
+            "BBB.......",
+            "..........",
+        ],
+        ModBadgeIcon::Crown => &[
+            "..........",
+            ".B..BB..B.",
+            "BYBBYYBBYB",
+            "BYYYYYYYYB",
+            "BYRYYYYRYB",
+            "BYYYYYYYYB",
+            ".BYYYYYYB.",
+            ".BMMMMMMB.",
+            "..BBBBBB..",
+            "..........",
+        ],
+        ModBadgeIcon::Wrench => &[
+            ".....BBBB.",
+            "....BCCCBB",
+            "....BCWWB.",
+            "...BCCCB..",
+            "..BCCCB...",
+            ".BCCCB....",
+            "BWWCB.....",
+            "BCCB......",
+            ".BB.......",
+            "..........",
+        ],
+        ModBadgeIcon::Music => &[
+            "....BBBBBB",
+            "....BPPPPB",
+            "....BP..BP",
+            "....BP..BP",
+            "....BP..BP",
+            "..BBBP..BP",
+            ".BPPPB.BBP",
+            ".BPPPB.BPP",
+            "..BBB...BB",
+            "..........",
+        ],
+        ModBadgeIcon::Fish => &[
+            "..........",
+            "...BBBB...",
+            "..BCCCCB..",
+            "BBCCKCCCB.",
+            "BCCCCCCCCB",
+            "BCCCWCCCCB",
+            "BBCCCCCCB.",
+            "..BCCCCB..",
+            "...BBBB...",
+            "..........",
+        ],
+        ModBadgeIcon::Gem => &[
+            "...BBBB...",
+            "..BCCCCB..",
+            ".BCWWWWCB.",
+            "BCPWCCWPCB",
+            "BPPCCCCPPB",
+            ".BPPCCPPB.",
+            "..BPPPPB..",
+            "...BPPB...",
+            "....BB....",
+            "..........",
+        ],
+        ModBadgeIcon::House => &[
+            "....BB....",
+            "...BRRB...",
+            "..BRRRRB..",
+            ".BRRRRRRB.",
+            "BRRRRRRRRB",
+            ".BWWWWWWB.",
+            ".BWCCWMMB.",
+            ".BWCCWMMB.",
+            ".BBBBBBBB.",
+            "..........",
+        ],
+        ModBadgeIcon::Cat => &[
+            ".BB....BB.",
+            "BYYB..BYYB",
+            "BYYYBBYYYB",
+            "BYYYYYYYYB",
+            "BYKYYYYKYB",
+            "BYYYRRYYYB",
+            ".BYYYYYYB.",
+            "..BYYYYB..",
+            "...BBBB...",
+            "..........",
+        ],
+        ModBadgeIcon::Star => &[
+            "....BB....",
+            "...BYYB...",
+            "...BYYB...",
+            "BBBBYYBBBB",
+            "BYYYYYYYYB",
+            ".BYYWWYYB.",
+            "..BYYYYB..",
+            ".BYYBBYYB.",
+            ".BB....BB.",
+            "..........",
+        ],
+    }
+}
