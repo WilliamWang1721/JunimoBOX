@@ -272,7 +272,7 @@ pub fn spawn_sync_compat_db() -> Receiver<Result<CompatDatabase, String>> {
     thread::spawn(move || {
         let res = (|| -> Result<CompatDatabase, String> {
             let resp = ureq::get(SMAPI_COMPAT_MODS_URL)
-                .set("User-Agent", "JunimoBox/4.0.0")
+                .set("User-Agent", concat!("JunimoBox/", env!("CARGO_PKG_VERSION")))
                 .timeout(Duration::from_secs(20))
                 .call()
                 .map_err(|e| format!("拉取 SMAPI 兼容性数据库失败: {e}"))?;
