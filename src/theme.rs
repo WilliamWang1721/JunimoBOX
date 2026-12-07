@@ -1072,23 +1072,55 @@ pub fn pixel_search_box(ui: &mut Ui, query: &mut String, hint: &str, width: f32)
     );
     child.spacing_mut().item_spacing.x = 5.0;
     draw_pixel_icon(&mut child, PixelIcon::Search, 1.6);
-    let clear_reserve = if query.is_empty() { 0.0 } else { 22.0 };
-    let edit_w = (inner.width() - 24.0 - clear_reserve).max(60.0);
+    let has_query = !query.is_empty();
+    let clear_reserve = if has_query { 23.0 } else { 0.0 };
+    let edit_w = (inner.width() - 21.0 - clear_reserve).max(40.0);
     child.add_sized(
         Vec2::new(edit_w, 20.0),
         egui::TextEdit::singleline(query)
+            .desired_width(edit_w)
             .frame(false)
             .font(FontId::new(13.0, FontFamily::Proportional))
             .hint_text(egui::RichText::new(hint).size(12.5).color(INK_MUTED)),
     );
-    if !query.is_empty() {
-        let clr_btn = child.add_sized(
-            Vec2::new(18.0, 18.0),
-            egui::Button::new(egui::RichText::new("×").size(12.0).color(INK_PRIMARY))
-                .fill(PARCHMENT_DIM)
-                .stroke(Stroke::NONE),
-        );
-        if clr_btn.clicked() {
+    if has_query {
+        let (clr_rect, clr_resp) = child.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
+        let clr_resp = clr_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if child.is_rect_visible(clr_rect) {
+            let mut xsh = PixelShapes::new();
+            let center = Pos2::new(clr_rect.center().x, clr_rect.center().y + 0.5);
+            if clr_resp.hovered() || clr_resp.is_pointer_button_down_on() {
+                let bg = if clr_resp.is_pointer_button_down_on() {
+                    PARCHMENT_DIM
+                } else {
+                    mix(PARCHMENT_INPUT, PARCHMENT_DIM, 0.5)
+                };
+                xsh.rect(Rect::from_center_size(center, Vec2::splat(16.0)), bg);
+            }
+            let fg = if clr_resp.is_pointer_button_down_on() {
+                BERRY_WARN
+            } else if clr_resp.hovered() {
+                INK_PRIMARY
+            } else {
+                INK_MUTED
+            };
+            let px = 1.5;
+            let origin = Pos2::new((center.x - 3.0 * px).round(), (center.y - 3.0 * px).round());
+            for (r, cols) in [
+                (0, &[0, 1, 4, 5][..]),
+                (1, &[1, 2, 3, 4][..]),
+                (2, &[2, 3][..]),
+                (3, &[2, 3][..]),
+                (4, &[1, 2, 3, 4][..]),
+                (5, &[0, 1, 4, 5][..]),
+            ] {
+                for &c in cols {
+                    xsh.xywh(origin.x + c as f32 * px, origin.y + r as f32 * px, px, px, fg);
+                }
+            }
+            child.painter().add(xsh.into_shape());
+        }
+        if clr_resp.clicked() {
             query.clear();
         }
     }
