@@ -395,9 +395,9 @@ namespace JunimoBox.Companion
                     WeatherToday = ReadTodayWeather(),
                     WeatherTomorrow = Game1.weatherForTomorrow ?? "Sun",
                     WeatherIslandTomorrow = ReadIslandWeatherTomorrow(),
-                    IsGreenRainTomorrow = Utility.isGreenRainDay(Game1.dayOfMonth + 1, Game1.currentSeason),
+                    IsGreenRainTomorrow = Utility.isGreenRainDay(Game1.dayOfMonth + 1, Game1.season),
 
-                    FestivalToday = Utility.isFestivalDay(Game1.dayOfMonth, Game1.currentSeason) ? (Game1.CurrentEvent?.FestivalName ?? "Festival") : "",
+                    FestivalToday = Utility.isFestivalDay(Game1.dayOfMonth, Game1.season) ? (Game1.CurrentEvent?.FestivalName ?? "Festival") : "",
                     IsWeddingToday = Game1.weddingToday,
                     TravelingCartToday = (Game1.dayOfMonth % 7 == 5 || Game1.dayOfMonth % 7 == 0),
                     BooksellerToday = Utility.getDaysOfBooksellerThisSeason().Contains(Game1.dayOfMonth),
@@ -721,7 +721,7 @@ namespace JunimoBox.Companion
                 p.clubCoins = Math.Clamp(req.ClubCoins.Value, 0, 999_999);
 
             if (req.MaxStamina.HasValue)
-                p.MaxStamina = Math.Clamp(req.MaxStamina.Value, 50, 5000);
+                p.maxStamina.Value = Math.Clamp(req.MaxStamina.Value, 50, 5000);
             if (req.Stamina.HasValue)
                 p.Stamina = Math.Clamp(req.Stamina.Value, 0, p.MaxStamina);
             if (req.MaxHealth.HasValue)
