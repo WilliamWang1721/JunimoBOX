@@ -1669,7 +1669,8 @@ pub fn stardew_stage_flowchart(
 
 /// Stardew-style HUD calendar & clock for the sidebar: season / day / weekday / time, with a tiny
 /// sky window (sun or moon by hour; snow, petals, fireflies or leaves by season).
-pub fn sidebar_calendar_hud(ui: &mut Ui) {
+/// Returns the HUD's rect (used as a spotlight anchor by the feature tour).
+pub fn sidebar_calendar_hud(ui: &mut Ui) -> Rect {
     use crate::i18n::tr;
     let now = crate::seasons::local_now();
     let season = now.season();
@@ -1711,6 +1712,7 @@ pub fn sidebar_calendar_hud(ui: &mut Ui) {
         "{}-{:02}-{:02}  {:02}:{:02}",
         now.year, now.month, now.day, now.hour, now.minute
     ));
+    rect
 }
 
 fn paint_sky_scene(sh: &mut PixelShapes, r: Rect, now: &crate::seasons::LocalStamp, season: crate::seasons::Season, time: f32) {

@@ -108,9 +108,12 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod onboarding;
+use onboarding::{TourAnchor, TourState};
+
 const JUNIMOBOX_NEXUS_MOD_URL: &str = "https://www.nexusmods.com/stardewvalley/mods/56529";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum ActiveView {
     Home,
     Dashboard,
@@ -187,6 +190,14 @@ pub struct JunimoApp {
     // Onboarding (mandatory unless importing backup)
     show_onboarding: bool,
     onboarding_step: usize,
+    onboarding_step_at: Instant,
+    onboarding_dir: f32,
+    onboarding_furthest: usize,
+    onboarding_more: bool,
+
+    // Spotlight feature tour (dims the window and points at one sidebar control at a time)
+    tour: Option<TourState>,
+    tour_anchors: HashMap<TourAnchor, egui::Rect>,
 
     // Profile & multi-game / multi-library creation
     show_new_profile_bar: bool,
@@ -503,6 +514,12 @@ impl JunimoApp {
             home_show_p2p: true,
             show_onboarding,
             onboarding_step: 0,
+            onboarding_step_at: Instant::now(),
+            onboarding_dir: 1.0,
+            onboarding_furthest: 0,
+            onboarding_more: false,
+            tour: None,
+            tour_anchors: HashMap::new(),
             show_new_profile_bar: false,
             new_profile_name: String::new(),
             new_profile_save: None,
@@ -1217,7 +1234,8 @@ impl JunimoApp {
                 MenuAction::SwitchBackup => { self.refresh_backups(); self.view = ActiveView::Backup; self.view_switched_at = Instant::now(); }
                 MenuAction::SwitchEditor => { self.refresh_backups(); self.view = ActiveView::Editor; self.view_switched_at = Instant::now(); }
                 MenuAction::SwitchSettings => { self.view = ActiveView::Guide; self.view_switched_at = Instant::now(); }
-                MenuAction::OpenOnboarding => { self.onboarding_step = 0; self.show_onboarding = true; }
+                MenuAction::OpenOnboarding => self.open_onboarding(),
+                MenuAction::OpenFeatureTour => self.start_feature_tour(),
                 MenuAction::ExportReport => {
                     let prof = self.profiles.active().name.clone();
                     if let Ok(p) = export_full_error_report(
@@ -2143,7 +2161,7 @@ impl JunimoApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.show_onboarding {
+        if self.show_onboarding || self.tour.is_some() {
             return;
         }
         ctx.input(|i| {
@@ -2200,6 +2218,7 @@ impl eframe::App for JunimoApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tour_anchors.clear();
         self.poll_background_tasks(ctx);
         self.wiki.poll(ctx);
         self.poll_theme_bridge(ctx);
@@ -2302,8 +2321,11 @@ impl eframe::App for JunimoApp {
                     ui.menu_button("帮助", |ui| {
                         ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
                         if ui.button("重新打开开机引导").clicked() {
-                            self.onboarding_step = 0;
-                            self.show_onboarding = true;
+                            self.open_onboarding();
+                            ui.close_menu();
+                        }
+                        if ui.button("功能导览").clicked() {
+                            self.start_feature_tour();
                             ui.close_menu();
                         }
                         if ui.button("导出全量诊断报告").clicked() {
@@ -2356,7 +2378,8 @@ impl eframe::App for JunimoApp {
                 // Seasonal calendar & clock HUD (hidden on short windows so nav tabs never overlap)
                 if ctx.screen_rect().height() >= 700.0 {
                     ui.add_space(8.0);
-                    sidebar_calendar_hud(ui);
+                    let hud = sidebar_calendar_hud(ui);
+                    self.tour_anchors.insert(TourAnchor::Calendar, hud);
                     ui.add_space(10.0);
                 } else {
                     ui.add_space(12.0);
@@ -2439,11 +2462,15 @@ impl eframe::App for JunimoApp {
                             self.stop_embedded_smapi();
                         }
                     } else {
-                        if pixel_button_sized(ui, "一键双开", PixelBtnStyle::Gold, Vec2::new(full_w, 30.0)).clicked() {
+                        let dual = pixel_button_sized(ui, "一键双开", PixelBtnStyle::Gold, Vec2::new(full_w, 30.0));
+                        self.tour_anchors.insert(TourAnchor::DualLaunch, dual.rect);
+                        if dual.clicked() {
                             self.start_dual_embedded_smapi();
                         }
                         ui.add_space(8.0);
-                        if stardew_hero_button(ui, "▶ 启动游戏", PixelBtnStyle::Green, Vec2::new(full_w, 50.0)).clicked() {
+                        let launch = stardew_hero_button(ui, "▶ 启动游戏", PixelBtnStyle::Green, Vec2::new(full_w, 50.0));
+                        self.tour_anchors.insert(TourAnchor::Launch, launch.rect);
+                        if launch.clicked() {
                             self.start_embedded_smapi();
                         }
                     }
@@ -2859,6 +2886,8 @@ impl eframe::App for JunimoApp {
 
         if self.show_onboarding {
             self.render_onboarding_overlay(ctx);
+        } else if self.tour.is_some() {
+            self.render_feature_tour(ctx);
         }
 
         if let Some((msg, is_err)) = self.status_msg.clone() {
@@ -2901,7 +2930,9 @@ impl eframe::App for JunimoApp {
 impl JunimoApp {
     fn nav_tab(&mut self, ui: &mut egui::Ui, target: ActiveView, icon: PixelIcon, label: String) {
         let active = self.view == target;
-        if sidebar_pixel_tab_with_icon(ui, icon, &label, active).clicked() {
+        let resp = sidebar_pixel_tab_with_icon(ui, icon, &label, active);
+        self.tour_anchors.insert(TourAnchor::Nav(target), resp.rect);
+        if resp.clicked() {
             if target == ActiveView::Backup || target == ActiveView::Editor {
                 self.refresh_backups();
             }
@@ -3688,417 +3719,6 @@ impl JunimoApp {
         } else if let Some(i) = fix_idx {
             self.apply_autofix(i);
         }
-    }
-
-    /// Mandatory Onboarding Wizard (no skip button, supports importing JunimoBox backup!)
-    fn render_onboarding_overlay(&mut self, ctx: &egui::Context) {
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("onboard_bg")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(36, 16, 8, 185));
-
-        egui::Area::new(egui::Id::new("onboarding_wizard_card"))
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_width(720.0);
-                stardew_panel(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        draw_pixel_icon(ui, PixelIcon::Junimo, 3.8);
-                        ui.add_space(10.0);
-                        ui.vertical(|ui| {
-                            pixel_bold_label(ui, "欢迎来到 JunimoBox", 20.0, INK_PRIMARY);
-                            ui.label(RichText::new("星露谷物语助手 · 首次配置").size(13.0).color(INK_MUTED));
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if pixel_chip_button(ui, "导入 JunimoBox 备份", PixelBtnStyle::Gold)
-                                .on_hover_text("直接导入之前备份的 config.json，免去重新配置")
-                                .clicked()
-                            {
-                                if let Some(file) = rfd::FileDialog::new()
-                                    .set_title("选择 JunimoBox 备份配置 (config.json)")
-                                    .add_filter("配置文件", &["json"])
-                                    .pick_file()
-                                {
-                                    match AppConfig::import_from_backup_file(&file) {
-                                        Ok(cfg) => {
-                                            self.config = cfg;
-                                            if let Some(g) = self.config.active_game_dir() {
-                                                self.paths = GamePaths::from_game_dir(g);
-                                            }
-                                            self.reload_mods();
-                                            self.refresh_backups();
-                                            self.show_onboarding = false;
-                                            self.set_status("已成功恢复 JunimoBox 备份配置", false);
-                                        }
-                                        Err(e) => self.set_status(e, true),
-                                    }
-                                }
-                            }
-                        });
-                    });
-
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Language / 语言:").size(12.0).color(INK_MUTED));
-                        let cur_lang = i18n::active_lang();
-                        for lang in AppLang::all() {
-                            if pixel_chip_button(
-                                ui,
-                                lang.label(),
-                                if cur_lang == lang { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                            )
-                            .clicked()
-                            {
-                                i18n::set_active_lang(lang);
-                                self.config.ui_lang = lang.code().to_string();
-                                self.config.save();
-                            }
-                        }
-                    });
-                    ui.add_space(8.0);
-
-                    ui.horizontal(|ui| {
-                        for (i, label) in [
-                            (0, "1. 游戏与存档"),
-                            (1, "2. SMAPI与伴生"),
-                            (2, "3. 基础前置 Mod"),
-                            (3, "4. 备份与 Nexus"),
-                            (4, "5. 性能体检"),
-                        ] {
-                            let st = if self.onboarding_step == i {
-                                PixelBtnStyle::Gold
-                            } else if self.onboarding_step > i {
-                                PixelBtnStyle::Green
-                            } else {
-                                PixelBtnStyle::Parchment
-                            };
-                            if pixel_button_sized(ui, label, st, Vec2::new(131.0, 32.0)).clicked() {
-                                self.onboarding_step = i;
-                            }
-                        }
-                    });
-
-                    ui.add_space(10.0);
-
-                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                        ui.set_min_height(195.0);
-                        match self.onboarding_step {
-                            0 => {
-                                pixel_bold_label(ui, "确认星露谷游戏与存档目录", 16.0, INK_PRIMARY);
-                                ui.add_space(6.0);
-                                if let Some(dir) = &self.paths.game_dir {
-                                    pixel_badge(ui, "已检测到游戏", JUNIMO_SOFT, JUNIMO_GREEN);
-                                    ui.label(dir.display().to_string());
-                                } else {
-                                    pixel_badge(ui, "未检测到游戏", BERRY_SOFT, BERRY_WARN);
-                                }
-                                ui.add_space(8.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    if pixel_button(ui, "+ 添加 Steam 游戏", PixelBtnStyle::Parchment).clicked() {
-                                        self.add_game_folder_dialog(GameKind::Steam);
-                                        self.env_check_rx = Some(spawn_silent_env_check(
-                                            self.paths.game_dir.clone(),
-                                            self.library_dir.clone(),
-                                        ));
-                                    }
-                                    if pixel_button(ui, "+ 添加非 Steam 游戏", PixelBtnStyle::Parchment).clicked() {
-                                        self.add_game_folder_dialog(GameKind::Standalone);
-                                        self.env_check_rx = Some(spawn_silent_env_check(
-                                            self.paths.game_dir.clone(),
-                                            self.library_dir.clone(),
-                                        ));
-                                    }
-                                    if pixel_button(ui, "+ 添加其他存档位置", PixelBtnStyle::Gold).clicked() {
-                                        self.add_extra_save_dir_dialog();
-                                    }
-                                });
-                                if !self.config.extra_save_dirs.is_empty() {
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "已挂载 {} 个额外存档目录",
-                                            self.config.extra_save_dirs.len()
-                                        ))
-                                        .size(12.5)
-                                        .color(JUNIMO_GREEN),
-                                    );
-                                }
-                            }
-                            1 => {
-                                // Auto-detected SMAPI installation & latest version — no manual check needed!
-                                pixel_bold_label(ui, "SMAPI 自动检测结果", 16.0, INK_PRIMARY);
-                                ui.add_space(8.0);
-                                let installed = self.paths.smapi_bin.is_some();
-                                let cur = self.paths.smapi_version.as_deref().unwrap_or("未安装");
-                                let latest = self
-                                    .latest_smapi
-                                    .as_ref()
-                                    .map(|r| r.version.as_str())
-                                    .unwrap_or("自动检测中…");
-                                if installed && self.smapi_has_update() {
-                                    pixel_badge(ui, &format!("检测到新版本：{cur} → {latest}"), HONEY_SOFT, WOOD_DARK);
-                                    ui.add_space(8.0);
-                                    if pixel_button(ui, "立即更新 SMAPI", PixelBtnStyle::Green).clicked() {
-                                        self.start_smapi_install();
-                                    }
-                                } else if installed {
-                                    let badge_txt = if self.latest_smapi.is_some() {
-                                        format!("已安装最新版 SMAPI {cur} ✓")
-                                    } else {
-                                        format!("已安装 SMAPI {cur} ✓（正在检查更新…）")
-                                    };
-                                    pixel_badge(ui, &badge_txt, JUNIMO_SOFT, JUNIMO_GREEN);
-                                } else {
-                                    pixel_badge(ui, &format!("尚未安装 SMAPI（最新 {latest}）"), BERRY_SOFT, BERRY_WARN);
-                                    ui.add_space(8.0);
-                                    if pixel_button(ui, "一键安装 SMAPI", PixelBtnStyle::Green).clicked() {
-                                        self.start_smapi_install();
-                                    }
-                                }
-                                if self.install_rx.is_some() || !self.install_stage.is_empty() {
-                                    ui.add_space(8.0);
-                                    pixel_progress_bar(ui, self.install_progress, &self.install_stage, JUNIMO_GREEN);
-                                }
-                                ui.add_space(10.0);
-                                stardew_card(ui, HONEY_SOFT, WOOD_BORDER, |ui| {
-                                    ui.horizontal(|ui| {
-                                        pixel_bold_label(ui, "JunimoBox 伴生 MOD（唯一内置网关）", 14.0, INK_PRIMARY);
-                                        match &self.companion_install_status {
-                                            CompanionInstallStatus::Installed { has_dll, .. } => {
-                                                pixel_badge(
-                                                    ui,
-                                                    if *has_dll { "已安装至游戏目录 ✓" } else { "已写入清单（待构建 DLL）" },
-                                                    JUNIMO_SOFT,
-                                                    JUNIMO_GREEN,
-                                                );
-                                            }
-                                            CompanionInstallStatus::NotInstalled { .. } => {
-                                                pixel_badge(ui, "未安装", BERRY_SOFT, BERRY_WARN);
-                                            }
-                                            CompanionInstallStatus::NoGameDir => {
-                                                pixel_badge(ui, "请先选择游戏目录", PARCHMENT_DIM, INK_MUTED);
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new("JunimoBox 会同步在所使用的星露谷游戏目录（Mods/JunimoBox.Companion）中直接安装唯一一个伴生 MOD，用于统一承载实时看板、游戏内浮屏、GMCM 接管、截图与实时上帝编辑。此 MOD 不会出现在「MOD 库」管理界面，可随时在「系统设置」中开关或卸载。")
-                                            .size(12.0)
-                                            .color(INK_PRIMARY),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.horizontal(|ui| {
-                                        if toggle_switch(ui, self.config.enable_companion_mod).clicked() {
-                                            self.config.enable_companion_mod = !self.config.enable_companion_mod;
-                                            self.config.save();
-                                            self.apply_companion_install_toggle();
-                                        }
-                                        ui.label(
-                                            RichText::new(if self.config.enable_companion_mod {
-                                                "同步安装伴生 MOD（推荐）"
-                                            } else {
-                                                "暂不安装伴生 MOD"
-                                            })
-                                            .size(12.5)
-                                            .color(INK_MUTED),
-                                        );
-                                        if self.config.enable_companion_mod && self.paths.game_dir.is_some() {
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if pixel_chip_button(ui, "立即安装 / 校验", PixelBtnStyle::Green).clicked() {
-                                                    self.apply_companion_install_toggle();
-                                                }
-                                            });
-                                        }
-                                    });
-                                });
-                            }
-                            2 => {
-                                self.render_essentials_checklist_ui(ui, 235.0);
-                            }
-                            3 => {
-                                pixel_bold_label(ui, "备份方案与 Nexus 绑定", 16.0, INK_PRIMARY);
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    for (tier, lbl) in [
-                                        (BackupTier::Breeze, "轻量"),
-                                        (BackupTier::Harvest, "标准（推荐）"),
-                                        (BackupTier::Iridium, "高频"),
-                                    ] {
-                                        let st = if self.config.backup.tier == tier {
-                                            PixelBtnStyle::Green
-                                        } else {
-                                            PixelBtnStyle::Parchment
-                                        };
-                                        if pixel_button(ui, lbl, st).clicked() {
-                                            self.config.backup.apply_tier(tier);
-                                            self.config.save();
-                                        }
-                                    }
-                                });
-                                ui.add_space(10.0);
-                                ui.horizontal(|ui| {
-                                    ui.add_sized(
-                                        Vec2::new(280.0, 28.0),
-                                        egui::TextEdit::singleline(&mut self.config.nexus_api_key)
-                                            .password(true)
-                                            .hint_text("可选：Nexus Personal API Key"),
-                                    );
-                                    if pixel_chip_button(ui, "获取 Key", PixelBtnStyle::Gold).clicked() {
-                                        open_url_in_browser("https://www.nexusmods.com/users/myaccount?tab=api");
-                                    }
-                                    if pixel_chip_button(ui, "注册 NXM ?", PixelBtnStyle::Wood)
-                                        .on_hover_text("什么是注册 NXM？\nNXM 是 Nexus Mods 的一键下载协议（nxm://）。\n注册后，在浏览器点击网站上的「Mod Manager Download」即可自动唤起 JunimoBox 下载并安装 Mod，无需手动下载解压。")
-                                        .clicked()
-                                    {
-                                        match register_nxm_protocol() {
-                                            Ok(msg) => self.set_status(msg, false),
-                                            Err(err) => self.set_status(err, true),
-                                        }
-                                    }
-                                });
-                            }
-                            _ => {
-                                ui.horizontal(|ui| {
-                                    pixel_bold_label(ui, "运行环境与磁盘速率体检", 16.0, INK_PRIMARY);
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if pixel_chip_button(
-                                            ui,
-                                            if self.env_check_rx.is_some() { "检测中…" } else { "重新检测" },
-                                            PixelBtnStyle::Parchment,
-                                        )
-                                        .clicked()
-                                            && self.env_check_rx.is_none()
-                                        {
-                                            self.env_report = None;
-                                            self.env_check_rx = Some(spawn_silent_env_check(
-                                                self.paths.game_dir.clone(),
-                                                self.library_dir.clone(),
-                                            ));
-                                        }
-                                    });
-                                });
-                                ui.add_space(8.0);
-
-                                if let Some(rep) = &self.env_report {
-                                    if rep.is_healthy() {
-                                        stardew_card(ui, JUNIMO_SOFT, JUNIMO_GREEN, |ui| {
-                                            ui.horizontal(|ui| {
-                                                pixel_badge(ui, "检测通过 ✓", JUNIMO_GREEN, Color32::WHITE);
-                                                pixel_bold_label(ui, "你的电脑性能没有问题", 17.5, JUNIMO_GREEN);
-                                            });
-                                            ui.add_space(4.0);
-                                            ui.label(
-                                                RichText::new("本机算力、内存与游戏磁盘连接速率均满足流畅运行星露谷及大型 Mod 整合包的要求。")
-                                                    .size(12.5)
-                                                    .color(INK_PRIMARY),
-                                            );
-                                        });
-                                    } else {
-                                        stardew_card(ui, BERRY_SOFT, BERRY_WARN, |ui| {
-                                            ui.horizontal(|ui| {
-                                                pixel_badge(
-                                                    ui,
-                                                    &format!("发现 {} 项瓶颈", rep.bottlenecks.len()),
-                                                    BERRY_WARN,
-                                                    Color32::WHITE,
-                                                );
-                                                pixel_bold_label(
-                                                    ui,
-                                                    "检测到可能影响游戏体验的环境瓶颈，建议按下方说明优化",
-                                                    14.0,
-                                                    BERRY_WARN,
-                                                );
-                                            });
-                                        });
-                                        ui.add_space(6.0);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("onboard_env_issues")
-                                            .max_height(145.0)
-                                            .show(ui, |ui| {
-                                                for issue in &rep.bottlenecks {
-                                                    let (bg, border, badge_lbl) = match issue.severity {
-                                                        IssueSeverity::Critical => (BERRY_SOFT, BERRY_WARN, "明显瓶颈"),
-                                                        IssueSeverity::Warning => (HONEY_SOFT, WOOD_DARK, "建议优化"),
-                                                    };
-                                                    stardew_card(ui, bg, border, |ui| {
-                                                        ui.horizontal(|ui| {
-                                                            pixel_badge(ui, badge_lbl, border, Color32::WHITE);
-                                                            pixel_bold_label(ui, &issue.title, 13.5, INK_PRIMARY);
-                                                        });
-                                                        ui.label(RichText::new(&issue.detail).size(12.0).color(INK_MUTED));
-                                                        ui.label(
-                                                            RichText::new(format!("优化建议：{}", issue.suggestion))
-                                                                .size(12.0)
-                                                                .color(INK_PRIMARY),
-                                                        );
-                                                    });
-                                                    ui.add_space(4.0);
-                                                }
-                                            });
-                                    }
-
-                                    ui.add_space(8.0);
-                                    let ram_str = rep
-                                        .total_ram_gb
-                                        .map(|g| format!("{g:.1} GB"))
-                                        .unwrap_or_else(|| "未知".into());
-                                    let storage_str = if let Some(st) = &rep.storage {
-                                        let io_part = match (st.read_mb_s, st.write_mb_s) {
-                                            (Some(r), Some(w)) => format!("读取 {r:.0} MB/s · 写入 {w:.0} MB/s"),
-                                            (Some(r), None) => format!("读取 {r:.0} MB/s"),
-                                            _ => "只读卷".into(),
-                                        };
-                                        let free_part = st
-                                            .free_gb
-                                            .map(|f| format!("剩余 {f:.1} GB"))
-                                            .unwrap_or_default();
-                                        format!("{} · {} · {}", st.link_speed_label, io_part, free_part)
-                                    } else {
-                                        "未检测到磁盘信息".into()
-                                    };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "硬件概况：{} 核 CPU · {} 内存 · {}",
-                                            rep.cpu_cores, ram_str, storage_str
-                                        ))
-                                        .size(12.0)
-                                        .color(INK_MUTED),
-                                    );
-                                } else {
-                                    ui.label(
-                                        RichText::new("正在后台静默检测本机性能与游戏磁盘连接速率，请稍候…")
-                                            .size(13.5)
-                                            .color(INK_MUTED),
-                                    );
-                                }
-                            }
-                        }
-                    });
-
-                    ui.add_space(10.0);
-
-                    // Mandatory progression (no skip button!)
-                    ui.horizontal(|ui| {
-                        if self.onboarding_step > 0
-                            && pixel_button(ui, "← 上一步", PixelBtnStyle::Parchment).clicked()
-                        {
-                            self.onboarding_step -= 1;
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if self.onboarding_step < 4 {
-                                if pixel_button(ui, "下一步 →", PixelBtnStyle::Green).clicked() {
-                                    self.onboarding_step += 1;
-                                }
-                            } else if pixel_button(ui, "完成配置", PixelBtnStyle::Green).clicked() {
-                                self.config.onboarding_dismissed = true;
-                                self.config.save();
-                                self.apply_companion_install_toggle();
-                                self.show_onboarding = false;
-                            }
-                        });
-                    });
-                });
-            });
     }
 
     /// Compressed, high-density-content MOD Library with Grid/List mode, Nexus thumbnails, categories,
@@ -6118,9 +5738,11 @@ impl JunimoApp {
                 {
                     open_url_in_browser(JUNIMOBOX_NEXUS_MOD_URL);
                 }
+                if pixel_button(ui, "功能导览", PixelBtnStyle::Green).clicked() {
+                    self.start_feature_tour();
+                }
                 if pixel_button(ui, "重新打开开机引导", PixelBtnStyle::Gold).clicked() {
-                    self.onboarding_step = 0;
-                    self.show_onboarding = true;
+                    self.open_onboarding();
                 }
             },
         );

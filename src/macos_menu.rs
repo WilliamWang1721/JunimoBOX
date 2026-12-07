@@ -18,6 +18,7 @@ pub enum MenuAction {
     SwitchEditor,
     SwitchSettings,
     OpenOnboarding,
+    OpenFeatureTour,
     ExportReport,
 }
 
@@ -132,6 +133,7 @@ pub fn install_native_macos_menu() {
                 17 => Some(MenuAction::SwitchSettings),
                 21 => Some(MenuAction::OpenOnboarding),
                 22 => Some(MenuAction::ExportReport),
+                23 => Some(MenuAction::OpenFeatureTour),
                 _ => None,
             };
             if let Some(act) = action {
@@ -233,6 +235,7 @@ pub fn install_native_macos_menu() {
 
             let help_menu = add_submenu(main_menu, "帮助");
             add_item(help_menu, target, "重新打开开机引导", "", 21);
+            add_item(help_menu, target, "功能导览", "", 23);
             add_item(help_menu, target, "导出全量诊断报告", "", 22);
         }
     }

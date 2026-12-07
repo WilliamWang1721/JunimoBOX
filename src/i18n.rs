@@ -193,6 +193,7 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         "确认开启上帝模式（作弊模式）？" => "Enable God Mode (Cheat Mode)?",
         "上帝模式（作弊模式）当前未开启" => "God Mode (Cheat Mode) is Disabled",
         "重新打开开机引导" => "Setup Wizard",
+        "功能导览" => "Feature Tour",
         "重新扫描存档" => "Rescan Saves",
         "刷新" => "Refresh",
         "刷新检测" => "Rescan",

@@ -127,6 +127,9 @@ pub struct AppConfig {
     pub nexus_session_cookie: String,
     #[serde(default)]
     pub onboarding_dismissed: bool,
+    /// Spotlight feature tour has been completed or skipped at least once.
+    #[serde(default)]
+    pub feature_tour_done: bool,
     #[serde(default)]
     pub backup: BackupSettings,
     #[serde(default)]
