@@ -527,6 +527,68 @@ xm\shell\open\command", "/ve", "/d", &open_cmd, "/f"],
     }
 }
 
+/// Whether `nxm://` links currently open JunimoBox (or its dedicated nxm handler helper).
+#[cfg(target_os = "macos")]
+pub fn is_nxm_protocol_registered() -> bool {
+    use std::ffi::{c_char, c_void, CStr};
+    type CFStringRef = *const c_void;
+    const UTF8: u32 = 0x0800_0100;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithCString(alloc: *const c_void, c: *const c_char, enc: u32) -> CFStringRef;
+        fn CFStringGetCString(s: CFStringRef, buf: *mut c_char, size: isize, enc: u32) -> u8;
+        fn CFRelease(cf: *mut c_void);
+    }
+    #[link(name = "CoreServices", kind = "framework")]
+    extern "C" {
+        fn LSCopyDefaultHandlerForURLScheme(scheme: CFStringRef) -> CFStringRef;
+    }
+    // SAFETY: CF objects created here are released before returning; the buffer outlives the call.
+    unsafe {
+        let scheme = CFStringCreateWithCString(std::ptr::null(), c"nxm".as_ptr(), UTF8);
+        if scheme.is_null() {
+            return false;
+        }
+        let handler = LSCopyDefaultHandlerForURLScheme(scheme);
+        CFRelease(scheme as *mut c_void);
+        if handler.is_null() {
+            return false;
+        }
+        let mut buf = [0 as c_char; 256];
+        let ok = CFStringGetCString(handler, buf.as_mut_ptr(), buf.len() as isize, UTF8) != 0;
+        CFRelease(handler as *mut c_void);
+        ok && CStr::from_ptr(buf.as_ptr())
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("junimobox")
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_nxm_protocol_registered() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    Command::new("reg")
+        .args(["query", r"HKCU\Software\Classes\nxm\shell\open\command", "/ve"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .to_ascii_lowercase()
+                    .contains(&exe.display().to_string().to_ascii_lowercase())
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn is_nxm_protocol_registered() -> bool {
+    false
+}
+
 pub fn open_url_in_browser(url: &str) {
     #[cfg(target_os = "macos")]
     let _ = Command::new("open").arg(url).spawn();
@@ -884,3 +946,12 @@ pub const ESSENTIAL_BASE_MODS: &[EssentialModDef] = &[
         default_checked: false,
     },
 ];
+
+#[cfg(test)]
+mod nxm_registration_tests {
+    #[test]
+    fn nxm_registration_check_does_not_crash() {
+        // Value depends on the machine; this only guards the native lookup itself.
+        let _ = super::is_nxm_protocol_registered();
+    }
+}

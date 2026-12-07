@@ -79,7 +79,7 @@ struct TourStop {
     body: (&'static str, &'static str),
 }
 
-const TOUR_STOPS: [TourStop; 14] = [
+const TOUR_STOPS: [TourStop; 12] = [
     TourStop {
         anchor: TourAnchor::Calendar,
         icon: PixelIcon::Calendar,
@@ -94,17 +94,26 @@ const TOUR_STOPS: [TourStop; 14] = [
         icon: PixelIcon::Home,
         title: ("首页", "Home"),
         body: (
-            "游戏启动后，这里会显示 Mod 加载情况、报错，以及一键修复建议。",
-            "Once the game starts, this shows which mods loaded, any errors, and one-click fixes.",
+            "一屏看全：启动按钮、今日运势、Mod 数量和报错修复。每块磁贴都能点。",
+            "Everything at a glance: launch, today's luck, mod counts and fixes. Every tile is clickable.",
+        ),
+    },
+    TourStop {
+        anchor: TourAnchor::Nav(ActiveView::Wiki),
+        icon: PixelIcon::Book,
+        title: ("百科", "Wiki"),
+        body: (
+            "不用开浏览器，直接查星露谷 Wiki。",
+            "Look things up on the Stardew Valley Wiki without opening a browser.",
         ),
     },
     TourStop {
         anchor: TourAnchor::Nav(ActiveView::Dashboard),
         icon: PixelIcon::Calendar,
-        title: ("实时看板", "Live dashboard"),
+        title: ("农场看板", "Farm board"),
         body: (
-            "游戏开着时，可以看今日运势、明日天气、收益和村民好感。",
-            "While you play: today's luck, tomorrow's weather, earnings and villager friendship.",
+            "游戏开着时看运势、天气和收益；不开游戏也能给存档体检，看完美度和爷爷的评价。",
+            "Live luck, weather and earnings while you play, plus a save checkup with perfection and Grandpa's evaluation.",
         ),
     },
     TourStop {
@@ -144,39 +153,12 @@ const TOUR_STOPS: [TourStop; 14] = [
         ),
     },
     TourStop {
-        anchor: TourAnchor::Nav(ActiveView::Checkup),
-        icon: PixelIcon::Heart,
-        title: ("存档体检", "Save checkup"),
-        body: (
-            "看完美度进度和爷爷的评价，还能预测未来 14 天的运势。",
-            "Track perfection and Grandpa's evaluation, and predict luck for the next 14 days.",
-        ),
-    },
-    TourStop {
         anchor: TourAnchor::Nav(ActiveView::Studio),
-        icon: PixelIcon::Camera,
-        title: ("延迟摄影", "Timelapse"),
+        icon: PixelIcon::Gear,
+        title: ("工具棚", "Tool shed"),
         body: (
-            "记录农场一点点的变化，导出成 GIF 或视频。",
-            "Records your farm as it grows and exports it as a GIF or video.",
-        ),
-    },
-    TourStop {
-        anchor: TourAnchor::Nav(ActiveView::Keybinds),
-        icon: PixelIcon::Keyboard,
-        title: ("快捷键", "Keybinds"),
-        body: (
-            "在键盘图上看哪些按键被 Mod 占用、哪些冲突了。",
-            "A keyboard map showing which keys mods use and where they clash.",
-        ),
-    },
-    TourStop {
-        anchor: TourAnchor::Nav(ActiveView::Wiki),
-        icon: PixelIcon::Book,
-        title: ("百科", "Wiki"),
-        body: (
-            "不用开浏览器，直接查星露谷 Wiki。",
-            "Look things up on the Stardew Valley Wiki without opening a browser.",
+            "小工具都放在这里：农场延迟摄影、快捷键冲突图，还有日志和故障排查。",
+            "Handy extras: farm timelapse, a keybind clash map, and log and troubleshooting tools.",
         ),
     },
     TourStop {
@@ -783,41 +765,150 @@ impl JunimoApp {
         let total = flags.len();
         let done_cnt = flags.iter().filter(|f| **f).count();
 
-        // Seed-packet slots, one per framework (hover for the name).
-        let gap = 6.0;
-        let tile = ((ui.available_width() - gap * (total.max(1) - 1) as f32) / total.max(1) as f32).min(50.0).floor();
+        // Seed-packet slots on the left, plus a rotating name banner on the right so every
+        // framework's title is readable without hovering. Hovering a slot jumps the banner to it.
+        let n = total.max(1);
+        let gap = 5.0;
+        let avail = ui.available_width();
+        let banner_w = (avail * 0.42).clamp(190.0, 300.0).floor();
+        let tile = ((avail - banner_w - 12.0 - gap * (n - 1) as f32) / n as f32).clamp(26.0, 48.0).floor();
+        let row_h = tile.max(50.0);
+        let time = ui.input(|i| i.time) as f32;
+        let mut cells = Vec::with_capacity(n);
+        let mut hovered_tile: Option<usize> = None;
+        let mut banner = Rect::NOTHING;
+        let mut banner_hovered = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            for (def, &inst) in ESSENTIAL_BASE_MODS.iter().zip(flags.iter()) {
-                let (r, resp) = ui.allocate_exact_size(Vec2::splat(tile), Sense::hover());
-                let mut sh = PixelShapes::new();
-                if inst {
-                    slot_frame(&mut sh, r, JUNIMO_SOFT, JUNIMO_GREEN, 2.0);
-                } else {
-                    slot_frame(&mut sh, r, PARCHMENT_DIM, WOOD_BORDER, 2.0);
+            for i in 0..total {
+                let (cell, resp) = ui.allocate_exact_size(Vec2::new(tile, row_h), Sense::hover());
+                if resp.hovered() {
+                    hovered_tile = Some(i);
                 }
-                sh.paint(ui.painter());
-                let px = (tile / 18.0).max(1.4);
-                let o = r.center() - Vec2::splat(px * 5.0);
-                let mut p = ui.painter().clone();
-                if !inst {
-                    p.multiply_opacity(0.45);
-                }
-                paint_pixel_icon_at(&p, PixelIcon::Chest, o, px);
-                if inst {
-                    // Little green check mark in the corner
-                    let mut c = PixelShapes::new();
-                    let (x, y) = (r.right() - 13.0, r.top() + 4.0);
-                    c.xywh(x - 1.0, y - 1.0, 11.0, 10.0, WOOD_OUTLINE);
-                    c.xywh(x, y, 9.0, 8.0, JUNIMO_GREEN);
-                    c.xywh(x + 1.0, y + 4.0, 2.0, 2.0, Color32::WHITE);
-                    c.xywh(x + 3.0, y + 5.0, 2.0, 2.0, Color32::WHITE);
-                    c.xywh(x + 5.0, y + 2.0, 2.0, 3.0, Color32::WHITE);
-                    c.paint(ui.painter());
-                }
-                resp.on_hover_text(format!("{}\n{}", def.name, def.role_zh));
+                cells.push(Rect::from_center_size(cell.center(), Vec2::splat(tile)));
             }
+            ui.add_space(12.0 - gap);
+            let (b, bresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
+            banner = b;
+            banner_hovered = bresp.hovered();
         });
+
+        // Rotation state: (current index, time it was shown)
+        const PERIOD: f32 = 2.6;
+        let mem_id = ui.id().with("ob_essentials_banner");
+        let (mut idx, mut shown_at) = ui.data(|d| d.get_temp::<(usize, f32)>(mem_id)).unwrap_or((0, time));
+        idx = idx.min(n - 1);
+        if let Some(h) = hovered_tile {
+            if h != idx {
+                idx = h;
+                shown_at = time;
+            }
+        }
+        let paused = hovered_tile.is_some() || banner_hovered;
+        if paused {
+            shown_at = shown_at.max(time - 0.5);
+        } else if time - shown_at >= PERIOD {
+            idx = (idx + 1) % n;
+            shown_at = time;
+        }
+        ui.data_mut(|d| d.insert_temp(mem_id, (idx, shown_at)));
+
+        // Slots
+        for (i, (r, &inst)) in cells.iter().zip(flags.iter()).enumerate() {
+            let r = *r;
+            let cur = i == idx;
+            let mut sh = PixelShapes::new();
+            match (inst, cur) {
+                (_, true) => slot_frame(&mut sh, r, if inst { JUNIMO_SOFT } else { HONEY_SOFT }, GOLD_LO, 3.0),
+                (true, false) => slot_frame(&mut sh, r, JUNIMO_SOFT, JUNIMO_GREEN, 2.0),
+                (false, false) => slot_frame(&mut sh, r, PARCHMENT_DIM, WOOD_BORDER, 2.0),
+            }
+            if cur {
+                // Little gold notch pointing at the active slot
+                let cx = r.center().x.floor();
+                sh.xywh(cx - 4.0, r.bottom() + 2.0, 8.0, 2.0, GOLD_COIN);
+                sh.xywh(cx - 2.0, r.bottom() + 4.0, 4.0, 2.0, GOLD_COIN);
+            }
+            sh.paint(ui.painter());
+            let px = (tile / 18.0).max(1.4);
+            let o = r.center() - Vec2::splat(px * 5.0);
+            let mut p = ui.painter().clone();
+            if !inst && !cur {
+                p.multiply_opacity(0.45);
+            }
+            paint_pixel_icon_at(&p, PixelIcon::Chest, o, px);
+            if inst {
+                let mut c = PixelShapes::new();
+                let (x, y) = (r.right() - 12.0, r.top() + 3.0);
+                c.xywh(x - 1.0, y - 1.0, 11.0, 10.0, WOOD_OUTLINE);
+                c.xywh(x, y, 9.0, 8.0, JUNIMO_GREEN);
+                c.xywh(x + 1.0, y + 4.0, 2.0, 2.0, Color32::WHITE);
+                c.xywh(x + 3.0, y + 5.0, 2.0, 2.0, Color32::WHITE);
+                c.xywh(x + 5.0, y + 2.0, 2.0, 3.0, Color32::WHITE);
+                c.paint(ui.painter());
+            }
+        }
+
+        // Banner
+        if let Some(def) = ESSENTIAL_BASE_MODS.get(idx) {
+            let inst = flags.get(idx).copied().unwrap_or(false);
+            let mut sh = PixelShapes::new();
+            slot_frame(&mut sh, banner, PARCHMENT_CARD, WOOD_OUTLINE, 2.0);
+            // Countdown bar to the next slide
+            let k = if paused { 1.0 } else { ((time - shown_at) / PERIOD).clamp(0.0, 1.0) };
+            let track = Rect::from_min_max(
+                Pos2::new(banner.left() + 6.0, banner.bottom() - 6.0),
+                Pos2::new(banner.right() - 6.0, banner.bottom() - 4.0),
+            );
+            sh.rect(track, mix(PARCHMENT_CARD, WOOD_MID, 0.15));
+            sh.rect(Rect::from_min_size(track.min, Vec2::new((track.width() * k).floor(), 2.0)), GOLD_COIN);
+            sh.paint(ui.painter());
+
+            let e = ease_out_cubic(((time - shown_at) / 0.3).clamp(0.0, 1.0));
+            let dy = ((1.0 - e) * 10.0).round();
+            let clip = ui.painter().with_clip_rect(banner.shrink(3.0));
+            let left = banner.left() + 12.0;
+
+            // Status chip on the right
+            let (chip_txt, chip_fill, chip_fg) = if inst {
+                (t("已安装", "Installed"), JUNIMO_SOFT, JUNIMO_LO)
+            } else {
+                (t("未安装", "Missing"), PARCHMENT_DIM, INK_MUTED)
+            };
+            let chip_font = FontId::new(11.5, FontFamily::Proportional);
+            let chip_g = clip.layout_no_wrap(chip_txt, chip_font, chip_fg.gamma_multiply(e));
+            let chip = Rect::from_min_size(
+                Pos2::new(banner.right() - 12.0 - chip_g.size().x - 12.0, banner.top() + 8.0 + dy),
+                Vec2::new(chip_g.size().x + 12.0, 18.0),
+            );
+            let mut c = PixelShapes::new();
+            pixel_box(
+                &mut c,
+                chip,
+                chip_fill.gamma_multiply(e),
+                if inst { JUNIMO_GREEN } else { WOOD_MID }.gamma_multiply(e),
+                1.5,
+                2.0,
+            );
+            c.paint(&clip);
+            clip.galley(Pos2::new(chip.left() + 6.0, chip.center().y - chip_g.size().y * 0.5), chip_g, chip_fg);
+
+            // Name (bold) and role (single line, ellipsized)
+            let name_w = chip.left() - left - 6.0;
+            let name = fit_text(&clip, def.name, FontId::new(15.0, FontFamily::Proportional), name_w);
+            let name_pos = Pos2::new(left, banner.top() + 17.0 + dy);
+            let ink = INK_PRIMARY.gamma_multiply(e);
+            clip.text(name_pos, Align2::LEFT_CENTER, &name, FontId::new(15.0, FontFamily::Proportional), ink);
+            clip.text(name_pos + Vec2::new(0.9, 0.0), Align2::LEFT_CENTER, &name, FontId::new(15.0, FontFamily::Proportional), ink);
+            let role = fit_text(&clip, def.role_zh, FontId::new(11.5, FontFamily::Proportional), banner.width() - 24.0);
+            clip.text(
+                Pos2::new(left, banner.top() + 35.0 + dy),
+                Align2::LEFT_CENTER,
+                role,
+                FontId::new(11.5, FontFamily::Proportional),
+                INK_MUTED.gamma_multiply(e),
+            );
+        }
         ui.add_space(10.0);
 
         let missing: Vec<(&'static str, u64)> = ESSENTIAL_BASE_MODS
@@ -935,15 +1026,37 @@ impl JunimoApp {
     }
 
     fn ob_step_nexus(&mut self, ui: &mut egui::Ui) {
-        if pixel_button_sized(ui, &t("开启网页一键下载", "Enable one-click downloads"), PixelBtnStyle::Green, Vec2::new(210.0, 36.0))
+        let mut do_register = false;
+        if self.nxm_registered {
+            // Clearly different from the green call-to-action, so it reads as "done".
+            ui.horizontal(|ui| {
+                check_chip(ui, &t("网页一键下载已开启", "One-click downloads are on"), true);
+                ui.add_space(6.0);
+                if pixel_chip_button(ui, &t("重新注册", "Register again"), PixelBtnStyle::Parchment)
+                    .on_hover_text(t(
+                        "如果网页点击后没有跳回 JunimoBox，可以再注册一次",
+                        "If clicking on the website doesn't open JunimoBox, register again",
+                    ))
+                    .clicked()
+                {
+                    do_register = true;
+                }
+            });
+        } else if pixel_button_sized(ui, &t("开启网页一键下载", "Enable one-click downloads"), PixelBtnStyle::Green, Vec2::new(210.0, 36.0))
             .on_hover_text(t(
                 "注册 nxm:// 链接，让浏览器把 Nexus 的下载交给 JunimoBox",
                 "Registers nxm:// links so your browser hands Nexus downloads to JunimoBox",
             ))
             .clicked()
         {
+            do_register = true;
+        }
+        if do_register {
             match register_nxm_protocol() {
-                Ok(msg) => self.set_status(msg, false),
+                Ok(msg) => {
+                    self.nxm_registered = true;
+                    self.set_status(msg, false);
+                }
                 Err(err) => self.set_status(err, true),
             }
         }
@@ -1066,6 +1179,7 @@ impl JunimoApp {
     }
 
     fn end_feature_tour(&mut self, completed: bool) {
+        self.tour_focus = None;
         if let Some(st) = self.tour.take() {
             if self.view != st.return_view {
                 self.view = st.return_view;
@@ -1091,6 +1205,7 @@ impl JunimoApp {
             return;
         };
         if stops.is_empty() {
+            self.tour_focus = None;
             return;
         }
         st.step = st.step.min(stops.len() - 1);
@@ -1115,6 +1230,7 @@ impl JunimoApp {
         ctx.request_repaint_after(Duration::from_millis(if focused { 33 } else { 400 }));
 
         let stop = stops[st.step];
+        self.tour_focus = Some(stop.anchor);
         let target = self.tour_anchors[&stop.anchor].expand(5.0);
         let since = st.step_at.elapsed().as_secs_f32();
         let k = ease_out_cubic((since / 0.38).clamp(0.0, 1.0));
@@ -1366,7 +1482,7 @@ fn pixel_disc(sh: &mut PixelShapes, cx: f32, cy: f32, r: f32, c: Color32) {
 }
 
 /// A Junimo body with its leaf sprout; `y` is the top of the body, `k` the pixel scale.
-fn junimo(sh: &mut PixelShapes, x: f32, y: f32, k: f32, body: Color32, blink: bool) {
+pub(super) fn junimo(sh: &mut PixelShapes, x: f32, y: f32, k: f32, body: Color32, blink: bool) {
     let (x, y) = (x.floor(), y.floor());
     sh.xywh(x + 3.0 * k, y - 4.0 * k, k, 3.0 * k, WOOD_OUTLINE);
     sh.xywh(x + 4.0 * k, y - 4.0 * k, 2.0 * k, k, JUNIMO_HI);
@@ -1425,8 +1541,25 @@ fn paint_hero(p: &egui::Painter, center: Pos2, px: f32, icon: PixelIcon, time: f
     paint_pixel_icon_at(p, icon, o, px);
 }
 
+/// Cuts `text` with an ellipsis so it fits in `max_w` at `font`.
+fn fit_text(p: &egui::Painter, text: &str, font: FontId, max_w: f32) -> String {
+    let width = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), INK_PRIMARY).size().x;
+    if width(text) <= max_w {
+        return text.to_string();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let s: String = chars.iter().collect::<String>() + "…";
+        if width(&s) <= max_w {
+            return s;
+        }
+    }
+    String::new()
+}
+
 /// Status chip with a painted pixel check mark (the pixel font has no ✓ glyph).
-fn check_chip(ui: &mut egui::Ui, label: &str, ok: bool) {
+pub(super) fn check_chip(ui: &mut egui::Ui, label: &str, ok: bool) {
     let font = FontId::new(13.0, FontFamily::Proportional);
     let fg = if ok { JUNIMO_LO } else { INK_MUTED };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);

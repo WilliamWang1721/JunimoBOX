@@ -108,10 +108,24 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod home;
 mod onboarding;
+mod sections;
 use onboarding::{TourAnchor, TourState};
 
 const JUNIMOBOX_NEXUS_MOD_URL: &str = "https://www.nexusmods.com/stardewvalley/mods/56529";
+
+impl ActiveView {
+    /// The sidebar tab that owns this view (merged sections share one tab).
+    fn section(self) -> Self {
+        match self {
+            Self::Checkup => Self::Dashboard,
+            Self::Keybinds | Self::Tools => Self::Studio,
+            Self::Presets => Self::Mods,
+            v => v,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum ActiveView {
@@ -125,6 +139,7 @@ enum ActiveView {
     Checkup,
     Studio,
     Keybinds,
+    Tools,
     Wiki,
     Guide,
 }
@@ -198,6 +213,9 @@ pub struct JunimoApp {
     // Spotlight feature tour (dims the window and points at one sidebar control at a time)
     tour: Option<TourState>,
     tour_anchors: HashMap<TourAnchor, egui::Rect>,
+    tour_focus: Option<TourAnchor>,
+    /// `nxm://` links open JunimoBox (checked at startup, set after a successful registration).
+    nxm_registered: bool,
 
     // Profile & multi-game / multi-library creation
     show_new_profile_bar: bool,
@@ -405,6 +423,7 @@ pub struct JunimoApp {
     cloud_sync_status: String,
     // Freeze Mode (0% CPU) & Timed AFK Mode
     game_frozen: bool,
+    game_launched_at: Option<Instant>,
     freeze_started_at: Option<Instant>,
     total_frozen_secs: u64,
     afk_active: bool,
@@ -520,6 +539,8 @@ impl JunimoApp {
             onboarding_more: false,
             tour: None,
             tour_anchors: HashMap::new(),
+            tour_focus: None,
+            nxm_registered: crate::nexus::is_nxm_protocol_registered(),
             show_new_profile_bar: false,
             new_profile_name: String::new(),
             new_profile_save: None,
@@ -678,6 +699,7 @@ impl JunimoApp {
             cloud_sync_rx: None,
             cloud_sync_status: String::new(),
             game_frozen: false,
+            game_launched_at: None,
             freeze_started_at: None,
             total_frozen_secs: 0,
             afk_active: false,
@@ -951,6 +973,7 @@ impl JunimoApp {
                     switch_to_english_ime();
                 }
                 self.smapi_proc = Some(proc);
+                self.game_launched_at = Some(Instant::now());
                 self.view = ActiveView::Home;
                 self.set_status(format!("已按方案「{profile_name}」启动 SMAPI"), false);
             }
@@ -2302,13 +2325,14 @@ impl eframe::App for JunimoApp {
                         ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
                         for (v, lbl) in [
                             (ActiveView::Home, "首页 (Ctrl+1)"),
-                            (ActiveView::Dashboard, "实时看板"),
+                            (ActiveView::Wiki, "星露谷百科 (Ctrl+7)"),
+                            (ActiveView::Dashboard, "农场看板 · 实时看板"),
+                            (ActiveView::Checkup, "农场看板 · 存档体检"),
                             (ActiveView::Mods, "MOD 库 (Ctrl+2)"),
                             (ActiveView::P2p, "联机 (Ctrl+4)"),
                             (ActiveView::Backup, "存档备份 (Ctrl+5)"),
                             (ActiveView::Editor, "上帝编辑 (Ctrl+6)"),
-                            (ActiveView::Checkup, "存档体检 (Checkup)"),
-                            (ActiveView::Wiki, "星露谷百科 (Ctrl+7)"),
+                            (ActiveView::Studio, "工具棚"),
                             (ActiveView::Guide, "系统设置 (Ctrl+8)"),
                         ] {
                             if ui.button(lbl).clicked() {
@@ -2366,121 +2390,129 @@ impl eframe::App for JunimoApp {
             .show(ctx, |ui| {
                 paint_sidebar_wood_grain(ui);
 
-                ui.horizontal(|ui| {
-                    draw_pixel_junimo(ui, 3.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        pixel_bold_label(ui, "JunimoBox", 16.5, PARCHMENT_HI);
-                        ui.label(RichText::new("星露谷助手").size(11.5).color(WARM_SURFACE));
-                    });
-                });
+                // Launch controls stay docked at the bottom; everything above scrolls on short
+                // windows, so the launch button can never cover a nav tab.
+                egui::TopBottomPanel::bottom("sidebar_launch_dock")
+                    .frame(Frame::new().inner_margin(Margin { left: 0, right: 0, top: 8, bottom: 0 }))
+                    .show_separator_line(false)
+                    .resizable(false)
+                    .show_inside(ui, |ui| {
+                        let full_w = ui.available_width();
+                        // Seasonal mini farm plot (only on roomy windows)
+                        if ctx.screen_rect().height() >= 720.0 {
+                            sidebar_garden_strip(ui, full_w);
+                            ui.add_space(4.0);
+                        }
 
-                // Seasonal calendar & clock HUD (hidden on short windows so nav tabs never overlap)
-                if ctx.screen_rect().height() >= 700.0 {
-                    ui.add_space(8.0);
-                    let hud = sidebar_calendar_hud(ui);
-                    self.tour_anchors.insert(TourAnchor::Calendar, hud);
-                    ui.add_space(10.0);
-                } else {
-                    ui.add_space(12.0);
-                }
+                        let any_running = self.smapi_proc.is_some()
+                            || self.smapi_proc_second.is_some()
+                            || self.pending_second_launch_at.is_some();
 
-                let unresolved_cnt = self
-                    .smart_alerts
-                    .iter()
-                    .filter(|a| !a.resolved && a.severity != AlertSeverity::Info)
-                    .count();
-
-                let home_lbl = if self.smapi_proc.is_some() {
-                    if unresolved_cnt > 0 {
-                        format!("● 首页 ({unresolved_cnt})")
-                    } else {
-                        "● 首页".into()
-                    }
-                } else {
-                    "首页".into()
-                };
-                self.nav_tab(ui, ActiveView::Home, PixelIcon::Home, home_lbl);
-                ui.add_space(3.0);
-                let dash_lbl = if self.companion.is_live_save_loaded() {
-                    "● 实时看板".to_string()
-                } else if !self.cached_dashboards.is_empty() {
-                    "实时看板".to_string()
-                } else {
-                    "实时看板".to_string()
-                };
-                self.nav_tab(ui, ActiveView::Dashboard, PixelIcon::Calendar, dash_lbl);
-                ui.add_space(3.0);
-                let main_mod_cnt = self.mods.iter().filter(|m| !is_smapi_builtin_mod(m) && m.category != ModCategory::Framework).count();
-                self.nav_tab(ui, ActiveView::Mods, PixelIcon::Chest, format!("MOD 库 ({main_mod_cnt})"));
-                ui.add_space(3.0);
-                let p2p_lbl = if self.p2p_connected_hint.is_some() {
-                    "● 联机"
-                } else {
-                    "联机"
-                };
-                self.nav_tab(ui, ActiveView::P2p, PixelIcon::Coop, p2p_lbl.into());
-                ui.add_space(3.0);
-
-                self.nav_tab(ui, ActiveView::Backup, PixelIcon::SaveBox, "存档备份".into());
-                ui.add_space(3.0);
-                self.nav_tab(ui, ActiveView::Editor, PixelIcon::Coin, "上帝编辑".into());
-                ui.add_space(3.0);
-                self.nav_tab(ui, ActiveView::Checkup, PixelIcon::Heart, "存档体检".into());
-                ui.add_space(3.0);
-                self.nav_tab(ui, ActiveView::Studio, PixelIcon::Camera, "延迟摄影".into());
-                ui.add_space(3.0);
-                self.nav_tab(ui, ActiveView::Keybinds, PixelIcon::Keyboard, "快捷键".into());
-                ui.add_space(3.0);
-                self.nav_tab(ui, ActiveView::Wiki, PixelIcon::Book, "百科".into());
-                ui.add_space(3.0);
-                self.nav_tab(ui, ActiveView::Guide, PixelIcon::Gear, "系统设置".into());
-
-                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                    let full_w = ui.available_width();
-                    let active_prof = self.profiles.active().name.clone();
-                    pixel_badge(ui, &format!("方案: {active_prof}"), WOOD_SHADOW, PARCHMENT_HI);
-                    ui.add_space(6.0);
-
-                    let any_running = self.smapi_proc.is_some()
-                        || self.smapi_proc_second.is_some()
-                        || self.pending_second_launch_at.is_some();
-
-                    if any_running {
-                        if self.smapi_proc_second.is_none() && self.pending_second_launch_at.is_none() {
-                            if pixel_button_sized(ui, "+ 第 2 窗口", PixelBtnStyle::Gold, Vec2::new(full_w, 30.0)).clicked() {
+                        if any_running {
+                            let stop_lbl = if self.smapi_proc_second.is_some() || self.pending_second_launch_at.is_some() {
+                                "■ 停止双开"
+                            } else {
+                                "■ 停止游戏"
+                            };
+                            if stardew_hero_button(ui, stop_lbl, PixelBtnStyle::Red, Vec2::new(full_w, 48.0)).clicked() {
+                                self.stop_embedded_smapi();
+                            }
+                            if self.smapi_proc_second.is_none() && self.pending_second_launch_at.is_none() {
+                                ui.add_space(6.0);
+                                if pixel_button_sized(ui, "+ 第 2 窗口", PixelBtnStyle::Gold, Vec2::new(full_w, 30.0)).clicked() {
+                                    self.start_dual_embedded_smapi();
+                                }
+                            }
+                        } else {
+                            let launch = stardew_hero_button(ui, "▶ 启动游戏", PixelBtnStyle::Green, Vec2::new(full_w, 50.0));
+                            self.tour_anchors.insert(TourAnchor::Launch, launch.rect);
+                            if launch.clicked() {
+                                self.start_embedded_smapi();
+                            }
+                            ui.add_space(8.0);
+                            let dual = pixel_button_sized(ui, "一键双开", PixelBtnStyle::Gold, Vec2::new(full_w, 30.0));
+                            self.tour_anchors.insert(TourAnchor::DualLaunch, dual.rect);
+                            if dual.clicked() {
                                 self.start_dual_embedded_smapi();
                             }
-                            ui.add_space(6.0);
                         }
-                        let stop_lbl = if self.smapi_proc_second.is_some() || self.pending_second_launch_at.is_some() {
-                            "■ 停止双开"
-                        } else {
-                            "■ 停止游戏"
-                        };
-                        if stardew_hero_button(ui, stop_lbl, PixelBtnStyle::Red, Vec2::new(full_w, 48.0)).clicked() {
-                            self.stop_embedded_smapi();
-                        }
-                    } else {
-                        let dual = pixel_button_sized(ui, "一键双开", PixelBtnStyle::Gold, Vec2::new(full_w, 30.0));
-                        self.tour_anchors.insert(TourAnchor::DualLaunch, dual.rect);
-                        if dual.clicked() {
-                            self.start_dual_embedded_smapi();
-                        }
-                        ui.add_space(8.0);
-                        let launch = stardew_hero_button(ui, "▶ 启动游戏", PixelBtnStyle::Green, Vec2::new(full_w, 50.0));
-                        self.tour_anchors.insert(TourAnchor::Launch, launch.rect);
-                        if launch.clicked() {
-                            self.start_embedded_smapi();
-                        }
-                    }
+                        ui.add_space(6.0);
+                        let active_prof = self.profiles.active().name.clone();
+                        ui.vertical_centered(|ui| {
+                            pixel_badge(ui, &format!("方案: {active_prof}"), WOOD_SHADOW, PARCHMENT_HI);
+                        });
+                    });
 
-                    // Seasonal mini farm plot (only when there is spare height above the launch buttons)
-                    if ui.available_height() > 38.0 {
-                        ui.add_space(4.0);
-                        sidebar_garden_strip(ui, full_w);
-                    }
-                });
+                egui::CentralPanel::default()
+                    .frame(Frame::new())
+                    .show_inside(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("sidebar_nav_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            draw_pixel_junimo(ui, 3.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                pixel_bold_label(ui, "JunimoBox", 16.5, PARCHMENT_HI);
+                                ui.label(RichText::new("星露谷助手").size(11.5).color(WARM_SURFACE));
+                            });
+                        });
+
+                        // Seasonal calendar & clock HUD (hidden on short windows so nav tabs never overlap)
+                        if ctx.screen_rect().height() >= 700.0 {
+                            ui.add_space(8.0);
+                            let hud = sidebar_calendar_hud(ui);
+                            self.tour_anchors.insert(TourAnchor::Calendar, hud);
+                            if self.tour_focus == Some(TourAnchor::Calendar) && !ui.clip_rect().contains_rect(hud) {
+                                ui.scroll_to_rect(hud, None);
+                            }
+                            ui.add_space(10.0);
+                        } else {
+                            ui.add_space(12.0);
+                        }
+
+                        let unresolved_cnt = self
+                            .smart_alerts
+                            .iter()
+                            .filter(|a| !a.resolved && a.severity != AlertSeverity::Info)
+                            .count();
+
+                        let home_lbl = if self.smapi_proc.is_some() {
+                            if unresolved_cnt > 0 {
+                                format!("● 首页 ({unresolved_cnt})")
+                            } else {
+                                "● 首页".into()
+                            }
+                        } else {
+                            "首页".into()
+                        };
+                        self.nav_tab(ui, ActiveView::Home, PixelIcon::Home, home_lbl);
+                        ui.add_space(3.0);
+                        self.nav_tab(ui, ActiveView::Wiki, PixelIcon::Book, "百科".into());
+                        ui.add_space(3.0);
+                        let farm_lbl = if self.companion.is_live_save_loaded() { "● 农场看板" } else { "农场看板" };
+                        self.nav_tab(ui, ActiveView::Dashboard, PixelIcon::Calendar, farm_lbl.into());
+                        ui.add_space(3.0);
+                        let main_mod_cnt = self.mods.iter().filter(|m| !is_smapi_builtin_mod(m) && m.category != ModCategory::Framework).count();
+                        self.nav_tab(ui, ActiveView::Mods, PixelIcon::Chest, format!("MOD 库 ({main_mod_cnt})"));
+                        ui.add_space(3.0);
+                        let p2p_lbl = if self.p2p_connected_hint.is_some() {
+                            "● 联机"
+                        } else {
+                            "联机"
+                        };
+                        self.nav_tab(ui, ActiveView::P2p, PixelIcon::Coop, p2p_lbl.into());
+                        ui.add_space(3.0);
+                        self.nav_tab(ui, ActiveView::Backup, PixelIcon::SaveBox, "存档备份".into());
+                        ui.add_space(3.0);
+                        self.nav_tab(ui, ActiveView::Editor, PixelIcon::Coin, "上帝编辑".into());
+                        ui.add_space(3.0);
+                        self.nav_tab(ui, ActiveView::Studio, PixelIcon::Camera, "工具棚".into());
+                        ui.add_space(3.0);
+                        self.nav_tab(ui, ActiveView::Guide, PixelIcon::Gear, "系统设置".into());
+                            });
+                    });
             });
 
         // Live Download Progress Banner
@@ -2512,15 +2544,13 @@ impl eframe::App for JunimoApp {
                 }
                 match self.view {
                     ActiveView::Home => self.render_home_bento_view(ui),
-                    ActiveView::Dashboard => self.render_dashboard_view(ui, ctx),
+                    ActiveView::Dashboard | ActiveView::Checkup => self.render_farm_board(ui, ctx),
                     ActiveView::Mods => self.render_mods_view(ui),
                     ActiveView::Presets => { self.mods_sub_tab = 1; self.render_mods_view(ui); }
                     ActiveView::P2p => self.render_p2p_view(ui),
                     ActiveView::Backup => self.render_backup_view(ui),
                     ActiveView::Editor => self.render_editor_view(ui),
-                    ActiveView::Checkup => self.render_checkup_view(ui),
-                    ActiveView::Studio => self.render_timelapse_studio_view(ui),
-                    ActiveView::Keybinds => self.render_keybinds_heatmap_view(ui),
+                    ActiveView::Studio | ActiveView::Keybinds | ActiveView::Tools => self.render_tool_shed(ui),
                     ActiveView::Wiki => self.render_wiki_view(ui),
                     ActiveView::Guide => self.render_guide_view(ui),
                 }
@@ -2661,7 +2691,10 @@ impl eframe::App for JunimoApp {
                         ui.horizontal(|ui| {
                             if pixel_button(ui, "一键重新注册 NXM", PixelBtnStyle::Wood).clicked() {
                                 match register_nxm_protocol() {
-                                    Ok(m) => self.show_important_notice("NXM 协议注册成功", m, false),
+                                    Ok(m) => {
+                                        self.nxm_registered = true;
+                                        self.show_important_notice("NXM 协议注册成功", m, false)
+                                    }
                                     Err(e) => self.show_important_notice("NXM 注册失败", e, true),
                                 }
                             }
@@ -2929,795 +2962,22 @@ impl eframe::App for JunimoApp {
 
 impl JunimoApp {
     fn nav_tab(&mut self, ui: &mut egui::Ui, target: ActiveView, icon: PixelIcon, label: String) {
-        let active = self.view == target;
+        // Merged sections: one sidebar tab stays lit for every sub-page it owns.
+        let active = self.view.section() == target;
         let resp = sidebar_pixel_tab_with_icon(ui, icon, &label, active);
         self.tour_anchors.insert(TourAnchor::Nav(target), resp.rect);
+        // Keep the tab the feature tour is pointing at scrolled into view.
+        if self.tour_focus == Some(TourAnchor::Nav(target)) && !ui.clip_rect().contains_rect(resp.rect) {
+            resp.scroll_to_me(None);
+        }
         if resp.clicked() {
             if target == ActiveView::Backup || target == ActiveView::Editor {
                 self.refresh_backups();
             }
-            if self.view != target {
+            if self.view.section() != target {
                 self.view = target;
                 self.view_switched_at = Instant::now();
             }
-        }
-    }
-
-    /// Unified Home + Visual Runtime Diagnostics Dashboard (Waterfall Bento + Stage Flowchart + Vertical Todo Mod List + Hidden Terminal!)
-    fn render_home_bento_view(&mut self, ui: &mut egui::Ui) {
-        let is_running = self.smapi_proc.is_some();
-        let active_cnt = self.runtime_status.active_mods.len();
-        let skipped_cnt = self.runtime_status.skipped_mods.len();
-        let err_cnt = self
-            .smart_alerts
-            .iter()
-            .filter(|a| !a.resolved && a.severity == AlertSeverity::Error)
-            .count();
-
-        let stage: usize = if !is_running && !self.runtime_status.game_ready && active_cnt == 0 {
-            0
-        } else if self.runtime_status.game_ready {
-            3
-        } else if active_cnt > 0 || skipped_cnt > 0 {
-            2
-        } else {
-            1
-        };
-
-        let mut fix_idx: Option<usize> = None;
-        let mut fix_all = false;
-        let mut clicked_gmcm: Option<(String, String)> = None;
-
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let total_w = ui.available_width().max(520.0);
-                let gap = 8.0;
-
-                // ROW 1: Creative Hero Command Deck (64% : 36% golden ratio, oversized 74px Hero Launch Button!)
-                let r1_ratio = ui.ctx().animate_value_with_time(
-                    egui::Id::new("home_r1_ratio"),
-                    if is_running { 0.62 } else { 0.64 },
-                    0.26,
-                );
-                let r1_left = (total_w - gap) * r1_ratio;
-                let r1_right = total_w - gap - r1_left;
-                let r1_h = 122.0;
-
-                let enabled_mods_cnt = self
-                    .mods
-                    .iter()
-                    .filter(|m| m.enabled && !is_smapi_builtin_mod(m) && m.category != ModCategory::Framework)
-                    .count();
-                let total_mods_cnt = self
-                    .mods
-                    .iter()
-                    .filter(|m| !is_smapi_builtin_mod(m) && m.category != ModCategory::Framework)
-                    .count();
-                let upd_mods_cnt = self
-                    .mods
-                    .iter()
-                    .filter(|m| !is_smapi_builtin_mod(m) && self.available_updates.contains_key(&m.dir_name))
-                    .count();
-
-                let home_snap: Option<(RawGameState, bool)> = if self.companion.is_live_save_loaded() {
-                    self.companion.live_state.clone().map(|st| (st, true))
-                } else {
-                    self.cached_dashboards.first().map(|(rec, _)| (rec.state.clone(), false))
-                };
-
-                let (st_bg, st_fg, st_title, st_badge, st_accent) = if err_cnt > 0 || skipped_cnt > 0 {
-                    (BERRY_SOFT, BERRY_WARN, "发现运行异常", "需处理", BERRY_WARN)
-                } else if is_running && self.runtime_status.game_ready {
-                    (JUNIMO_SOFT, JUNIMO_GREEN, "星露谷运行正常", "运行中", JUNIMO_GREEN)
-                } else if is_running {
-                    (HONEY_SOFT, WOOD_DARK, "正在启动星露谷…", "加载中", HONEY_GOLD)
-                } else {
-                    (JUNIMO_SOFT, JUNIMO_GREEN, "鹈鹕镇已就绪", "待机", JUNIMO_GREEN)
-                };
-
-                // Standalone Frameless Big Title Bar (directly on desk canvas, not boxed!)
-                ui.horizontal(|ui| {
-                    draw_pixel_icon(ui, PixelIcon::Junimo, 3.6);
-                    ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.horizontal(|ui| {
-                            pixel_bold_label(ui, st_title, 24.0, INK_PRIMARY);
-                            pixel_badge(ui, st_badge, st_bg, st_fg);
-                            if let Some(ver) = &self.paths.smapi_version {
-                                pixel_badge(ui, &format!("SMAPI {ver}"), HONEY_SOFT, WOOD_DARK);
-                            }
-                        });
-                        let prof = &self.profiles.active().name;
-                        ui.label(
-                            RichText::new(format!("当前方案：{prof}  ·  已启用 {enabled_mods_cnt} / {total_mods_cnt} 个 Mod"))
-                                .size(12.5)
-                                .color(INK_PRIMARY),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Single consolidated Tools dropdown button (no cluttered utility row!)
-                        ui.menu_button(
-                            RichText::new("工具箱 ▾").size(14.0).strong().color(INK_PRIMARY),
-                            |ui| {
-                                ui.set_min_width(170.0);
-                                let term_lbl = if self.show_terminal_drawer { "收起 SMAPI 终端" } else { "展开 SMAPI 终端" };
-                                if ui.button(term_lbl).clicked() {
-                                    self.show_terminal_drawer = !self.show_terminal_drawer;
-                                    ui.close_menu();
-                                }
-                                let sl_lbl = if self.shortlink_rx.is_some() { "正在上传日志短链…" } else { "生成 SMAPI 日志短链" };
-                                if ui.button(sl_lbl).clicked() && self.shortlink_rx.is_none() {
-                                    let fallback_txt: String = self
-                                        .console_logs
-                                        .iter()
-                                        .map(|l| l.raw.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    self.shortlink_rx = Some(spawn_generate_smapi_shortlink(fallback_txt));
-                                    ui.close_menu();
-                                }
-                                if ui.button("解析 SMAPI 网页日志").clicked() {
-                                    self.show_web_log_modal = true;
-                                    ui.close_menu();
-                                }
-                                if ui.button("常见故障方案库").clicked() {
-                                    self.show_bug_solutions_modal = true;
-                                    ui.close_menu();
-                                }
-                                if ui.button("导出开发者日志包").clicked() {
-                                    self.export_dev_logs_now();
-                                    ui.close_menu();
-                                }
-                                ui.separator();
-                                if ui.button("Nexus 主页 (#56529) ↗").clicked() {
-                                    open_url_in_browser(JUNIMOBOX_NEXUS_MOD_URL);
-                                    ui.close_menu();
-                                }
-                            },
-                        );
-                        ui.add_space(6.0);
-                        if pixel_chip_button(ui, "Nexus 主页 ↗", PixelBtnStyle::Gold)
-                            .on_hover_text("在浏览器打开 JunimoBox Nexus Mods 页面 (#56529)")
-                            .clicked()
-                        {
-                            open_url_in_browser(JUNIMOBOX_NEXUS_MOD_URL);
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-
-                    // Tile 1A: Clean, Bold Hero Launchpad
-                    metro_tile(ui, r1_left, r1_h, PARCHMENT_BG, Some(st_accent), |ui| {
-                        let btn_row_w = ui.available_width();
-                        let side_w = 136.0;
-                        let hero_w = (btn_row_w - side_w - 8.0).max(180.0);
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            if is_running {
-                                if stardew_hero_button(ui, "■  停止星露谷物语", PixelBtnStyle::Red, Vec2::new(hero_w, 86.0)).clicked() {
-                                    self.stop_embedded_smapi();
-                                }
-                            } else {
-                                if stardew_hero_button(ui, "▶  启动星露谷物语", PixelBtnStyle::Green, Vec2::new(hero_w, 86.0)).clicked() {
-                                    self.start_embedded_smapi();
-                                }
-                            }
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 8.0;
-                                if pixel_button_sized(ui, "一键双开", PixelBtnStyle::Gold, Vec2::new(side_w, 39.0)).clicked() {
-                                    self.start_dual_embedded_smapi();
-                                }
-                                if pixel_button_sized(ui, "打开实时看板", PixelBtnStyle::Wood, Vec2::new(side_w, 39.0)).clicked() {
-                                    self.view = ActiveView::Dashboard;
-                                    self.view_switched_at = Instant::now();
-                                }
-                            });
-                        });
-                    });
-
-                    // Tile 1B: Live/Cached Valley Digest OR Live Activated Mods Checklist
-                    metro_tile(ui, r1_right, r1_h, PARCHMENT_BG, Some(WOOD_DARK), |ui| {
-                        if is_running && (active_cnt > 0 || skipped_cnt > 0) {
-                            ui.horizontal(|ui| {
-                                draw_pixel_icon(ui, PixelIcon::Chest, 2.0);
-                                pixel_bold_label(ui, &format!("本次激活清单 ({active_cnt})"), 15.0, INK_PRIMARY);
-                            });
-                            ui.add_space(4.0);
-                            egui::ScrollArea::vertical()
-                                .id_salt("home_todo_mods")
-                                .max_height(r1_h - 46.0)
-                                .show(ui, |ui| {
-                                    for s in &self.runtime_status.skipped_mods {
-                                        ui.add(egui::Label::new(RichText::new(format!("☒ {}", s.name)).size(12.5).color(BERRY_WARN)).truncate());
-                                    }
-                                    for m in &self.runtime_status.active_mods {
-                                        ui.add(egui::Label::new(RichText::new(format!("☑ {}", m.name)).size(12.5).color(JUNIMO_GREEN)).truncate());
-                                    }
-                                });
-                        } else if let Some((st, live_flag)) = home_snap {
-                            let d = compute_derived(&st);
-                            ui.horizontal(|ui| {
-                                draw_pixel_icon(ui, PixelIcon::Sparkle, 2.0);
-                                pixel_bold_label(ui, "今日谷内速报", 15.5, INK_PRIMARY);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    pixel_badge(
-                                        ui,
-                                        if live_flag { "● 实时" } else { "离线缓存" },
-                                        if live_flag { JUNIMO_GREEN } else { HONEY_SOFT },
-                                        if live_flag { Color32::WHITE } else { WOOD_DARK },
-                                    );
-                                });
-                            });
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(format!("{}农场 · {}", st.farm_name, d.calendar_label)).size(12.5).color(INK_PRIMARY));
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                pixel_badge(ui, &format!("运势 {}", d.luck_percent_label), JUNIMO_SOFT, JUNIMO_GREEN);
-                                pixel_badge(ui, &format!("明日{}", d.weather_tomorrow_label), HONEY_SOFT, WOOD_DARK);
-                                pixel_badge(ui, &format!("待办 {}", d.farm_todo_count), CREAM_CARD, INK_PRIMARY);
-                            });
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "资金 {}  ·  出货箱 +{}",
-                                    format_gold_compact(st.money),
-                                    format_gold_compact(st.shipping_bin_value)
-                                ))
-                                .size(12.5)
-                                .color(WOOD_DARK),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "献祭进度：{}/{} 收集包",
-                                    d.completed_bundles, d.total_bundles
-                                ))
-                                .size(12.0)
-                                .color(INK_MUTED),
-                            );
-                        } else {
-                            ui.horizontal(|ui| {
-                                draw_pixel_icon(ui, PixelIcon::Sparkle, 2.0);
-                                pixel_bold_label(ui, "今日谷内速报", 15.5, INK_PRIMARY);
-                            });
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new("进入一次星露谷存档后，伴生 MOD 会自动记录运势、明日天气、收益、NPC 与献祭进度并本地缓存。")
-                                    .size(12.5)
-                                    .color(INK_MUTED),
-                            );
-                            ui.add_space(10.0);
-                            if pixel_chip_button(ui, "查看伴生 MOD 设置", PixelBtnStyle::Gold).clicked() {
-                                self.view = ActiveView::Guide;
-                                self.view_switched_at = Instant::now();
-                            }
-                        }
-                    });
-                });
-
-                ui.add_space(gap);
-
-                if is_running {
-                    let frozen_now = self
-                        .freeze_started_at
-                        .map(|t| t.elapsed().as_secs())
-                        .unwrap_or(0);
-                    let total_frozen = self.total_frozen_secs + if self.game_frozen { frozen_now } else { 0 };
-                    let afk_elapsed = if self.afk_active {
-                        self.afk_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    metro_tile(ui, total_w, 52.0, CREAM_CARD, Some(if self.game_frozen { Color32::from_rgb(64, 142, 204) } else { JUNIMO_GREEN }), |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if self.game_frozen {
-                                if pixel_chip_button(ui, "▶ 恢复运行 (解冻)", PixelBtnStyle::Green).clicked() {
-                                    if let Some(proc) = &self.smapi_proc {
-                                        if resume_game_process(proc.pid(), true).is_ok() {
-                                            self.total_frozen_secs += self.freeze_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                                            self.freeze_started_at = None;
-                                            self.game_frozen = false;
-                                            self.set_status("已恢复星露谷运行与窗口", false);
-                                        }
-                                    }
-                                }
-                                pixel_badge(ui, "❄ 已冻结 · CPU 归零", Color32::from_rgb(64, 142, 204), Color32::WHITE);
-                            } else {
-                                if pixel_chip_button(ui, "❄ 冻结省电 (CPU 归零)", PixelBtnStyle::Gold).clicked() {
-                                    if let Some(proc) = &self.smapi_proc {
-                                        if freeze_game_process(proc.pid(), true).is_ok() {
-                                            self.game_frozen = true;
-                                            self.freeze_started_at = Some(Instant::now());
-                                            self.afk_active = false;
-                                            self.set_status("已冻结星露谷并隐藏窗口（CPU 归零）", false);
-                                        }
-                                    }
-                                }
-                            }
-                            if !self.afk_active && !self.game_frozen {
-                                ui.label("定时挂机(分):");
-                                ui.add(egui::DragValue::new(&mut self.afk_target_minutes).range(1..=600));
-                                if pixel_chip_button(ui, "⏱ 开启后台挂机", PixelBtnStyle::Parchment).clicked() {
-                                    set_game_window_visible(false);
-                                    self.afk_active = true;
-                                    self.afk_started_at = Some(Instant::now());
-                                    self.set_status(format!("已开启后台挂机（{} 分钟后自动冻结提醒）", self.afk_target_minutes), false);
-                                }
-                            } else if self.afk_active {
-                                if pixel_chip_button(ui, "停止挂机并显示窗口", PixelBtnStyle::Red).clicked() {
-                                    set_game_window_visible(true);
-                                    self.afk_active = false;
-                                }
-                                pixel_badge(ui, &format!("⏱ 挂机中 {} / {}分", format_duration_hms(afk_elapsed), self.afk_target_minutes), JUNIMO_SOFT, JUNIMO_GREEN);
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                pixel_badge(ui, &format!("累计冻结 {}", format_duration_hms(total_frozen)), HONEY_SOFT, WOOD_DARK);
-                            });
-                        });
-                    });
-                    ui.add_space(gap);
-                }
-
-                // ROW 2: Creative 4-Tile Oversized Tactile Launcher Dock (100% flush width, exact equal heights!)
-                let dock_w = (total_w - gap * 3.0) / 4.0;
-                let dock_h = 64.0;
-                let mut jump_view: Option<ActiveView> = None;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    let dock_items = [
-                        (
-                            ActiveView::Mods,
-                            PixelIcon::Chest,
-                            "MOD 库",
-                            if upd_mods_cnt > 0 {
-                                format!("已开 {enabled_mods_cnt} · {upd_mods_cnt} 可更新")
-                            } else {
-                                format!("已开启 {enabled_mods_cnt} / {total_mods_cnt}")
-                            },
-                            JUNIMO_GREEN,
-                        ),
-                        (
-                            ActiveView::Editor,
-                            PixelIcon::Coin,
-                            "上帝编辑",
-                            if self.companion.is_live_save_loaded() {
-                                "● 实时修改已就绪".to_string()
-                            } else {
-                                "离线存档可视化编辑".to_string()
-                            },
-                            HONEY_GOLD,
-                        ),
-                        (
-                            ActiveView::Backup,
-                            PixelIcon::SaveBox,
-                            "存档备份",
-                            format!("已存 {} 份安全快照", self.backups.len()),
-                            WOOD_BORDER,
-                        ),
-                        (
-                            ActiveView::P2p,
-                            PixelIcon::Coop,
-                            "联机大厅",
-                            if self.p2p_connected_hint.is_some() {
-                                "● 联机通道已连通".to_string()
-                            } else {
-                                "直连校验 · 好友同玩".to_string()
-                            },
-                            Color32::from_rgb(64, 142, 204),
-                        ),
-                    ];
-                    for (target, icon, title, sub, accent) in dock_items {
-                        let min_pos = ui.cursor().min;
-                        metro_tile(ui, dock_w, dock_h, CREAM_CARD, Some(accent), |ui| {
-                            ui.horizontal_centered(|ui| {
-                                draw_pixel_icon(ui, icon, 3.0);
-                                ui.add_space(6.0);
-                                ui.vertical(|ui| {
-                                    pixel_bold_label(ui, title, 16.0, INK_PRIMARY);
-                                    ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(INK_MUTED)).truncate());
-                                });
-                            });
-                        });
-                        let resp = ui
-                            .interact(
-                                egui::Rect::from_min_size(min_pos, Vec2::new(dock_w, dock_h)),
-                                egui::Id::new(("home_dock_tile", title)),
-                                egui::Sense::click(),
-                            )
-                            .on_hover_cursor(CursorIcon::PointingHand);
-                        if resp.clicked() {
-                            jump_view = Some(target);
-                        }
-                    }
-                });
-                if let Some(target) = jump_view {
-                    if target == ActiveView::Backup || target == ActiveView::Editor {
-                        self.refresh_backups();
-                    }
-                    self.view = target;
-                    self.view_switched_at = Instant::now();
-                }
-
-                ui.add_space(gap);
-
-                // ROW 2 (Full 100% Width): Richly Illustrated Stardew Pixel-Art Launch Pipeline Flowchart!
-                stardew_stage_flowchart(ui, total_w, stage, is_running, active_cnt, skipped_cnt, err_cnt);
-                if is_running || !self.smart_alerts.is_empty() || !self.runtime_status.skipped_mods.is_empty() {
-                    ui.add_space(gap);
-                    let health = summarize_smapi_health(&self.runtime_status, &self.smart_alerts);
-                    let h_col = if health.health_score >= 85 {
-                        JUNIMO_GREEN
-                    } else if health.health_score >= 60 {
-                        HONEY_GOLD
-                    } else {
-                        BERRY_WARN
-                    };
-                    metro_tile(ui, total_w, 72.0, CREAM_CARD, Some(h_col), |ui| {
-                        ui.horizontal(|ui| {
-                            pixel_badge(ui, &format!("SMAPI 健康度 {}分", health.health_score), h_col, Color32::WHITE);
-                            pixel_bold_label(ui, &health.headline, 13.5, INK_PRIMARY);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                pixel_badge(ui, &format!("正常 {}", health.active_count), JUNIMO_SOFT, JUNIMO_GREEN);
-                                pixel_badge(ui, &format!("警告 {}", health.warning_count), HONEY_SOFT, WOOD_DARK);
-                                pixel_badge(ui, &format!("异常/跳过 {}", health.error_or_skipped_count), BERRY_SOFT, BERRY_WARN);
-                            });
-                        });
-                        ui.add_space(4.0);
-                        let sum_n = (health.active_count + health.warning_count + health.error_or_skipped_count).max(1) as f32;
-                        let ratio = (health.active_count as f32 / sum_n).clamp(0.0, 1.0);
-                        pixel_progress_bar(ui, ratio, &format!("SMAPI 正常加载率 {:.0}%", ratio * 100.0), h_col);
-                    });
-                }
-
-                // ROW 3 (Shown while running — Asymmetric Metro 3:2 ratio for Live Perf + Profiler/GMCM!)
-                if is_running {
-                    ui.add_space(gap);
-                    let r3_left = (total_w - gap) * 0.60;
-                    let r3_right = total_w - gap - r3_left;
-                    let r3_h = 144.0;
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-
-                        // Tile 3A (3/5): Live CPU% & RAM MB Telemetry
-                        metro_tile(ui, r3_left, r3_h, PARCHMENT_BG, Some(Color32::from_rgb(64, 142, 204)), |ui| {
-                            let cpu = self.perf_history.latest.cpu_percent;
-                            let mem = self.perf_history.latest.mem_mb;
-                            let peak_mem = self.perf_history.peak_mem_mb.max(mem);
-                            let proc_cnt = self.perf_history.latest.process_count.max(1);
-                            let cpu_color = if cpu >= 140.0 { BERRY_WARN } else if cpu >= 75.0 { HONEY_GOLD } else { JUNIMO_GREEN };
-                            let mem_color = Color32::from_rgb(64, 142, 204);
-
-                            ui.horizontal(|ui| {
-                                draw_pixel_icon(ui, PixelIcon::Gear, 2.0);
-                                pixel_bold_label(ui, "实时性能占用", 15.0, INK_PRIMARY);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let proc_lbl = if self.smapi_proc_second.is_some() {
-                                        format!("双开 · {proc_cnt} 进程")
-                                    } else {
-                                        format!("{proc_cnt} 进程")
-                                    };
-                                    pixel_badge(ui, &proc_lbl, HONEY_SOFT, WOOD_DARK);
-                                });
-                            });
-                            ui.add_space(6.0);
-                            let meter_w = ((ui.available_width() - 8.0) / 2.0).max(110.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                metro_tile(ui, meter_w, 90.0, CREAM_CARD, None, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("CPU").size(12.0).color(INK_MUTED));
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            pixel_bold_label(ui, &format!("{cpu:.1}%"), 18.0, cpu_color);
-                                        });
-                                    });
-                                    let max_cpu = self.perf_history.cpu_points.iter().copied().fold(100.0_f32, f32::max);
-                                    pixel_perf_bars(ui, &self.perf_history.cpu_points, max_cpu, cpu_color, 52.0);
-                                });
-                                metro_tile(ui, meter_w, 90.0, CREAM_CARD, None, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("内存").size(12.0).color(INK_MUTED));
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            let mem_txt = if mem >= 1024.0 {
-                                                format!("{:.2} GB", mem / 1024.0)
-                                            } else {
-                                                format!("{mem:.0} MB")
-                                            };
-                                            pixel_bold_label(ui, &mem_txt, 18.0, mem_color);
-                                        });
-                                    });
-                                    let max_mem = (peak_mem * 1.15).max(512.0);
-                                    pixel_perf_bars(ui, &self.perf_history.mem_points, max_mem, mem_color, 52.0);
-                                });
-                            });
-                        });
-
-                        // Tile 3B (2/5): Visual Mod Profiler (when enabled) or Quick GMCM
-                        metro_tile(ui, r3_right, r3_h, PARCHMENT_BG, Some(HONEY_GOLD), |ui| {
-                            if self.config.show_mod_profiler {
-                                let (live_rows, src_tag) = self.profiler_data.best_live_metrics(4);
-                                let (rows, is_weight_mode, badge_txt) = if !live_rows.is_empty() {
-                                    (live_rows, false, src_tag)
-                                } else {
-                                    (estimate_mod_load_weights(&self.mods, 4), true, "负载权重分析")
-                                };
-                                ui.horizontal(|ui| {
-                                    draw_pixel_icon(ui, PixelIcon::Scroll, 1.9);
-                                    pixel_bold_label(ui, "Mod 耗时与负载", 14.5, INK_PRIMARY);
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        pixel_badge(ui, badge_txt, HONEY_SOFT, WOOD_DARK);
-                                    });
-                                });
-                                ui.add_space(4.0);
-                                if rows.is_empty() {
-                                    ui.label(RichText::new("当前方案暂无已开启 Mod。").size(12.0).color(INK_MUTED));
-                                } else {
-                                    let sum_val: f64 = rows.iter().map(|(_, v)| *v).sum::<f64>().max(1.0);
-                                    let max_val = rows.first().map(|(_, m)| *m).unwrap_or(1.0).max(0.1);
-                                    for (mid, val) in &rows {
-                                        let pct = (*val / sum_val * 100.0).min(100.0);
-                                        let short_name = truncate_ellipsis(mid.rsplit('.').next().unwrap_or(mid), 14);
-                                        let bar_col = if pct >= 40.0 { BERRY_WARN } else if pct >= 22.0 { HONEY_GOLD } else { JUNIMO_GREEN };
-                                        let lbl = if is_weight_mode {
-                                            format!("{short_name} · {:.1}MB", val)
-                                        } else {
-                                            format!("{short_name} · {:.0}ms", val)
-                                        };
-                                        pixel_progress_bar(ui, (*val / max_val) as f32, &lbl, bar_col);
-                                        ui.add_space(3.0);
-                                    }
-                                }
-                            } else {
-                                pixel_bold_label(ui, "游戏内模组设置", 15.0, INK_PRIMARY);
-                                ui.label(RichText::new("已在设置中隐藏 Profiler 图表。").size(12.0).color(INK_MUTED));
-                            }
-                        });
-                    });
-
-                    // Full-width Quick GMCM / Config Mod Picker Bar while running!
-                    ui.add_space(gap);
-                    let in_game_ready = self.companion.connected || self.runtime_status.game_ready;
-                    let mut clicked_cfg_dir: Option<String> = None;
-                    metro_tile(ui, total_w, 90.0, PARCHMENT_BG, Some(JUNIMO_GREEN), |ui| {
-                        ui.horizontal(|ui| {
-                            draw_pixel_icon(ui, PixelIcon::Gear, 2.0);
-                            pixel_bold_label(ui, "运行中 · 快捷模组设置 (GMCM)", 14.5, INK_PRIMARY);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if pixel_chip_button(ui, "刷新", PixelBtnStyle::Parchment).clicked() {
-                                    self.companion.request_gmcm_mods();
-                                    self.companion.force_poll();
-                                }
-                                if self.gmcm_connected && !self.gmcm_mods.is_empty() {
-                                    pixel_badge(ui, &format!("GMCM 实时 · {} 个", self.gmcm_mods.len()), JUNIMO_SOFT, JUNIMO_GREEN);
-                                } else if in_game_ready {
-                                    pixel_badge(ui, "游戏已就绪 · config.json 快捷调参", JUNIMO_SOFT, JUNIMO_GREEN);
-                                } else {
-                                    pixel_badge(ui, "等待游戏加载…", HONEY_SOFT, WOOD_DARK);
-                                }
-                            });
-                        });
-                        ui.add_space(5.0);
-                        if self.gmcm_connected && !self.gmcm_mods.is_empty() {
-                            let auto_tr = self.config.auto_translate_zh;
-                            egui::ScrollArea::horizontal().id_salt("home_gmcm_h").show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    for gm in &self.gmcm_mods {
-                                        let (disp, orig) = self.translator.get_pair(&gm.name, auto_tr);
-                                        let btn_txt = match orig {
-                                            Some(o) => format!("{disp} ({o})"),
-                                            None => disp,
-                                        };
-                                        if pixel_chip_button(ui, &btn_txt, PixelBtnStyle::Gold).clicked() {
-                                            clicked_gmcm = Some((gm.mod_id.clone(), gm.name.clone()));
-                                        }
-                                    }
-                                });
-                            });
-                        } else if in_game_ready {
-                            let cfg_mods: Vec<(String, String)> = self
-                                .mods
-                                .iter()
-                                .filter(|m| m.enabled && !is_smapi_builtin_mod(m) && m.path.join("config.json").is_file())
-                                .take(16)
-                                .map(|m| (m.dir_name.clone(), m.name.clone()))
-                                .collect();
-                            if cfg_mods.is_empty() {
-                                ui.label(RichText::new("已进入游戏；当前已开启的 Mod 暂无可调参数（若安装了独立 GMCM，可直接在游戏内设置）。").size(12.0).color(INK_MUTED));
-                            } else {
-                                egui::ScrollArea::horizontal().id_salt("home_gmcm_cfg_fallback").show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        for (dir, name) in cfg_mods {
-                                            if pixel_chip_button(ui, &truncate_ellipsis(&name, 16), PixelBtnStyle::Gold).clicked() {
-                                                clicked_cfg_dir = Some(dir);
-                                            }
-                                        }
-                                    });
-                                });
-                            }
-                        } else {
-                            ui.label(RichText::new("游戏加载完成后，接入 GMCM 或含 config.json 的 Mod 将立即出现在这里。").size(12.0).color(INK_MUTED));
-                        }
-                    });
-                    if let Some(dir) = clicked_cfg_dir {
-                        self.open_unified_mod_settings(&dir);
-                    }
-                }
-
-                // ROW 4 (Asymmetric Metro 2:3 ratio — SMAPI Core + Save Security, flush 100% width!)
-                ui.add_space(gap);
-                let r4_left = (total_w - gap) * 0.40;
-                let r4_right = total_w - gap - r4_left;
-                let r4_h = 98.0;
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-
-                    metro_tile(ui, r4_left, r4_h, PARCHMENT_BG, Some(WOOD_DARK), |ui| {
-                        ui.horizontal(|ui| {
-                            draw_pixel_icon(ui, PixelIcon::Scroll, 2.0);
-                            pixel_bold_label(ui, "SMAPI 核心", 15.0, INK_PRIMARY);
-                        });
-                        ui.add_space(4.0);
-                        let cur = self.paths.smapi_version.as_deref().unwrap_or("未安装");
-                        let latest = self.latest_smapi.as_ref().map(|r| r.version.as_str()).unwrap_or("…");
-                        ui.label(RichText::new(format!("当前 {cur} · 最新 {latest}")).size(12.5).color(INK_MUTED));
-                        ui.add_space(6.0);
-                        if self.paths.smapi_bin.is_none() {
-                            if pixel_chip_button(ui, "一键安装 SMAPI", PixelBtnStyle::Green).clicked() {
-                                self.start_smapi_install();
-                            }
-                        } else if self.smapi_has_update() {
-                            if pixel_chip_button(ui, "一键更新 SMAPI", PixelBtnStyle::Gold).clicked() {
-                                self.start_smapi_install();
-                            }
-                        } else {
-                            pixel_badge(ui, "已是最新版 ✓", JUNIMO_SOFT, JUNIMO_GREEN);
-                        }
-                    });
-
-                    metro_tile(ui, r4_right, r4_h, PARCHMENT_BG, Some(JUNIMO_GREEN), |ui| {
-                        ui.horizontal(|ui| {
-                            draw_pixel_icon(ui, PixelIcon::SaveBox, 2.0);
-                            pixel_bold_label(ui, "存档安全与快照", 15.0, INK_PRIMARY);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if pixel_chip_button(ui, "立即备份", PixelBtnStyle::Green).clicked() {
-                                    self.run_save_backup("首页备份");
-                                }
-                            });
-                        });
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "当前方案：{}  ·  已保存 {} 份本地安全快照（总计 {}）",
-                                self.config.backup.tier.label(),
-                                self.backups.len(),
-                                format_bytes(self.saves_size_bytes)
-                            ))
-                            .size(12.5)
-                            .color(INK_MUTED),
-                        );
-                    });
-                });
-
-                // Smart Alerts Tile (only when alerts exist, full 100% width!)
-                let fixable_cnt = self.smart_alerts.iter().filter(|a| !a.resolved && a.fix != AutoFix::None).count();
-                if !self.smart_alerts.is_empty() {
-                    ui.add_space(gap);
-                    stardew_panel(ui, |ui| {
-                        ui.set_width(total_w - 28.0);
-                        ui.horizontal(|ui| {
-                            pixel_bold_label(ui, "诊断提醒", 15.5, INK_PRIMARY);
-                            if fixable_cnt > 0
-                                && pixel_chip_button(ui, &format!("一键修复 ({fixable_cnt})"), PixelBtnStyle::Green).clicked()
-                            {
-                                fix_all = true;
-                            }
-                        });
-                        ui.add_space(6.0);
-                        for (idx, a) in self.smart_alerts.iter().enumerate().rev().take(5) {
-                            ui.horizontal(|ui| {
-                                pixel_badge(
-                                    ui,
-                                    if a.resolved { "已修" } else if a.severity == AlertSeverity::Error { "报错" } else { "提示" },
-                                    if a.resolved { JUNIMO_SOFT } else if a.severity == AlertSeverity::Error { BERRY_SOFT } else { HONEY_SOFT },
-                                    INK_PRIMARY,
-                                );
-                                ui.label(&a.title);
-                                if !a.resolved && a.fix != AutoFix::None && pixel_chip_button(ui, "修复", PixelBtnStyle::Green).clicked() {
-                                    fix_idx = Some(idx);
-                                }
-                            });
-                        }
-                    });
-                }
-
-                // Animated Terminal Drawer (hidden by default, full 100% width when expanded!)
-                let term_h = ui.ctx().animate_value_with_time(
-                    egui::Id::new("home_term_drawer_h"),
-                    if self.show_terminal_drawer { 215.0 } else { 0.0 },
-                    0.24,
-                );
-                if term_h > 6.0 {
-                    ui.add_space(gap);
-                    Frame::new()
-                        .fill(TERM_BG)
-                        .stroke(Stroke::new(2.0_f32, WOOD_BORDER))
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_width(total_w - 24.0);
-                            egui::ScrollArea::vertical()
-                                .id_salt("home_term_sc")
-                                .max_height(term_h)
-                                .stick_to_bottom(self.auto_scroll)
-                                .show(ui, |ui| {
-                                    if self.console_logs.is_empty() {
-                                        ui.label(RichText::new("尚未启动游戏").monospace().color(TERM_DIM));
-                                    } else {
-                                        for line in &self.console_logs {
-                                            let c = match line.level {
-                                                LogLevel::Error => TERM_RED,
-                                                LogLevel::Warn => TERM_GOLD,
-                                                LogLevel::Alert => TERM_GREEN,
-                                                LogLevel::Trace | LogLevel::Debug => TERM_DIM,
-                                                LogLevel::Info => TERM_TEXT,
-                                            };
-                                            ui.label(RichText::new(&line.raw).monospace().size(12.0).color(c));
-                                        }
-                                    }
-                                });
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                pixel_badge(
-                                    ui,
-                                    if self.config.enable_debug_mode { "Debug Mode 已开启" } else { "Debug Mode 未开启" },
-                                    if self.config.enable_debug_mode { JUNIMO_SOFT } else { WARM_SURFACE },
-                                    if self.config.enable_debug_mode { JUNIMO_GREEN } else { INK_MUTED },
-                                );
-                                for (lbl, cmd) in [("补丁诊断", "patch summary"), ("事件列表", "list_items"), ("帮助指令", "help")] {
-                                    if pixel_chip_button(ui, lbl, PixelBtnStyle::Parchment).clicked() {
-                                        if let Some(p) = self.smapi_proc.as_mut() {
-                                            if p.send_command(cmd).is_ok() {
-                                                self.push_console_line(&format!("> {cmd}"));
-                                            }
-                                        }
-                                    }
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                let resp = ui.add_sized(
-                                    Vec2::new((ui.available_width() - 80.0).max(140.0), 26.0),
-                                    egui::TextEdit::singleline(&mut self.cmd_input).hint_text("SMAPI / Debug 指令…"),
-                                );
-                                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                                if (pixel_chip_button(ui, "发送", PixelBtnStyle::Green).clicked() || enter)
-                                    && !self.cmd_input.trim().is_empty()
-                                {
-                                    let cmd = self.cmd_input.trim().to_string();
-                                    self.cmd_input.clear();
-                                    if let Some(p) = self.smapi_proc.as_mut() {
-                                        if p.send_command(&cmd).is_ok() {
-                                            self.push_console_line(&format!("> {cmd}"));
-                                        }
-                                    }
-                                }
-                            });
-                        });
-                }
-            });
-
-        if let Some((gid, gname)) = clicked_gmcm {
-            self.open_unified_mod_settings_by_gmcm_id(&gid, &gname);
-        }
-        if fix_all {
-            self.auto_fix_all_local();
-        } else if let Some(i) = fix_idx {
-            self.apply_autofix(i);
         }
     }
 
@@ -6009,12 +5269,20 @@ impl JunimoApp {
                             Err(e) => self.set_status(e, true),
                         }
                     }
-                    if pixel_chip_button(ui, "注册 NXM ?", PixelBtnStyle::Wood)
-                        .on_hover_text("什么是注册 NXM？\n注册后可在 Nexus 网页点「Mod Manager Download」直接跳回 JunimoBox 自动下载并安装。")
+                    let (nxm_lbl, nxm_style) = if self.nxm_registered {
+                        ("NXM 已注册", PixelBtnStyle::Green)
+                    } else {
+                        ("注册 NXM ?", PixelBtnStyle::Wood)
+                    };
+                    if pixel_chip_button(ui, nxm_lbl, nxm_style)
+                        .on_hover_text("什么是注册 NXM？\n注册后可在 Nexus 网页点「Mod Manager Download」直接跳回 JunimoBox 自动下载并安装。\n已注册时再点一次会重新注册。")
                         .clicked()
                     {
                         match register_nxm_protocol() {
-                            Ok(m) => self.set_status(m, false),
+                            Ok(m) => {
+                                self.nxm_registered = true;
+                                self.set_status(m, false)
+                            }
                             Err(e) => self.set_status(e, true),
                         }
                     }
