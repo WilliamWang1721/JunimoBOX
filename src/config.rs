@@ -109,6 +109,31 @@ impl BackupSettings {
     }
 }
 
+/// How JunimoBox's own in-game mod settings hub (Junimo Config) coexists with a
+/// separately installed standalone config-menu mod.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigBridgeMode {
+    /// JunimoBox's built-in settings hub serves other mods' config registrations
+    /// (the standalone menu mod has been removed).
+    Builtin,
+    /// Keep the standalone menu mod; the companion mirrors its registrations
+    /// so JunimoBox can still read and write those settings.
+    Mirror,
+    /// Turn JunimoBox's settings hub off entirely.
+    Off,
+}
+
+impl ConfigBridgeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Builtin => "祝尼魔设置中心：内置模式",
+            Self::Mirror => "祝尼魔设置中心：同步模式",
+            Self::Off => "祝尼魔设置中心：已关闭",
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     pub game_dir: Option<PathBuf>,
@@ -161,6 +186,10 @@ pub struct AppConfig {
     pub cloud_sync: crate::cloud_sync::CloudSyncConfig,
     #[serde(default = "default_true")]
     pub timelapse_auto_capture: bool,
+    /// User's choice for resolving a conflict with a standalone config-menu mod.
+    /// `None` = not decided yet (the conflict dialog asks when one is detected).
+    #[serde(default)]
+    pub config_bridge_mode: Option<ConfigBridgeMode>,
 }
 
 

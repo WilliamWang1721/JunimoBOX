@@ -5,11 +5,13 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using GenericModConfigMenu;
+using HarmonyLib;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using StardewModdingAPI;
@@ -35,6 +37,25 @@ namespace JunimoBox.Companion
         private static readonly int[] SkillXpThresholds = { 0, 100, 380, 770, 1300, 2150, 3300, 4800, 6900, 10000, 15000 };
 
         private readonly GmcmBridgeApi _gmcm = new();
+
+        /// <summary>UniqueID of the standalone in-game config menu mod (third-party, MIT).</summary>
+        private const string StandaloneMenuId = "spacechase0.GenericModConfigMenu";
+        /// <summary>Written by JunimoBox next to manifest.json: builtin | mirror | off.</summary>
+        private const string ModeFileName = "junimo_config_mode.txt";
+
+        /// <summary>Junimo Config mode for this session.</summary>
+        private string _configMode = "off";
+
+        // Mirror mode: Harmony prefixes copy every registration made through the standalone
+        // menu's API into the Junimo Config store, keyed by the original method's metadata token.
+        private static GmcmBridgeApi? s_mirrorStore;
+        private static FieldInfo? s_standaloneApiModField;
+        private static readonly Dictionary<int, MethodInfo> s_mirrorTargets = new();
+        private static readonly HashSet<string> MirroredMethodNames = new(StringComparer.Ordinal)
+        {
+            "Register", "Unregister", "AddSectionTitle", "AddParagraph", "AddBoolOption", "AddNumberOption",
+            "AddTextOption", "AddKeybind", "AddKeybindList", "AddPage", "OnFieldChanged"
+        };
         private readonly ConcurrentQueue<Action> _mainThreadQueue = new();
 
         private HttpListener? _listener;
@@ -78,11 +99,108 @@ namespace JunimoBox.Companion
             helper.Events.Input.ButtonPressed += OnButtonPressed;
             helper.Events.Display.RenderedHud += OnRenderedHud;
 
+            _configMode = ReadConfigMode(helper);
+            if (_configMode == "mirror")
+                InstallMirror();
+
             StartGateway();
-            Monitor.Log($"JunimoBox Companion v{ModVersion} unified gateway active on http://127.0.0.1:{GatewayPort}", LogLevel.Info);
+            Monitor.Log($"JunimoBox Companion v{ModVersion} unified gateway active on http://127.0.0.1:{GatewayPort} (Junimo Config: {_configMode})", LogLevel.Info);
         }
 
-        public override object GetApi() => _gmcm;
+        /// <summary>Only built-in mode serves other mods' config registrations directly.</summary>
+        public override object? GetApi() => _configMode == "builtin" ? _gmcm : null;
+
+        private string ReadConfigMode(IModHelper helper)
+        {
+            bool ownIdIsMenuId = string.Equals(ModManifest.UniqueID, StandaloneMenuId, StringComparison.OrdinalIgnoreCase);
+            string mode = ownIdIsMenuId ? "builtin" : "off";
+            try
+            {
+                var file = Path.Combine(helper.DirectoryPath, ModeFileName);
+                if (File.Exists(file))
+                {
+                    var raw = File.ReadAllText(file).Trim().ToLowerInvariant();
+                    if (raw is "builtin" or "mirror" or "off")
+                        mode = raw;
+                }
+            }
+            catch (Exception ex)
+            {
+                Monitor.Log($"Junimo Config: could not read {ModeFileName}: {ex.Message}", LogLevel.Trace);
+            }
+
+            // Safety: built-in mode only makes sense when this mod answers for the menu's UniqueID,
+            // and mirror mode needs the standalone menu to be loaded.
+            if (mode == "builtin" && !ownIdIsMenuId)
+                mode = "off";
+            if (mode == "mirror" && !helper.ModRegistry.IsLoaded(StandaloneMenuId))
+                mode = "off";
+            return mode;
+        }
+
+        /// <summary>
+        /// Hooks the standalone menu's API with Harmony prefixes so every registration other mods
+        /// make there is copied into Junimo Config. The standalone menu keeps working unchanged.
+        /// </summary>
+        private void InstallMirror()
+        {
+            try
+            {
+                var apiType = AccessTools.TypeByName("GenericModConfigMenu.Framework.Api");
+                if (apiType is null)
+                {
+                    Monitor.Log("Junimo Config sync mode: the standalone menu's API type was not found; sync is off this session.", LogLevel.Warn);
+                    _configMode = "off";
+                    return;
+                }
+
+                s_mirrorStore = _gmcm;
+                s_standaloneApiModField = AccessTools.Field(apiType, "mod");
+                var harmony = new Harmony(ModManifest.UniqueID + ".ConfigSync");
+                var prefix = new HarmonyMethod(typeof(ModEntry).GetMethod(nameof(MirrorPrefix), BindingFlags.NonPublic | BindingFlags.Static));
+
+                int patched = 0;
+                foreach (var target in typeof(GmcmBridgeApi).GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (target.DeclaringType != typeof(GmcmBridgeApi) || !MirroredMethodNames.Contains(target.Name))
+                        continue;
+                    var paramTypes = target.GetParameters().Select(p => p.ParameterType).ToArray();
+                    var original = apiType.GetMethod(target.Name, BindingFlags.Public | BindingFlags.Instance, null, paramTypes, null);
+                    if (original is null)
+                        continue;
+                    s_mirrorTargets[original.MetadataToken] = target;
+                    harmony.Patch(original, prefix: prefix);
+                    patched++;
+                }
+                Monitor.Log($"Junimo Config sync mode: mirroring {patched} config-menu API methods.", LogLevel.Info);
+            }
+            catch (Exception ex)
+            {
+                Monitor.Log($"Junimo Config sync mode failed to start: {ex}", LogLevel.Warn);
+                _configMode = "off";
+            }
+        }
+
+        /// <summary>Harmony prefix: copy the call into Junimo Config, then let the original run.</summary>
+        private static void MirrorPrefix(object __instance, MethodBase __originalMethod, object?[] __args)
+        {
+            try
+            {
+                if (s_mirrorStore is null || !s_mirrorTargets.TryGetValue(__originalMethod.MetadataToken, out var target))
+                    return;
+                var args = (object?[])__args.Clone();
+                // The standalone API accepts a null manifest and falls back to the calling mod's own.
+                if (args.Length > 0 && args[0] is null && s_standaloneApiModField is not null)
+                    args[0] = s_standaloneApiModField.GetValue(__instance);
+                if (args.Length > 0 && args[0] is null)
+                    return;
+                target.Invoke(s_mirrorStore, args);
+            }
+            catch
+            {
+                // Never break another mod's registration because of the mirror.
+            }
+        }
 
         private void MarkDirty(bool immediate)
         {

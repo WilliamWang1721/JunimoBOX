@@ -1,3 +1,4 @@
+// Derived from Generic Mod Config Menu (Copyright (c) 2021 Chase W), MIT License. See THIRD_PARTY_NOTICES.md.
 using System;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;

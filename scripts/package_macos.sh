@@ -68,6 +68,7 @@ if command -v dotnet >/dev/null && [ -f "companion_mod/JunimoBox.Companion.cspro
     mkdir -p "$APP_BUNDLE/Contents/Resources/Companion"
     cp companion_mod/bin/Release/net6.0/JunimoBox.Companion.dll "$APP_BUNDLE/Contents/Resources/Companion/" 2>/dev/null || true
     cp companion_mod/manifest.json "$APP_BUNDLE/Contents/Resources/Companion/"
+    cp companion_mod/THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/Companion/"
   fi
 fi
 
