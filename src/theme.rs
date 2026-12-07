@@ -49,6 +49,302 @@ pub const TERM_RED: Color32 = Color32::from_rgb(246, 118, 98);
 
 const PIXEL_FONT_BYTES: &[u8] = include_bytes!("../assets/pixel.ttf");
 
+// Seasonal accent palette (original pixel colors; no game assets are embedded)
+pub const SNOW_WHITE: Color32 = Color32::from_rgb(250, 252, 255);
+pub const SNOW_SHADE: Color32 = Color32::from_rgb(196, 222, 242);
+pub const ICE_BLUE: Color32 = Color32::from_rgb(160, 208, 240);
+pub const BLOSSOM_PINK: Color32 = Color32::from_rgb(246, 140, 176);
+pub const AUTUMN_ORANGE: Color32 = Color32::from_rgb(232, 124, 40);
+pub const AUTUMN_RED: Color32 = Color32::from_rgb(196, 64, 36);
+pub const SOIL_DARK: Color32 = Color32::from_rgb(92, 50, 24);
+pub const SOIL_MID: Color32 = Color32::from_rgb(122, 70, 34);
+
+// ============================================================================
+// Pixel shape builder & Stardew frame primitives
+// ============================================================================
+
+/// Collects flat pixel rects so an entire framed box can be painted *behind* its contents
+/// in a single shape (reserved with `Shape::Noop` before the contents are laid out).
+pub struct PixelShapes(pub Vec<egui::Shape>);
+
+impl PixelShapes {
+    pub fn new() -> Self {
+        Self(Vec::with_capacity(64))
+    }
+
+    #[inline]
+    pub fn rect(&mut self, r: Rect, c: Color32) {
+        if r.width() > 0.0 && r.height() > 0.0 && c.a() > 0 {
+            self.0.push(egui::Shape::rect_filled(r, 0.0, c));
+        }
+    }
+
+    #[inline]
+    pub fn xywh(&mut self, x: f32, y: f32, w: f32, h: f32, c: Color32) {
+        self.rect(Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, h)), c);
+    }
+
+    pub fn into_shape(self) -> egui::Shape {
+        egui::Shape::Vec(self.0)
+    }
+
+    pub fn paint(self, p: &egui::Painter) {
+        p.add(egui::Shape::Vec(self.0));
+    }
+}
+
+impl Default for PixelShapes {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Linear blend between two opaque colors.
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+}
+
+/// Tiny deterministic integer hash (stable decorative "randomness" without an RNG crate).
+#[inline]
+pub fn hash32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x
+}
+
+/// Seed derived from a rect's *size* only, so decorations stay glued to a box while it scrolls.
+#[inline]
+fn size_seed(r: Rect) -> u32 {
+    hash32((r.width().round() as u32).wrapping_mul(7919) ^ (r.height().round() as u32).wrapping_mul(104_729))
+}
+
+/// Fill with pixel-notched corners using non-overlapping strips (translucent colors stay even).
+pub fn notched_fill(s: &mut PixelShapes, r: Rect, c: Color32, n: f32) {
+    let n = n.min(r.width() * 0.5).min(r.height() * 0.5).max(0.0);
+    if n <= 0.0 {
+        s.rect(r, c);
+        return;
+    }
+    s.rect(Rect::from_min_max(Pos2::new(r.left() + n, r.top()), Pos2::new(r.right() - n, r.bottom())), c);
+    s.rect(Rect::from_min_max(Pos2::new(r.left(), r.top() + n), Pos2::new(r.left() + n, r.bottom() - n)), c);
+    s.rect(Rect::from_min_max(Pos2::new(r.right() - n, r.top() + n), Pos2::new(r.right(), r.bottom() - n)), c);
+}
+
+/// Pixel box: interior fill + outline of thickness `t` with stair-stepped (notched) corners of size `n`.
+pub fn pixel_box(s: &mut PixelShapes, r: Rect, fill: Color32, outline: Color32, t: f32, n: f32) {
+    let n = n.min(r.width() * 0.5 - 1.0).min(r.height() * 0.5 - 1.0).max(0.0);
+    s.rect(r.shrink(t), fill);
+    let (l, tp, rt, b) = (r.left(), r.top(), r.right(), r.bottom());
+    s.rect(Rect::from_min_max(Pos2::new(l + n, tp), Pos2::new(rt - n, tp + t)), outline);
+    s.rect(Rect::from_min_max(Pos2::new(l + n, b - t), Pos2::new(rt - n, b)), outline);
+    s.rect(Rect::from_min_max(Pos2::new(l, tp + n), Pos2::new(l + t, b - n)), outline);
+    s.rect(Rect::from_min_max(Pos2::new(rt - t, tp + n), Pos2::new(rt, b - n)), outline);
+    if n > t {
+        let k = n - t;
+        for (x, y) in [(l + t, tp + t), (rt - n, tp + t), (l + t, b - n), (rt - n, b - n)] {
+            s.xywh(x, y, k, k, outline);
+        }
+    }
+}
+
+/// Soft paper/linen speckle texture inside a filled area (stable while scrolling).
+fn paper_grain(s: &mut PixelShapes, area: Rect, fill: Color32) {
+    if area.width() < 24.0 || area.height() < 16.0 {
+        return;
+    }
+    let seed = size_seed(area);
+    let count = ((area.width() * area.height()) / 2400.0).clamp(2.0, 26.0) as u32;
+    let dark = mix(fill, WOOD_MID, 0.09);
+    let light = mix(fill, Color32::WHITE, 0.32);
+    for i in 0..count {
+        let h = hash32(seed ^ i.wrapping_mul(0x9e37_79b9));
+        let x = area.left() + (h % 1000) as f32 / 1000.0 * (area.width() - 3.0);
+        let y = area.top() + ((h >> 10) % 1000) as f32 / 1000.0 * (area.height() - 2.0);
+        let w = if h & 0x10_0000 != 0 { 3.0 } else { 2.0 };
+        let c = if h & 0x20_0000 != 0 { dark } else { light };
+        s.xywh(x.floor(), y.floor(), w, 1.0, c);
+    }
+}
+
+/// Classic Stardew dialog frame: dark outline → bevelled warm-wood band with grain & brass nails
+/// → inset outline → parchment with top sheen and bottom shade. Total border thickness: 7px.
+pub fn wood_frame(s: &mut PixelShapes, r: Rect, fill: Color32) {
+    pixel_box(s, r, WOOD_MID, WOOD_OUTLINE, 2.0, 4.0);
+    let b = r.shrink(2.0);
+    // Band bevel (light from top-left)
+    s.rect(Rect::from_min_max(Pos2::new(b.left() + 2.0, b.top()), Pos2::new(b.right() - 2.0, b.top() + 1.0)), WOOD_LIGHT);
+    s.rect(Rect::from_min_max(Pos2::new(b.left(), b.top() + 2.0), Pos2::new(b.left() + 1.0, b.bottom() - 2.0)), WOOD_LIGHT);
+    s.rect(Rect::from_min_max(Pos2::new(b.left() + 2.0, b.bottom() - 1.0), Pos2::new(b.right() - 2.0, b.bottom())), WOOD_SHADOW);
+    s.rect(Rect::from_min_max(Pos2::new(b.right() - 1.0, b.top() + 2.0), Pos2::new(b.right(), b.bottom() - 2.0)), WOOD_SHADOW);
+
+    // Wood grain dashes along each band
+    let seed = size_seed(r);
+    let grain = mix(WOOD_MID, WOOD_SHADOW, 0.7);
+    let mut x = b.left() + 8.0;
+    let mut i = 0u32;
+    while x < b.right() - 14.0 {
+        let h = hash32(seed ^ i);
+        let len = 3.0 + (h % 7) as f32;
+        s.xywh(x, b.top() + 2.0, len, 1.0, grain);
+        s.xywh(x + 5.0, b.bottom() - 3.0, len, 1.0, grain);
+        x += 12.0 + ((h >> 8) % 14) as f32;
+        i += 1;
+    }
+    let mut y = b.top() + 10.0;
+    while y < b.bottom() - 14.0 {
+        let h = hash32(seed ^ i);
+        let len = 3.0 + (h % 6) as f32;
+        s.xywh(b.left() + 2.0, y, 1.0, len, grain);
+        s.xywh(b.right() - 3.0, y + 4.0, 1.0, len, grain);
+        y += 13.0 + ((h >> 8) % 12) as f32;
+        i += 1;
+    }
+
+    // Inset outline + parchment
+    let inner = r.shrink(6.0);
+    pixel_box(s, inner, fill, WOOD_OUTLINE, 1.0, 0.0);
+    let pi = inner.shrink(1.0);
+    s.rect(Rect::from_min_max(pi.min, Pos2::new(pi.right(), pi.top() + 2.0)), mix(fill, Color32::WHITE, 0.6));
+    s.rect(Rect::from_min_max(Pos2::new(pi.left(), pi.bottom() - 2.0), pi.max), mix(fill, WOOD_MID, 0.22));
+    paper_grain(s, pi.shrink(4.0), fill);
+
+    // Brass corner nails
+    for (nx, ny) in [
+        (b.left() + 1.0, b.top() + 1.0),
+        (b.right() - 3.0, b.top() + 1.0),
+        (b.left() + 1.0, b.bottom() - 3.0),
+        (b.right() - 3.0, b.bottom() - 3.0),
+    ] {
+        s.xywh(nx, ny, 2.0, 2.0, GOLD_HI);
+        s.xywh(nx + 1.0, ny + 1.0, 1.0, 1.0, GOLD_LO);
+    }
+}
+
+/// Inventory-slot style frame: notched outline + soft inner bevel + faint paper grain.
+pub fn slot_frame(s: &mut PixelShapes, r: Rect, fill: Color32, outline: Color32, t: f32) {
+    pixel_box(s, r, fill, outline, t, 2.0);
+    let i = r.shrink(t);
+    s.rect(
+        Rect::from_min_max(Pos2::new(i.left() + 1.0, i.top() + 1.0), Pos2::new(i.right() - 1.0, i.top() + 2.5)),
+        mix(fill, Color32::WHITE, 0.55),
+    );
+    s.rect(
+        Rect::from_min_max(Pos2::new(i.left() + 1.0, i.bottom() - 2.5), Pos2::new(i.right() - 1.0, i.bottom() - 1.0)),
+        mix(fill, WOOD_MID, 0.18),
+    );
+    paper_grain(s, i.shrink(4.0), fill);
+}
+
+/// Text with a hard 1px pixel drop shadow (Stardew-style legibility on colored fills).
+pub fn shadow_text(p: &egui::Painter, pos: Pos2, align: Align2, text: &str, font: FontId, fg: Color32, shadow: Color32) {
+    p.text(pos + Vec2::new(1.0, 1.0), align, text, font.clone(), shadow);
+    p.text(pos, align, text, font, fg);
+}
+
+/// Seasonal garland on the top edge of a framed box: spring blossoms, summer sunflowers,
+/// fall leaves, or winter snow drifts & icicles.
+pub fn season_garland(s: &mut PixelShapes, r: Rect, season: crate::seasons::Season) {
+    use crate::seasons::Season;
+    let seed = size_seed(r);
+    let top = r.top();
+    let (x0, x1) = (r.left() + 6.0, r.right() - 6.0);
+    if x1 - x0 < 40.0 {
+        return;
+    }
+    match season {
+        Season::Winter => {
+            // Continuous snow cap resting on the frame (never a dashed line)
+            let (l, rt) = (r.left() + 1.0, r.right() - 1.0);
+            s.rect(Rect::from_min_max(Pos2::new(l, top - 1.0), Pos2::new(rt, top + 3.0)), SNOW_WHITE);
+            s.rect(Rect::from_min_max(Pos2::new(l + 2.0, top + 3.0), Pos2::new(rt - 2.0, top + 4.0)), SNOW_SHADE);
+            // Snow draping over both side edges
+            s.xywh(r.left() - 1.0, top - 1.0, 3.0, 7.0, SNOW_WHITE);
+            s.xywh(r.left() - 1.0, top + 6.0, 2.0, 2.0, SNOW_SHADE);
+            s.xywh(r.right() - 2.0, top - 1.0, 3.0, 6.0, SNOW_WHITE);
+            s.xywh(r.right() - 1.0, top + 5.0, 2.0, 2.0, SNOW_SHADE);
+            // Stepped rounded drifts piled on top
+            let mut x = l + 4.0;
+            let mut i = 0u32;
+            while x < rt - 12.0 {
+                let h = hash32(seed ^ i.wrapping_mul(31));
+                let w = (12.0 + (h % 18) as f32).min(rt - 4.0 - x);
+                let layers = 1 + ((h >> 5) % 3) as i32;
+                for k in 1..=layers {
+                    let inset = k as f32 * 3.0;
+                    let lw = w - inset * 2.0;
+                    if lw < 3.0 {
+                        break;
+                    }
+                    s.xywh(x + inset, top - 1.0 - k as f32 * 1.5, lw, 1.5, SNOW_WHITE);
+                }
+                // Glint on the drift
+                s.xywh(x + w * 0.35, top - 1.0, 1.0, 1.0, ICE_BLUE);
+                // Icicles hanging inside the frame
+                if h % 3 == 0 {
+                    let ix = (x + w * 0.6).floor();
+                    let il = 3.0 + ((h >> 9) % 4) as f32;
+                    s.xywh(ix, top + 4.0, 2.0, il, ICE_BLUE);
+                    s.xywh(ix, top + 4.0, 1.0, il - 1.0, SNOW_WHITE);
+                }
+                x += w + 2.0 + ((h >> 12) % 10) as f32;
+                i += 1;
+            }
+        }
+        Season::Spring | Season::Summer => {
+            let vine_y = top + 3.0;
+            s.rect(Rect::from_min_max(Pos2::new(x0, vine_y), Pos2::new(x1, vine_y + 1.0)), JUNIMO_LO);
+            let mut x = x0 + 2.0;
+            let mut up = true;
+            while x < x1 - 2.0 {
+                let ly = if up { top + 1.0 } else { top + 4.0 };
+                s.xywh(x, ly, 2.0, 2.0, if up { JUNIMO_HI } else { JUNIMO_GREEN });
+                up = !up;
+                x += 7.0;
+            }
+            let mut x = x0 + 14.0 + (seed % 20) as f32;
+            let mut i = 0u32;
+            while x < x1 - 8.0 {
+                let h = hash32(seed ^ (i + 101));
+                let (petal, core) = if season == Season::Spring {
+                    if h & 1 == 0 { (BLOSSOM_PINK, GOLD_HI) } else { (SNOW_WHITE, BLOSSOM_PINK) }
+                } else if h & 1 == 0 {
+                    (GOLD_HI, WOOD_SHADOW)
+                } else {
+                    (BERRY_HI, GOLD_HI)
+                };
+                let cy = top + 2.0;
+                s.xywh(x - 2.0, cy, 2.0, 2.0, petal);
+                s.xywh(x + 2.0, cy, 2.0, 2.0, petal);
+                s.xywh(x, cy - 2.0, 2.0, 2.0, petal);
+                s.xywh(x, cy + 2.0, 2.0, 2.0, petal);
+                s.xywh(x, cy, 2.0, 2.0, core);
+                x += 38.0 + (h % 30) as f32;
+                i += 1;
+            }
+        }
+        Season::Fall => {
+            let cols = [AUTUMN_ORANGE, AUTUMN_RED, GOLD_COIN, WOOD_LIGHT];
+            let mut x = x0;
+            let mut i = 0u32;
+            while x < x1 - 4.0 {
+                let h = hash32(seed ^ (i + 7));
+                let c = cols[(h % 4) as usize];
+                let y = top - 1.0 + ((h >> 3) % 5) as f32;
+                s.xywh(x + 1.0, y, 2.0, 1.0, c);
+                s.xywh(x, y + 1.0, 4.0, 2.0, c);
+                s.xywh(x + 1.0, y + 3.0, 1.0, 1.0, mix(c, WOOD_OUTLINE, 0.4));
+                x += 9.0 + ((h >> 8) % 16) as f32;
+                i += 1;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PixelBtnStyle {
     Green,
@@ -161,11 +457,9 @@ pub fn page_header_banner(
     subtitle: &str,
     right_slot: impl FnOnce(&mut Ui),
 ) {
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
     let resp = Frame::new()
-        .fill(PARCHMENT_BG)
-        .corner_radius(CornerRadius::ZERO)
-        .stroke(Stroke::new(2.5_f32, WOOD_OUTLINE))
-        .inner_margin(Margin::symmetric(14, 10))
+        .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             let avail_w = ui.available_width();
             let ultra_narrow = avail_w < 640.0;
@@ -207,77 +501,30 @@ pub fn page_header_banner(
         });
 
     let r = resp.response.rect;
-    let p = ui.painter();
-    // Hard pixel drop shadow + inner golden trim
-    p.rect_filled(
-        Rect::from_min_max(Pos2::new(r.left() + 4.0, r.bottom()), Pos2::new(r.right() + 4.0, r.bottom() + 4.0)),
-        0.0,
-        DROP_SHADOW,
+    let mut sh = PixelShapes::new();
+    notched_fill(&mut sh, r.translate(Vec2::new(4.0, 4.0)), DROP_SHADOW, 4.0);
+    wood_frame(&mut sh, r, PARCHMENT_BG);
+    // Golden ribbon under the frame's top band for a hanging-sign feel
+    sh.rect(
+        Rect::from_min_max(Pos2::new(r.left() + 7.0, r.top() + 9.0), Pos2::new(r.right() - 7.0, r.top() + 10.0)),
+        mix(PARCHMENT_BG, GOLD_COIN, 0.45),
     );
-    p.rect_filled(
-        Rect::from_min_max(Pos2::new(r.right(), r.top() + 4.0), Pos2::new(r.right() + 4.0, r.bottom() + 4.0)),
-        0.0,
-        DROP_SHADOW,
-    );
-    p.line_segment(
-        [Pos2::new(r.left() + 3.0, r.top() + 3.0), Pos2::new(r.right() - 3.0, r.top() + 3.0)],
-        Stroke::new(2.0_f32, PARCHMENT_HI),
-    );
-    // Corner brass studs
-    for c in [
-        Pos2::new(r.left() + 5.0, r.top() + 5.0),
-        Pos2::new(r.right() - 9.0, r.top() + 5.0),
-        Pos2::new(r.left() + 5.0, r.bottom() - 9.0),
-        Pos2::new(r.right() - 9.0, r.bottom() - 9.0),
-    ] {
-        p.rect_filled(Rect::from_min_size(c, Vec2::splat(4.0)), 0.0, GOLD_COIN);
-        p.rect_stroke(
-            Rect::from_min_size(c, Vec2::splat(4.0)),
-            0.0,
-            Stroke::new(1.0_f32, WOOD_OUTLINE),
-            StrokeKind::Inside,
-        );
-    }
+    season_garland(&mut sh, r, crate::seasons::current_season());
+    ui.painter().set(bg_idx, sh.into_shape());
     ui.add_space(6.0);
 }
 
 /// Authentic Stardew Valley elevated wooden-bevel dialog box with hard drop shadow & corner rivets.
 pub fn stardew_panel(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
     let resp = Frame::new()
-        .fill(PARCHMENT_BG)
-        .corner_radius(CornerRadius::ZERO)
-        .stroke(Stroke::new(2.0_f32, WOOD_OUTLINE))
         .inner_margin(Margin::symmetric(16, 13))
         .show(ui, add_contents);
-
     let r = resp.response.rect;
-    let p = ui.painter();
-    p.rect_filled(
-        Rect::from_min_max(Pos2::new(r.left() + 3.0, r.bottom()), Pos2::new(r.right() + 3.0, r.bottom() + 3.0)),
-        0.0,
-        DROP_SHADOW,
-    );
-    p.rect_filled(
-        Rect::from_min_max(Pos2::new(r.right(), r.top() + 3.0), Pos2::new(r.right() + 3.0, r.bottom() + 3.0)),
-        0.0,
-        DROP_SHADOW,
-    );
-    p.line_segment(
-        [Pos2::new(r.left() + 2.0, r.top() + 2.5), Pos2::new(r.right() - 2.0, r.top() + 2.5)],
-        Stroke::new(2.0_f32, PARCHMENT_HI),
-    );
-    p.line_segment(
-        [Pos2::new(r.left() + 2.0, r.bottom() - 2.5), Pos2::new(r.right() - 2.0, r.bottom() - 2.5)],
-        Stroke::new(2.0_f32, PARCHMENT_SHADOW),
-    );
-    for corner in [
-        Pos2::new(r.left() + 5.0, r.top() + 5.0),
-        Pos2::new(r.right() - 8.0, r.top() + 5.0),
-        Pos2::new(r.left() + 5.0, r.bottom() - 8.0),
-        Pos2::new(r.right() - 8.0, r.bottom() - 8.0),
-    ] {
-        p.rect_filled(Rect::from_min_size(corner, Vec2::splat(3.0)), 0.0, WOOD_MID);
-    }
+    let mut sh = PixelShapes::new();
+    notched_fill(&mut sh, r.translate(Vec2::new(3.0, 3.0)), DROP_SHADOW, 4.0);
+    wood_frame(&mut sh, r, PARCHMENT_BG);
+    ui.painter().set(bg_idx, sh.into_shape());
 }
 
 /// Crisp Stardew pixel card (Layer 3 elevated slot for Mod rows & alerts).
@@ -288,31 +535,18 @@ pub fn stardew_card(
     add_contents: impl FnOnce(&mut Ui),
 ) {
     let inner_min_w = (ui.available_width() - 30.0).max(40.0);
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
     let resp = Frame::new()
-        .fill(fill)
-        .corner_radius(CornerRadius::ZERO)
-        .stroke(Stroke::new(2.0_f32, border))
         .inner_margin(Margin::symmetric(13, 10))
         .show(ui, |ui| {
             ui.set_min_width(inner_min_w);
             add_contents(ui);
         });
-
     let r = resp.response.rect;
-    let p = ui.painter();
-    p.rect_filled(
-        Rect::from_min_max(Pos2::new(r.left() + 2.0, r.bottom()), Pos2::new(r.right() + 2.0, r.bottom() + 2.0)),
-        0.0,
-        DROP_SHADOW,
-    );
-    p.line_segment(
-        [Pos2::new(r.left() + 2.0, r.top() + 2.0), Pos2::new(r.right() - 2.0, r.top() + 2.0)],
-        Stroke::new(1.5_f32, PARCHMENT_HI),
-    );
-    p.line_segment(
-        [Pos2::new(r.left() + 2.0, r.bottom() - 2.0), Pos2::new(r.right() - 2.0, r.bottom() - 2.0)],
-        Stroke::new(2.0_f32, PARCHMENT_SHADOW),
-    );
+    let mut sh = PixelShapes::new();
+    notched_fill(&mut sh, r.translate(Vec2::new(2.0, 2.0)), DROP_SHADOW, 2.0);
+    slot_frame(&mut sh, r, fill, border, 2.0);
+    ui.painter().set(bg_idx, sh.into_shape());
 }
 
 /// Tactile Stardew pixel button (comfortable 32px height, crisp 14.5px text).
@@ -355,48 +589,45 @@ pub fn pixel_button_sized(
             PixelBtnStyle::Red => (BERRY_WARN, BERRY_HI, BERRY_LO, Color32::WHITE),
             PixelBtnStyle::Parchment => (PARCHMENT_INPUT, PARCHMENT_HI, PARCHMENT_SHADOW, INK_PRIMARY),
         };
-        let fill = if response.is_pointer_button_down_on() {
+        let pressed = response.is_pointer_button_down_on();
+        let hovered = response.hovered();
+        let fill = if pressed {
             lo
-        } else if response.hovered() {
+        } else if hovered {
             hi
         } else {
             base
         };
-        let p = ui.painter();
-        p.rect_filled(rect, 0.0, fill);
-        if !response.is_pointer_button_down_on() {
-            p.rect_filled(
-                Rect::from_min_max(
-                    Pos2::new(rect.left() + 2.0, rect.top() + 2.0),
-                    Pos2::new(rect.right() - 2.0, rect.top() + 4.0),
-                ),
-                0.0,
-                hi,
-            );
-            p.rect_filled(
-                Rect::from_min_max(
-                    Pos2::new(rect.left() + 2.0, rect.bottom() - 4.0),
-                    Pos2::new(rect.right() - 2.0, rect.bottom() - 2.0),
-                ),
-                0.0,
-                lo,
-            );
+        let body = if pressed { rect.translate(Vec2::new(0.0, 1.0)) } else { rect };
+        let mut sh = PixelShapes::new();
+        if !pressed {
+            notched_fill(&mut sh, rect.translate(Vec2::new(0.0, 2.0)), DROP_SHADOW, 2.0);
         }
-        p.rect_stroke(
-            rect,
-            0.0,
-            Stroke::new(2.0_f32, WOOD_OUTLINE),
-            StrokeKind::Inside,
-        );
+        pixel_box(&mut sh, body, fill, WOOD_OUTLINE, 2.0, 2.0);
+        let inner = body.shrink(2.0);
+        if pressed {
+            sh.rect(
+                Rect::from_min_max(inner.min, Pos2::new(inner.right(), inner.top() + 2.0)),
+                mix(lo, WOOD_OUTLINE, 0.35),
+            );
+        } else {
+            let top_hi = if hovered { mix(hi, Color32::WHITE, 0.4) } else { hi };
+            sh.rect(Rect::from_min_max(inner.min, Pos2::new(inner.right(), inner.top() + 2.0)), top_hi);
+            sh.rect(Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - 2.0), inner.max), lo);
+            if inner.width() > 14.0 && inner.height() > 10.0 {
+                sh.xywh(inner.left() + 2.0, inner.top() + 3.0, 2.0, 2.0, mix(hi, Color32::WHITE, 0.55));
+            }
+        }
+        let p = ui.painter();
+        sh.paint(p);
 
-        let y_shift = if response.is_pointer_button_down_on() { 1.0 } else { 0.0 };
-        p.text(
-            Pos2::new(rect.center().x, rect.center().y + y_shift),
-            Align2::CENTER_CENTER,
-            text,
-            FontId::new(14.0, FontFamily::Proportional),
-            fg,
-        );
+        let font = FontId::new(14.0, FontFamily::Proportional);
+        let pos = Pos2::new(body.center().x, body.center().y);
+        if fg == Color32::WHITE || fg == PARCHMENT_HI {
+            shadow_text(p, pos, Align2::CENTER_CENTER, text, font, fg, mix(lo, WOOD_OUTLINE, 0.5));
+        } else {
+            p.text(pos, Align2::CENTER_CENTER, text, font, fg);
+        }
     }
     response
 }
@@ -410,63 +641,54 @@ pub fn sidebar_pixel_tab_with_icon(
 ) -> Response {
     let loc = crate::i18n::localize_str(label);
     let label = loc.as_ref();
-    let desired = Vec2::new(ui.available_width(), 38.0);
+    let desired = Vec2::new(ui.available_width(), 35.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
-        let p = ui.painter();
+        let hovered = response.hovered();
         let (fill, hi, lo, fg) = if active {
             (PARCHMENT_BG, PARCHMENT_HI, PARCHMENT_SHADOW, INK_PRIMARY)
-        } else if response.hovered() {
+        } else if hovered {
             (WOOD_LIGHT, GOLD_HI, WOOD_MID, INK_PRIMARY)
         } else {
             (WOOD_MID, WOOD_LIGHT, WOOD_SHADOW, PARCHMENT_HI)
         };
-        p.rect_filled(rect, 0.0, fill);
-        p.rect_filled(
-            Rect::from_min_max(
-                Pos2::new(rect.left() + 2.0, rect.top() + 2.0),
-                Pos2::new(rect.right() - 2.0, rect.top() + 4.0),
-            ),
-            0.0,
-            hi,
-        );
-        p.rect_filled(
-            Rect::from_min_max(
-                Pos2::new(rect.left() + 2.0, rect.bottom() - 4.0),
-                Pos2::new(rect.right() - 2.0, rect.bottom() - 2.0),
-            ),
-            0.0,
-            lo,
-        );
-        p.rect_stroke(
-            rect,
-            0.0,
-            Stroke::new(2.0_f32, WOOD_OUTLINE),
-            StrokeKind::Inside,
-        );
-
+        let mut sh = PixelShapes::new();
+        notched_fill(&mut sh, rect.translate(Vec2::new(0.0, 2.0)), Color32::from_rgba_unmultiplied(20, 8, 2, 90), 2.0);
+        pixel_box(&mut sh, rect, fill, WOOD_OUTLINE, 2.0, 2.0);
+        let inner = rect.shrink(2.0);
+        sh.rect(Rect::from_min_max(inner.min, Pos2::new(inner.right(), inner.top() + 2.0)), hi);
+        sh.rect(Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - 2.0), inner.max), lo);
+        let cy = rect.center().y;
         if active {
-            p.rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(rect.left() + 4.0, rect.top() + 7.0),
-                    Vec2::new(4.0, 24.0),
-                ),
-                0.0,
-                JUNIMO_GREEN,
-            );
+            // Junimo-green bookmark ribbon
+            sh.xywh(rect.left() + 4.0, rect.top() + 6.0, 4.0, rect.height() - 12.0, JUNIMO_GREEN);
+            sh.xywh(rect.left() + 4.0, rect.top() + 6.0, 4.0, 2.0, JUNIMO_HI);
+            sh.xywh(rect.left() + 4.0, rect.bottom() - 8.0, 4.0, 2.0, JUNIMO_LO);
+            // Stair-stepped pixel pointer arrow on the right
+            let ax = rect.right() - 13.0;
+            for (k, hgt) in [(0.0, 8.0), (2.0, 6.0), (4.0, 4.0), (6.0, 2.0)] {
+                sh.xywh(ax + k, cy - hgt * 0.5, 2.0, hgt, WOOD_MID);
+            }
+        } else if hovered {
+            // Little gold twinkle
+            let sx = rect.right() - 12.0;
+            sh.xywh(sx - 1.0, cy - 4.0, 2.0, 8.0, PARCHMENT_HI);
+            sh.xywh(sx - 4.0, cy - 1.0, 8.0, 2.0, PARCHMENT_HI);
+        }
+        let p = ui.painter();
+        sh.paint(p);
+
+        let font = FontId::new(14.5, FontFamily::Proportional);
+        let pos = Pos2::new(rect.left() + 38.0, cy);
+        if active || hovered {
+            p.text(pos, Align2::LEFT_CENTER, label, font, fg);
+        } else {
+            shadow_text(p, pos, Align2::LEFT_CENTER, label, font, fg, WOOD_OUTLINE);
         }
 
-        p.text(
-            Pos2::new(rect.left() + 38.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::new(14.5, FontFamily::Proportional),
-            fg,
-        );
-
         let icon_rect = Rect::from_min_size(
-            Pos2::new(rect.left() + 12.0, rect.center().y - 10.0),
+            Pos2::new(rect.left() + 12.0, cy - 10.0),
             Vec2::splat(20.0),
         );
         let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(icon_rect));
@@ -477,16 +699,41 @@ pub fn sidebar_pixel_tab_with_icon(
 
 /// Decorative barn-wood plank horizontal lines on sidebar background.
 pub fn paint_sidebar_wood_grain(ui: &Ui) {
-    let r = ui.max_rect();
-    let p = ui.painter();
-    let mut y = r.top() + 44.0;
+    // Sidebar frame margins are (10, 12); paint the full plank wall inside the 3px border.
+    let r = ui.max_rect().expand2(Vec2::new(10.0, 12.0)).shrink(3.0);
+    let mut sh = PixelShapes::new();
+    let plank_h: f32 = 26.0;
+    let light_plank = Color32::from_rgb(86, 41, 23);
+    let seam_hi = Color32::from_rgb(98, 50, 27);
+    let grain = Color32::from_rgb(70, 31, 16);
+    let nail = Color32::from_rgb(132, 84, 50);
+    let mut y = r.top();
+    let mut row = 0u32;
     while y < r.bottom() {
-        p.line_segment(
-            [Pos2::new(r.left() + 3.0, y), Pos2::new(r.right() - 3.0, y)],
-            Stroke::new(1.5_f32, WOOD_PLANK_LINE),
+        let h = hash32(row.wrapping_mul(2654) ^ 0xa11ce);
+        let ph = plank_h.min(r.bottom() - y);
+        sh.rect(
+            Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(r.width(), ph)),
+            if row % 2 == 0 { WOOD_BAR_BG } else { light_plank },
         );
-        y += 52.0;
+        sh.xywh(r.left(), y, r.width(), 2.0, WOOD_PLANK_LINE);
+        sh.xywh(r.left(), y + 2.0, r.width(), 1.0, seam_hi);
+        // Grain streaks
+        for k in 0..3u32 {
+            let g = hash32(h ^ k);
+            let gx = r.left() + (g % 1000) as f32 / 1000.0 * (r.width() - 30.0);
+            let gy = y + 7.0 + ((g >> 10) % 14) as f32;
+            sh.xywh(gx.floor(), gy, 12.0 + ((g >> 4) % 22) as f32, 1.0, grain);
+        }
+        // Butt joint with nails
+        let jx = (r.left() + 24.0 + (h % 1000) as f32 / 1000.0 * (r.width() - 48.0)).floor();
+        sh.xywh(jx, y + 3.0, 2.0, ph - 3.0, WOOD_PLANK_LINE);
+        sh.xywh(jx - 5.0, y + 8.0, 2.0, 2.0, nail);
+        sh.xywh(jx + 5.0, y + ph - 8.0, 2.0, 2.0, nail);
+        y += plank_h;
+        row += 1;
     }
+    ui.painter().add(sh.into_shape());
 }
 
 /// Crisp Stardew pixel toggle switch.
@@ -495,25 +742,27 @@ pub fn toggle_switch(ui: &mut Ui, on: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        let bg = if on { JUNIMO_GREEN } else { PARCHMENT_DIM };
-        p.rect_filled(rect, 0.0, bg);
-        p.rect_stroke(
-            rect,
-            0.0,
-            Stroke::new(2.0_f32, WOOD_OUTLINE),
-            StrokeKind::Inside,
-        );
-
-        let thumb_x = if on { rect.right() - 20.0 } else { rect.left() + 4.0 };
-        let thumb = Rect::from_min_size(Pos2::new(thumb_x, rect.top() + 4.0), Vec2::new(16.0, 16.0));
-        p.rect_filled(thumb, 0.0, PARCHMENT_HI);
-        p.rect_stroke(
-            thumb,
-            0.0,
-            Stroke::new(1.5_f32, WOOD_OUTLINE),
-            StrokeKind::Inside,
-        );
+        let t = ui.ctx().animate_bool_with_time(response.id, on, 0.12);
+        let bg = mix(PARCHMENT_DIM, JUNIMO_GREEN, t);
+        let mut sh = PixelShapes::new();
+        pixel_box(&mut sh, rect, bg, WOOD_OUTLINE, 2.0, 2.0);
+        let inner = rect.shrink(2.0);
+        // Recessed track shading
+        sh.rect(Rect::from_min_max(inner.min, Pos2::new(inner.right(), inner.top() + 2.0)), mix(bg, WOOD_OUTLINE, 0.28));
+        if t > 0.5 {
+            sh.xywh(inner.left() + 5.0, inner.center().y - 1.0, 2.0, 2.0, JUNIMO_HI);
+            sh.xywh(inner.left() + 9.0, inner.center().y - 3.0, 2.0, 2.0, JUNIMO_HI);
+        } else {
+            sh.xywh(inner.right() - 9.0, inner.center().y - 1.0, 4.0, 2.0, PARCHMENT_SHADOW);
+        }
+        let x_off = rect.left() + 4.0 + (rect.width() - 24.0) * t;
+        let thumb = Rect::from_min_size(Pos2::new(x_off.round(), rect.top() + 4.0), Vec2::new(16.0, 16.0));
+        pixel_box(&mut sh, thumb, PARCHMENT_HI, WOOD_OUTLINE, 1.5, 2.0);
+        let ti = thumb.shrink(1.5);
+        sh.rect(Rect::from_min_max(Pos2::new(ti.left(), ti.bottom() - 2.0), ti.max), PARCHMENT_SHADOW);
+        sh.xywh(thumb.center().x - 3.0, thumb.center().y - 2.0, 1.0, 4.0, PARCHMENT_SHADOW);
+        sh.xywh(thumb.center().x + 2.0, thumb.center().y - 2.0, 1.0, 4.0, PARCHMENT_SHADOW);
+        ui.painter().add(sh.into_shape());
     }
     response
 }
@@ -522,15 +771,22 @@ pub fn toggle_switch(ui: &mut Ui, on: bool) -> Response {
 pub fn pixel_badge(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) -> Response {
     let loc = crate::i18n::localize_str(text);
     let text = loc.as_ref();
-    Frame::new()
-        .fill(fill)
-        .corner_radius(CornerRadius::ZERO)
-        .stroke(Stroke::new(1.5_f32, WOOD_OUTLINE))
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let resp = Frame::new()
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).size(12.5).color(fg));
         })
-        .response
+        .response;
+    let r = resp.rect;
+    let mut sh = PixelShapes::new();
+    pixel_box(&mut sh, r, fill, WOOD_OUTLINE, 1.5, 2.0);
+    sh.rect(
+        Rect::from_min_max(Pos2::new(r.left() + 2.0, r.top() + 1.5), Pos2::new(r.right() - 2.0, r.top() + 2.5)),
+        mix(fill, Color32::WHITE, 0.45),
+    );
+    ui.painter().set(bg_idx, sh.into_shape());
+    resp
 }
 
 pub fn draw_pixel_junimo(ui: &mut Ui, pixel_size: f32) {
@@ -539,21 +795,66 @@ pub fn draw_pixel_junimo(ui: &mut Ui, pixel_size: f32) {
 
 /// Subtle Stardew warm wood/linen pixel texture on the Layer-1 desk background.
 pub fn paint_desk_pattern(ui: &Ui) {
-    let r = ui.max_rect();
-    let p = ui.painter();
-    let dot_color = Color32::from_rgba_unmultiplied(120, 68, 28, 28);
-    let step = 24.0;
-    let mut y = r.top() + 12.0;
-    let mut row = 0usize;
+    // Central panel margin is 16px: cover the whole floor, not just the content rect.
+    let r = ui.max_rect().expand(16.0);
+    let mut sh = PixelShapes::new();
+    let plank_h: f32 = 32.0;
+    let shades = [
+        DESK_BG,
+        Color32::from_rgb(226, 179, 113),
+        Color32::from_rgb(218, 169, 103),
+        Color32::from_rgb(224, 177, 110),
+    ];
+    let seam = mix(DESK_BG, WOOD_MID, 0.30);
+    let seam_hi = mix(DESK_BG, Color32::WHITE, 0.20);
+    let nail = mix(DESK_BG, WOOD_OUTLINE, 0.38);
+    let mut y = r.top();
+    let mut row = 0u32;
     while y < r.bottom() {
-        let mut x = r.left() + if row % 2 == 0 { 12.0 } else { 24.0 };
-        while x < r.right() {
-            p.rect_filled(Rect::from_min_size(Pos2::new(x, y), Vec2::splat(2.0)), 0.0, dot_color);
-            x += step;
+        let h = hash32(row.wrapping_mul(0x51ed) ^ 0xdec0);
+        let base = shades[(h % 4) as usize];
+        let ph = plank_h.min(r.bottom() - y);
+        sh.rect(Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(r.width(), ph)), base);
+        sh.xywh(r.left(), y, r.width(), 2.0, seam);
+        sh.xywh(r.left(), y + 2.0, r.width(), 1.0, seam_hi);
+
+        // Long grain streaks
+        let grain = mix(base, WOOD_MID, 0.13);
+        let n_grain = (r.width() / 90.0) as u32 + 2;
+        for k in 0..n_grain {
+            let g = hash32(h ^ k.wrapping_mul(0x27d4_eb2d));
+            let gx = r.left() + (g % 10_000) as f32 / 10_000.0 * r.width();
+            let gy = y + 7.0 + ((g >> 14) % 20) as f32;
+            sh.xywh(gx.floor(), gy, 14.0 + ((g >> 4) % 46) as f32, 1.0, grain);
         }
-        y += step;
+        // Occasional wood knot
+        if h % 3 == 0 {
+            let kx = (r.left() + ((h >> 6) % 10_000) as f32 / 10_000.0 * (r.width() - 20.0)).floor();
+            let ky = y + 12.0 + ((h >> 3) % 8) as f32;
+            sh.xywh(kx, ky, 6.0, 2.0, mix(base, WOOD_MID, 0.30));
+            sh.xywh(kx + 1.0, ky + 2.0, 4.0, 1.0, mix(base, WOOD_MID, 0.22));
+        }
+        // Staggered butt joints with nail pairs
+        let span = 300.0;
+        let mut jx = r.left() - ((h >> 8) % 300) as f32;
+        let mut j = 0u32;
+        while jx < r.right() {
+            if jx > r.left() + 4.0 {
+                let x = jx.floor();
+                sh.xywh(x, y + 3.0, 2.0, ph - 3.0, seam);
+                sh.xywh(x + 2.0, y + 3.0, 1.0, ph - 3.0, seam_hi);
+                sh.xywh(x - 6.0, y + 8.0, 2.0, 2.0, nail);
+                sh.xywh(x - 6.0, y + ph - 9.0, 2.0, 2.0, nail);
+                sh.xywh(x + 6.0, y + 8.0, 2.0, 2.0, nail);
+                sh.xywh(x + 6.0, y + ph - 9.0, 2.0, 2.0, nail);
+            }
+            jx += span + (hash32(h ^ (j + 99)) % 120) as f32;
+            j += 1;
+        }
+        y += plank_h;
         row += 1;
     }
+    ui.painter().add(sh.into_shape());
 }
 
 /// Interactive Stardew KPI Stat Card (clickable to filter!).
@@ -568,7 +869,6 @@ pub fn pixel_kpi_card(
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 72.0), Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
-        let p = ui.painter();
         let fill = if selected {
             HONEY_SOFT
         } else if response.hovered() {
@@ -576,28 +876,27 @@ pub fn pixel_kpi_card(
         } else {
             PARCHMENT_CARD
         };
-        // Hard drop shadow
-        p.rect_filled(
-            Rect::from_min_max(
-                Pos2::new(rect.left() + 3.0, rect.bottom()),
-                Pos2::new(rect.right() + 3.0, rect.bottom() + 3.0),
-            ),
-            0.0,
-            DROP_SHADOW,
-        );
-        p.rect_filled(rect, 0.0, fill);
-        // 5px left semantic status bar
-        p.rect_filled(
-            Rect::from_min_size(Pos2::new(rect.left() + 2.0, rect.top() + 2.0), Vec2::new(5.0, rect.height() - 4.0)),
-            0.0,
-            accent,
-        );
-        p.rect_stroke(
-            rect,
-            0.0,
-            Stroke::new(if selected { 2.5_f32 } else { 2.0_f32 }, WOOD_OUTLINE),
-            StrokeKind::Inside,
-        );
+        let mut sh = PixelShapes::new();
+        notched_fill(&mut sh, rect.translate(Vec2::new(3.0, 3.0)), DROP_SHADOW, 2.0);
+        slot_frame(&mut sh, rect, fill, WOOD_OUTLINE, if selected { 2.5 } else { 2.0 });
+        // Semantic status ribbon with bevel
+        let stripe = Rect::from_min_size(Pos2::new(rect.left() + 3.0, rect.top() + 3.0), Vec2::new(5.0, rect.height() - 6.0));
+        sh.rect(stripe, accent);
+        sh.rect(Rect::from_min_size(stripe.min, Vec2::new(5.0, 2.0)), mix(accent, Color32::WHITE, 0.4));
+        sh.rect(Rect::from_min_max(Pos2::new(stripe.left(), stripe.bottom() - 2.0), stripe.max), mix(accent, WOOD_OUTLINE, 0.35));
+        if selected {
+            // Gold inner trim + corner star
+            let gi = rect.shrink(4.0);
+            sh.rect(Rect::from_min_max(Pos2::new(gi.left() + 6.0, gi.top()), Pos2::new(gi.right(), gi.top() + 1.0)), GOLD_COIN);
+            sh.rect(Rect::from_min_max(Pos2::new(gi.left() + 6.0, gi.bottom() - 1.0), Pos2::new(gi.right(), gi.bottom())), GOLD_COIN);
+            let sx = rect.right() - 10.0;
+            let sy = rect.top() + 9.0;
+            sh.xywh(sx - 1.0, sy - 3.0, 2.0, 6.0, GOLD_COIN);
+            sh.xywh(sx - 3.0, sy - 1.0, 6.0, 2.0, GOLD_COIN);
+            sh.xywh(sx - 1.0, sy - 1.0, 2.0, 2.0, GOLD_HI);
+        }
+        let p = ui.painter();
+        sh.paint(p);
         p.text(
             Pos2::new(rect.left() + 14.0, rect.top() + 16.0),
             Align2::LEFT_CENTER,
@@ -605,15 +904,15 @@ pub fn pixel_kpi_card(
             FontId::new(12.5, FontFamily::Proportional),
             INK_MUTED,
         );
-        // Huge 38px double-pass bold number on the right (taller than the top-left label!)
+        // Huge 38px double-pass bold number on the right with a warm pixel drop shadow
         let num_pos = Pos2::new(rect.right() - 14.0, rect.center().y + 5.0);
         let num_font = FontId::new(38.0, FontFamily::Proportional);
         p.text(
-            Pos2::new(num_pos.x + 1.5, num_pos.y + 1.5),
+            Pos2::new(num_pos.x + 2.0, num_pos.y + 2.0),
             Align2::RIGHT_CENTER,
             value,
             num_font.clone(),
-            Color32::from_rgba_unmultiplied(64, 30, 12, 48),
+            mix(fill, accent, 0.35),
         );
         p.text(num_pos, Align2::RIGHT_CENTER, value, num_font.clone(), INK_PRIMARY);
         p.text(
@@ -635,10 +934,8 @@ pub fn stardew_mod_card(
     status_stripe: Color32,
     add_contents: impl FnOnce(&mut Ui),
 ) {
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
     let resp = Frame::new()
-        .fill(fill)
-        .corner_radius(CornerRadius::ZERO)
-        .stroke(Stroke::new(2.0_f32, border))
         .inner_margin(Margin {
             left: 16,
             right: 12,
@@ -648,31 +945,13 @@ pub fn stardew_mod_card(
         .show(ui, add_contents);
 
     let r = resp.response.rect;
-    let p = ui.painter();
-    p.rect_filled(
-        Rect::from_min_max(
-            Pos2::new(r.left() + 2.0, r.bottom()),
-            Pos2::new(r.right() + 2.0, r.bottom() + 2.0),
-        ),
-        0.0,
-        DROP_SHADOW,
-    );
-    p.rect_filled(
-        Rect::from_min_size(
-            Pos2::new(r.left() + 2.0, r.top() + 2.0),
-            Vec2::new(5.0, r.height() - 4.0),
-        ),
-        0.0,
-        status_stripe,
-    );
-    p.line_segment(
-        [Pos2::new(r.left() + 7.0, r.top() + 2.0), Pos2::new(r.right() - 2.0, r.top() + 2.0)],
-        Stroke::new(1.5_f32, PARCHMENT_HI),
-    );
-    p.line_segment(
-        [Pos2::new(r.left() + 7.0, r.bottom() - 2.0), Pos2::new(r.right() - 2.0, r.bottom() - 2.0)],
-        Stroke::new(2.0_f32, PARCHMENT_SHADOW),
-    );
+    let mut sh = PixelShapes::new();
+    notched_fill(&mut sh, r.translate(Vec2::new(2.0, 2.0)), DROP_SHADOW, 2.0);
+    slot_frame(&mut sh, r, fill, border, 2.0);
+    let stripe = Rect::from_min_size(Pos2::new(r.left() + 3.0, r.top() + 3.0), Vec2::new(5.0, r.height() - 6.0));
+    sh.rect(stripe, status_stripe);
+    sh.rect(Rect::from_min_size(stripe.min, Vec2::new(5.0, 2.0)), mix(status_stripe, Color32::WHITE, 0.4));
+    ui.painter().set(bg_idx, sh.into_shape());
 }
 
 /// Authentic Stardew pixel progress bar with dark wood trough, bright fill & crisp centered text.
@@ -682,31 +961,42 @@ pub fn pixel_progress_bar(ui: &mut Ui, ratio: f32, text: &str, fill: Color32) {
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let p = ui.painter();
-    p.rect_filled(rect, 0.0, WOOD_BAR_BG);
+    let mut sh = PixelShapes::new();
+    pixel_box(&mut sh, rect, WOOD_BAR_BG, WOOD_OUTLINE, 2.0, 2.0);
     let inner = rect.shrink(2.0);
+    // Recessed trough shadow
+    sh.rect(Rect::from_min_max(inner.min, Pos2::new(inner.right(), inner.top() + 2.0)), WOOD_PLANK_LINE);
     let fill_w = (inner.width() * ratio.clamp(0.0, 1.0)).round();
     if fill_w > 0.0 {
         let filled = Rect::from_min_size(inner.min, Vec2::new(fill_w, inner.height()));
-        p.rect_filled(filled, 0.0, fill);
-        p.rect_filled(
-            Rect::from_min_size(filled.min, Vec2::new(fill_w, 3.0)),
-            0.0,
-            PARCHMENT_HI,
+        sh.rect(filled, fill);
+        sh.rect(Rect::from_min_size(filled.min, Vec2::new(fill_w, 3.0)), mix(fill, Color32::WHITE, 0.45));
+        sh.rect(
+            Rect::from_min_max(Pos2::new(filled.left(), filled.bottom() - 3.0), filled.max),
+            mix(fill, WOOD_OUTLINE, 0.3),
         );
+        // Segment ticks every 10px (pixel "energy bar" look)
+        let tick = mix(fill, WOOD_OUTLINE, 0.18);
+        let mut x = filled.left() + 10.0;
+        while x < filled.right() - 1.0 {
+            sh.xywh(x, filled.top() + 3.0, 1.0, filled.height() - 6.0, tick);
+            x += 10.0;
+        }
+        // Bright leading edge
+        if fill_w > 3.0 && fill_w < inner.width() {
+            sh.xywh(filled.right() - 2.0, filled.top(), 2.0, filled.height(), mix(fill, Color32::WHITE, 0.6));
+        }
     }
-    p.rect_stroke(
-        rect,
-        0.0,
-        Stroke::new(2.0_f32, WOOD_OUTLINE),
-        StrokeKind::Inside,
-    );
-    p.text(
+    let p = ui.painter();
+    sh.paint(p);
+    shadow_text(
+        p,
         rect.center(),
         Align2::CENTER_CENTER,
         text,
         FontId::new(13.0, FontFamily::Proportional),
         Color32::WHITE,
+        WOOD_OUTLINE,
     );
 }
 
@@ -717,20 +1007,19 @@ pub fn show_pixel_toast(ctx: &egui::Context, msg: &str, is_err: bool) -> bool {
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_TOP, Vec2::new(60.0, 42.0))
         .show(ctx, |ui| {
-            let accent = if is_err { BERRY_WARN } else { JUNIMO_GREEN };
             let bg = if is_err { BERRY_SOFT } else { HONEY_SOFT };
+            let bg_idx = ui.painter().add(egui::Shape::Noop);
             let resp = Frame::new()
-                .fill(bg)
-                .corner_radius(CornerRadius::ZERO)
-                .stroke(Stroke::new(2.0_f32, WOOD_OUTLINE))
                 .inner_margin(Margin {
                     left: 14,
-                    right: 10,
-                    top: 8,
-                    bottom: 8,
+                    right: 12,
+                    top: 11,
+                    bottom: 11,
                 })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        draw_pixel_icon(ui, if is_err { PixelIcon::Alert } else { PixelIcon::Junimo }, 2.0);
+                        ui.add_space(2.0);
                         ui.label(egui::RichText::new(msg).size(13.5).color(INK_PRIMARY));
                         ui.add_space(6.0);
                         if pixel_chip_button(ui, "×", PixelBtnStyle::Parchment).clicked() {
@@ -739,20 +1028,10 @@ pub fn show_pixel_toast(ctx: &egui::Context, msg: &str, is_err: bool) -> bool {
                     });
                 });
             let r = resp.response.rect;
-            let p = ui.painter();
-            p.rect_filled(
-                Rect::from_min_max(
-                    Pos2::new(r.left() + 3.0, r.bottom()),
-                    Pos2::new(r.right() + 3.0, r.bottom() + 3.0),
-                ),
-                0.0,
-                DROP_SHADOW,
-            );
-            p.rect_filled(
-                Rect::from_min_size(Pos2::new(r.left() + 2.0, r.top() + 2.0), Vec2::new(5.0, r.height() - 4.0)),
-                0.0,
-                accent,
-            );
+            let mut sh = PixelShapes::new();
+            notched_fill(&mut sh, r.translate(Vec2::new(3.0, 3.0)), DROP_SHADOW, 4.0);
+            wood_frame(&mut sh, r, bg);
+            ui.painter().set(bg_idx, sh.into_shape());
         });
     dismissed
 }
@@ -779,9 +1058,11 @@ pub fn pixel_square_button(ui: &mut Ui, label: &str, style: PixelBtnStyle, side:
 /// Custom Stardew pixel-framed search box with exact 28px height matching pixel_chip_button!
 pub fn pixel_search_box(ui: &mut Ui, query: &mut String, hint: &str, width: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, 0.0, PARCHMENT_INPUT);
-    p.rect_stroke(rect, 0.0, Stroke::new(2.0_f32, WOOD_OUTLINE), egui::StrokeKind::Inside);
+    let mut sh = PixelShapes::new();
+    pixel_box(&mut sh, rect, PARCHMENT_INPUT, WOOD_OUTLINE, 2.0, 2.0);
+    let inner = rect.shrink(2.0);
+    sh.rect(Rect::from_min_max(inner.min, Pos2::new(inner.right(), inner.top() + 2.0)), PARCHMENT_DIM);
+    ui.painter().add(sh.into_shape());
 
     let inner = rect.shrink2(Vec2::new(6.0, 2.0));
     let mut child = ui.new_child(
@@ -893,27 +1174,54 @@ pub fn pixel_pie_chart(
 
 /// Skeuomorphic Stardew Valley in-game Gold Coin Counter box!
 pub fn stardew_gold_coin_bar(ui: &mut Ui, money: i64) {
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
     let resp = Frame::new()
-        .fill(Color32::from_rgb(255, 224, 130))
-        .corner_radius(CornerRadius::ZERO)
-        .stroke(Stroke::new(3.0_f32, WOOD_OUTLINE))
-        .inner_margin(Margin::symmetric(14, 10))
+        .inner_margin(Margin::symmetric(14, 11))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 draw_pixel_icon(ui, PixelIcon::Coin, 3.0);
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.label(egui::RichText::new("G").size(22.0).color(WOOD_MID));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let formatted = format_money_commas(money);
-                    pixel_bold_label(ui, &formatted, 26.0, INK_PRIMARY);
+                    // In-game style counter: every digit sits in its own recessed slot.
+                    let digits: Vec<char> = money.unsigned_abs().to_string().chars().collect();
+                    let slots = digits.len().max(8);
+                    let (slot_w, slot_h, gap) = (17.0_f32, 28.0_f32, 2.0_f32);
+                    let need = slots as f32 * (slot_w + gap) + if money < 0 { 14.0 } else { 0.0 };
+                    if ui.available_width() < need {
+                        pixel_bold_label(ui, &format_money_commas(money), 26.0, INK_PRIMARY);
+                        return;
+                    }
+                    let (area, _) = ui.allocate_exact_size(Vec2::new(need, slot_h), Sense::hover());
+                    let mut sh = PixelShapes::new();
+                    let x0 = area.right() - slots as f32 * (slot_w + gap) + gap;
+                    for i in 0..slots {
+                        let sr = Rect::from_min_size(Pos2::new(x0 + i as f32 * (slot_w + gap), area.top()), Vec2::new(slot_w, slot_h));
+                        pixel_box(&mut sh, sr, Color32::from_rgb(250, 206, 118), WOOD_SHADOW, 1.5, 2.0);
+                        sh.rect(
+                            Rect::from_min_max(Pos2::new(sr.left() + 1.5, sr.top() + 1.5), Pos2::new(sr.right() - 1.5, sr.top() + 3.5)),
+                            Color32::from_rgb(222, 160, 72),
+                        );
+                    }
+                    let p = ui.painter();
+                    sh.paint(p);
+                    let font = FontId::new(20.0, FontFamily::Proportional);
+                    let lead = slots - digits.len();
+                    for (k, ch) in digits.iter().enumerate() {
+                        let c = Pos2::new(x0 + (lead + k) as f32 * (slot_w + gap) + slot_w * 0.5, area.center().y + 1.0);
+                        shadow_text(p, c, Align2::CENTER_CENTER, &ch.to_string(), font.clone(), Color32::from_rgb(150, 36, 18), GOLD_HI);
+                    }
+                    if money < 0 {
+                        p.text(Pos2::new(area.left() + 4.0, area.center().y), Align2::LEFT_CENTER, "-", font, BERRY_LO);
+                    }
                 });
             });
         });
     let r = resp.response.rect;
-    ui.painter().line_segment(
-        [Pos2::new(r.left() + 3.0, r.top() + 3.0), Pos2::new(r.right() - 3.0, r.top() + 3.0)],
-        Stroke::new(2.0_f32, GOLD_HI),
-    );
+    let mut sh = PixelShapes::new();
+    notched_fill(&mut sh, r.translate(Vec2::new(3.0, 3.0)), DROP_SHADOW, 4.0);
+    wood_frame(&mut sh, r, Color32::from_rgb(255, 224, 130));
+    ui.painter().set(bg_idx, sh.into_shape());
 }
 
 fn format_money_commas(v: i64) -> String {
@@ -1001,38 +1309,17 @@ pub fn metro_tile(
     let h = height.max(44.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        // Crisp 2.5px hard pixel drop shadow
-        p.rect_filled(
-            Rect::from_min_max(
-                Pos2::new(rect.left() + 3.0, rect.bottom()),
-                Pos2::new(rect.right() + 3.0, rect.bottom() + 3.0),
-            ),
-            0.0,
-            DROP_SHADOW,
-        );
-        p.rect_filled(
-            Rect::from_min_max(
-                Pos2::new(rect.right(), rect.top() + 3.0),
-                Pos2::new(rect.right() + 3.0, rect.bottom() + 3.0),
-            ),
-            0.0,
-            DROP_SHADOW,
-        );
-        p.rect_filled(rect, 0.0, fill);
-        // Subtle top parchment highlight sheen
-        p.line_segment(
-            [Pos2::new(rect.left() + 3.0, rect.top() + 3.0), Pos2::new(rect.right() - 3.0, rect.top() + 3.0)],
-            Stroke::new(2.0_f32, PARCHMENT_HI),
-        );
+        let mut sh = PixelShapes::new();
+        // Hard pixel drop shadow (notched to match the frame)
+        notched_fill(&mut sh, rect.translate(Vec2::new(3.0, 3.0)), DROP_SHADOW, 2.0);
+        slot_frame(&mut sh, rect, fill, WOOD_OUTLINE, 2.5);
         if let Some(acc) = accent {
-            p.rect_filled(
-                Rect::from_min_size(Pos2::new(rect.left() + 2.5, rect.top() + 2.5), Vec2::new(5.5, rect.height() - 5.0)),
-                0.0,
-                acc,
-            );
+            let stripe = Rect::from_min_size(Pos2::new(rect.left() + 3.5, rect.top() + 3.5), Vec2::new(5.0, rect.height() - 7.0));
+            sh.rect(stripe, acc);
+            sh.rect(Rect::from_min_size(stripe.min, Vec2::new(5.0, 2.0)), mix(acc, Color32::WHITE, 0.4));
+            sh.rect(Rect::from_min_max(Pos2::new(stripe.left(), stripe.bottom() - 2.0), stripe.max), mix(acc, WOOD_OUTLINE, 0.35));
         }
-        p.rect_stroke(rect, 0.0, Stroke::new(2.5_f32, WOOD_OUTLINE), StrokeKind::Inside);
+        ui.painter().add(sh.into_shape());
     }
 
     let left_pad = if accent.is_some() { 14.0 } else { 11.0 };
@@ -1175,8 +1462,25 @@ pub fn stardew_stage_flowchart(
             }
         }
 
+        let season = crate::seasons::current_season();
+        let winter = season == crate::seasons::Season::Winter;
+        if winter {
+            // 3a. Gentle pixel snowfall across the winter sky
+            let fall_h = (sky_rect.height() - 2.0).max(10.0);
+            for i in 0..16 {
+                let fi = i as f64;
+                let fx = ((fi * 47.3 + (time * 0.9 + fi).sin() * 4.0).rem_euclid((sky_rect.width() - 4.0) as f64)) as f32;
+                let fy = ((time * (9.0 + (i % 3) as f64 * 4.0) + fi * 13.7).rem_euclid(fall_h as f64)) as f32;
+                let sz = if i % 3 == 0 { 3.0 } else { 2.0 };
+                p.rect_filled(
+                    Rect::from_min_size(Pos2::new((sky_rect.left() + 2.0 + fx).floor(), (sky_rect.top() + fy).floor()), Vec2::splat(sz)),
+                    0.0,
+                    SNOW_WHITE,
+                );
+            }
+        }
         // 3. Twinkling Pixel Sparkles / Fireflies
-        for i in 0..7 {
+        for i in 0..(if winter { 0 } else { 7 }) {
             let phase = (time * 3.2 + i as f64 * 1.1).sin();
             if phase > 0.25 {
                 let sx = sky_rect.left() + 24.0 + ((i as f32 + 0.5) / 7.0) * (sky_rect.width() - 48.0);
@@ -1188,17 +1492,37 @@ pub fn stardew_stage_flowchart(
 
         // 4. Pixel Meadow Grass + Wooden Farm Fence + Wildflowers
         let grass_top = rect.bottom() - 24.0;
-        p.rect_filled(Rect::from_min_max(Pos2::new(rect.left(), grass_top), Pos2::new(rect.right(), grass_top + 6.0)), 0.0, JUNIMO_HI);
-        p.rect_filled(Rect::from_min_max(Pos2::new(rect.left(), grass_top + 6.0), rect.max), 0.0, Color32::from_rgb(92, 166, 62));
+        let (g_top, g_body, flower_cols) = match season {
+            crate::seasons::Season::Spring => (
+                JUNIMO_HI,
+                Color32::from_rgb(92, 166, 62),
+                [GOLD_HI, BLOSSOM_PINK, Color32::from_rgb(138, 214, 250)],
+            ),
+            crate::seasons::Season::Summer => (
+                Color32::from_rgb(96, 184, 64),
+                Color32::from_rgb(70, 146, 48),
+                [GOLD_HI, BERRY_HI, SNOW_WHITE],
+            ),
+            crate::seasons::Season::Fall => (
+                Color32::from_rgb(214, 150, 64),
+                Color32::from_rgb(170, 112, 48),
+                [AUTUMN_ORANGE, AUTUMN_RED, GOLD_COIN],
+            ),
+            crate::seasons::Season::Winter => (SNOW_WHITE, SNOW_SHADE, [ICE_BLUE, SNOW_WHITE, ICE_BLUE]),
+        };
+        p.rect_filled(Rect::from_min_max(Pos2::new(rect.left(), grass_top), Pos2::new(rect.right(), grass_top + 6.0)), 0.0, g_top);
+        p.rect_filled(Rect::from_min_max(Pos2::new(rect.left(), grass_top + 6.0), rect.max), 0.0, g_body);
         // Wooden fence posts along meadow edge
         let mut fx = rect.left() + 12.0;
         while fx < rect.right() - 10.0 {
             p.rect_filled(Rect::from_min_size(Pos2::new(fx, grass_top - 8.0), Vec2::new(4.0, 10.0)), 0.0, WOOD_MID);
+            if winter {
+                p.rect_filled(Rect::from_min_size(Pos2::new(fx - 1.0, grass_top - 10.0), Vec2::new(6.0, 2.0)), 0.0, SNOW_WHITE);
+            }
             fx += 28.0;
         }
         p.rect_filled(Rect::from_min_size(Pos2::new(rect.left(), grass_top - 5.0), Vec2::new(rect.width(), 2.0)), 0.0, WOOD_LIGHT);
         // Wildflowers (pixel dots)
-        let flower_cols = [GOLD_HI, Color32::from_rgb(246, 134, 168), Color32::from_rgb(138, 214, 250)];
         for i in 0..10 {
             let wx = rect.left() + 18.0 + ((i as f32) / 10.0) * (rect.width() - 36.0);
             let wy = grass_top + 8.0 + ((i * 7) % 14) as f32;
@@ -1341,6 +1665,295 @@ pub fn stardew_stage_flowchart(
         p.rect_filled(Rect::from_min_size(Pos2::new(body_r.left() - px, jy + arm_dy), Vec2::splat(px)), 0.0, WOOD_OUTLINE);
         p.rect_filled(Rect::from_min_size(Pos2::new(body_r.right(), jy + arm_dy), Vec2::splat(px)), 0.0, WOOD_OUTLINE);
     });
+}
+
+/// Stardew-style HUD calendar & clock for the sidebar: season / day / weekday / time, with a tiny
+/// sky window (sun or moon by hour; snow, petals, fireflies or leaves by season).
+pub fn sidebar_calendar_hud(ui: &mut Ui) {
+    use crate::i18n::tr;
+    let now = crate::seasons::local_now();
+    let season = now.season();
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 50.0), Sense::hover());
+    // Animate only while the window is focused; otherwise just keep the clock fresh (≈0% CPU).
+    let focused = ui.ctx().input(|i| i.focused);
+    ui.ctx().request_repaint_after(if focused {
+        std::time::Duration::from_millis(160)
+    } else {
+        std::time::Duration::from_secs(20)
+    });
+    if ui.is_rect_visible(rect) {
+        let time = ui.ctx().input(|i| i.time) as f32;
+        let mut sh = PixelShapes::new();
+        notched_fill(&mut sh, rect.translate(Vec2::new(0.0, 3.0)), Color32::from_rgba_unmultiplied(20, 8, 2, 110), 4.0);
+        wood_frame(&mut sh, rect, PARCHMENT_BG);
+        let sky = Rect::from_min_size(Pos2::new(rect.left() + 9.0, rect.top() + 9.0), Vec2::new(40.0, rect.height() - 18.0));
+        sh.rect(sky.expand(1.0), WOOD_OUTLINE);
+        paint_sky_scene(&mut sh, sky, &now, season, time);
+        let p = ui.painter();
+        sh.paint(p);
+
+        let tx = sky.right() + 8.0;
+        let line1 = format!("{} {}{}", season.label(), now.day, tr("日", "日", ""));
+        let f1 = FontId::new(15.0, FontFamily::Proportional);
+        p.text(Pos2::new(tx, rect.top() + 18.0), Align2::LEFT_CENTER, &line1, f1.clone(), INK_PRIMARY);
+        p.text(Pos2::new(tx + 0.9, rect.top() + 18.0), Align2::LEFT_CENTER, &line1, f1, INK_PRIMARY);
+        let line2 = format!("{}  {:02}:{:02}", now.weekday_label(), now.hour, now.minute);
+        p.text(
+            Pos2::new(tx, rect.bottom() - 16.0),
+            Align2::LEFT_CENTER,
+            line2,
+            FontId::new(12.5, FontFamily::Proportional),
+            INK_MUTED,
+        );
+    }
+    resp.on_hover_text(format!(
+        "{}-{:02}-{:02}  {:02}:{:02}",
+        now.year, now.month, now.day, now.hour, now.minute
+    ));
+}
+
+fn paint_sky_scene(sh: &mut PixelShapes, r: Rect, now: &crate::seasons::LocalStamp, season: crate::seasons::Season, time: f32) {
+    use crate::seasons::Season;
+    let hf = now.hour_f();
+    let night = hf < 5.0 || hf >= 20.0;
+    let (top, bot) = if night {
+        (Color32::from_rgb(30, 34, 80), Color32::from_rgb(58, 62, 124))
+    } else if hf < 7.0 {
+        (Color32::from_rgb(150, 168, 220), Color32::from_rgb(246, 188, 132))
+    } else if hf < 17.0 {
+        (Color32::from_rgb(98, 164, 220), Color32::from_rgb(168, 214, 242))
+    } else {
+        (Color32::from_rgb(118, 94, 160), Color32::from_rgb(234, 136, 92))
+    };
+    let ground_h = 7.0;
+    let sky_h = r.height() - ground_h;
+    sh.rect(Rect::from_min_size(r.min, Vec2::new(r.width(), (sky_h * 0.5).ceil())), top);
+    sh.rect(
+        Rect::from_min_max(Pos2::new(r.left(), r.top() + (sky_h * 0.5).floor()), Pos2::new(r.right(), r.top() + sky_h)),
+        bot,
+    );
+
+    // Sun arcs across the window by daylight hour; moon & twinkling stars at night.
+    if (6.0..19.0).contains(&hf) {
+        let frac = (hf - 6.0) / 13.0;
+        let x = (r.left() + 3.0 + frac * (r.width() - 12.0)).floor();
+        let y = (r.top() + sky_h - 9.0 - (frac * std::f32::consts::PI).sin() * (sky_h - 13.0)).floor();
+        sh.xywh(x, y, 6.0, 6.0, GOLD_COIN);
+        sh.xywh(x + 1.0, y + 1.0, 4.0, 4.0, GOLD_HI);
+        sh.xywh(x + 2.0, y - 2.0, 2.0, 1.0, GOLD_HI);
+        sh.xywh(x + 2.0, y + 7.0, 2.0, 1.0, GOLD_HI);
+        sh.xywh(x - 2.0, y + 2.0, 1.0, 2.0, GOLD_HI);
+        sh.xywh(x + 7.0, y + 2.0, 1.0, 2.0, GOLD_HI);
+    } else {
+        let (mx, my) = (r.right() - 13.0, r.top() + 4.0);
+        notched_fill(sh, Rect::from_min_size(Pos2::new(mx, my), Vec2::splat(7.0)), Color32::from_rgb(246, 238, 196), 1.0);
+        sh.xywh(mx + 3.0, my, 4.0, 5.0, top);
+        for i in 0..5u32 {
+            let h = hash32(i + 77);
+            if ((time * 1.7 + i as f32 * 1.3).sin()) > -0.2 {
+                let sx = r.left() + 2.0 + (h % 24) as f32;
+                let sy = r.top() + 2.0 + ((h >> 5) % 14) as f32;
+                sh.xywh(sx, sy, 1.0, 1.0, SNOW_WHITE);
+            }
+        }
+    }
+
+    // Seasonal ground strip
+    let g = Rect::from_min_max(Pos2::new(r.left(), r.bottom() - ground_h), r.max);
+    let (g_top, g_body) = match season {
+        Season::Spring => (JUNIMO_HI, JUNIMO_GREEN),
+        Season::Summer => (Color32::from_rgb(96, 184, 64), JUNIMO_LO),
+        Season::Fall => (Color32::from_rgb(220, 150, 62), Color32::from_rgb(166, 104, 44)),
+        Season::Winter => (SNOW_WHITE, SNOW_SHADE),
+    };
+    sh.rect(g, g_body);
+    sh.rect(Rect::from_min_size(g.min, Vec2::new(g.width(), 2.0)), g_top);
+    for i in 0..4u32 {
+        let x = g.left() + 3.0 + i as f32 * 10.0;
+        let c = match season {
+            Season::Spring => if i % 2 == 0 { BLOSSOM_PINK } else { GOLD_HI },
+            Season::Summer => if i % 2 == 0 { GOLD_HI } else { BERRY_HI },
+            Season::Fall => if i % 2 == 0 { AUTUMN_RED } else { GOLD_COIN },
+            Season::Winter => ICE_BLUE,
+        };
+        sh.xywh(x, g.top() + 3.0 + (i % 2) as f32 * 2.0, 2.0, 1.0, c);
+    }
+
+    // Seasonal particles (wrap inside the sky area)
+    let w = r.width() - 2.0;
+    let span_h = sky_h - 1.0;
+    for i in 0..6u32 {
+        let fi = i as f32;
+        match season {
+            Season::Winter => {
+                let y = r.top() + (time * (5.0 + (i % 3) as f32 * 2.0) + fi * 9.3).rem_euclid(span_h);
+                let x = r.left() + (fi * 6.7 + (time * 0.9 + fi).sin() * 2.0).rem_euclid(w);
+                let sz = if i % 2 == 0 { 2.0 } else { 1.0 };
+                sh.xywh(x.floor(), y.floor(), sz, sz, SNOW_WHITE);
+            }
+            Season::Spring => {
+                let y = r.top() + (time * 4.0 + fi * 7.1).rem_euclid(span_h);
+                let x = r.left() + (time * 5.0 + fi * 8.3).rem_euclid(w);
+                sh.xywh(x.floor(), y.floor(), 2.0, 1.0, if i % 2 == 0 { BLOSSOM_PINK } else { SNOW_WHITE });
+            }
+            Season::Fall => {
+                let y = r.top() + (time * 3.0 + fi * 8.9).rem_euclid(span_h - 1.0);
+                let x = r.left() + (fi * 7.3 + (time * 1.4 + fi).sin() * 3.0).rem_euclid(w - 1.0);
+                sh.xywh(x.floor(), y.floor(), 2.0, 2.0, if i % 2 == 0 { AUTUMN_ORANGE } else { AUTUMN_RED });
+            }
+            Season::Summer => {
+                if night {
+                    if (time * 2.6 + fi * 1.9).sin() > 0.2 {
+                        let h = hash32(i + 501);
+                        let x = r.left() + 2.0 + (h % 34) as f32 + (time + fi).sin() * 1.5;
+                        let y = r.top() + 6.0 + ((h >> 6) % 16) as f32 + (time * 0.7 + fi).cos() * 1.5;
+                        sh.xywh(x.floor(), y.floor(), 1.0, 1.0, GOLD_HI);
+                    }
+                } else if i == 0 {
+                    // A lone white butterfly fluttering across
+                    let x = r.left() + 2.0 + (time * 4.0).rem_euclid(w - 6.0);
+                    let y = r.top() + sky_h * 0.55 + (time * 2.2).sin() * 3.0;
+                    let open = ((time * 7.0) as i32) % 2 == 0;
+                    let ww = if open { 2.0 } else { 1.0 };
+                    sh.xywh(x.floor() - ww, y.floor(), ww, 2.0, SNOW_WHITE);
+                    sh.xywh(x.floor() + 1.0, y.floor(), ww, 2.0, SNOW_WHITE);
+                    sh.xywh(x.floor(), y.floor(), 1.0, 2.0, WOOD_OUTLINE);
+                }
+            }
+        }
+    }
+}
+
+/// Seasonal mini farm plot for the sidebar footer: tilled soil, crops by season,
+/// fence posts, and a little wandering Junimo that changes color every lap.
+pub fn sidebar_garden_strip(ui: &mut Ui, width: f32) {
+    use crate::pixel_icons::paint_pixel_icon_at;
+    use crate::seasons::Season;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let season = crate::seasons::current_season();
+    let time = ui.ctx().input(|i| i.time) as f32;
+    let mut sh = PixelShapes::new();
+
+    let soil = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 12.0), rect.max);
+    pixel_box(&mut sh, soil, SOIL_MID, WOOD_OUTLINE, 2.0, 2.0);
+    for row in [4.0, 7.0] {
+        let mut x = soil.left() + 4.0 + if row > 5.0 { 3.0 } else { 0.0 };
+        while x < soil.right() - 8.0 {
+            sh.xywh(x, soil.top() + row, 5.0, 1.0, SOIL_DARK);
+            x += 8.0;
+        }
+    }
+    if season == Season::Winter {
+        sh.rect(
+            Rect::from_min_max(Pos2::new(soil.left() + 2.0, soil.top() - 1.0), Pos2::new(soil.right() - 2.0, soil.top() + 3.0)),
+            SNOW_WHITE,
+        );
+        sh.rect(
+            Rect::from_min_max(Pos2::new(soil.left() + 2.0, soil.top() + 3.0), Pos2::new(soil.right() - 2.0, soil.top() + 4.0)),
+            SNOW_SHADE,
+        );
+    }
+    // Fence posts at both ends
+    for x in [rect.left() + 1.0, rect.right() - 8.0] {
+        let post = Rect::from_min_size(Pos2::new(x, rect.top() + 8.0), Vec2::new(7.0, 20.0));
+        pixel_box(&mut sh, post, WOOD_MID, WOOD_OUTLINE, 1.5, 2.0);
+        sh.xywh(post.left() + 1.5, post.top() + 1.5, 2.0, post.height() - 3.0, WOOD_LIGHT);
+        if season == Season::Winter {
+            sh.xywh(post.left() - 1.0, post.top() - 2.0, 9.0, 3.0, SNOW_WHITE);
+        }
+    }
+    let p = ui.painter();
+    sh.paint(p);
+
+    // Crops (1.5px-per-pixel sprites, 15px tall) planted along the bed
+    let px = 1.5;
+    let mut cx = rect.left() + 13.0;
+    let mut k = 0u32;
+    let crop_y = soil.top() - 13.0;
+    while cx < rect.right() - 24.0 {
+        match season {
+            Season::Spring => {
+                let icon = if k % 3 == 1 { PixelIcon::Blossom } else { PixelIcon::Parsnip };
+                paint_pixel_icon_at(p, icon, Pos2::new(cx, crop_y), px);
+            }
+            Season::Fall => {
+                paint_pixel_icon_at(p, PixelIcon::Pumpkin, Pos2::new(cx, crop_y + 3.0), px);
+            }
+            Season::Summer => {
+                let mut c = PixelShapes::new();
+                let base_y = soil.top() + 1.0;
+                c.xywh(cx + 6.0, base_y - 13.0, 2.0, 13.0, JUNIMO_GREEN);
+                c.xywh(cx + 3.0, base_y - 7.0, 3.0, 2.0, JUNIMO_HI);
+                c.xywh(cx + 8.0, base_y - 9.0, 3.0, 2.0, JUNIMO_HI);
+                if k % 2 == 0 {
+                    // Sunflower
+                    c.xywh(cx + 3.0, base_y - 18.0, 8.0, 6.0, GOLD_COIN);
+                    c.xywh(cx + 4.0, base_y - 17.0, 6.0, 4.0, GOLD_HI);
+                    c.xywh(cx + 5.0, base_y - 16.0, 4.0, 2.0, WOOD_SHADOW);
+                } else {
+                    // Tomato vine
+                    c.xywh(cx + 2.0, base_y - 12.0, 4.0, 4.0, BERRY_WARN);
+                    c.xywh(cx + 2.0, base_y - 12.0, 1.0, 1.0, BERRY_HI);
+                    c.xywh(cx + 9.0, base_y - 6.0, 3.0, 3.0, BERRY_WARN);
+                }
+                c.paint(p);
+            }
+            Season::Winter => {
+                let mut c = PixelShapes::new();
+                let base_y = soil.top();
+                if k % 3 == 1 {
+                    // Snowman
+                    notched_fill(&mut c, Rect::from_min_size(Pos2::new(cx + 2.0, base_y - 9.0), Vec2::new(10.0, 9.0)), SNOW_WHITE, 2.0);
+                    notched_fill(&mut c, Rect::from_min_size(Pos2::new(cx + 4.0, base_y - 15.0), Vec2::new(6.0, 6.0)), SNOW_WHITE, 1.0);
+                    c.xywh(cx + 5.0, base_y - 13.0, 1.0, 1.0, INK_PRIMARY);
+                    c.xywh(cx + 8.0, base_y - 13.0, 1.0, 1.0, INK_PRIMARY);
+                    c.xywh(cx + 9.0, base_y - 12.0, 2.0, 1.0, AUTUMN_ORANGE);
+                    c.xywh(cx + 4.0, base_y - 10.0, 6.0, 1.0, BERRY_WARN);
+                } else {
+                    // Holly bush with berries
+                    notched_fill(&mut c, Rect::from_min_size(Pos2::new(cx + 2.0, base_y - 8.0), Vec2::new(10.0, 8.0)), JUNIMO_LO, 2.0);
+                    c.xywh(cx + 4.0, base_y - 7.0, 3.0, 2.0, JUNIMO_GREEN);
+                    c.xywh(cx + 8.0, base_y - 6.0, 2.0, 2.0, BERRY_WARN);
+                    c.xywh(cx + 5.0, base_y - 4.0, 2.0, 2.0, BERRY_WARN);
+                    c.xywh(cx + 3.0, base_y - 9.0, 8.0, 2.0, SNOW_WHITE);
+                }
+                c.paint(p);
+            }
+        }
+        cx += 22.0;
+        k += 1;
+    }
+
+    // Wandering Junimo
+    let track = (width - 30.0).max(20.0);
+    let dist = time * 9.0;
+    let lap = (dist / track) as u32;
+    let jx = (rect.left() + 12.0 + dist.rem_euclid(track)).floor();
+    let hop = ((time * 6.0).sin().abs() * 3.0).floor();
+    let jy = soil.top() - 9.0 - hop;
+    let colors = [
+        JUNIMO_GREEN,
+        GOLD_COIN,
+        BLOSSOM_PINK,
+        Color32::from_rgb(98, 166, 226),
+        Color32::from_rgb(168, 84, 198),
+    ];
+    let body = colors[(lap % colors.len() as u32) as usize];
+    let mut j = PixelShapes::new();
+    j.xywh(jx + 3.0, jy - 4.0, 1.0, 3.0, WOOD_OUTLINE);
+    j.xywh(jx + 4.0, jy - 4.0, 2.0, 1.0, JUNIMO_HI);
+    notched_fill(&mut j, Rect::from_min_size(Pos2::new(jx - 1.0, jy - 1.0), Vec2::new(10.0, 9.0)), WOOD_OUTLINE, 2.0);
+    notched_fill(&mut j, Rect::from_min_size(Pos2::new(jx, jy), Vec2::new(8.0, 7.0)), body, 1.0);
+    j.xywh(jx + 1.0, jy + 1.0, 2.0, 1.0, mix(body, Color32::WHITE, 0.45));
+    if ((time * 10.0) as i32) % 40 != 0 {
+        j.xywh(jx + 2.0, jy + 3.0, 1.0, 2.0, WOOD_OUTLINE);
+        j.xywh(jx + 5.0, jy + 3.0, 1.0, 2.0, WOOD_OUTLINE);
+    }
+    j.paint(p);
 }
 
 /// Apply optional live color & corner-radius overrides from a user-installed `native-egui` theme pack.

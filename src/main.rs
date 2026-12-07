@@ -32,6 +32,7 @@ mod profiler_debug;
 mod self_update;
 mod pixel_icons;
 mod presets;
+mod seasons;
 mod profiles;
 mod smapi;
 mod smapi_log;

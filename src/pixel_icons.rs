@@ -17,10 +17,33 @@ pub enum PixelIcon {
     Coin,
     Gear,
     Sparkle,
+    Calendar,
+    Heart,
+    Book,
+    Camera,
+    Keyboard,
+    Alert,
+    Parsnip,
+    Pumpkin,
+    Blossom,
 }
 
 pub fn draw_pixel_icon(ui: &mut Ui, icon: PixelIcon, px: f32) {
-    let grid: &[&str] = match icon {
+    let side = px * 10.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    paint_pixel_grid(ui.painter(), rect.min, px, icon_grid(icon));
+}
+
+/// Paints a sprite at `origin` without allocating layout space (for decorative scenes).
+pub fn paint_pixel_icon_at(painter: &egui::Painter, icon: PixelIcon, origin: Pos2, px: f32) {
+    paint_pixel_grid(painter, origin, px, icon_grid(icon));
+}
+
+fn icon_grid(icon: PixelIcon) -> &'static [&'static str] {
+    match icon {
         PixelIcon::Home => &[
             "....BB....",
             "...BBRB...",
@@ -153,16 +176,127 @@ pub fn draw_pixel_icon(ui: &mut Ui, icon: PixelIcon, px: f32) {
             "....Y.....",
             "..........",
         ],
-    };
-
-    let side = px * 10.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
+        PixelIcon::Calendar => &[
+            "BBBBBBBBBB",
+            "BRRRRRRRRB",
+            "BRBRRRRBRB",
+            "BBBBBBBBBB",
+            "BWLWLWLWWB",
+            "BWWWWWWWWB",
+            "BWLWLWGGWB",
+            "BWWWWWGGWB",
+            "BMMMMMMMMB",
+            ".BBBBBBBB.",
+        ],
+        PixelIcon::Heart => &[
+            "..........",
+            ".BBB.BBB..",
+            "BWrRBRRRB.",
+            "BrRRRRRRB.",
+            "BRRRRRRRB.",
+            ".BRRRRRB..",
+            "..BRRRB...",
+            "...BRB....",
+            "....B.....",
+            "..........",
+        ],
+        PixelIcon::Book => &[
+            ".BBBBBBBB.",
+            "BMRRRRRRRB",
+            "BMRYYYYRRB",
+            "BMRRRRRRRB",
+            "BMRYYYRRRB",
+            "BMRRRRRRRB",
+            "BMRRRRRRrB",
+            "BMWWWWWWWB",
+            "BMBBBBBBBB",
+            "..........",
+        ],
+        PixelIcon::Camera => &[
+            "..........",
+            "...BBB....",
+            ".BBBMBBBB.",
+            "BMMMMMMhMB",
+            "BMMBBBBMMB",
+            "BMBCCWBMMB",
+            "BMBCCCBMMB",
+            "BMMBBBBMMB",
+            ".BBBBBBBB.",
+            "..........",
+        ],
+        PixelIcon::Keyboard => &[
+            "..........",
+            "BBBBBBBBBB",
+            "BWBWBWBWBB",
+            "BBBBBBBBBB",
+            "BBWBWBWBWB",
+            "BBBBBBBBBB",
+            "BBWWWWWWBB",
+            "BBBBBBBBBB",
+            "..........",
+            "..........",
+        ],
+        PixelIcon::Alert => &[
+            "....BB....",
+            "...BRRB...",
+            "...BRRB...",
+            "..BRWWRB..",
+            "..BRWWRB..",
+            ".BRRWWRRB.",
+            ".BRRRRRRB.",
+            "BRRRWWRRRB",
+            "BRRRRRRRRB",
+            ".BBBBBBBB.",
+        ],
+        PixelIcon::Parsnip => &[
+            "..G..G....",
+            "...GGH.G..",
+            "....GGG...",
+            "...BccB...",
+            "..BcWccB..",
+            "..BccccB..",
+            "...BccB...",
+            "...BcB....",
+            "....B.....",
+            "..........",
+        ],
+        PixelIcon::Pumpkin => &[
+            "....A.....",
+            "...BAB....",
+            ".BBOOOBB..",
+            "BOOoOoOOB.",
+            "BOhoOoOOB.",
+            "BOOoOoOOB.",
+            "BOOoOoOOB.",
+            ".BBOOOBB..",
+            "..........",
+            "..........",
+        ],
+        PixelIcon::Blossom => &[
+            "..........",
+            "...kk.....",
+            ".kkkkkk...",
+            ".kkhhkk...",
+            "kkkhhkkk..",
+            ".kk..kk...",
+            "....G.....",
+            "...GG.....",
+            "....G.....",
+            "..........",
+        ],
     }
-    let p = ui.painter();
+}
+
+/// Paints a palette-letter sprite grid. Unknown letters are transparent.
+pub fn paint_pixel_grid(p: &egui::Painter, origin: Pos2, px: f32, grid: &[&str]) {
     let purple = Color32::from_rgb(168, 84, 198);
     let sky = Color32::from_rgb(76, 152, 214);
+    let orange = Color32::from_rgb(232, 124, 40);
+    let orange_lo = Color32::from_rgb(168, 74, 22);
+    let pink = Color32::from_rgb(246, 140, 176);
+    let ice = Color32::from_rgb(172, 214, 244);
+    let cream = Color32::from_rgb(250, 230, 168);
+    let mut shapes = Vec::with_capacity(64);
     for (row, line) in grid.iter().enumerate() {
         for (col, ch) in line.chars().enumerate() {
             let color = match ch {
@@ -180,17 +314,22 @@ pub fn draw_pixel_icon(ui: &mut Ui, icon: PixelIcon, px: f32) {
                 'C' => sky,
                 'r' => BERRY_HI,
                 'h' => GOLD_HI,
+                'O' => orange,
+                'o' => orange_lo,
+                'k' => pink,
+                'I' => ice,
+                'c' => cream,
                 _ => continue,
             };
             let cell = Rect::from_min_size(
-                Pos2::new(rect.left() + col as f32 * px, rect.top() + row as f32 * px),
+                Pos2::new(origin.x + col as f32 * px, origin.y + row as f32 * px),
                 Vec2::splat(px),
             );
-            p.rect_filled(cell, 0.0, color);
+            shapes.push(egui::Shape::rect_filled(cell, 0.0, color));
         }
     }
+    p.add(egui::Shape::Vec(shapes));
 }
-
 
 /// Draws a Stardew-style 12x12 pixel farmer sprite tinted with the save's hair & outfit colors!
 pub fn draw_pixel_farmer(ui: &mut Ui, px: f32, hair_rgb: [u8; 3], shirt_rgb: [u8; 3]) {

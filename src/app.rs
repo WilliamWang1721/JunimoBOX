@@ -82,7 +82,7 @@ use crate::theme::{
     draw_pixel_junimo, metro_tile, page_header_banner, paint_desk_pattern, paint_sidebar_wood_grain,
     pixel_badge, pixel_bold_label, pixel_button, pixel_button_sized, pixel_chip_button,
     pixel_kpi_card, pixel_perf_bars, pixel_pie_chart, pixel_progress_bar, format_gold_compact, pixel_search_box, truncate_ellipsis,
-    show_pixel_toast, sidebar_pixel_tab_with_icon, stardew_card, stardew_gold_coin_bar,
+    show_pixel_toast, sidebar_calendar_hud, sidebar_garden_strip, sidebar_pixel_tab_with_icon, stardew_card, stardew_gold_coin_bar,
     stardew_hero_button, stardew_mod_card, stardew_panel, stardew_stage_flowchart, toggle_switch, PixelBtnStyle, BERRY_SOFT, BERRY_WARN,
     DESK_BG, GOLD_COIN as HONEY_GOLD, HONEY_SOFT, INK_MUTED, INK_PRIMARY, JUNIMO_GREEN,
     JUNIMO_SOFT, PARCHMENT_BG, PARCHMENT_CARD as CREAM_CARD, PARCHMENT_DIM, PARCHMENT_HI,
@@ -2353,7 +2353,14 @@ impl eframe::App for JunimoApp {
                     });
                 });
 
-                ui.add_space(12.0);
+                // Seasonal calendar & clock HUD (hidden on short windows so nav tabs never overlap)
+                if ctx.screen_rect().height() >= 700.0 {
+                    ui.add_space(8.0);
+                    sidebar_calendar_hud(ui);
+                    ui.add_space(10.0);
+                } else {
+                    ui.add_space(12.0);
+                }
 
                 let unresolved_cnt = self
                     .smart_alerts
@@ -2371,7 +2378,7 @@ impl eframe::App for JunimoApp {
                     "首页".into()
                 };
                 self.nav_tab(ui, ActiveView::Home, PixelIcon::Home, home_lbl);
-                ui.add_space(4.0);
+                ui.add_space(3.0);
                 let dash_lbl = if self.companion.is_live_save_loaded() {
                     "● 实时看板".to_string()
                 } else if !self.cached_dashboards.is_empty() {
@@ -2379,31 +2386,31 @@ impl eframe::App for JunimoApp {
                 } else {
                     "实时看板".to_string()
                 };
-                self.nav_tab(ui, ActiveView::Dashboard, PixelIcon::Sparkle, dash_lbl);
-                ui.add_space(4.0);
+                self.nav_tab(ui, ActiveView::Dashboard, PixelIcon::Calendar, dash_lbl);
+                ui.add_space(3.0);
                 let main_mod_cnt = self.mods.iter().filter(|m| !is_smapi_builtin_mod(m) && m.category != ModCategory::Framework).count();
                 self.nav_tab(ui, ActiveView::Mods, PixelIcon::Chest, format!("MOD 库 ({main_mod_cnt})"));
-                ui.add_space(4.0);
+                ui.add_space(3.0);
                 let p2p_lbl = if self.p2p_connected_hint.is_some() {
                     "● 联机"
                 } else {
                     "联机"
                 };
                 self.nav_tab(ui, ActiveView::P2p, PixelIcon::Coop, p2p_lbl.into());
-                ui.add_space(4.0);
+                ui.add_space(3.0);
 
                 self.nav_tab(ui, ActiveView::Backup, PixelIcon::SaveBox, "存档备份".into());
-                ui.add_space(4.0);
+                ui.add_space(3.0);
                 self.nav_tab(ui, ActiveView::Editor, PixelIcon::Coin, "上帝编辑".into());
-                ui.add_space(4.0);
-                self.nav_tab(ui, ActiveView::Checkup, PixelIcon::Stardrop, "存档体检".into());
-                ui.add_space(4.0);
-                self.nav_tab(ui, ActiveView::Studio, PixelIcon::Sparkle, "延迟摄影".into());
-                ui.add_space(4.0);
-                self.nav_tab(ui, ActiveView::Keybinds, PixelIcon::Gear, "快捷键".into());
-                ui.add_space(4.0);
-                self.nav_tab(ui, ActiveView::Wiki, PixelIcon::Scroll, "百科".into());
-                ui.add_space(4.0);
+                ui.add_space(3.0);
+                self.nav_tab(ui, ActiveView::Checkup, PixelIcon::Heart, "存档体检".into());
+                ui.add_space(3.0);
+                self.nav_tab(ui, ActiveView::Studio, PixelIcon::Camera, "延迟摄影".into());
+                ui.add_space(3.0);
+                self.nav_tab(ui, ActiveView::Keybinds, PixelIcon::Keyboard, "快捷键".into());
+                ui.add_space(3.0);
+                self.nav_tab(ui, ActiveView::Wiki, PixelIcon::Book, "百科".into());
+                ui.add_space(3.0);
                 self.nav_tab(ui, ActiveView::Guide, PixelIcon::Gear, "系统设置".into());
 
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
@@ -2439,6 +2446,12 @@ impl eframe::App for JunimoApp {
                         if stardew_hero_button(ui, "▶ 启动游戏", PixelBtnStyle::Green, Vec2::new(full_w, 50.0)).clicked() {
                             self.start_embedded_smapi();
                         }
+                    }
+
+                    // Seasonal mini farm plot (only when there is spare height above the launch buttons)
+                    if ui.available_height() > 38.0 {
+                        ui.add_space(4.0);
+                        sidebar_garden_strip(ui, full_w);
                     }
                 });
             });
@@ -4560,8 +4573,14 @@ impl JunimoApp {
                                         ui.add(egui::Label::new(RichText::new(meta).size(11.5).color(INK_MUTED)).truncate());
                                     }
 
-                                    // Zone 3: Action Chips pinned cleanly at bottom!
-                                    ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                                    // Zone 3: Action Chips pinned cleanly at bottom (explicit spacer keeps the
+                                    // 28px chip row fully inside the tile's clip rect).
+                                    let chip_row_h = 28.0;
+                                    let spare = ui.available_height() - chip_row_h;
+                                    if spare > 0.0 {
+                                        ui.add_space(spare);
+                                    }
+                                    {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 4.0;
                                             if pixel_chip_button(ui, "设置", PixelBtnStyle::Wood).clicked() {
@@ -4589,7 +4608,7 @@ impl JunimoApp {
                                                 self.confirm_delete = Some(m.dir_name.clone());
                                             }
                                         });
-                                    });
+                                    }
                                 });
                             }
                         });
