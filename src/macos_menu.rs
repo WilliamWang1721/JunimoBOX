@@ -1,0 +1,320 @@
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuAction {
+    ImportArchive,
+    ImportFolder,
+    BackupNow,
+    OpenLibraryDir,
+    LaunchGame,
+    DualLaunch,
+    CheckUpdates,
+    SwitchHome,
+    SwitchMods,
+    SwitchPresets,
+    SwitchCoop,
+    SwitchBackup,
+    SwitchEditor,
+    SwitchSettings,
+    OpenOnboarding,
+    ExportReport,
+}
+
+static MENU_QUEUE: OnceLock<Mutex<VecDeque<MenuAction>>> = OnceLock::new();
+
+fn queue() -> &'static Mutex<VecDeque<MenuAction>> {
+    MENU_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+pub fn drain_menu_actions() -> Vec<MenuAction> {
+    let Ok(mut q) = queue().lock() else {
+        return Vec::new();
+    };
+    q.drain(..).collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_native_macos_menu() {}
+
+/// Installs real native macOS system top menu bar items (`文件` / `操作` / `视图` / `帮助`)
+/// directly into `NSApplication.sharedApplication.mainMenu` via Objective-C runtime FFI
+/// with zero external crate dependencies.
+#[cfg(target_os = "macos")]
+pub fn install_native_macos_menu() {
+    use std::ffi::{c_char, c_void, CString};
+    use std::sync::Once;
+
+    static INIT: Once = Once::new();
+    INIT.call_once(|| unsafe {
+        macos_impl::setup_menu();
+    });
+
+    mod macos_impl {
+        use super::{queue, MenuAction};
+        use std::ffi::{c_char, c_void, CString};
+
+        type Id = *mut c_void;
+        type Sel = *mut c_void;
+        type Class = *mut c_void;
+
+        #[link(name = "objc")]
+        extern "C" {
+            fn objc_getClass(name: *const c_char) -> Class;
+            fn sel_registerName(name: *const c_char) -> Sel;
+            fn objc_allocateClassPair(superclass: Class, name: *const c_char, extra_bytes: usize) -> Class;
+            fn objc_registerClassPair(cls: Class);
+            fn class_addMethod(cls: Class, name: Sel, imp: *const c_void, types: *const c_char) -> bool;
+            fn objc_msgSend();
+        }
+
+        const NSEVENT_MODIFIER_FLAG_COMMAND: usize = 1 << 20;
+
+        unsafe fn sel(name: &str) -> Sel {
+            let c = CString::new(name).unwrap();
+            sel_registerName(c.as_ptr())
+        }
+
+        unsafe fn cls(name: &str) -> Class {
+            let c = CString::new(name).unwrap();
+            objc_getClass(c.as_ptr())
+        }
+
+        unsafe fn msg0(obj: Id, s: Sel) -> Id {
+            let f: extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+            f(obj, s)
+        }
+
+        unsafe fn msg1_id(obj: Id, s: Sel, a: Id) -> Id {
+            let f: extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+            f(obj, s, a)
+        }
+
+        unsafe fn msg1_isize(obj: Id, s: Sel, a: isize) {
+            let f: extern "C" fn(Id, Sel, isize) = std::mem::transmute(objc_msgSend as *const ());
+            f(obj, s, a)
+        }
+
+        unsafe fn msg1_usize(obj: Id, s: Sel, a: usize) {
+            let f: extern "C" fn(Id, Sel, usize) = std::mem::transmute(objc_msgSend as *const ());
+            f(obj, s, a)
+        }
+
+        unsafe fn msg0_isize(obj: Id, s: Sel) -> isize {
+            let f: extern "C" fn(Id, Sel) -> isize = std::mem::transmute(objc_msgSend as *const ());
+            f(obj, s)
+        }
+
+        unsafe fn nsstring(text: &str) -> Id {
+            let ns_str_cls = cls("NSString");
+            let c = CString::new(text).unwrap_or_else(|_| CString::new("").unwrap());
+            let f: extern "C" fn(Class, Sel, *const c_char) -> Id =
+                std::mem::transmute(objc_msgSend as *const ());
+            f(ns_str_cls, sel("stringWithUTF8String:"), c.as_ptr())
+        }
+
+        extern "C" fn on_menu_item(_this: Id, _cmd: Sel, sender: Id) {
+            let tag = unsafe { msg0_isize(sender, sel("tag")) };
+            let action = match tag {
+                1 => Some(MenuAction::ImportArchive),
+                2 => Some(MenuAction::ImportFolder),
+                3 => Some(MenuAction::BackupNow),
+                4 => Some(MenuAction::OpenLibraryDir),
+                5 => Some(MenuAction::LaunchGame),
+                6 => Some(MenuAction::DualLaunch),
+                7 => Some(MenuAction::CheckUpdates),
+                11 => Some(MenuAction::SwitchHome),
+                12 => Some(MenuAction::SwitchMods),
+                13 => Some(MenuAction::SwitchPresets),
+                14 => Some(MenuAction::SwitchCoop),
+                15 => Some(MenuAction::SwitchBackup),
+                16 => Some(MenuAction::SwitchEditor),
+                17 => Some(MenuAction::SwitchSettings),
+                21 => Some(MenuAction::OpenOnboarding),
+                22 => Some(MenuAction::ExportReport),
+                _ => None,
+            };
+            if let Some(act) = action {
+                if let Ok(mut q) = queue().lock() {
+                    q.push_back(act);
+                }
+            }
+        }
+
+        unsafe fn make_target() -> Id {
+            let existing = cls("JunimoBoxMenuTarget");
+            let target_cls = if !existing.is_null() {
+                existing
+            } else {
+                let ns_obj = cls("NSObject");
+                let name = CString::new("JunimoBoxMenuTarget").unwrap();
+                let new_cls = objc_allocateClassPair(ns_obj, name.as_ptr(), 0);
+                let types = CString::new("v@:@").unwrap();
+                class_addMethod(
+                    new_cls,
+                    sel("onMenuAction:"),
+                    on_menu_item as *const c_void,
+                    types.as_ptr(),
+                );
+                objc_registerClassPair(new_cls);
+                new_cls
+            };
+            let alloc = msg0(target_cls, sel("alloc"));
+            msg0(alloc, sel("init"))
+        }
+
+        unsafe fn add_item(menu: Id, target: Id, title: &str, key: &str, tag: isize) {
+            let item_cls = cls("NSMenuItem");
+            let alloc = msg0(item_cls, sel("alloc"));
+            let f: extern "C" fn(Id, Sel, Id, Sel, Id) -> Id =
+                std::mem::transmute(objc_msgSend as *const ());
+            let item = f(
+                alloc,
+                sel("initWithTitle:action:keyEquivalent:"),
+                nsstring(title),
+                sel("onMenuAction:"),
+                nsstring(key),
+            );
+            msg1_id(item, sel("setTarget:"), target);
+            msg1_isize(item, sel("setTag:"), tag);
+            if !key.is_empty() {
+                msg1_usize(item, sel("setKeyEquivalentModifierMask:"), NSEVENT_MODIFIER_FLAG_COMMAND);
+            }
+            msg1_id(menu, sel("addItem:"), item);
+        }
+
+        unsafe fn add_sep(menu: Id) {
+            let sep = msg0(cls("NSMenuItem"), sel("separatorItem"));
+            msg1_id(menu, sel("addItem:"), sep);
+        }
+
+        unsafe fn add_submenu(main_menu: Id, title: &str) -> Id {
+            let item_cls = cls("NSMenuItem");
+            let holder = msg0(msg0(item_cls, sel("alloc")), sel("init"));
+            let menu_cls = cls("NSMenu");
+            let sub = msg1_id(msg0(menu_cls, sel("alloc")), sel("initWithTitle:"), nsstring(title));
+            msg1_id(holder, sel("setSubmenu:"), sub);
+            msg1_id(main_menu, sel("addItem:"), holder);
+            sub
+        }
+
+        pub unsafe fn setup_menu() {
+            let ns_app = msg0(cls("NSApplication"), sel("sharedApplication"));
+            if ns_app.is_null() {
+                return;
+            }
+            let main_menu = msg0(ns_app, sel("mainMenu"));
+            if main_menu.is_null() {
+                return;
+            }
+            let target = make_target();
+
+            let file_menu = add_submenu(main_menu, "文件");
+            add_item(file_menu, target, "添加 Mod 压缩包…", "i", 1);
+            add_item(file_menu, target, "添加 Mod 文件夹…", "", 2);
+            add_sep(file_menu);
+            add_item(file_menu, target, "立即备份存档", "b", 3);
+            add_item(file_menu, target, "打开 MOD 库目录", "", 4);
+
+            let act_menu = add_submenu(main_menu, "操作");
+            add_item(act_menu, target, "启动星露谷", "\r", 5);
+            add_item(act_menu, target, "一键双开游戏", "", 6);
+            add_sep(act_menu);
+            add_item(act_menu, target, "后台查更新", "r", 7);
+
+            let view_menu = add_submenu(main_menu, "视图");
+            add_item(view_menu, target, "首页", "1", 11);
+            add_item(view_menu, target, "MOD 库", "2", 12);
+            add_item(view_menu, target, "MOD 预设", "3", 13);
+            add_item(view_menu, target, "联机", "4", 14);
+            add_item(view_menu, target, "存档备份", "5", 15);
+            add_item(view_menu, target, "上帝编辑", "6", 16);
+            add_item(view_menu, target, "系统设置", "7", 17);
+
+            let help_menu = add_submenu(main_menu, "帮助");
+            add_item(help_menu, target, "重新打开开机引导", "", 21);
+            add_item(help_menu, target, "导出全量诊断报告", "", 22);
+        }
+    }
+}
+
+/// Switches the macOS system input source to the active ASCII-capable (English/ABC) keyboard layout
+/// via native Carbon Text Input Source Services (zero permissions or external tools required).
+#[cfg(target_os = "windows")]
+pub fn switch_to_english_ime() {
+    use std::ffi::c_void;
+    const KLF_ACTIVATE: u32 = 0x0000_0001;
+    const WM_INPUTLANGCHANGEREQUEST: u32 = 0x0050;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn LoadKeyboardLayoutW(pwsz_klid: *const u16, flags: u32) -> *mut c_void;
+        fn ActivateKeyboardLayout(hkl: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetForegroundWindow() -> *mut c_void;
+        fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    // "00000409 " = EN-US English keyboard layout
+    let klid: Vec<u16> = "00000409\0".encode_utf16().collect();
+    unsafe {
+        let hkl = LoadKeyboardLayoutW(klid.as_ptr(), KLF_ACTIVATE);
+        if !hkl.is_null() {
+            let _ = ActivateKeyboardLayout(hkl, 0);
+            let hwnd = GetForegroundWindow();
+            if !hwnd.is_null() {
+                let _ = PostMessageW(hwnd, WM_INPUTLANGCHANGEREQUEST, 0, hkl as isize);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn switch_to_english_ime() {}
+
+/// On Windows, ensures that launching `JunimoBox.exe nxm://...` while an instance is already open
+/// hands off the link to the existing window via queue and exits immediately without opening a duplicate window.
+#[cfg(target_os = "windows")]
+pub fn windows_single_instance_mutex_already_running() -> bool {
+    use std::ffi::c_void;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> *mut c_void;
+        fn GetLastError() -> u32;
+    }
+
+    let name: Vec<u16> = "Local\\JunimoBoxSingleInstanceMutex\0".encode_utf16().collect();
+    unsafe {
+        let h = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
+        !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn windows_single_instance_mutex_already_running() -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+pub fn switch_to_english_ime() {
+    use std::ffi::c_void;
+
+    #[link(name = "Carbon", kind = "framework")]
+    extern "C" {
+        fn TISCopyCurrentASCIICapableKeyboardInputSource() -> *mut c_void;
+        fn TISSelectInputSource(input_source: *mut c_void) -> i32;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *mut c_void);
+    }
+
+    unsafe {
+        let src = TISCopyCurrentASCIICapableKeyboardInputSource();
+        if !src.is_null() {
+            let _ = TISSelectInputSource(src);
+            CFRelease(src);
+        }
+    }
+}

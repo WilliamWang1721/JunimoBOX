@@ -1,0 +1,1267 @@
+use crate::smapi::detect_installed_smapi_version;
+use serde::Deserialize;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use zip::ZipArchive;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct RawManifest {
+    pub name: Option<String>,
+    pub author: Option<String>,
+    pub version: Option<serde_json::Value>,
+    pub description: Option<String>,
+    #[serde(rename = "UniqueID")]
+    pub unique_id: Option<String>,
+    pub content_pack_for: Option<ManifestRef>,
+    #[serde(default)]
+    pub dependencies: Vec<ManifestDep>,
+    #[serde(default)]
+    pub update_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ManifestRef {
+    #[serde(rename = "UniqueID")]
+    pub unique_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ManifestDep {
+    #[serde(rename = "UniqueID")]
+    pub unique_id: String,
+    pub is_required: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModCategory {
+    Framework,
+    Expansion,
+    Visual,
+    Utility,
+    Other,
+}
+
+impl ModCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Framework => "核心框架",
+            Self::Expansion => "大型扩展",
+            Self::Visual => "美化皮肤",
+            Self::Utility => "功能便利",
+            Self::Other => "其他",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModEntry {
+    pub dir_name: String,
+    pub path: PathBuf,
+    pub enabled: bool,
+    pub name: String,
+    pub author: String,
+    pub version: String,
+    pub description: String,
+    pub unique_ids: Vec<String>,
+    pub required_deps: Vec<String>,
+    pub missing_deps: Vec<String>,
+    pub nexus_id: Option<u64>,
+    pub category: ModCategory,
+    pub translations: Vec<String>,
+    pub attached_translations: Vec<AttachedTranslation>,
+    pub is_unmatched_translation: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttachedTranslation {
+    pub dir_name: String,
+    pub name: String,
+    pub version: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GamePaths {
+    pub game_dir: Option<PathBuf>,
+    pub mods_dir: Option<PathBuf>,
+    pub smapi_bin: Option<PathBuf>,
+    pub smapi_version: Option<String>,
+}
+
+
+pub fn detect_smapi_binary(game_dir: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let exe = game_dir.join("StardewModdingAPI.exe");
+        if exe.is_file() {
+            return Some(exe);
+        }
+    }
+    let unix_bin = game_dir.join("StardewModdingAPI");
+    if unix_bin.is_file() {
+        return Some(unix_bin);
+    }
+    let exe_fallback = game_dir.join("StardewModdingAPI.exe");
+    exe_fallback.is_file().then_some(exe_fallback)
+}
+
+impl GamePaths {
+    pub fn from_game_dir(game_dir: PathBuf) -> Self {
+        let mods_dir = game_dir.join("Mods");
+        let _ = fs::create_dir_all(&mods_dir);
+        let smapi_bin = detect_smapi_binary(&game_dir);
+        let smapi_version = smapi_bin
+            .as_ref()
+            .and_then(|_| detect_installed_smapi_version(&game_dir));
+        Self {
+            game_dir: Some(game_dir),
+            mods_dir: mods_dir.is_dir().then_some(mods_dir),
+            smapi_bin,
+            smapi_version,
+        }
+    }
+
+    pub fn from_mods_dir(mods_dir: PathBuf) -> Self {
+        let game_dir = mods_dir.parent().map(Path::to_path_buf);
+        let smapi_bin = game_dir.as_deref().and_then(detect_smapi_binary);
+        let smapi_version = game_dir
+            .as_ref()
+            .filter(|_| smapi_bin.is_some())
+            .and_then(|g| detect_installed_smapi_version(g));
+        Self {
+            game_dir,
+            mods_dir: Some(mods_dir),
+            smapi_bin,
+            smapi_version,
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        if let Some(game_dir) = self.game_dir.clone() {
+            *self = Self::from_game_dir(game_dir);
+        } else if let Some(mods_dir) = self.mods_dir.clone() {
+            *self = Self::from_mods_dir(mods_dir);
+        }
+    }
+
+    pub fn detect() -> Self {
+        let mut game_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            game_dirs.push(
+                home.join("Library/Application Support/Steam/steamapps/common/Stardew Valley/Contents/MacOS"),
+            );
+            game_dirs.push(home.join(".local/share/Steam/steamapps/common/Stardew Valley"));
+        }
+        game_dirs.push(PathBuf::from("/Applications/Stardew Valley.app/Contents/MacOS"));
+
+    if let Ok(entries) = fs::read_dir("/Volumes") {
+            for entry in entries.flatten() {
+                let vol = entry.path();
+                game_dirs.push(
+                    vol.join("SteamLibrary/steamapps/common/Stardew Valley/Contents/MacOS"),
+                );
+                game_dirs.push(vol.join("Steam/steamapps/common/Stardew Valley/Contents/MacOS"));
+                game_dirs.push(vol.join("Stardew Valley.app/Contents/MacOS"));
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            for drive in b'C'..=b'Z' {
+                let root = PathBuf::from(format!("{}:\\", drive as char));
+                if !root.exists() {
+                    continue;
+                }
+                game_dirs.push(root.join("Program Files (x86)\\Steam\\steamapps\\common\\Stardew Valley"));
+                game_dirs.push(root.join("Program Files\\Steam\\steamapps\\common\\Stardew Valley"));
+                game_dirs.push(root.join("SteamLibrary\\steamapps\\common\\Stardew Valley"));
+                game_dirs.push(root.join("Steam\\steamapps\\common\\Stardew Valley"));
+                game_dirs.push(root.join("GOG Galaxy\\Games\\Stardew Valley"));
+                game_dirs.push(root.join("GOG Games\\Stardew Valley"));
+                game_dirs.push(root.join("XboxGames\\Stardew Valley\\Content"));
+            }
+        }
+
+        for dir in game_dirs {
+            if detect_smapi_binary(&dir).is_some()
+                || dir.join("Stardew Valley.exe").is_file()
+                || dir.join("Stardew Valley").is_file()
+                || dir.join("StardewValley").is_file()
+                || dir.join("Mods").is_dir()
+            {
+                return Self::from_game_dir(dir);
+            }
+        }
+
+        Self::default()
+    }
+}
+
+pub fn normalize_game_dir(selected: PathBuf) -> PathBuf {
+    if selected.file_name().and_then(|n| n.to_str()) == Some("Mods") {
+        if let Some(parent) = selected.parent() {
+            return parent.to_path_buf();
+        }
+    }
+    let macos = selected.join("Contents/MacOS");
+    if macos.is_dir() {
+        return macos;
+    }
+    let inner_app = selected.join("Stardew Valley.app/Contents/MacOS");
+    if inner_app.is_dir() {
+        return inner_app;
+    }
+    selected
+}
+
+fn format_version(val: Option<&serde_json::Value>) -> String {
+    match val {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Object(map)) => {
+            let major = map.get("MajorVersion").and_then(|v| v.as_i64()).unwrap_or(0);
+            let minor = map.get("MinorVersion").and_then(|v| v.as_i64()).unwrap_or(0);
+            let patch = map.get("PatchVersion").and_then(|v| v.as_i64()).unwrap_or(0);
+            format!("{major}.{minor}.{patch}")
+        }
+        _ => String::new(),
+    }
+}
+
+fn extract_nexus_id(keys: &[String]) -> Option<u64> {
+    for k in keys {
+        let lower = k.trim().to_lowercase();
+        if let Some(rest) = lower.strip_prefix("nexus:") {
+            let num: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(id) = num.parse::<u64>() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_manifest(path: &Path) -> Option<RawManifest> {
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    json5::from_str::<RawManifest>(trimmed).ok()
+}
+
+fn collect_manifests(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, RawManifest)>) {
+    if depth > 4 {
+        return;
+    }
+    let manifest_path = dir.join("manifest.json");
+    if manifest_path.is_file() {
+        if let Some(m) = parse_manifest(&manifest_path) {
+            out.push((manifest_path, m));
+            return;
+        }
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.') || name == "__MACOSX" {
+                    continue;
+                }
+                collect_manifests(&path, depth + 1, out);
+            }
+        }
+    }
+}
+
+pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
+    let Ok(entries) = fs::read_dir(mods_dir) else {
+        return Vec::new();
+    };
+
+    let mut mods = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let dir_name = entry.file_name().to_string_lossy().into_owned();
+        if dir_name == ".DS_Store" || dir_name == "__MACOSX" {
+            continue;
+        }
+
+        let enabled = !dir_name.starts_with('.');
+        let display_fallback = dir_name.trim_start_matches('.').to_string();
+
+        let mut manifests = Vec::new();
+        collect_manifests(&path, 0, &mut manifests);
+
+        if manifests.is_empty() {
+            mods.push(ModEntry {
+                dir_name,
+                path,
+                enabled,
+                name: display_fallback,
+                author: String::new(),
+                version: String::new(),
+                description: String::new(),
+                unique_ids: Vec::new(),
+                required_deps: Vec::new(),
+                missing_deps: Vec::new(),
+                nexus_id: None,
+                category: ModCategory::Other,
+                translations: Vec::new(),
+                attached_translations: Vec::new(),
+                is_unmatched_translation: false,
+            });
+            continue;
+        }
+
+        manifests.sort_by_key(|(p, _)| p.components().count());
+        let primary = &manifests[0].1;
+
+        let mut unique_ids = Vec::new();
+        let mut required_deps = Vec::new();
+        let mut nexus_id = None;
+
+        for (_, m) in &manifests {
+            if nexus_id.is_none() {
+                nexus_id = extract_nexus_id(&m.update_keys);
+            }
+            if let Some(uid) = &m.unique_id {
+                unique_ids.push(uid.clone());
+            }
+            if let Some(cp) = &m.content_pack_for {
+                required_deps.push(cp.unique_id.clone());
+            }
+            for dep in &m.dependencies {
+                if dep.is_required.unwrap_or(true) {
+                    required_deps.push(dep.unique_id.clone());
+                }
+            }
+        }
+
+        let own_lower: HashSet<String> = unique_ids.iter().map(|s| s.to_lowercase()).collect();
+        let mut dedup_deps = HashSet::new();
+        required_deps.retain(|d| {
+            let low = d.to_lowercase();
+            !own_lower.contains(&low) && dedup_deps.insert(low)
+        });
+
+        let name = if manifests.len() > 1 {
+            display_fallback
+        } else {
+            primary.name.clone().unwrap_or(display_fallback)
+        };
+
+        let desc = primary.description.clone().unwrap_or_default();
+        let category = classify_mod(&name, &desc, &path, &required_deps);
+        mods.push(ModEntry {
+            dir_name,
+            path,
+            enabled,
+            name,
+            author: primary.author.clone().unwrap_or_default(),
+            version: format_version(primary.version.as_ref()),
+            description: desc,
+            unique_ids,
+            required_deps,
+            missing_deps: Vec::new(),
+            nexus_id,
+            category,
+            translations: Vec::new(),
+            attached_translations: Vec::new(),
+            is_unmatched_translation: false,
+        });
+    }
+
+    merge_translation_mods(&mut mods);
+    recompute_missing_deps(&mut mods);
+    mods.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    mods
+}
+
+pub fn recompute_missing_deps(mods: &mut [ModEntry]) {
+    let enabled_ids: HashSet<String> = mods
+        .iter()
+        .filter(|m| m.enabled)
+        .flat_map(|m| m.unique_ids.iter().map(|s| s.to_lowercase()))
+        .collect();
+
+    for m in mods.iter_mut() {
+        if !m.enabled {
+            m.missing_deps.clear();
+            continue;
+        }
+        m.missing_deps = m
+            .required_deps
+            .iter()
+            .filter(|dep| !enabled_ids.contains(&dep.to_lowercase()))
+            .cloned()
+            .collect();
+    }
+}
+
+pub fn toggle_mod(entry: &ModEntry) -> io::Result<PathBuf> {
+    let parent = entry
+        .path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "无效路径"))?;
+    let new_name = if entry.enabled {
+        format!(".{}", entry.dir_name)
+    } else {
+        entry.dir_name.trim_start_matches('.').to_string()
+    };
+    let target = parent.join(new_name);
+    if target.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "目标同名目录已存在",
+        ));
+    }
+    fs::rename(&entry.path, &target)?;
+    Ok(target)
+}
+
+pub fn find_nexus_id_for_mod(mods: &[ModEntry], query: &str) -> Option<u64> {
+    let low = query.trim().to_lowercase();
+    mods.iter()
+        .find(|m| {
+            m.name.to_lowercase() == low
+                || m.name.to_lowercase().contains(&low)
+                || low.contains(&m.name.to_lowercase())
+                || m.unique_ids.iter().any(|u| u.to_lowercase() == low)
+        })
+        .and_then(|m| m.nexus_id)
+}
+
+pub fn delete_mod(entry: &ModEntry) -> io::Result<()> {
+    fs::remove_dir_all(&entry.path)
+}
+
+pub fn install_zip(zip_path: &Path, mods_dir: &Path) -> Result<String, String> {
+    let file = File::open(zip_path).map_err(|e| format!("无法打开压缩包: {e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("无效的 ZIP 文件: {e}"))?;
+
+    let mut top_entries: HashSet<String> = HashSet::new();
+    let mut has_root_manifest = false;
+
+    for i in 0..archive.len() {
+        let f = archive.by_index(i).map_err(|e| format!("读取条目失败: {e}"))?;
+        let Some(rel) = f.enclosed_name() else {
+            continue;
+        };
+        let mut comps = rel.components();
+        let Some(Component::Normal(first)) = comps.next() else {
+            continue;
+        };
+        let first_str = first.to_string_lossy();
+        if first_str == "__MACOSX" || first_str == ".DS_Store" {
+            continue;
+        }
+        if first_str.eq_ignore_ascii_case("manifest.json") && comps.next().is_none() {
+            has_root_manifest = true;
+        }
+        top_entries.insert(first_str.into_owned());
+    }
+
+    if top_entries.is_empty() {
+        return Err("压缩包为空".into());
+    }
+
+    let extract_root = if has_root_manifest || top_entries.len() > 1 {
+        let stem = zip_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("InstalledMod")
+            .trim_start_matches('.');
+        let folder = mods_dir.join(stem);
+        fs::create_dir_all(&folder).map_err(|e| format!("创建目录失败: {e}"))?;
+        folder
+    } else {
+        mods_dir.to_path_buf()
+    };
+
+    let installed_label = if has_root_manifest || top_entries.len() > 1 {
+        extract_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Mod")
+            .to_string()
+    } else {
+        top_entries.into_iter().next().unwrap_or_else(|| "Mod".into())
+    };
+
+    for i in 0..archive.len() {
+        let mut f = archive.by_index(i).map_err(|e| format!("读取失败: {e}"))?;
+        let Some(rel) = f.enclosed_name() else {
+            continue;
+        };
+        if let Some(Component::Normal(first)) = rel.components().next() {
+            let s = first.to_string_lossy();
+            if s == "__MACOSX" || s == ".DS_Store" {
+                continue;
+            }
+        }
+        let out_path = extract_root.join(&rel);
+        if f.is_dir() {
+            fs::create_dir_all(&out_path).map_err(|e| format!("创建目录失败: {e}"))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
+            }
+            let mut out_file = File::create(&out_path).map_err(|e| format!("写入文件失败: {e}"))?;
+            io::copy(&mut f, &mut out_file).map_err(|e| format!("解压失败: {e}"))?;
+        }
+    }
+
+    Ok(installed_label)
+}
+
+
+pub fn install_folder(src_dir: &Path, mods_dir: &Path) -> Result<String, String> {
+    if !src_dir.is_dir() {
+        return Err("所选路径不是有效文件夹".into());
+    }
+    let folder_name = src_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.trim_start_matches('.'))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "无法识别文件夹名称".to_string())?;
+
+    let dst = mods_dir.join(folder_name);
+    if src_dir.canonicalize().ok() == dst.canonicalize().ok() {
+        return Ok(folder_name.to_string());
+    }
+    if dst.exists() {
+        fs::remove_dir_all(&dst).map_err(|e| format!("清理旧版本目录失败: {e}"))?;
+    }
+    copy_dir_recursive(src_dir, &dst).map_err(|e| format!("复制 Mod 文件夹失败: {e}"))?;
+    Ok(folder_name.to_string())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == ".DS_Store" || name_str == "__MACOSX" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if from.is_file() {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+
+pub fn scan_library_mods(library_dir: &Path, enabled_dirs: &[String]) -> Vec<ModEntry> {
+    let mut mods = scan_mods(library_dir);
+    let enabled_lower: HashSet<String> = enabled_dirs.iter().map(|s| s.to_lowercase()).collect();
+    for m in &mut mods {
+        m.enabled = enabled_lower.contains(&m.dir_name.to_lowercase());
+    }
+    recompute_missing_deps(&mut mods);
+    mods
+}
+
+pub fn import_existing_game_mods_to_library(
+    game_mods_dir: &Path,
+    library_dir: &Path,
+) -> Result<Vec<(String, bool)>, String> {
+    let Ok(entries) = fs::read_dir(game_mods_dir) else {
+        return Ok(Vec::new());
+    };
+    fs::create_dir_all(library_dir).map_err(|e| format!("创建中央库失败: {e}"))?;
+    let mut imported = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let raw_name = entry.file_name().to_string_lossy().into_owned();
+        if raw_name == ".DS_Store" || raw_name == "__MACOSX" {
+            continue;
+        }
+        let was_enabled = !raw_name.starts_with('.');
+        let clean_name = raw_name.trim_start_matches('.').to_string();
+        if clean_name.is_empty() {
+            continue;
+        }
+        let dst = library_dir.join(&clean_name);
+        if !dst.exists() {
+            copy_dir_recursive(&path, &dst).map_err(|e| format!("收纳「{clean_name}」失败: {e}"))?;
+        }
+        imported.push((clean_name, was_enabled));
+    }
+    Ok(imported)
+}
+
+
+#[derive(Debug, Clone)]
+pub struct ModConflict {
+    pub mod_a: String,
+    pub mod_b: String,
+    pub target: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepNodeState {
+    Enabled,
+    DisabledInLibrary,
+    Missing,
+}
+
+#[derive(Debug, Clone)]
+pub struct DepChainNode {
+    pub id_or_name: String,
+    pub dir_name: Option<String>,
+    pub state: DepNodeState,
+    pub depth: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DependencyChain {
+    pub upstream: Vec<DepChainNode>,
+    pub downstream: Vec<String>,
+}
+
+pub fn detect_mod_conflicts(mods: &[ModEntry]) -> Vec<ModConflict> {
+    use std::collections::HashMap;
+    let mut conflicts = Vec::new();
+    let mut uid_owners: HashMap<String, String> = HashMap::new();
+    let mut target_owners: HashMap<String, String> = HashMap::new();
+
+    for m in mods.iter().filter(|m| m.enabled) {
+        // 1. Duplicate UniqueID collision
+        for uid in &m.unique_ids {
+            let low = uid.to_lowercase();
+            if let Some(prev) = uid_owners.get(&low) {
+                if prev != &m.name {
+                    conflicts.push(ModConflict {
+                        mod_a: prev.clone(),
+                        mod_b: m.name.clone(),
+                        target: uid.clone(),
+                        kind: "重复 UniqueID 排斥".into(),
+                    });
+                }
+            } else {
+                uid_owners.insert(low, m.name.clone());
+            }
+        }
+
+        if conflicts.len() >= 500 {
+            break;
+        }
+        // 2. Content Patcher content.json Target collision (OOM-safe for massive multi-MB expansion collections)
+        let cp_path = m.path.join("content.json");
+        if cp_path.is_file() {
+            let file_len = cp_path.metadata().map(|md| md.len()).unwrap_or(0);
+            let mut seen_in_mod = HashSet::new();
+            let mut extracted_targets: Vec<String> = Vec::new();
+            if file_len > 0 && file_len <= 4 * 1024 * 1024 {
+                if let Ok(raw) = fs::read_to_string(&cp_path) {
+                    let trimmed = raw.trim_start_matches('\u{feff}');
+                    if let Ok(val) = json5::from_str::<serde_json::Value>(trimmed) {
+                        if let Some(changes) = val.get("Changes").and_then(|c| c.as_array()) {
+                            for ch in changes {
+                                let action = ch
+                                    .get("Action")
+                                    .and_then(|a| a.as_str())
+                                    .unwrap_or("")
+                                    .to_lowercase();
+                                if action != "load" && action != "editimage" && action != "editmap" {
+                                    continue;
+                                }
+                                if let Some(target) = ch.get("Target").and_then(|t| t.as_str()) {
+                                    extracted_targets.push(target.trim().to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if file_len > 4 * 1024 * 1024 {
+                // Fast streaming line scan for giant >4MB expansion content.json without building huge DOM
+                if let Ok(file) = fs::File::open(&cp_path) {
+                    use std::io::{BufRead, BufReader};
+                    for line in BufReader::new(file).lines().map_while(Result::ok) {
+                        if let Some(pos) = line.find("\"Target\"") {
+                            if let Some(colon) = line[pos..].find(':') {
+                                let rest = line[pos + colon + 1..].trim();
+                                if let Some(after_q) = rest.strip_prefix('"') {
+                                    if let Some(end_q) = after_q.find('"') {
+                                        extracted_targets.push(after_q[..end_q].trim().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for target in extracted_targets {
+                let norm = target.to_lowercase();
+                if norm.is_empty() || !seen_in_mod.insert(norm.clone()) {
+                    continue;
+                }
+                if let Some(prev) = target_owners.get(&norm) {
+                    if prev != &m.name && conflicts.len() < 500 {
+                        conflicts.push(ModConflict {
+                            mod_a: prev.clone(),
+                            mod_b: m.name.clone(),
+                            target,
+                            kind: "资源覆写排斥 (Content Patcher)".into(),
+                        });
+                    }
+                } else {
+                    target_owners.insert(norm, m.name.clone());
+                }
+            }
+        }
+    }
+    conflicts
+}
+
+pub fn build_dependency_chain(mods: &[ModEntry], target_dir_name: &str) -> DependencyChain {
+    let Some(target) = mods.iter().find(|m| m.dir_name == target_dir_name) else {
+        return DependencyChain::default();
+    };
+
+    let mut upstream = Vec::new();
+    let mut visited = HashSet::new();
+    visited.insert(target.dir_name.to_lowercase());
+
+    fn walk_up(
+        mods: &[ModEntry],
+        deps: &[String],
+        depth: usize,
+        visited: &mut HashSet<String>,
+        out: &mut Vec<DepChainNode>,
+    ) {
+        if depth > 6 {
+            return;
+        }
+        for dep in deps {
+            let low = dep.to_lowercase();
+            if !visited.insert(low.clone()) {
+                continue;
+            }
+            if let Some(found) = mods
+                .iter()
+                .find(|m| m.unique_ids.iter().any(|u| u.to_lowercase() == low))
+            {
+                let state = if found.enabled {
+                    DepNodeState::Enabled
+                } else {
+                    DepNodeState::DisabledInLibrary
+                };
+                out.push(DepChainNode {
+                    id_or_name: format!("{} ({dep})", found.name),
+                    dir_name: Some(found.dir_name.clone()),
+                    state,
+                    depth,
+                });
+                walk_up(mods, &found.required_deps, depth + 1, visited, out);
+            } else {
+                out.push(DepChainNode {
+                    id_or_name: dep.clone(),
+                    dir_name: None,
+                    state: DepNodeState::Missing,
+                    depth,
+                });
+            }
+        }
+    }
+
+    walk_up(mods, &target.required_deps, 0, &mut visited, &mut upstream);
+
+    let target_ids: HashSet<String> = target
+        .unique_ids
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+    let downstream: Vec<String> = mods
+        .iter()
+        .filter(|m| {
+            m.dir_name != target.dir_name
+                && m.required_deps
+                    .iter()
+                    .any(|d| target_ids.contains(&d.to_lowercase()))
+        })
+        .map(|m| m.name.clone())
+        .collect();
+
+    DependencyChain {
+        upstream,
+        downstream,
+    }
+}
+
+pub fn is_supported_archive(path: &Path) -> bool {
+    let lower = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    lower.ends_with(".zip")
+        || lower.ends_with(".7z")
+        || lower.ends_with(".rar")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".tar")
+}
+
+/// Multi-format archive installer: native Rust zip + system bsdtar/7z/unar/unrar for .7z/.rar/.tar.*
+pub fn install_archive(archive_path: &Path, dst_root: &Path) -> Result<String, String> {
+    let lower = archive_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if lower.ends_with(".zip") {
+        return install_zip(archive_path, dst_root);
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("junimobox_arc_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+
+    let extracted_ok = try_extract_external(archive_path, &tmp_dir)?;
+    if !extracted_ok {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err("解压失败：请确认已安装 7z/unar（可通过 brew install p7zip unar 安装）".into());
+    }
+
+    // Inspect extracted top-level entries to avoid double-nested folders
+    let entries: Vec<PathBuf> = fs::read_dir(&tmp_dir)
+        .map_err(|e| format!("读取解压结果失败: {e}"))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            n != "__MACOSX" && n != ".DS_Store"
+        })
+        .collect();
+
+    let installed_name = if entries.len() == 1 && entries[0].is_dir() {
+        install_folder(&entries[0], dst_root)?
+    } else {
+        let stem = archive_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ImportedMod")
+            .trim_end_matches(".tar");
+        let target_folder = dst_root.join(stem);
+        if target_folder.exists() {
+            let _ = fs::remove_dir_all(&target_folder);
+        }
+        copy_dir_recursive(&tmp_dir, &target_folder).map_err(|e| format!("复制解压内容失败: {e}"))?;
+        stem.to_string()
+    };
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    Ok(installed_name)
+}
+
+fn try_extract_external(archive_path: &Path, dst: &Path) -> Result<bool, String> {
+    use std::process::Command;
+    // 1. bsdtar / tar (macOS ships with libarchive bsdtar supporting .7z, .tar.gz, .zip, and some .rar)
+    for bin in ["bsdtar", "tar"] {
+        if let Ok(st) = Command::new(bin)
+            .arg("-xf")
+            .arg(archive_path)
+            .arg("-C")
+            .arg(dst)
+            .status()
+        {
+            if st.success() {
+                return Ok(true);
+            }
+        }
+    }
+    // 2. 7z / 7zz
+    for bin in ["7z", "7zz"] {
+        if let Ok(st) = Command::new(bin)
+            .arg("x")
+            .arg("-y")
+            .arg(format!("-o{}", dst.display()))
+            .arg(archive_path)
+            .status()
+        {
+            if st.success() {
+                return Ok(true);
+            }
+        }
+    }
+    // 3. unar (handles .rar / .7z cleanly on macOS)
+    if let Ok(st) = Command::new("unar")
+        .args(["-quiet", "-force-overwrite", "-output-directory"])
+        .arg(dst)
+        .arg(archive_path)
+        .status()
+    {
+        if st.success() {
+            return Ok(true);
+        }
+    }
+    // 4. unrar
+    if let Ok(st) = Command::new("unrar")
+        .args(["x", "-o+"])
+        .arg(archive_path)
+        .arg(dst)
+        .status()
+    {
+        if st.success() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn detect_all_games() -> Vec<(String, PathBuf, crate::config::GameKind)> {
+    use crate::config::GameKind;
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_if_valid = |name: String, dir: PathBuf, kind: GameKind| {
+        if (detect_smapi_binary(&dir).is_some()
+            || dir.join("Stardew Valley.exe").is_file()
+            || dir.join("Stardew Valley").is_file()
+            || dir.join("StardewValley").is_file()
+            || dir.join("Mods").is_dir())
+            && seen.insert(dir.clone())
+        {
+            found.push((name, dir, kind));
+        }
+    };
+
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        push_if_valid(
+            "本机 Steam 星露谷".into(),
+            home.join("Library/Application Support/Steam/steamapps/common/Stardew Valley/Contents/MacOS"),
+            GameKind::Steam,
+        );
+        push_if_valid(
+            "Linux Steam 星露谷".into(),
+            home.join(".local/share/Steam/steamapps/common/Stardew Valley"),
+            GameKind::Steam,
+        );
+    }
+    push_if_valid(
+        "Applications 独立版星露谷".into(),
+        PathBuf::from("/Applications/Stardew Valley.app/Contents/MacOS"),
+        GameKind::Standalone,
+    );
+
+    if let Ok(entries) = fs::read_dir("/Volumes") {
+        for entry in entries.flatten() {
+            let vol = entry.path();
+            let vol_name = entry.file_name().to_string_lossy().into_owned();
+            push_if_valid(
+                format!("外置盘 {vol_name} (Steam)"),
+                vol.join("SteamLibrary/steamapps/common/Stardew Valley/Contents/MacOS"),
+                GameKind::Steam,
+            );
+            push_if_valid(
+                format!("外置盘 {vol_name} (Steam)"),
+                vol.join("Steam/steamapps/common/Stardew Valley/Contents/MacOS"),
+                GameKind::Steam,
+            );
+            push_if_valid(
+                format!("外置盘 {vol_name} (独立版)"),
+                vol.join("Stardew Valley.app/Contents/MacOS"),
+                GameKind::Standalone,
+            );
+        }
+    }
+    found
+}
+
+
+fn classify_mod(name: &str, desc: &str, path: &Path, deps: &[String]) -> ModCategory {
+    let text = format!("{} {}", name.to_lowercase(), desc.to_lowercase());
+    if text.contains("framework")
+        || text.contains("content patcher")
+        || text.contains("spacecore")
+        || text.contains("farm type manager")
+        || text.contains("alternative textures")
+        || text.contains("fashion sense")
+        || text.contains("custom companions")
+        || text.contains("mapping extensions")
+        || text.contains("extra properties")
+        || text.contains("extra map layers")
+        || text.contains("json assets")
+        || text.contains("expanded preconditions")
+        || text.contains("generic mod config")
+        || text.contains("item extensions")
+        || text.contains("calcifer")
+        || text.contains("custom npc exclusions")
+        || text.contains("error handler")
+        || text.contains("api")
+        || text.contains("前置")
+        || text.contains("框架")
+    {
+        return ModCategory::Framework;
+    }
+    if text.contains("expanded")
+        || text.contains("ridgeside")
+        || text.contains("east scarp")
+        || text.contains("npc")
+        || text.contains("village")
+        || text.contains("quest")
+        || text.contains("扩展")
+        || text.contains("剧情")
+    {
+        return ModCategory::Expansion;
+    }
+    if path.join("content.json").is_file()
+        || text.contains("portrait")
+        || text.contains("recolor")
+        || text.contains("texture")
+        || text.contains("sprite")
+        || text.contains("hair")
+        || text.contains("clothes")
+        || text.contains("美化")
+        || text.contains("皮肤")
+        || text.contains("头像")
+        || deps.iter().any(|d| d.to_lowercase().contains("fashion") || d.to_lowercase().contains("alternative"))
+    {
+        return ModCategory::Visual;
+    }
+    if text.contains("lookup")
+        || text.contains("cheat")
+        || text.contains("automate")
+        || text.contains("tractor")
+        || text.contains("ui info")
+        || text.contains("chest")
+        || text.contains("speed")
+        || text.contains("便利")
+        || text.contains("辅助")
+    {
+        return ModCategory::Utility;
+    }
+    ModCategory::Other
+}
+
+fn is_translation_mod(m: &ModEntry) -> bool {
+    let text = format!("{} {}", m.name.to_lowercase(), m.dir_name.to_lowercase());
+    text.contains("汉化")
+        || text.contains("中文")
+        || text.contains("chinese")
+        || text.contains("translation")
+        || text.contains("zh-cn")
+        || text.contains("zh_cn")
+        || text.contains("[cn]")
+        || text.contains("(cn)")
+        || text.contains("i18n")
+}
+
+/// Merges standalone Chinese translation packs into their target parent Mod so they appear as clean sub-badges.
+fn normalize_mod_match_key(raw: &str) -> String {
+    let mut s = raw.to_lowercase();
+    for noise in [
+        "[cp]", "[ja]", "[ftm]", "[at]", "[fs]", "chinese translation", "zh-cn", "zh_cn",
+        "chinese", "translation", "简体中文", "繁体中文", "中文汉化", "汉化包", "汉化", "中文", "翻译", "i18n",
+    ] {
+        s = s.replace(noise, " ");
+    }
+    if s.split_whitespace().any(|w| w == "sve") {
+        s.push_str(" stardew valley expanded");
+    }
+    if s.split_whitespace().any(|w| w == "rsv") {
+        s.push_str(" ridgeside village");
+    }
+    s.chars()
+        .filter(|c| c.is_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(c))
+        .collect()
+}
+
+fn merge_translation_mods(mods: &mut Vec<ModEntry>) {
+    let mut to_remove = HashSet::new();
+    let mut attachments: Vec<(usize, AttachedTranslation)> = Vec::new();
+    let mut unmatched_indices: Vec<usize> = Vec::new();
+
+    for (idx, m) in mods.iter().enumerate() {
+        if !is_translation_mod(m) {
+            continue;
+        }
+        let tr_norm = normalize_mod_match_key(&format!("{} {}", m.name, m.dir_name));
+
+        let parent_idx = mods
+            .iter()
+            .enumerate()
+            .find(|(j, cand)| {
+                if *j == idx || is_translation_mod(cand) {
+                    return false;
+                }
+                m.required_deps.iter().any(|dep| {
+                    cand.unique_ids
+                        .iter()
+                        .any(|uid| uid.eq_ignore_ascii_case(dep))
+                })
+            })
+            .or_else(|| {
+                mods.iter().enumerate().find(|(j, cand)| {
+                    if *j == idx || is_translation_mod(cand) {
+                        return false;
+                    }
+                    let cand_norm = normalize_mod_match_key(&cand.name);
+                    let cand_low = cand.name.to_lowercase();
+                    (cand_low.len() >= 4 && m.name.to_lowercase().contains(&cand_low))
+                        || (cand_norm.len() >= 4 && !tr_norm.is_empty() && (tr_norm.contains(&cand_norm) || cand_norm.contains(&tr_norm)))
+                })
+            })
+            .map(|(j, _)| j);
+
+        if let Some(p_idx) = parent_idx {
+            attachments.push((
+                p_idx,
+                AttachedTranslation {
+                    dir_name: m.dir_name.clone(),
+                    name: m.name.clone(),
+                    version: m.version.clone(),
+                    enabled: m.enabled,
+                },
+            ));
+            to_remove.insert(idx);
+        } else {
+            unmatched_indices.push(idx);
+        }
+    }
+
+    for u_idx in unmatched_indices {
+        mods[u_idx].is_unmatched_translation = true;
+    }
+    for (p_idx, tr) in attachments {
+        mods[p_idx].translations.push(tr.name.clone());
+        mods[p_idx].attached_translations.push(tr);
+    }
+    let mut i = 0usize;
+    mods.retain(|_| {
+        let keep = !to_remove.contains(&i);
+        i += 1;
+        keep
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_json5_manifest_and_nexus_update_key() {
+        let tmp = std::env::temp_dir().join(format!("junimobox_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let mod_a = tmp.join("ModA");
+        let mod_b = tmp.join(".ModB");
+        fs::create_dir_all(&mod_a).unwrap();
+        fs::create_dir_all(&mod_b).unwrap();
+
+        fs::write(
+            mod_a.join("manifest.json"),
+            "\u{feff}{\n  // comment\n  \"Name\": \"Test Mod A\",\n  \"Author\": \"Farmer\",\n  \"Version\": \"1.2.3\",\n  \"UniqueID\": \"farmer.ModA\",\n  \"UpdateKeys\": [\"Nexus:1915\"],\n  \"Dependencies\": [{\"UniqueID\": \"farmer.ModB\"},],\n}",
+        )
+        .unwrap();
+        fs::write(
+            mod_b.join("manifest.json"),
+            "{\"Name\": \"Test Mod B\", \"Author\": \"Farmer\", \"Version\": {\"MajorVersion\": 2, \"MinorVersion\": 0, \"PatchVersion\": 1}, \"UniqueID\": \"farmer.ModB\"}",
+        )
+        .unwrap();
+
+        let mods = scan_mods(&tmp);
+        assert_eq!(mods.len(), 2);
+        assert_eq!(mods[0].nexus_id, Some(1915));
+        assert_eq!(mods[0].missing_deps, vec!["farmer.ModB"]);
+
+        toggle_mod(&mods[1]).unwrap();
+        let mods_after = scan_mods(&tmp);
+        assert!(mods_after[0].missing_deps.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn imports_mod_folder_recursively_skipping_macos_junk() {
+        let base = std::env::temp_dir().join(format!("junimobox_folder_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let incoming = base.join("incoming/MyCoolMod");
+        let mods_dir = base.join("Mods");
+        fs::create_dir_all(&incoming).unwrap();
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(incoming.join("manifest.json"), r#"{"Name":"Cool","UniqueID":"me.cool"}"#).unwrap();
+        fs::write(incoming.join(".DS_Store"), "junk").unwrap();
+
+        let installed = install_folder(&incoming, &mods_dir).unwrap();
+        assert_eq!(installed, "MyCoolMod");
+        assert!(mods_dir.join("MyCoolMod/manifest.json").is_file());
+        assert!(!mods_dir.join("MyCoolMod/.DS_Store").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detects_content_patcher_conflict_and_dependency_chain() {
+        let base = std::env::temp_dir().join(format!("junimobox_chain_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cp = base.join("CP");
+        let p1 = base.join("PortraitA");
+        let p2 = base.join("PortraitB");
+        fs::create_dir_all(&cp).unwrap();
+        fs::create_dir_all(&p1).unwrap();
+        fs::create_dir_all(&p2).unwrap();
+
+        fs::write(cp.join("manifest.json"), r#"{"Name":"Content Patcher","UniqueID":"Pathoschild.ContentPatcher","Version":"2.0"}"#).unwrap();
+        fs::write(p1.join("manifest.json"), r#"{"Name":"Portrait A","UniqueID":"me.p1","Version":"1.0","ContentPackFor":{"UniqueID":"Pathoschild.ContentPatcher"}}"#).unwrap();
+        fs::write(p1.join("content.json"), r#"{"Changes":[{"Action":"Load","Target":"Portraits/Abigail"}]}"#).unwrap();
+        fs::write(p2.join("manifest.json"), r#"{"Name":"Portrait B","UniqueID":"me.p2","Version":"1.0","ContentPackFor":{"UniqueID":"Pathoschild.ContentPatcher"}}"#).unwrap();
+        fs::write(p2.join("content.json"), r#"{"Changes":[{"Action":"Load","Target":"Portraits/Abigail"}]}"#).unwrap();
+
+        let mods = scan_mods(&base);
+        let conflicts = detect_mod_conflicts(&mods);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].target, "Portraits/Abigail");
+
+        let chain_p1 = build_dependency_chain(&mods, "PortraitA");
+        assert_eq!(chain_p1.upstream.len(), 1);
+        assert_eq!(chain_p1.upstream[0].state, DepNodeState::Enabled);
+
+        let chain_cp = build_dependency_chain(&mods, "CP");
+        assert_eq!(chain_cp.downstream.len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+/// Returns true for SMAPI-bundled utility mods (`SaveBackup`, `ConsoleCommands`) and internal bridge
+/// that follow SMAPI itself and should stay hidden from the everyday Mod Library UI.
+pub fn is_smapi_builtin_mod(entry: &ModEntry) -> bool {
+    let dir_low = entry.dir_name.trim_start_matches('.').to_lowercase();
+    let name_low = entry.name.to_lowercase();
+    if matches!(
+        dir_low.as_str(),
+        "savebackup" | "save backup" | "consolecommands" | "console commands" | "junimobox.companion" | "junimoboxcompanion" | "junimobox.gmcmbridge" | "junimoboxgmcmbridge" | "junimoboxprofiler" | "junimoboxdebugmode" | "profiler" | "debugmode"
+    ) || matches!(
+        name_low.as_str(),
+        "save backup" | "savebackup" | "console commands" | "consolecommands" | "junimobox companion" | "junimobox gmcm bridge"
+    ) {
+        return true;
+    }
+    entry.unique_ids.iter().any(|u| {
+        let ul = u.to_lowercase();
+        ul == "smapi.savebackup"
+            || ul == "smapi.consolecommands"
+            || ul == "pathoschild.savebackup"
+            || ul == "pathoschild.consolecommands"
+            || ul == "junimobox.companion" || ul == "junimobox.gmcmbridge" || ul == "sinz.profiler" || ul == "pathoschild.debugmode"
+    })
+}

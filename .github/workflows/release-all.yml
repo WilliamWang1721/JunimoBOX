@@ -1,0 +1,39 @@
+name: Release JunimoBox (macOS + Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Build macOS Apple Silicon DMG
+        run: |
+          chmod +x scripts/package_macos.sh
+          ./scripts/package_macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JunimoBox-macOS-arm64-DMG
+          path: dist/*.dmg
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build Windows x64 Max-Performance Release
+        shell: pwsh
+        run: ./scripts/package_windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JunimoBox-Windows-x64
+          path: dist/JunimoBox-Windows-x64.zip

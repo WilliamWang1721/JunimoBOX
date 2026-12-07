@@ -1,0 +1,21 @@
+$ErrorActionPreference = "Stop"
+
+Write-Host "Building JunimoBox Single-File Executable for Windows (opt-level=3, fat LTO, single codegen-unit)..." -ForegroundColor Green
+cargo build --release
+
+$DistRoot = Join-Path $PSScriptRoot "..\dist"
+if (!(Test-Path $DistRoot)) { New-Item -ItemType Directory -Path $DistRoot | Out-Null }
+
+$SingleExe = Join-Path $DistRoot "JunimoBox.exe"
+Copy-Item (Join-Path $PSScriptRoot "..\target\release\junimobox.exe") $SingleExe -Force
+
+# Build unified Companion Mod DLL if .NET SDK is available (placed in companion_mod/bin/Release/net6.0 for auto-install into Stardew Valley Mods/)
+if (Get-Command dotnet -ErrorAction SilentlyContinue) {
+    $CompProj = Join-Path $PSScriptRoot "..\companion_mod\JunimoBox.Companion.csproj"
+    if (Test-Path $CompProj) {
+        Write-Host "Building unified JunimoBox.Companion.dll..." -ForegroundColor Cyan
+        dotnet build $CompProj -c Release
+    }
+}
+
+Write-Host "Done! Clean single-file Windows executable ready at: $SingleExe" -ForegroundColor Green

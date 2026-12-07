@@ -1,0 +1,1448 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using GenericModConfigMenu;
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
+using StardewModdingAPI;
+using StardewModdingAPI.Events;
+using StardewModdingAPI.Utilities;
+using StardewValley;
+using StardewValley.Buildings;
+using StardewValley.Locations;
+using StardewValley.TerrainFeatures;
+
+namespace JunimoBox.Companion
+{
+    /// <summary>
+    /// JunimoBox Unified Companion Mod (v3.6.0).
+    /// Thin native SMAPI adapter: reads raw Stardew Valley API fields and executes main-thread
+    /// GameLoop.UpdateTicked commands over a single local Keep-Alive HTTP gateway (127.0.0.1:24649).
+    /// All heavy analytics, translations, grouping, and mtime caching run in Rust (JunimoBox).
+    /// </summary>
+    public sealed class ModEntry : Mod
+    {
+        private const int GatewayPort = 24649;
+        private const string ModVersion = "3.6.0";
+        private static readonly int[] SkillXpThresholds = { 0, 100, 380, 770, 1300, 2150, 3300, 4800, 6900, 10000, 15000 };
+
+        private readonly GmcmBridgeApi _gmcm = new();
+        private readonly ConcurrentQueue<Action> _mainThreadQueue = new();
+
+        private HttpListener? _listener;
+        private Thread? _serverThread;
+        private Thread? _pushThread;
+        private readonly AutoResetEvent _pushSignal = new(false);
+        private readonly HttpClient _pushClient = new() { Timeout = TimeSpan.FromMilliseconds(280) };
+
+        private volatile bool _running;
+        private volatile bool _snapshotDirty = true;
+        private volatile bool _hudEnabled = true;
+        private volatile bool _timeFrozen;
+        private int _frozenTimeOfDay = 600;
+        private string? _pushUrl;
+
+        // Lock-free atomic snapshot buffer (pre-serialized UTF-8 JSON)
+        private long _snapshotSeq;
+        private byte[] _snapshotBytes = Encoding.UTF8.GetBytes("{\"isLoaded\":false}");
+        private int _ticksSinceLastSnapshot;
+
+        // Pre-formatted zero-allocation HUD lines (updated only when snapshot changes)
+        private volatile string _hudLine1 = "JunimoBox";
+        private volatile string _hudLine2 = "";
+
+        private static readonly JsonSerializerOptions JsonOpts = new()
+        {
+            PropertyNameCaseInsensitive = true,
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+        };
+
+        public override void Entry(IModHelper helper)
+        {
+            helper.Events.GameLoop.UpdateTicked += OnUpdateTicked;
+            helper.Events.GameLoop.OneSecondUpdateTicked += OnOneSecondUpdateTicked;
+            helper.Events.GameLoop.SaveLoaded += (_, _) => { _timeFrozen = false; MarkDirty(immediate: true); };
+            helper.Events.GameLoop.DayStarted += (_, _) => MarkDirty(immediate: true);
+            helper.Events.GameLoop.TimeChanged += (_, _) => MarkDirty(immediate: true);
+            helper.Events.GameLoop.Saved += (_, _) => MarkDirty(immediate: true);
+            helper.Events.GameLoop.ReturnedToTitle += (_, _) => { _timeFrozen = false; MarkDirty(immediate: true); };
+            helper.Events.Player.InventoryChanged += (_, _) => MarkDirty(immediate: false);
+            helper.Events.Input.ButtonPressed += OnButtonPressed;
+            helper.Events.Display.RenderedHud += OnRenderedHud;
+
+            StartGateway();
+            Monitor.Log($"JunimoBox Companion v{ModVersion} unified gateway active on http://127.0.0.1:{GatewayPort}", LogLevel.Info);
+        }
+
+        public override object GetApi() => _gmcm;
+
+        private void MarkDirty(bool immediate)
+        {
+            _snapshotDirty = true;
+            if (immediate)
+                _ticksSinceLastSnapshot = 999;
+        }
+
+        private void OnButtonPressed(object? sender, ButtonPressedEventArgs e)
+        {
+            if (e.Button == SButton.F7 && Context.IsWorldReady)
+            {
+                _hudEnabled = !_hudEnabled;
+                MarkDirty(immediate: true);
+            }
+        }
+
+        /// <summary>
+        /// Main-thread game loop tick (60Hz): drains real-time God Edit, GMCM, Screenshot,
+        /// and unified commands with sub-16ms latency.
+        /// </summary>
+        private void OnUpdateTicked(object? sender, UpdateTickedEventArgs e)
+        {
+            // 1. Drain GMCM mutations
+            _gmcm.DrainMainThreadActions();
+
+            // 2. Drain God Edit / unified commands
+            bool mutated = false;
+            while (_mainThreadQueue.TryDequeue(out var action))
+            {
+                try { action(); mutated = true; } catch (Exception ex) { Monitor.Log($"Companion cmd error: {ex.Message}", LogLevel.Trace); }
+            }
+
+            // 3. Enforce optional time freeze cleanly in UpdateTicked
+            if (_timeFrozen && Context.IsWorldReady)
+            {
+                Game1.timeOfDay = _frozenTimeOfDay;
+                Game1.gameTimeInterval = 0;
+            }
+
+            // 4. Refresh pre-serialized snapshot immediately after mutations
+            if (mutated)
+            {
+                CaptureRawSnapshot();
+            }
+        }
+
+        private void OnOneSecondUpdateTicked(object? sender, OneSecondUpdateTickedEventArgs e)
+        {
+            _ticksSinceLastSnapshot++;
+            // Capture immediately when dirty, or refresh every 3 seconds while world is ready
+            if (_snapshotDirty || (Context.IsWorldReady && _ticksSinceLastSnapshot >= 3))
+            {
+                CaptureRawSnapshot();
+            }
+        }
+
+        private void OnRenderedHud(object? sender, RenderedHudEventArgs e)
+        {
+            if (!_hudEnabled || !Context.IsWorldReady || Game1.eventUp || Game1.activeClickableMenu is not null)
+                return;
+
+            var line1 = _hudLine1;
+            var line2 = _hudLine2;
+            if (string.IsNullOrEmpty(line1)) return;
+
+            var sb = e.SpriteBatch;
+            var font = Game1.smallFont;
+            var s1 = font.MeasureString(line1);
+            var s2 = string.IsNullOrEmpty(line2) ? Vector2.Zero : font.MeasureString(line2);
+            int padX = 12;
+            int padY = 8;
+            int w = (int)Math.Ceiling(Math.Max(s1.X, s2.X)) + padX * 2;
+            int h = (int)Math.Ceiling(s1.Y + (s2.Y > 0 ? s2.Y + 4 : 0)) + padY * 2;
+            int x = 14;
+            int y = 14;
+
+            var bgRect = new Rectangle(x, y, w, h);
+            sb.Draw(Game1.staminaRect, bgRect, new Color(36, 18, 10, 205));
+            // Crisp 2px wooden pixel border
+            var borderColor = new Color(214, 142, 74, 240);
+            sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, 2), borderColor);
+            sb.Draw(Game1.staminaRect, new Rectangle(x, y + h - 2, w, 2), borderColor);
+            sb.Draw(Game1.staminaRect, new Rectangle(x, y, 2, h), borderColor);
+            sb.Draw(Game1.staminaRect, new Rectangle(x + w - 2, y, 2, h), borderColor);
+
+            sb.DrawString(font, line1, new Vector2(x + padX, y + padY), new Color(255, 246, 222));
+            if (!string.IsNullOrEmpty(line2))
+                sb.DrawString(font, line2, new Vector2(x + padX, y + padY + s1.Y + 4), new Color(250, 214, 118));
+        }
+
+        /// <summary>
+        /// Thin raw state collector on game main thread. Zero translation, zero grouping, zero complex analytics.
+        /// Serializes once into an immutable UTF-8 byte[] published atomically to HTTP & push threads.
+        /// </summary>
+        private void CaptureRawSnapshot()
+        {
+            _snapshotDirty = false;
+            _ticksSinceLastSnapshot = 0;
+
+            try
+            {
+                if (!Context.IsWorldReady || Game1.player is null)
+                {
+                    var idle = new RawGameState
+                    {
+                        IsLoaded = false,
+                        HudEnabled = _hudEnabled,
+                        LoadedModCount = Helper.ModRegistry.GetAll().Count(),
+                        CapturedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+                    };
+                    PublishSnapshot(idle);
+                    return;
+                }
+
+                var p = Game1.player;
+                var farm = Game1.getFarm();
+                var state = new RawGameState
+                {
+                    IsLoaded = true,
+                    IsPaused = Game1.paused || Game1.activeClickableMenu is not null,
+                    IsMultiplayer = Context.IsMultiplayer,
+                    HudEnabled = _hudEnabled,
+                    TimeFrozen = _timeFrozen,
+                    CapturedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                    LoadedModCount = Helper.ModRegistry.GetAll().Count(),
+
+                    SaveFolder = Constants.SaveFolderName ?? "",
+                    PlayerName = p.Name ?? "",
+                    FarmName = p.farmName.Value ?? "",
+                    FarmType = Game1.whichFarm,
+                    Year = Game1.year,
+                    Season = Game1.currentSeason ?? "spring",
+                    DayOfMonth = Game1.dayOfMonth,
+                    DayOfWeek = Game1.dayOfMonth % 7,
+                    TimeOfDay = Game1.timeOfDay,
+                    CurrentLocation = Game1.currentLocation?.DisplayName ?? Game1.currentLocation?.Name ?? "",
+
+                    DailyLuck = p.DailyLuck,
+                    LuckLevel = p.LuckLevel,
+                    WeatherToday = ReadTodayWeather(),
+                    WeatherTomorrow = Game1.weatherForTomorrow ?? "Sun",
+                    WeatherIslandTomorrow = ReadIslandWeatherTomorrow(),
+                    IsGreenRainTomorrow = Utility.isGreenRainDay(Game1.dayOfMonth + 1, Game1.currentSeason),
+
+                    FestivalToday = Utility.isFestivalDay(Game1.dayOfMonth, Game1.currentSeason) ? (Game1.CurrentEvent?.FestivalName ?? "Festival") : "",
+                    IsWeddingToday = Game1.weddingToday,
+                    TravelingCartToday = (Game1.dayOfMonth % 7 == 5 || Game1.dayOfMonth % 7 == 0),
+                    BooksellerToday = Utility.getDaysOfBooksellerThisSeason().Contains(Game1.dayOfMonth),
+                    QueenOfSauceToday = (Game1.dayOfMonth % 7 == 0 || Game1.dayOfMonth % 7 == 3),
+
+                    Money = p.Money,
+                    TotalMoneyEarned = p.totalMoneyEarned,
+                    QiGems = p.QiGems,
+                    ClubCoins = p.clubCoins,
+                    Stamina = (int)Math.Round(p.Stamina),
+                    MaxStamina = p.MaxStamina,
+                    Health = p.health,
+                    MaxHealth = p.maxHealth,
+                    MaxItems = p.MaxItems,
+                    FarmingLevel = p.FarmingLevel,
+                    MiningLevel = p.MiningLevel,
+                    ForagingLevel = p.ForagingLevel,
+                    FishingLevel = p.FishingLevel,
+                    CombatLevel = p.CombatLevel,
+                    DeepestMineLevel = p.deepestMineLevel,
+                    StardropsFound = p.mailReceived.Count(m => m.StartsWith("CF_", StringComparison.Ordinal)),
+                    GoldenWalnuts = Game1.netWorldState.Value?.GoldenWalnuts ?? 0,
+                    MuseumDonations = ReadMuseumDonationCount(),
+                    IsJojaMember = p.hasOrWillReceiveMail("JojaMember")
+                };
+
+                // Shipping bin raw totals
+                if (farm is not null)
+                {
+                    var bin = farm.getShippingBin(p);
+                    int binCount = 0;
+                    long binValue = 0;
+                    foreach (var item in bin)
+                    {
+                        if (item is null) continue;
+                        binCount += item.Stack;
+                        binValue += (long)item.sellToStorePrice() * item.Stack;
+                    }
+                    state.ShippingBinCount = binCount;
+                    state.ShippingBinValue = binValue;
+
+                    // Farm crops & machines & animals
+                    int fcTot = 0, fcReady = 0, fcWater = 0, mReady = 0, mWork = 0;
+                    ScanLocationCropsAndMachines(farm, ref fcTot, ref fcReady, ref fcWater, ref mReady, ref mWork);
+                    foreach (var b in farm.buildings)
+                    {
+                        var indoor = b.indoors.Value;
+                        if (indoor is null) continue;
+                        int d1 = 0, d2 = 0, d3 = 0;
+                        ScanLocationCropsAndMachines(indoor, ref d1, ref d2, ref d3, ref mReady, ref mWork);
+                    }
+
+                    // Greenhouse crops & machines
+                    int ghTot = 0, ghReady = 0, ghWater = 0;
+                    if (Game1.getLocationFromName("Greenhouse") is GameLocation gh)
+                    {
+                        ScanLocationCropsAndMachines(gh, ref ghTot, ref ghReady, ref ghWater, ref mReady, ref mWork);
+                    }
+
+                    state.FarmCropsTotal = fcTot;
+                    state.FarmCropsReady = fcReady;
+                    state.FarmCropsNeedWater = fcWater;
+                    state.GreenhouseCropsTotal = ghTot;
+                    state.GreenhouseCropsReady = ghReady;
+                    state.MachinesReady = mReady;
+                    state.MachinesWorking = mWork;
+
+                    foreach (var animal in farm.getAllFarmAnimals())
+                    {
+                        state.AnimalsTotal++;
+                        if (!animal.wasPet.Value && !animal.wasAutoPet.Value)
+                            state.AnimalsUnpetted++;
+                        if (!string.IsNullOrEmpty(animal.currentProduce.Value))
+                            state.AnimalsProduceReady++;
+                    }
+                }
+
+                // NPCs & Birthdays
+                CollectNpcs(p, state);
+
+                // Community Center Bundles
+                CollectBundles(state);
+
+                // Active Quests
+                foreach (var q in p.questLog)
+                {
+                    if (q is null || q.completed.Value) continue;
+                    state.Quests.Add(new RawQuestInfo
+                    {
+                        Title = q.GetName() ?? "",
+                        Description = q.GetDescription() ?? "",
+                        Objective = q.currentObjective ?? "",
+                        DaysLeft = q.daysLeft.Value
+                    });
+                }
+
+                // Update compact zero-alloc HUD text
+                var luckPct = (int)Math.Round(state.DailyLuck * 100.0);
+                var sign = luckPct >= 0 ? "+" : "";
+                _hudLine1 = $"Y{state.Year} {state.Season} D{state.DayOfMonth} {FormatTime(state.TimeOfDay)} | Luck {sign}{luckPct}% | Next: {state.WeatherTomorrow}";
+                _hudLine2 = $"{state.Money:N0}G (+{state.ShippingBinValue:N0}G) | Crops:{state.FarmCropsReady + state.GreenhouseCropsReady} Mach:{state.MachinesReady} Pet:{state.AnimalsUnpetted}";
+
+                PublishSnapshot(state);
+            }
+            catch (Exception ex)
+            {
+                Monitor.Log($"CaptureRawSnapshot warning: {ex.Message}", LogLevel.Trace);
+            }
+        }
+
+        private void PublishSnapshot(RawGameState state)
+        {
+            long nextSeq = Interlocked.Increment(ref _snapshotSeq);
+            state.SnapshotSeq = nextSeq;
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(state, JsonOpts);
+            Volatile.Write(ref _snapshotBytes, bytes);
+            if (!string.IsNullOrEmpty(Volatile.Read(ref _pushUrl)))
+                _pushSignal.Set();
+        }
+
+        private static string ReadTodayWeather()
+        {
+            try
+            {
+                return Game1.getLocationFromName("Farm")?.GetWeather()?.Weather ?? (Game1.isRaining ? "Rain" : "Sun");
+            }
+            catch
+            {
+                return Game1.isRaining ? "Rain" : "Sun";
+            }
+        }
+
+        private static string ReadIslandWeatherTomorrow()
+        {
+            try
+            {
+                return Game1.netWorldState.Value?.GetWeatherForLocation("Island")?.WeatherForTomorrow ?? "Sun";
+            }
+            catch
+            {
+                return "Sun";
+            }
+        }
+
+        private static int ReadMuseumDonationCount()
+        {
+            try
+            {
+                return Game1.netWorldState.Value?.MuseumPieces?.Count() ?? 0;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        private static void ScanLocationCropsAndMachines(
+            GameLocation loc,
+            ref int cropsTotal,
+            ref int cropsReady,
+            ref int cropsNeedWater,
+            ref int machinesReady,
+            ref int machinesWorking)
+        {
+            foreach (var tf in loc.terrainFeatures.Values)
+            {
+                if (tf is HoeDirt dirt && dirt.crop is not null && !dirt.crop.dead.Value)
+                {
+                    cropsTotal++;
+                    if (dirt.readyForHarvest())
+                        cropsReady++;
+                    else if (dirt.state.Value == HoeDirt.dry)
+                        cropsNeedWater++;
+                }
+            }
+            foreach (var obj in loc.Objects.Values)
+            {
+                if (obj is null) continue;
+                if (obj.readyForHarvest.Value && obj.heldObject.Value is not null)
+                    machinesReady++;
+                else if (obj.MinutesUntilReady > 0 && obj.heldObject.Value is not null)
+                    machinesWorking++;
+            }
+        }
+
+        private static void CollectNpcs(Farmer p, RawGameState state)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var npc in Utility.getAllCharacters())
+            {
+                if (npc is null || !npc.IsVillager || string.IsNullOrEmpty(npc.Name)) continue;
+                if (!seen.Add(npc.Name)) continue;
+
+                p.friendshipData.TryGetValue(npc.Name, out var fs);
+                bool isBday = npc.isBirthday();
+                if (isBday)
+                    state.BirthdayNpcs.Add(npc.displayName ?? npc.Name);
+
+                state.Npcs.Add(new RawNpcInfo
+                {
+                    Name = npc.Name,
+                    DisplayName = npc.displayName ?? npc.Name,
+                    Points = fs?.Points ?? 0,
+                    Hearts = (fs?.Points ?? 0) / 250,
+                    MaxHearts = Utility.GetMaximumHeartsForCharacter(npc),
+                    TalkedToday = fs?.TalkedToToday ?? false,
+                    GiftsToday = fs?.GiftsToday ?? 0,
+                    GiftsThisWeek = fs?.GiftsThisWeek ?? 0,
+                    BirthdaySeason = npc.Birthday_Season ?? "",
+                    BirthdayDay = npc.Birthday_Day,
+                    IsBirthdayToday = isBday,
+                    Status = fs?.Status.ToString() ?? "Friendly",
+                    Location = npc.currentLocation?.DisplayName ?? npc.currentLocation?.Name ?? ""
+                });
+            }
+        }
+
+        private static void CollectBundles(RawGameState state)
+        {
+            if (Game1.getLocationFromName("CommunityCenter") is not CommunityCenter cc)
+                return;
+
+            // Room completion flags (0..5: Pantry, CraftsRoom, FishTank, BoilerRoom, Vault, Bulletin)
+            for (int r = 0; r < 6; r++)
+            {
+                state.BundleRooms.Add(new RawBundleRoom
+                {
+                    RoomId = r,
+                    Complete = cc.areasComplete.Count > r && cc.areasComplete[r]
+                });
+            }
+
+            var bundleData = Game1.netWorldState.Value?.BundleData;
+            if (bundleData is null) return;
+
+            foreach (var kv in bundleData)
+            {
+                var keyParts = kv.Key.Split('/');
+                if (keyParts.Length < 2 || !int.TryParse(keyParts[1], out int bundleId))
+                    continue;
+
+                string roomName = keyParts[0];
+                var fields = kv.Value.Split('/');
+                if (fields.Length < 3) continue;
+
+                string displayName = fields.Length > 6 && !string.IsNullOrWhiteSpace(fields[6]) ? fields[6] : fields[0];
+                int requiredCount = fields.Length > 4 && int.TryParse(fields[4], out int req) ? req : 0;
+
+                bool[]? slots = null;
+                cc.bundles.TryGetValue(bundleId, out slots);
+
+                var itemTokens = fields[2].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                var items = new List<RawBundleItem>();
+                int completedSlots = 0;
+
+                for (int i = 0; i + 2 < itemTokens.Length; i += 3)
+                {
+                    int slotIdx = i / 3;
+                    string itemId = itemTokens[i];
+                    int.TryParse(itemTokens[i + 1], out int count);
+                    int.TryParse(itemTokens[i + 2], out int quality);
+                    bool submitted = slots is not null && slotIdx < slots.Length && slots[slotIdx];
+                    if (submitted) completedSlots++;
+
+                    string itemName = itemId;
+                    if (itemId == "-1")
+                    {
+                        itemName = $"{count:N0}G";
+                    }
+                    else
+                    {
+                        try
+                        {
+                            var data = ItemRegistry.GetData($"(O){itemId}") ?? ItemRegistry.GetData(itemId);
+                            if (data is not null && !string.IsNullOrEmpty(data.DisplayName))
+                                itemName = data.DisplayName;
+                        }
+                        catch { }
+                    }
+
+                    items.Add(new RawBundleItem
+                    {
+                        ItemId = itemId,
+                        DisplayName = itemName,
+                        Count = count,
+                        Quality = quality,
+                        Submitted = submitted
+                    });
+                }
+
+                if (requiredCount <= 0) requiredCount = items.Count;
+                bool isComplete = completedSlots >= requiredCount || cc.isBundleComplete(bundleId);
+
+                state.Bundles.Add(new RawBundleInfo
+                {
+                    BundleId = bundleId,
+                    RoomKey = roomName,
+                    Name = displayName,
+                    RequiredCount = requiredCount,
+                    CompletedSlots = completedSlots,
+                    IsComplete = isComplete,
+                    Items = items
+                });
+            }
+        }
+
+        private void ApplyGodEditOnMainThread(GodEditRequest req)
+        {
+            if (!Context.IsWorldReady || Game1.player is null) return;
+            var p = Game1.player;
+
+            if (req.Money.HasValue)
+                p.Money = Math.Clamp(req.Money.Value, 0, 999_999_999);
+            if (req.MoneyDelta.HasValue)
+                p.Money = Math.Clamp(p.Money + req.MoneyDelta.Value, 0, 999_999_999);
+            if (req.TotalMoneyEarned.HasValue)
+                p.totalMoneyEarned = (uint)Math.Clamp(req.TotalMoneyEarned.Value, p.Money, 999_999_999);
+            if (req.QiGems.HasValue)
+                p.QiGems = Math.Clamp(req.QiGems.Value, 0, 999_999);
+            if (req.ClubCoins.HasValue)
+                p.clubCoins = Math.Clamp(req.ClubCoins.Value, 0, 999_999);
+
+            if (req.MaxStamina.HasValue)
+                p.MaxStamina = Math.Clamp(req.MaxStamina.Value, 50, 5000);
+            if (req.Stamina.HasValue)
+                p.Stamina = Math.Clamp(req.Stamina.Value, 0, p.MaxStamina);
+            if (req.MaxHealth.HasValue)
+                p.maxHealth = Math.Clamp(req.MaxHealth.Value, 50, 5000);
+            if (req.Health.HasValue)
+                p.health = Math.Clamp(req.Health.Value, 1, p.maxHealth);
+            if (req.RefillVitals == true)
+            {
+                p.Stamina = p.MaxStamina;
+                p.health = p.maxHealth;
+            }
+
+            if (req.MaxItems.HasValue)
+            {
+                int target = Math.Clamp(req.MaxItems.Value, 12, 36);
+                if (target > p.MaxItems)
+                    p.increaseBackpackSize(target - p.MaxItems);
+                else
+                    p.MaxItems = target;
+            }
+
+            if (req.FarmingLevel.HasValue) SetSkillLevel(p, Farmer.farmingSkill, req.FarmingLevel.Value);
+            if (req.MiningLevel.HasValue) SetSkillLevel(p, Farmer.miningSkill, req.MiningLevel.Value);
+            if (req.ForagingLevel.HasValue) SetSkillLevel(p, Farmer.foragingSkill, req.ForagingLevel.Value);
+            if (req.FishingLevel.HasValue) SetSkillLevel(p, Farmer.fishingSkill, req.FishingLevel.Value);
+            if (req.CombatLevel.HasValue) SetSkillLevel(p, Farmer.combatSkill, req.CombatLevel.Value);
+
+            if (!string.IsNullOrWhiteSpace(req.PlayerName))
+                p.Name = req.PlayerName.Trim();
+            if (!string.IsNullOrWhiteSpace(req.FarmName))
+                p.farmName.Value = req.FarmName.Trim();
+
+            if (req.TimeOfDay.HasValue)
+            {
+                int t = Math.Clamp(req.TimeOfDay.Value, 600, 2550);
+                // Align minutes to valid 00..50
+                int hr = t / 100;
+                int min = Math.Clamp((t % 100) / 10 * 10, 0, 50);
+                Game1.timeOfDay = hr * 100 + min;
+                _frozenTimeOfDay = Game1.timeOfDay;
+            }
+            if (req.FreezeTime.HasValue)
+            {
+                _timeFrozen = req.FreezeTime.Value;
+                _frozenTimeOfDay = Game1.timeOfDay;
+            }
+            if (!string.IsNullOrWhiteSpace(req.WeatherTomorrow))
+            {
+                Game1.weatherForTomorrow = req.WeatherTomorrow.Trim();
+            }
+        }
+
+        private static void SetSkillLevel(Farmer p, int skillIndex, int rawLevel)
+        {
+            int lv = Math.Clamp(rawLevel, 0, 10);
+            switch (skillIndex)
+            {
+                case Farmer.farmingSkill: p.farmingLevel.Value = lv; break;
+                case Farmer.miningSkill: p.miningLevel.Value = lv; break;
+                case Farmer.foragingSkill: p.foragingLevel.Value = lv; break;
+                case Farmer.fishingSkill: p.fishingLevel.Value = lv; break;
+                case Farmer.combatSkill: p.combatLevel.Value = lv; break;
+            }
+            if (p.experiencePoints.Count > skillIndex)
+                p.experiencePoints[skillIndex] = SkillXpThresholds[lv];
+        }
+
+        private void StartGateway()
+        {
+            try
+            {
+                _listener = new HttpListener();
+                _listener.Prefixes.Add($"http://127.0.0.1:{GatewayPort}/");
+                _listener.Start();
+                _running = true;
+
+                _serverThread = new Thread(ServeLoop) { IsBackground = true, Name = "JunimoBox-Gateway" };
+                _serverThread.Start();
+
+                _pushThread = new Thread(PushLoop) { IsBackground = true, Name = "JunimoBox-Push" };
+                _pushThread.Start();
+            }
+            catch (Exception ex)
+            {
+                Monitor.Log($"JunimoBox Companion gateway failed to bind 127.0.0.1:{GatewayPort}: {ex.Message}", LogLevel.Warn);
+            }
+        }
+
+        private void PushLoop()
+        {
+            long lastPushedSeq = -1;
+            while (_running)
+            {
+                _pushSignal.WaitOne(1500);
+                if (!_running) break;
+
+                var url = Volatile.Read(ref _pushUrl);
+                if (string.IsNullOrEmpty(url)) continue;
+
+                long seq = Volatile.Read(ref _snapshotSeq);
+                if (seq == lastPushedSeq) continue;
+
+                var bytes = Volatile.Read(ref _snapshotBytes);
+                try
+                {
+                    using var content = new ByteArrayContent(bytes);
+                    content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+                    using var resp = _pushClient.PostAsync(url, content).GetAwaiter().GetResult();
+                    if (resp.IsSuccessStatusCode)
+                        lastPushedSeq = seq;
+                }
+                catch
+                {
+                    // Silent backoff if JunimoBox closed or restarted
+                }
+            }
+        }
+
+        private void ServeLoop()
+        {
+            while (_running && _listener is { IsListening: true })
+            {
+                try
+                {
+                    var ctx = _listener.GetContext();
+                    ThreadPool.QueueUserWorkItem(_ => HandleRequest(ctx));
+                }
+                catch
+                {
+                    if (!_running) break;
+                }
+            }
+        }
+
+        private void HandleRequest(HttpListenerContext ctx)
+        {
+            try
+            {
+                ctx.Response.KeepAlive = true;
+                var method = ctx.Request.HttpMethod;
+                var path = ctx.Request.Url?.AbsolutePath ?? "/";
+
+                // 1. Fast Health Check
+                if (method == "GET" && path == "/v1/health")
+                {
+                    WriteJson(ctx.Response, 200, new
+                    {
+                        ok = true,
+                        protocolVersion = 1,
+                        modVersion = ModVersion,
+                        saveLoaded = Context.IsWorldReady,
+                        saveFolder = Constants.SaveFolderName ?? "",
+                        snapshotSeq = Volatile.Read(ref _snapshotSeq),
+                        hudEnabled = _hudEnabled,
+                        timeFrozen = _timeFrozen,
+                        gmcmCount = _gmcm.RegisteredCount
+                    });
+                    return;
+                }
+
+                // 2. Lock-free Zero-Alloc State Snapshot (Conditional 304!)
+                if (method == "GET" && path == "/v1/state")
+                {
+                    long seq = Volatile.Read(ref _snapshotSeq);
+                    var sinceStr = ctx.Request.QueryString["since"];
+                    if (long.TryParse(sinceStr, out long since) && since == seq)
+                    {
+                        ctx.Response.StatusCode = 304;
+                        ctx.Response.Headers["X-Snapshot-Seq"] = seq.ToString();
+                        ctx.Response.ContentLength64 = 0;
+                        ctx.Response.OutputStream.Close();
+                        return;
+                    }
+                    var bytes = Volatile.Read(ref _snapshotBytes);
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentType = "application/json; charset=utf-8";
+                    ctx.Response.Headers["X-Snapshot-Seq"] = seq.ToString();
+                    ctx.Response.ContentLength64 = bytes.Length;
+                    ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
+                    ctx.Response.OutputStream.Close();
+                    return;
+                }
+
+                // 3. Push Subscription Registration
+                if (method == "POST" && path == "/v1/subscribe")
+                {
+                    var body = ReadBody(ctx.Request);
+                    var req = JsonSerializer.Deserialize<SubscribeRequest>(body, JsonOpts);
+                    if (req is not null && !string.IsNullOrWhiteSpace(req.PushUrl) && req.PushUrl.StartsWith("http://127.0.0.1:", StringComparison.Ordinal))
+                    {
+                        Volatile.Write(ref _pushUrl, req.PushUrl.Trim());
+                        _pushSignal.Set();
+                        WriteJson(ctx.Response, 200, new { ok = true });
+                        return;
+                    }
+                    WriteJson(ctx.Response, 400, new { ok = false, error = "invalid loopback pushUrl" });
+                    return;
+                }
+
+                // 4. Unified Real-Time God Editor (executes on GameLoop.UpdateTicked)
+                if (method == "POST" && path == "/v1/god/apply")
+                {
+                    if (!Context.IsWorldReady)
+                    {
+                        WriteJson(ctx.Response, 409, new { ok = false, error = "游戏尚未载入存档" });
+                        return;
+                    }
+                    var body = ReadBody(ctx.Request);
+                    var req = JsonSerializer.Deserialize<GodEditRequest>(body, JsonOpts);
+                    if (req is null)
+                    {
+                        WriteJson(ctx.Response, 400, new { ok = false, error = "invalid payload" });
+                        return;
+                    }
+                    _mainThreadQueue.Enqueue(() => ApplyGodEditOnMainThread(req));
+                    WriteJson(ctx.Response, 200, new { ok = true, queued = true });
+                    return;
+                }
+
+                // 4b. God Mode Live Item Spawner (executes on GameLoop.UpdateTicked)
+                if (method == "POST" && path == "/v1/god/give")
+                {
+                    if (!Context.IsWorldReady || Game1.player is null)
+                    {
+                        WriteJson(ctx.Response, 409, new { ok = false, error = "游戏尚未载入存档" });
+                        return;
+                    }
+                    var body = ReadBody(ctx.Request);
+                    var req = JsonSerializer.Deserialize<GiveItemRequest>(body, JsonOpts);
+                    if (req is null || string.IsNullOrWhiteSpace(req.ItemId))
+                    {
+                        WriteJson(ctx.Response, 400, new { ok = false, error = "invalid itemId" });
+                        return;
+                    }
+                    var itemId = req.ItemId.Trim();
+                    int count = Math.Clamp(req.Count <= 0 ? 1 : req.Count, 1, 999);
+                    int quality = req.Quality is 0 or 1 or 2 or 4 ? req.Quality : 0;
+                    _mainThreadQueue.Enqueue(() =>
+                    {
+                        if (!Context.IsWorldReady || Game1.player is null) return;
+                        var item = ItemRegistry.Create(itemId, count, quality, allowNull: true);
+                        if (item is not null)
+                        {
+                            Game1.player.addItemByMenuIfNecessary(item);
+                            Game1.playSound("coin");
+                            MarkDirty(immediate: true);
+                        }
+                    });
+                    WriteJson(ctx.Response, 200, new { ok = true, itemId, count, quality });
+                    return;
+                }
+
+                // 4c. Live Game Item Catalog (reads ItemRegistry directly, including Mod items!)
+                if (method == "GET" && path == "/v1/items")
+                {
+                    var tcs = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _mainThreadQueue.Enqueue(() =>
+                    {
+                        try
+                        {
+                            var list = new List<object>();
+                            foreach (var typeDef in ItemRegistry.ItemTypes)
+                            {
+                                string prefix = typeDef.Identifier;
+                                if (prefix is not ("(O)" or "(BC)" or "(W)" or "(H)" or "(B)" or "(T)"))
+                                    continue;
+                                foreach (var id in typeDef.GetAllIds())
+                                {
+                                    var data = typeDef.GetData(id);
+                                    if (data is null || string.IsNullOrWhiteSpace(data.DisplayName)) continue;
+                                    list.Add(new
+                                    {
+                                        qualifiedId = data.QualifiedItemId,
+                                        displayName = data.DisplayName,
+                                        category = prefix,
+                                        price = 0
+                                    });
+                                }
+                            }
+                            tcs.TrySetResult(list);
+                        }
+                        catch
+                        {
+                            tcs.TrySetResult(Array.Empty<object>());
+                        }
+                    });
+                    var ok = tcs.Task.Wait(TimeSpan.FromSeconds(3));
+                    WriteJson(ctx.Response, 200, ok ? tcs.Task.Result : Array.Empty<object>());
+                    return;
+                }
+
+                // 5. Unified Command Dispatch
+                if (method == "POST" && path == "/v1/command")
+                {
+                    var body = ReadBody(ctx.Request);
+                    var req = JsonSerializer.Deserialize<UnifiedCommandRequest>(body, JsonOpts);
+                    if (req is null || string.IsNullOrWhiteSpace(req.Command))
+                    {
+                        WriteJson(ctx.Response, 400, new { ok = false, error = "missing command" });
+                        return;
+                    }
+                    switch (req.Command.ToLowerInvariant())
+                    {
+                        case "refresh_snapshot":
+                            _mainThreadQueue.Enqueue(CaptureRawSnapshot);
+                            break;
+                        case "toggle_hud":
+                            _hudEnabled = !_hudEnabled;
+                            _mainThreadQueue.Enqueue(CaptureRawSnapshot);
+                            break;
+                        case "set_hud":
+                            _hudEnabled = req.BoolValue ?? true;
+                            _mainThreadQueue.Enqueue(CaptureRawSnapshot);
+                            break;
+                        case "set_freeze_time":
+                            _mainThreadQueue.Enqueue(() =>
+                            {
+                                _timeFrozen = req.BoolValue ?? false;
+                                if (Context.IsWorldReady) _frozenTimeOfDay = Game1.timeOfDay;
+                            });
+                            break;
+                        case "refill_vitals":
+                            _mainThreadQueue.Enqueue(() => ApplyGodEditOnMainThread(new GodEditRequest { RefillVitals = true }));
+                            break;
+                        case "warp_home":
+                            _mainThreadQueue.Enqueue(() =>
+                            {
+                                if (Context.IsWorldReady)
+                                    Game1.warpFarmer("Farm", 64, 15, false);
+                            });
+                            break;
+                        default:
+                            WriteJson(ctx.Response, 400, new { ok = false, error = $"unknown command: {req.Command}" });
+                            return;
+                    }
+                    WriteJson(ctx.Response, 200, new { ok = true, hudEnabled = _hudEnabled, timeFrozen = _timeFrozen });
+                    return;
+                }
+
+                // 6. Unified Screenshot Capture (main-thread safe via UpdateTicked)
+                if (method == "GET" && path == "/v1/screenshot")
+                {
+                    if (!Context.IsWorldReady)
+                    {
+                        WriteJson(ctx.Response, 409, new { ok = false, error = "游戏尚未载入存档" });
+                        return;
+                    }
+                    var tcs = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _mainThreadQueue.Enqueue(() =>
+                    {
+                        try
+                        {
+                            var name = $"junimobox_{DateTime.Now:yyyyMMdd_HHmmss}";
+                            var savedPath = Game1.game1.takeMapScreenshot(1.0f, name, null);
+                            tcs.TrySetResult(savedPath);
+                        }
+                        catch
+                        {
+                            tcs.TrySetResult(null);
+                        }
+                    });
+                    var finished = tcs.Task.Wait(TimeSpan.FromSeconds(4));
+                    var screenshotPath = finished ? tcs.Task.Result : null;
+                    if (string.IsNullOrEmpty(screenshotPath))
+                    {
+                        WriteJson(ctx.Response, 500, new { ok = false, error = "screenshot capture timed out or failed" });
+                        return;
+                    }
+                    WriteJson(ctx.Response, 200, new { ok = true, path = screenshotPath });
+                    return;
+                }
+
+                // 7. GMCM Bridge (Unified under /v1/gmcm/* + legacy /gmcm/* compatibility)
+                if (method == "GET" && (path == "/v1/gmcm/mods" || path == "/gmcm/mods"))
+                {
+                    WriteJson(ctx.Response, 200, _gmcm.SnapshotAllMods());
+                    return;
+                }
+
+                if (method == "POST" && (path == "/v1/gmcm/set" || path == "/gmcm/set"))
+                {
+                    var req = JsonSerializer.Deserialize<SetOptionRequest>(ReadBody(ctx.Request), JsonOpts);
+                    if (req is null || string.IsNullOrWhiteSpace(req.ModId))
+                    {
+                        WriteJson(ctx.Response, 400, new { ok = false, error = "invalid payload" });
+                        return;
+                    }
+                    var err = _gmcm.EnqueueSetOption(req.ModId, req.FieldId, req.Value);
+                    WriteJson(ctx.Response, err is null ? 200 : 400, new { ok = err is null, error = err });
+                    return;
+                }
+
+                if (method == "POST" && (path == "/v1/gmcm/reset" || path == "/gmcm/reset"))
+                {
+                    var req = JsonSerializer.Deserialize<ResetModRequest>(ReadBody(ctx.Request), JsonOpts);
+                    if (req is null || string.IsNullOrWhiteSpace(req.ModId))
+                    {
+                        WriteJson(ctx.Response, 400, new { ok = false, error = "invalid payload" });
+                        return;
+                    }
+                    var err = _gmcm.EnqueueResetMod(req.ModId);
+                    WriteJson(ctx.Response, err is null ? 200 : 400, new { ok = err is null, error = err });
+                    return;
+                }
+
+                WriteJson(ctx.Response, 404, new { ok = false, error = "not found" });
+            }
+            catch (Exception ex)
+            {
+                try { WriteJson(ctx.Response, 500, new { ok = false, error = ex.Message }); } catch { }
+            }
+        }
+
+        private static string ReadBody(HttpListenerRequest req)
+        {
+            using var reader = new StreamReader(req.InputStream, Encoding.UTF8);
+            return reader.ReadToEnd();
+        }
+
+        private static void WriteJson(HttpListenerResponse resp, int status, object payload)
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, JsonOpts);
+            resp.StatusCode = status;
+            resp.ContentType = "application/json; charset=utf-8";
+            resp.ContentLength64 = bytes.Length;
+            resp.OutputStream.Write(bytes, 0, bytes.Length);
+            resp.OutputStream.Close();
+        }
+
+        private static string FormatTime(int t) => $"{(t / 100) % 24:D2}:{t % 100:D2}";
+
+        protected override void Dispose(bool disposing)
+        {
+            _running = false;
+            _pushSignal.Set();
+            try { _listener?.Stop(); _listener?.Close(); } catch { }
+            try { _pushClient.Dispose(); } catch { }
+            base.Dispose(disposing);
+        }
+    }
+
+    // ==================== Raw Telemetry DTOs (Zero Computation in C#) ====================
+
+    internal sealed class RawGameState
+    {
+        public long SnapshotSeq { get; set; }
+        public long CapturedAtUnix { get; set; }
+        public bool IsLoaded { get; set; }
+        public bool IsPaused { get; set; }
+        public bool IsMultiplayer { get; set; }
+        public bool HudEnabled { get; set; }
+        public bool TimeFrozen { get; set; }
+        public int LoadedModCount { get; set; }
+
+        public string SaveFolder { get; set; } = "";
+        public string PlayerName { get; set; } = "";
+        public string FarmName { get; set; } = "";
+        public int FarmType { get; set; }
+        public int Year { get; set; }
+        public string Season { get; set; } = "spring";
+        public int DayOfMonth { get; set; }
+        public int DayOfWeek { get; set; }
+        public int TimeOfDay { get; set; }
+        public string CurrentLocation { get; set; } = "";
+
+        public double DailyLuck { get; set; }
+        public int LuckLevel { get; set; }
+        public string WeatherToday { get; set; } = "Sun";
+        public string WeatherTomorrow { get; set; } = "Sun";
+        public string WeatherIslandTomorrow { get; set; } = "Sun";
+        public bool IsGreenRainTomorrow { get; set; }
+
+        public string FestivalToday { get; set; } = "";
+        public bool IsWeddingToday { get; set; }
+        public bool TravelingCartToday { get; set; }
+        public bool BooksellerToday { get; set; }
+        public bool QueenOfSauceToday { get; set; }
+        public List<string> BirthdayNpcs { get; set; } = new();
+
+        public int Money { get; set; }
+        public uint TotalMoneyEarned { get; set; }
+        public int QiGems { get; set; }
+        public int ClubCoins { get; set; }
+        public int Stamina { get; set; }
+        public int MaxStamina { get; set; }
+        public int Health { get; set; }
+        public int MaxHealth { get; set; }
+        public int MaxItems { get; set; }
+        public int FarmingLevel { get; set; }
+        public int MiningLevel { get; set; }
+        public int ForagingLevel { get; set; }
+        public int FishingLevel { get; set; }
+        public int CombatLevel { get; set; }
+        public int DeepestMineLevel { get; set; }
+        public int StardropsFound { get; set; }
+        public int GoldenWalnuts { get; set; }
+        public int MuseumDonations { get; set; }
+        public bool IsJojaMember { get; set; }
+
+        public int ShippingBinCount { get; set; }
+        public long ShippingBinValue { get; set; }
+        public int FarmCropsTotal { get; set; }
+        public int FarmCropsReady { get; set; }
+        public int FarmCropsNeedWater { get; set; }
+        public int GreenhouseCropsTotal { get; set; }
+        public int GreenhouseCropsReady { get; set; }
+        public int MachinesReady { get; set; }
+        public int MachinesWorking { get; set; }
+        public int AnimalsTotal { get; set; }
+        public int AnimalsUnpetted { get; set; }
+        public int AnimalsProduceReady { get; set; }
+
+        public List<RawBundleRoom> BundleRooms { get; set; } = new();
+        public List<RawBundleInfo> Bundles { get; set; } = new();
+        public List<RawNpcInfo> Npcs { get; set; } = new();
+        public List<RawQuestInfo> Quests { get; set; } = new();
+    }
+
+    internal sealed class RawBundleRoom
+    {
+        public int RoomId { get; set; }
+        public bool Complete { get; set; }
+    }
+
+    internal sealed class RawBundleInfo
+    {
+        public int BundleId { get; set; }
+        public string RoomKey { get; set; } = "";
+        public string Name { get; set; } = "";
+        public int RequiredCount { get; set; }
+        public int CompletedSlots { get; set; }
+        public bool IsComplete { get; set; }
+        public List<RawBundleItem> Items { get; set; } = new();
+    }
+
+    internal sealed class RawBundleItem
+    {
+        public string ItemId { get; set; } = "";
+        public string DisplayName { get; set; } = "";
+        public int Count { get; set; }
+        public int Quality { get; set; }
+        public bool Submitted { get; set; }
+    }
+
+    internal sealed class RawNpcInfo
+    {
+        public string Name { get; set; } = "";
+        public string DisplayName { get; set; } = "";
+        public int Points { get; set; }
+        public int Hearts { get; set; }
+        public int MaxHearts { get; set; }
+        public bool TalkedToday { get; set; }
+        public int GiftsToday { get; set; }
+        public int GiftsThisWeek { get; set; }
+        public string BirthdaySeason { get; set; } = "";
+        public int BirthdayDay { get; set; }
+        public bool IsBirthdayToday { get; set; }
+        public string Status { get; set; } = "";
+        public string Location { get; set; } = "";
+    }
+
+    internal sealed class RawQuestInfo
+    {
+        public string Title { get; set; } = "";
+        public string Description { get; set; } = "";
+        public string Objective { get; set; } = "";
+        public int DaysLeft { get; set; }
+    }
+
+    // ==================== Gateway Request DTOs ====================
+
+    internal sealed class SubscribeRequest
+    {
+        public string PushUrl { get; set; } = "";
+    }
+
+    internal sealed class UnifiedCommandRequest
+    {
+        public string Command { get; set; } = "";
+        public bool? BoolValue { get; set; }
+        public int? IntValue { get; set; }
+        public string? StringValue { get; set; }
+    }
+
+    internal sealed class GiveItemRequest
+    {
+        public string ItemId { get; set; } = "";
+        public int Count { get; set; } = 1;
+        public int Quality { get; set; } = 0;
+    }
+
+    internal sealed class GodEditRequest
+    {
+        public int? Money { get; set; }
+        public int? MoneyDelta { get; set; }
+        public long? TotalMoneyEarned { get; set; }
+        public int? QiGems { get; set; }
+        public int? ClubCoins { get; set; }
+        public int? Stamina { get; set; }
+        public int? MaxStamina { get; set; }
+        public int? Health { get; set; }
+        public int? MaxHealth { get; set; }
+        public bool? RefillVitals { get; set; }
+        public int? MaxItems { get; set; }
+        public int? FarmingLevel { get; set; }
+        public int? MiningLevel { get; set; }
+        public int? ForagingLevel { get; set; }
+        public int? FishingLevel { get; set; }
+        public int? CombatLevel { get; set; }
+        public string? PlayerName { get; set; }
+        public string? FarmName { get; set; }
+        public int? TimeOfDay { get; set; }
+        public bool? FreezeTime { get; set; }
+        public string? WeatherTomorrow { get; set; }
+    }
+
+    internal sealed class SetOptionRequest
+    {
+        public string ModId { get; set; } = "";
+        public string FieldId { get; set; } = "";
+        public JsonElement Value { get; set; }
+    }
+
+    internal sealed class ResetModRequest
+    {
+        public string ModId { get; set; } = "";
+    }
+
+    // ==================== Embedded GMCM Bridge API ====================
+
+    internal sealed class ModConfigRecord
+    {
+        public IManifest Manifest { get; }
+        public Action Reset { get; }
+        public Action Save { get; }
+        public List<OptionEntry> Options { get; } = new();
+        public List<Action<string, object>> ChangeHandlers { get; } = new();
+        public string CurrentPageId { get; set; } = "";
+
+        public ModConfigRecord(IManifest manifest, Action reset, Action save)
+        {
+            Manifest = manifest;
+            Reset = reset;
+            Save = save;
+        }
+    }
+
+    internal sealed class OptionEntry
+    {
+        public string FieldId { get; init; } = "";
+        public string Kind { get; init; } = "text";
+        public Func<string> Name { get; init; } = () => "";
+        public Func<string>? Tooltip { get; init; }
+        public Func<object?>? Getter { get; init; }
+        public Action<JsonElement>? Setter { get; init; }
+        public double? Min { get; init; }
+        public double? Max { get; init; }
+        public double? Interval { get; init; }
+        public string[]? AllowedValues { get; init; }
+    }
+
+    public sealed class GmcmBridgeApi : IGenericModConfigMenuApi
+    {
+        private readonly object _lock = new();
+        private readonly Dictionary<string, ModConfigRecord> _mods = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentQueue<Action> _mainThreadQueue = new();
+
+        public int RegisteredCount { get { lock (_lock) { return _mods.Count; } } }
+
+        public void DrainMainThreadActions()
+        {
+            while (_mainThreadQueue.TryDequeue(out var act))
+            {
+                try { act(); } catch { }
+            }
+        }
+
+        public void Register(IManifest mod, Action reset, Action save, bool titleScreenOnly = false)
+        {
+            lock (_lock) { _mods[mod.UniqueID] = new ModConfigRecord(mod, reset, save); }
+        }
+
+        public void Unregister(IManifest mod)
+        {
+            lock (_lock) { _mods.Remove(mod.UniqueID); }
+        }
+
+        public void AddSectionTitle(IManifest mod, Func<string> text, Func<string>? tooltip = null)
+            => AddOpt(mod, new OptionEntry { FieldId = NextId(mod, null), Kind = "section", Name = text, Tooltip = tooltip });
+
+        public void AddParagraph(IManifest mod, Func<string> text)
+            => AddOpt(mod, new OptionEntry { FieldId = NextId(mod, null), Kind = "paragraph", Name = text });
+
+        public void AddImage(IManifest mod, Func<Texture2D> texture, Rectangle? texturePixelArea = null, int scale = Game1.pixelZoom) { }
+
+        public void AddBoolOption(IManifest mod, Func<bool> getValue, Action<bool> setValue, Func<string> name, Func<string>? tooltip = null, string? fieldId = null)
+        {
+            var id = NextId(mod, fieldId);
+            AddOpt(mod, new OptionEntry
+            {
+                FieldId = id, Kind = "bool", Name = name, Tooltip = tooltip,
+                Getter = () => getValue(),
+                Setter = el =>
+                {
+                    var v = el.ValueKind == JsonValueKind.True || (el.ValueKind == JsonValueKind.String && bool.TryParse(el.GetString(), out var b) && b);
+                    setValue(v);
+                    NotifyChanged(mod.UniqueID, id, v);
+                }
+            });
+        }
+
+        public void AddNumberOption(IManifest mod, Func<int> getValue, Action<int> setValue, Func<string> name, Func<string>? tooltip = null, int? min = null, int? max = null, int? interval = null, Func<int, string>? formatValue = null, string? fieldId = null)
+        {
+            var id = NextId(mod, fieldId);
+            AddOpt(mod, new OptionEntry
+            {
+                FieldId = id, Kind = "int", Name = name, Tooltip = tooltip, Min = min, Max = max, Interval = interval,
+                Getter = () => getValue(),
+                Setter = el =>
+                {
+                    int v = el.ValueKind == JsonValueKind.Number ? (int)Math.Round(el.GetDouble()) : int.Parse(el.GetString() ?? "0");
+                    setValue(v);
+                    NotifyChanged(mod.UniqueID, id, v);
+                }
+            });
+        }
+
+        public void AddNumberOption(IManifest mod, Func<float> getValue, Action<float> setValue, Func<string> name, Func<string>? tooltip = null, float? min = null, float? max = null, float? interval = null, Func<float, string>? formatValue = null, string? fieldId = null)
+        {
+            var id = NextId(mod, fieldId);
+            AddOpt(mod, new OptionEntry
+            {
+                FieldId = id, Kind = "float", Name = name, Tooltip = tooltip, Min = min, Max = max, Interval = interval,
+                Getter = () => getValue(),
+                Setter = el =>
+                {
+                    float v = el.ValueKind == JsonValueKind.Number ? (float)el.GetDouble() : float.Parse(el.GetString() ?? "0");
+                    setValue(v);
+                    NotifyChanged(mod.UniqueID, id, v);
+                }
+            });
+        }
+
+        public void AddTextOption(IManifest mod, Func<string> getValue, Action<string> setValue, Func<string> name, Func<string>? tooltip = null, string[]? allowedValues = null, Func<string, string>? formatAllowedValue = null, string? fieldId = null)
+        {
+            var id = NextId(mod, fieldId);
+            AddOpt(mod, new OptionEntry
+            {
+                FieldId = id, Kind = "text", Name = name, Tooltip = tooltip, AllowedValues = allowedValues,
+                Getter = () => getValue(),
+                Setter = el =>
+                {
+                    var v = el.GetString() ?? "";
+                    setValue(v);
+                    NotifyChanged(mod.UniqueID, id, v);
+                }
+            });
+        }
+
+        public void AddKeybind(IManifest mod, Func<SButton> getValue, Action<SButton> setValue, Func<string> name, Func<string>? tooltip = null, string? fieldId = null)
+        {
+            var id = NextId(mod, fieldId);
+            AddOpt(mod, new OptionEntry
+            {
+                FieldId = id, Kind = "keybind", Name = name, Tooltip = tooltip,
+                Getter = () => getValue().ToString(),
+                Setter = el =>
+                {
+                    if (Enum.TryParse<SButton>(el.GetString(), true, out var btn))
+                    {
+                        setValue(btn);
+                        NotifyChanged(mod.UniqueID, id, btn);
+                    }
+                }
+            });
+        }
+
+        public void AddKeybindList(IManifest mod, Func<KeybindList> getValue, Action<KeybindList> setValue, Func<string> name, Func<string>? tooltip = null, string? fieldId = null)
+        {
+            var id = NextId(mod, fieldId);
+            AddOpt(mod, new OptionEntry
+            {
+                FieldId = id, Kind = "keybind", Name = name, Tooltip = tooltip,
+                Getter = () => getValue()?.ToString() ?? "",
+                Setter = el =>
+                {
+                    var kb = KeybindList.Parse(el.GetString() ?? "");
+                    setValue(kb);
+                    NotifyChanged(mod.UniqueID, id, kb);
+                }
+            });
+        }
+
+        public void AddPage(IManifest mod, string pageId, Func<string>? pageTitle = null)
+        {
+            lock (_lock)
+            {
+                if (_mods.TryGetValue(mod.UniqueID, out var rec))
+                {
+                    rec.CurrentPageId = pageId;
+                    rec.Options.Add(new OptionEntry { FieldId = NextId(mod, null), Kind = "section", Name = pageTitle ?? (() => pageId) });
+                }
+            }
+        }
+
+        public void AddPageLink(IManifest mod, string pageId, Func<string> text, Func<string>? tooltip = null) { }
+        public void AddComplexOption(IManifest mod, Func<string> name, Action<SpriteBatch, Vector2> draw, Func<string>? tooltip = null, Action? beforeMenuOpened = null, Action? beforeSave = null, Action? afterSave = null, Action? beforeReset = null, Action? afterReset = null, Action? beforeMenuClosed = null, Func<int>? height = null, string? fieldId = null) { }
+        public void SetTitleScreenOnlyForNextOptions(IManifest mod, bool titleScreenOnly) { }
+
+        public void OnFieldChanged(IManifest mod, Action<string, object> onChange)
+        {
+            lock (_lock) { if (_mods.TryGetValue(mod.UniqueID, out var rec)) rec.ChangeHandlers.Add(onChange); }
+        }
+
+        public void OpenModMenu(IManifest mod) { }
+        public bool TryGetCurrentMenu(out IManifest? mod, out string? page) { mod = null; page = null; return false; }
+
+        private void AddOpt(IManifest mod, OptionEntry entry)
+        {
+            lock (_lock) { if (_mods.TryGetValue(mod.UniqueID, out var rec)) rec.Options.Add(entry); }
+        }
+
+        private string NextId(IManifest mod, string? fieldId)
+        {
+            if (!string.IsNullOrWhiteSpace(fieldId)) return fieldId;
+            lock (_lock) { return $"opt_{(_mods.TryGetValue(mod.UniqueID, out var rec) ? rec.Options.Count : 0)}"; }
+        }
+
+        private void NotifyChanged(string modId, string fieldId, object val)
+        {
+            lock (_lock)
+            {
+                if (_mods.TryGetValue(modId, out var rec))
+                    foreach (var h in rec.ChangeHandlers)
+                        try { h(fieldId, val); } catch { }
+            }
+        }
+
+        public object SnapshotAllMods()
+        {
+            lock (_lock)
+            {
+                return _mods.Values
+                    .OrderBy(m => m.Manifest.Name, StringComparer.OrdinalIgnoreCase)
+                    .Select(m => new
+                    {
+                        modId = m.Manifest.UniqueID,
+                        name = m.Manifest.Name,
+                        author = m.Manifest.Author,
+                        version = m.Manifest.Version.ToString(),
+                        options = m.Options.Select(o => new
+                        {
+                            fieldId = o.FieldId,
+                            kind = o.Kind,
+                            name = SafeCall(o.Name, o.FieldId),
+                            tooltip = o.Tooltip is not null ? SafeCall(o.Tooltip, "") : "",
+                            value = o.Getter is not null ? SafeObj(o.Getter) : null,
+                            min = o.Min,
+                            max = o.Max,
+                            interval = o.Interval,
+                            allowedValues = o.AllowedValues
+                        }).ToList()
+                    }).ToList();
+            }
+        }
+
+        public string? EnqueueSetOption(string modId, string fieldId, JsonElement value)
+        {
+            ModConfigRecord? rec;
+            OptionEntry? opt;
+            lock (_lock)
+            {
+                if (!_mods.TryGetValue(modId, out rec)) return "Mod not registered";
+                opt = rec.Options.FirstOrDefault(o => o.FieldId == fieldId);
+                if (opt?.Setter is null) return "Option not editable";
+            }
+            var cloned = value.Clone();
+            _mainThreadQueue.Enqueue(() => { opt.Setter(cloned); rec.Save(); });
+            return null;
+        }
+
+        public string? EnqueueResetMod(string modId)
+        {
+            ModConfigRecord? rec;
+            lock (_lock) { if (!_mods.TryGetValue(modId, out rec)) return "Mod not registered"; }
+            _mainThreadQueue.Enqueue(() => { rec.Reset(); rec.Save(); });
+            return null;
+        }
+
+        private static string SafeCall(Func<string> f, string fallback) { try { return f() ?? fallback; } catch { return fallback; } }
+        private static object? SafeObj(Func<object?> f) { try { return f(); } catch { return null; } }
+    }
+}

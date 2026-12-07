@@ -1,0 +1,437 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GameKind {
+    Steam,
+    Gog,
+    Standalone,
+}
+
+impl GameKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Steam => "Steam 正版",
+            Self::Gog => "GOG 版本",
+            Self::Standalone => "非 Steam / 独立版",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameInstallEntry {
+    pub id: String,
+    pub name: String,
+    pub game_dir: PathBuf,
+    pub kind: GameKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModLibraryEntry {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackupTier {
+    /// 轻量：仅在 Mod 变动或切换方案时备份
+    Breeze,
+    /// 标准：启动前 + Mod 变动时备份（推荐）
+    Harvest,
+    /// 高频：启动前 + Mod 变动 + 定时快照
+    Iridium,
+    /// 自定义
+    Custom,
+}
+
+impl BackupTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Breeze => "轻量（仅变动时）",
+            Self::Harvest => "标准（推荐）",
+            Self::Iridium => "高频（定时快照）",
+            Self::Custom => "自定义",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupSettings {
+    pub tier: BackupTier,
+    pub on_launch: bool,
+    pub on_mod_action: bool,
+    pub periodic_enabled: bool,
+    pub periodic_minutes: u32,
+    pub max_keep: usize,
+    pub custom_backup_dir: Option<PathBuf>,
+}
+
+impl Default for BackupSettings {
+    fn default() -> Self {
+        Self {
+            tier: BackupTier::Harvest,
+            on_launch: true,
+            on_mod_action: true,
+            periodic_enabled: false,
+            periodic_minutes: 20,
+            max_keep: 8,
+            custom_backup_dir: None,
+        }
+    }
+}
+
+impl BackupSettings {
+    pub fn apply_tier(&mut self, tier: BackupTier) {
+        self.tier = tier;
+        match tier {
+            BackupTier::Breeze => {
+                self.on_launch = false;
+                self.on_mod_action = true;
+                self.periodic_enabled = false;
+                self.periodic_minutes = 30;
+            }
+            BackupTier::Harvest => {
+                self.on_launch = true;
+                self.on_mod_action = true;
+                self.periodic_enabled = false;
+                self.periodic_minutes = 20;
+            }
+            BackupTier::Iridium => {
+                self.on_launch = true;
+                self.on_mod_action = true;
+                self.periodic_enabled = true;
+                self.periodic_minutes = 15;
+            }
+            BackupTier::Custom => {}
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub game_dir: Option<PathBuf>,
+    pub mods_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub games: Vec<GameInstallEntry>,
+    #[serde(default)]
+    pub active_game_id: Option<String>,
+    #[serde(default)]
+    pub libraries: Vec<ModLibraryEntry>,
+    #[serde(default)]
+    pub active_library_id: Option<String>,
+    #[serde(default)]
+    pub nexus_api_key: String,
+    #[serde(default)]
+    pub nexus_session_cookie: String,
+    #[serde(default)]
+    pub onboarding_dismissed: bool,
+    #[serde(default)]
+    pub backup: BackupSettings,
+    #[serde(default)]
+    pub extra_save_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub import_prefer_file_tree: bool,
+    #[serde(default)]
+    pub auto_translate_zh: bool,
+    #[serde(default = "default_true")]
+    pub show_mod_profiler: bool,
+    #[serde(default)]
+    pub enable_debug_mode: bool,
+    #[serde(default = "default_true")]
+    pub auto_switch_english_ime: bool,
+    #[serde(default = "default_theme_id")]
+    pub active_theme_id: String,
+    #[serde(default = "default_wiki_lang")]
+    pub wiki_lang: String,
+    #[serde(default)]
+    pub enable_vfs_beta: bool,
+    #[serde(default = "default_true")]
+    pub enable_companion_mod: bool,
+    #[serde(default = "default_true")]
+    pub companion_ingame_hud: bool,
+    #[serde(default)]
+    pub god_mode_enabled: bool,
+    #[serde(default = "default_ui_lang")]
+    pub ui_lang: String,
+    #[serde(default)]
+    pub wiki_recent_searches: Vec<String>,
+    #[serde(default)]
+    pub cloud_sync: crate::cloud_sync::CloudSyncConfig,
+    #[serde(default = "default_true")]
+    pub timelapse_auto_capture: bool,
+}
+
+
+pub fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME").map(PathBuf::from)
+    }
+}
+
+impl AppConfig {
+    /// Portable data directory:
+    /// - macOS: stored cleanly INSIDE `JunimoBox.app/Contents/MacOS/JunimoBoxData` (no external sibling folder!).
+    /// - Windows/Linux: prefers internal/OS appdata without cluttering sibling folders next to the single .exe.
+    pub fn portable_root_candidate() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        #[cfg(target_os = "macos")]
+        {
+            // Store directly inside JunimoBox.app/Contents/MacOS/JunimoBoxData
+            if let Some(macos_dir) = exe.parent() {
+                let inside = macos_dir.join("JunimoBoxData");
+                if inside.is_dir() {
+                    return Some(inside);
+                }
+                // Legacy compatibility: if user already had an external JunimoBoxData next to .app, keep reading it
+                if let Some(legacy_parent) = exe
+                    .ancestors()
+                    .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+                    .and_then(|app| app.parent())
+                {
+                    let legacy = legacy_parent.join("JunimoBoxData");
+                    if legacy.is_dir() {
+                        return Some(legacy);
+                    }
+                }
+                return Some(inside);
+            }
+        }
+        let base = exe.parent()?;
+        Some(base.join("JunimoBoxData"))
+    }
+
+    pub fn is_portable_active() -> bool {
+        Self::portable_root_candidate()
+            .map(|p| p.is_dir())
+            .unwrap_or(false)
+    }
+
+    pub fn enable_portable_mode() -> Result<PathBuf, String> {
+        let dir = Self::portable_root_candidate()
+            .ok_or_else(|| "无法确定程序所在目录".to_string())?;
+        fs::create_dir_all(&dir).map_err(|e| format!("创建便携数据目录失败: {e}"))?;
+        Ok(dir)
+    }
+
+    pub fn disable_portable_mode() -> Result<(), String> {
+        if let Some(dir) = Self::portable_root_candidate() {
+            if dir.is_dir() {
+                fs::remove_dir_all(&dir).map_err(|e| format!("移除便携目录失败: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn data_root_dir() -> PathBuf {
+        if let Some(portable) = Self::portable_root_candidate() {
+            if portable.is_dir() {
+                return portable;
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+                return appdata.join("JunimoBox");
+            }
+        }
+        let home = user_home_dir().unwrap_or_else(std::env::temp_dir);
+        home.join(".junimobox")
+    }
+
+    pub fn app_support_dir() -> Option<PathBuf> {
+        if Self::is_portable_active() {
+            return Some(Self::data_root_dir());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            return std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .map(|d| d.join("JunimoBox"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return user_home_dir().map(|h| h.join("Library/Application Support/JunimoBox"));
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            user_home_dir().map(|h| h.join(".config/junimobox"))
+        }
+    }
+
+    fn config_path() -> PathBuf {
+        Self::data_root_dir().join("config.json")
+    }
+
+    /// Canonical space-free nxm:// IPC queue path shared by macOS AppleEvent helper in both Portable & Native mode.
+    pub fn nxm_queue_path() -> Option<PathBuf> {
+        let home = user_home_dir()?;
+        Some(home.join(".junimobox_nxm_queue.txt"))
+    }
+
+    pub fn load() -> Self {
+        let mut cfg: Self = fs::read_to_string(Self::config_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .or_else(|| {
+                // Backward compatibility with previous Application Support location
+                Self::app_support_dir()
+                    .map(|d| d.join("config.json"))
+                    .and_then(|p| fs::read_to_string(p).ok())
+                    .and_then(|s| serde_json::from_str(&s).ok())
+            })
+            .unwrap_or_default();
+
+        if cfg.libraries.is_empty() {
+            let default_lib = Self::data_root_dir().join("library");
+            let _ = fs::create_dir_all(&default_lib);
+            cfg.libraries.push(ModLibraryEntry {
+                id: "default_lib".into(),
+                name: if Self::is_portable_active() {
+                    "便携默认 MOD 库".into()
+                } else {
+                    "本机默认 MOD 库".into()
+                },
+                path: default_lib,
+            });
+            cfg.active_library_id = Some("default_lib".into());
+        }
+        if cfg.active_library_id.is_none() {
+            cfg.active_library_id = cfg.libraries.first().map(|l| l.id.clone());
+        }
+        cfg
+    }
+
+    pub fn save(&self) {
+        let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = fs::write(path, json);
+        }
+    }
+
+    pub fn active_library_path(&self) -> PathBuf {
+        if let Some(id) = &self.active_library_id {
+            if let Some(lib) = self.libraries.iter().find(|l| &l.id == id) {
+                let _ = fs::create_dir_all(&lib.path);
+                return lib.path.clone();
+            }
+        }
+        let fallback = Self::data_root_dir().join("library");
+        let _ = fs::create_dir_all(&fallback);
+        fallback
+    }
+
+    pub fn active_game_dir(&self) -> Option<PathBuf> {
+        if let Some(id) = &self.active_game_id {
+            if let Some(g) = self.games.iter().find(|g| &g.id == id) {
+                return Some(g.game_dir.clone());
+            }
+        }
+        self.game_dir.clone()
+    }
+
+    pub fn upsert_game(&mut self, name: String, game_dir: PathBuf, kind: GameKind) {
+        if let Some(existing) = self.games.iter_mut().find(|g| g.game_dir == game_dir) {
+            existing.name = name;
+            existing.kind = kind;
+            self.active_game_id = Some(existing.id.clone());
+        } else {
+            let id = format!("game_{}", self.games.len() + 1);
+            self.games.push(GameInstallEntry {
+                id: id.clone(),
+                name,
+                game_dir: game_dir.clone(),
+                kind,
+            });
+            self.active_game_id = Some(id);
+        }
+        self.game_dir = Some(game_dir);
+        self.save();
+    }
+
+    pub fn add_library(&mut self, name: String, path: PathBuf) {
+        let _ = fs::create_dir_all(&path);
+        if let Some(existing) = self.libraries.iter().find(|l| l.path == path) {
+            self.active_library_id = Some(existing.id.clone());
+        } else {
+            let id = format!("lib_{}", self.libraries.len() + 1);
+            self.libraries.push(ModLibraryEntry {
+                id: id.clone(),
+                name,
+                path,
+            });
+            self.active_library_id = Some(id);
+        }
+        self.save();
+    }
+
+    pub fn backup_root_dir(&self) -> PathBuf {
+        let dir = self
+            .backup
+            .custom_backup_dir
+            .clone()
+            .unwrap_or_else(|| Self::data_root_dir().join("backups"));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub fn infer_game_kind(path: &Path) -> GameKind {
+        let s = path.to_string_lossy().to_lowercase();
+        if s.contains("steam") {
+            GameKind::Steam
+        } else if s.contains("gog") {
+            GameKind::Gog
+        } else {
+            GameKind::Standalone
+        }
+    }
+
+    pub fn all_save_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        if let Some(default_saves) = crate::backup::stardew_saves_dir() {
+            if default_saves.is_dir() {
+                roots.push(default_saves);
+            }
+        }
+        for p in &self.extra_save_dirs {
+            if p.is_dir() && !roots.contains(p) {
+                roots.push(p.clone());
+            }
+        }
+        roots
+    }
+
+    pub fn import_from_backup_file(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path).map_err(|e| format!("读取备份配置失败: {e}"))?;
+        let mut cfg: Self = serde_json::from_str(&raw).map_err(|e| format!("配置格式无效: {e}"))?;
+        cfg.onboarding_dismissed = true;
+        cfg.save();
+        Ok(cfg)
+    }
+}
+fn default_true() -> bool {
+    true
+}
+
+fn default_theme_id() -> String {
+    crate::theme_registry::DEFAULT_THEME_ID.to_string()
+}
+
+fn default_wiki_lang() -> String {
+    "zh".to_string()
+}
+
+fn default_ui_lang() -> String {
+    crate::i18n::detect_system_lang().code().to_string()
+}

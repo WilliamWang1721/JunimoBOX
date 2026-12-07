@@ -1,0 +1,1577 @@
+use crate::config::AppConfig;
+use crate::gmcm::GmcmModSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const COMPANION_GATEWAY_BASE: &str = "http://127.0.0.1:24649";
+pub const COMPANION_MOD_FOLDER: &str = "JunimoBox.Companion";
+pub const COMPANION_VERSION: &str = "3.6.0";
+
+// ==================== Raw Telemetry DTOs (1:1 with C# Companion Mod) ====================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawGameState {
+    #[serde(default)]
+    pub snapshot_seq: u64,
+    #[serde(default)]
+    pub captured_at_unix: i64,
+    #[serde(default)]
+    pub is_loaded: bool,
+    #[serde(default)]
+    pub is_paused: bool,
+    #[serde(default)]
+    pub is_multiplayer: bool,
+    #[serde(default)]
+    pub hud_enabled: bool,
+    #[serde(default)]
+    pub time_frozen: bool,
+    #[serde(default)]
+    pub loaded_mod_count: i32,
+
+    #[serde(default)]
+    pub save_folder: String,
+    #[serde(default)]
+    pub player_name: String,
+    #[serde(default)]
+    pub farm_name: String,
+    #[serde(default)]
+    pub farm_type: i32,
+    #[serde(default)]
+    pub year: i32,
+    #[serde(default)]
+    pub season: String,
+    #[serde(default)]
+    pub day_of_month: i32,
+    #[serde(default)]
+    pub day_of_week: i32,
+    #[serde(default)]
+    pub time_of_day: i32,
+    #[serde(default)]
+    pub current_location: String,
+
+    #[serde(default)]
+    pub daily_luck: f64,
+    #[serde(default)]
+    pub luck_level: i32,
+    #[serde(default)]
+    pub weather_today: String,
+    #[serde(default)]
+    pub weather_tomorrow: String,
+    #[serde(default)]
+    pub weather_island_tomorrow: String,
+    #[serde(default)]
+    pub is_green_rain_tomorrow: bool,
+
+    #[serde(default)]
+    pub festival_today: String,
+    #[serde(default)]
+    pub is_wedding_today: bool,
+    #[serde(default)]
+    pub traveling_cart_today: bool,
+    #[serde(default)]
+    pub bookseller_today: bool,
+    #[serde(default)]
+    pub queen_of_sauce_today: bool,
+    #[serde(default)]
+    pub birthday_npcs: Vec<String>,
+
+    #[serde(default)]
+    pub money: i64,
+    #[serde(default)]
+    pub total_money_earned: i64,
+    #[serde(default)]
+    pub qi_gems: i64,
+    #[serde(default)]
+    pub club_coins: i64,
+    #[serde(default)]
+    pub stamina: i64,
+    #[serde(default)]
+    pub max_stamina: i64,
+    #[serde(default)]
+    pub health: i64,
+    #[serde(default)]
+    pub max_health: i64,
+    #[serde(default)]
+    pub max_items: i64,
+    #[serde(default)]
+    pub farming_level: i64,
+    #[serde(default)]
+    pub mining_level: i64,
+    #[serde(default)]
+    pub foraging_level: i64,
+    #[serde(default)]
+    pub fishing_level: i64,
+    #[serde(default)]
+    pub combat_level: i64,
+    #[serde(default)]
+    pub deepest_mine_level: i32,
+    #[serde(default)]
+    pub stardrops_found: i32,
+    #[serde(default)]
+    pub golden_walnuts: i32,
+    #[serde(default)]
+    pub museum_donations: i32,
+    #[serde(default)]
+    pub is_joja_member: bool,
+
+    #[serde(default)]
+    pub shipping_bin_count: i32,
+    #[serde(default)]
+    pub shipping_bin_value: i64,
+    #[serde(default)]
+    pub farm_crops_total: i32,
+    #[serde(default)]
+    pub farm_crops_ready: i32,
+    #[serde(default)]
+    pub farm_crops_need_water: i32,
+    #[serde(default)]
+    pub greenhouse_crops_total: i32,
+    #[serde(default)]
+    pub greenhouse_crops_ready: i32,
+    #[serde(default)]
+    pub machines_ready: i32,
+    #[serde(default)]
+    pub machines_working: i32,
+    #[serde(default)]
+    pub animals_total: i32,
+    #[serde(default)]
+    pub animals_unpetted: i32,
+    #[serde(default)]
+    pub animals_produce_ready: i32,
+
+    #[serde(default)]
+    pub bundle_rooms: Vec<RawBundleRoom>,
+    #[serde(default)]
+    pub bundles: Vec<RawBundleInfo>,
+    #[serde(default)]
+    pub npcs: Vec<RawNpcInfo>,
+    #[serde(default)]
+    pub quests: Vec<RawQuestInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawBundleRoom {
+    #[serde(default)]
+    pub room_id: i32,
+    #[serde(default)]
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawBundleInfo {
+    #[serde(default)]
+    pub bundle_id: i32,
+    #[serde(default)]
+    pub room_key: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub required_count: i32,
+    #[serde(default)]
+    pub completed_slots: i32,
+    #[serde(default)]
+    pub is_complete: bool,
+    #[serde(default)]
+    pub items: Vec<RawBundleItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawBundleItem {
+    #[serde(default)]
+    pub item_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub count: i32,
+    #[serde(default)]
+    pub quality: i32,
+    #[serde(default)]
+    pub submitted: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawNpcInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub points: i32,
+    #[serde(default)]
+    pub hearts: i32,
+    #[serde(default)]
+    pub max_hearts: i32,
+    #[serde(default)]
+    pub talked_today: bool,
+    #[serde(default)]
+    pub gifts_today: i32,
+    #[serde(default)]
+    pub gifts_this_week: i32,
+    #[serde(default)]
+    pub birthday_season: String,
+    #[serde(default)]
+    pub birthday_day: i32,
+    #[serde(default)]
+    pub is_birthday_today: bool,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub location: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawQuestInfo {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub objective: String,
+    #[serde(default)]
+    pub days_left: i32,
+}
+
+// ==================== God Edit & Command Payloads ====================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GodEditPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub money: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub money_delta: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_money_earned: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qi_gems: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub club_coins: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stamina: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_stamina: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_health: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refill_vitals: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub farming_level: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mining_level: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub foraging_level: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fishing_level: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub combat_level: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub player_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub farm_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_of_day: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freeze_time: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weather_tomorrow: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedCommandPayload {
+    pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bool_value: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub int_value: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub string_value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GiveItemPayload {
+    pub item_id: String,
+    pub count: i32,
+    pub quality: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameItemEntry {
+    pub qualified_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub price: i64,
+}
+
+pub fn builtin_stardew_items() -> Vec<GameItemEntry> {
+    let raw: &[(&str, &str, &str)] = &[
+        ("(O)74", "五彩碎片 (Prismatic Shard)", "稀有神器"),
+        ("(O)434", "星之果实 (Stardrop)", "稀有神器"),
+        ("(O)279", "魔法糖冰棍 (Magic Rock Candy)", "稀有神器"),
+        ("(O)373", "黄金南瓜 (Golden Pumpkin)", "稀有神器"),
+        ("(O)797", "珍珠 (Pearl)", "稀有神器"),
+        ("(O)858", "齐钻 (Qi Gem)", "稀有神器"),
+        ("(O)910", "放射性矿石 (Radioactive Ore)", "矿物材料"),
+        ("(O)909", "放射性矿锭 (Radioactive Bar)", "矿物材料"),
+        ("(O)337", "铱锭 (Iridium Bar)", "矿物材料"),
+        ("(O)386", "铱矿石 (Iridium Ore)", "矿物材料"),
+        ("(O)336", "金锭 (Gold Bar)", "矿物材料"),
+        ("(O)335", "铁锭 (Iron Bar)", "矿物材料"),
+        ("(O)334", "铜锭 (Copper Bar)", "矿物材料"),
+        ("(O)787", "电池组 (Battery Pack)", "矿物材料"),
+        ("(O)382", "煤炭 (Coal)", "矿物材料"),
+        ("(O)388", "木材 (Wood)", "矿物材料"),
+        ("(O)709", "硬木 (Hardwood)", "矿物材料"),
+        ("(O)390", "石头 (Stone)", "矿物材料"),
+        ("(O)72", "钻石 (Diamond)", "矿物材料"),
+        ("(O)454", "上古水果 (Ancient Fruit)", "作物与酒"),
+        ("(O)499", "上古种子 (Ancient Seeds)", "作物与酒"),
+        ("(O)268", "杨桃 (Starfruit)", "作物与酒"),
+        ("(O)486", "杨桃种子 (Starfruit Seeds)", "作物与酒"),
+        ("(O)417", "宝石甜莓 (Sweet Gem Berry)", "作物与酒"),
+        ("(O)348", "果酒 (Wine)", "作物与酒"),
+        ("(O)253", "三倍浓缩咖啡 (Triple Shot Espresso)", "作物与酒"),
+        ("(O)226", "香辣鳗鱼 (Spicy Eel)", "作物与酒"),
+        ("(O)645", "铱制洒水器 (Iridium Sprinkler)", "农具机器"),
+        ("(O)915", "加压喷头 (Pressure Nozzle)", "农具机器"),
+        ("(BC)12", "小桶 (Keg)", "农具机器"),
+        ("(BC)15", "罐头瓶 (Preserves Jar)", "农具机器"),
+        ("(BC)163", "木桶/陈酿桶 (Cask)", "农具机器"),
+        ("(BC)21", "宝石复制机 (Crystalarium)", "农具机器"),
+        ("(BC)272", "自动抚摸机 (Auto-Petter)", "农具机器"),
+        ("(BC)165", "自动采集器 (Auto-Grabber)", "农具机器"),
+        ("(BC)9", "避雷针 (Lightning Rod)", "农具机器"),
+        ("(BC)231", "太阳能板 (Solar Panel)", "农具机器"),
+        ("(W)4", "银河剑 (Galaxy Sword)", "武器装备"),
+        ("(W)62", "无限之刃 (Infinity Blade)", "武器装备"),
+        ("(O)527", "铱环 (Iridium Band)", "武器装备"),
+        ("(O)859", "幸运戒指 (Lucky Ring)", "武器装备"),
+        ("(O)163", "传说之鱼 (Legend)", "鱼类图鉴"),
+    ];
+    raw.iter()
+        .map(|(id, name, cat)| GameItemEntry {
+            qualified_id: (*id).to_string(),
+            display_name: (*name).to_string(),
+            category: (*cat).to_string(),
+            price: 0,
+        })
+        .collect()
+}
+
+// ==================== Pure-Rust Derived Analytics (Zero Computation in C#) ====================
+
+#[derive(Debug, Clone)]
+pub struct BundleRoomSummary {
+    pub room_key: String,
+    pub room_label: String,
+    pub completed: usize,
+    pub total: usize,
+    pub bundles: Vec<RawBundleInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MissingBundleItem {
+    pub room_label: String,
+    pub bundle_name: String,
+    pub item_name: String,
+    pub count: i32,
+    pub quality_label: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub struct DerivedDashboard {
+    pub calendar_label: String,
+    pub time_label: String,
+    pub luck_tier: u8, // 0=worst .. 4=best
+    pub luck_label: &'static str,
+    pub luck_percent_label: String,
+    pub weather_today_label: &'static str,
+    pub weather_tomorrow_label: &'static str,
+    pub weather_island_label: &'static str,
+    pub today_reminders: Vec<String>,
+    pub farm_todo_count: i32,
+    pub room_summaries: Vec<BundleRoomSummary>,
+    pub total_bundles: usize,
+    pub completed_bundles: usize,
+    pub missing_bundle_items: Vec<MissingBundleItem>,
+    pub npcs_sorted: Vec<RawNpcInfo>,
+    pub npc_talked_today: usize,
+    pub npc_gifted_today: usize,
+    pub npc_maxed_hearts: usize,
+}
+
+pub fn format_stardew_time(time_of_day: i32) -> String {
+    let h = (time_of_day / 100) % 24;
+    let m = (time_of_day % 100).clamp(0, 59);
+    format!("{h:02}:{m:02}")
+}
+
+pub fn season_to_cn(season: &str) -> &'static str {
+    match season.to_lowercase().as_str() {
+        "spring" | "0" => "春",
+        "summer" | "1" => "夏",
+        "fall" | "autumn" | "2" => "秋",
+        "winter" | "3" => "冬",
+        _ => "春",
+    }
+}
+
+pub fn weekday_to_cn(day_of_month: i32) -> &'static str {
+    match day_of_month % 7 {
+        1 => "周一",
+        2 => "周二",
+        3 => "周三",
+        4 => "周四",
+        5 => "周五",
+        6 => "周六",
+        0 => "周日",
+        _ => "",
+    }
+}
+
+pub fn weather_to_cn(raw: &str) -> &'static str {
+    match raw.trim().to_lowercase().as_str() {
+        "sun" | "sunny" | "0" => "晴天",
+        "rain" | "1" => "下雨",
+        "wind" | "debris" | "2" => "微风",
+        "storm" | "lightning" | "3" => "雷雨",
+        "festival" | "4" => "节日晴天",
+        "snow" | "5" => "下雪",
+        "wedding" | "6" => "婚礼晴天",
+        "greenrain" | "green_rain" => "绿雨",
+        "" => "未知",
+        _ => "晴天",
+    }
+}
+
+pub fn luck_analysis(daily_luck: f64) -> (u8, &'static str, String) {
+    let pct = (daily_luck * 100.0).round() as i32;
+    let pct_label = if pct >= 0 {
+        format!("+{pct}%")
+    } else {
+        format!("{pct}%")
+    };
+    if daily_luck >= 0.07 {
+        (4, "极佳 · 星灵非常高兴", pct_label)
+    } else if daily_luck >= 0.02 {
+        (3, "良好 · 星灵心情不错", pct_label)
+    } else if daily_luck > -0.02 {
+        (2, "平平 · 星灵情绪稳定", pct_label)
+    } else if daily_luck > -0.07 {
+        (1, "欠佳 · 星灵有点烦躁", pct_label)
+    } else {
+        (0, "极差 · 星灵非常不满", pct_label)
+    }
+}
+
+pub fn room_key_to_cn(room_key: &str) -> &'static str {
+    match room_key.trim().to_lowercase().as_str() {
+        "crafts room" | "craftsroom" => "工艺室",
+        "pantry" => "茶水间",
+        "fish tank" | "fishtank" => "鱼缸",
+        "boiler room" | "boilerroom" => "锅炉房",
+        "bulletin board" | "bulletinboard" => "布告栏",
+        "vault" => "金库",
+        "abandoned jojamart" | "abandonedjojamart" => "废弃 Joja 超市",
+        _ => "其他房间",
+    }
+}
+
+pub fn quality_to_cn(q: i32) -> &'static str {
+    match q {
+        1 => "银星",
+        2 => "金星",
+        4 => "铱星",
+        _ => "普通",
+    }
+}
+
+/// Pure-Rust analytics engine: transforms raw C# API telemetry into complete dashboard metrics.
+pub fn compute_derived(raw: &RawGameState) -> DerivedDashboard {
+    let time_label = format_stardew_time(raw.time_of_day);
+    let calendar_label = format!(
+        "第 {} 年 · {}季 第 {} 日（{}）",
+        raw.year.max(1),
+        season_to_cn(&raw.season),
+        raw.day_of_month.max(1),
+        weekday_to_cn(raw.day_of_month.max(1))
+    );
+
+    let (luck_tier, luck_label, luck_percent_label) = luck_analysis(raw.daily_luck);
+    let weather_today_label = weather_to_cn(&raw.weather_today);
+    let weather_tomorrow_label = if raw.is_green_rain_tomorrow {
+        "绿雨"
+    } else {
+        weather_to_cn(&raw.weather_tomorrow)
+    };
+    let weather_island_label = weather_to_cn(&raw.weather_island_tomorrow);
+
+    let mut today_reminders = Vec::new();
+    if !raw.festival_today.is_empty() {
+        today_reminders.push(format!("今日节日：{}", raw.festival_today));
+    }
+    if raw.is_wedding_today {
+        today_reminders.push("今日婚礼".into());
+    }
+    if !raw.birthday_npcs.is_empty() {
+        today_reminders.push(format!("今日生日：{}", raw.birthday_npcs.join("、")));
+    }
+    if raw.traveling_cart_today {
+        today_reminders.push("旅行货车（猪车）今日营业".into());
+    }
+    if raw.bookseller_today {
+        today_reminders.push("书商今日在镇上营业".into());
+    }
+    if raw.queen_of_sauce_today {
+        today_reminders.push("电视「酱料女皇」今日播出".into());
+    }
+    if raw.is_green_rain_tomorrow {
+        today_reminders.push("明日将迎来特殊天气：绿雨".into());
+    }
+
+    let farm_todo_count = raw.farm_crops_ready
+        + raw.farm_crops_need_water
+        + raw.greenhouse_crops_ready
+        + raw.machines_ready
+        + raw.animals_unpetted
+        + raw.animals_produce_ready;
+
+    // Group bundles by room in Rust
+    let mut room_map: BTreeMap<String, Vec<RawBundleInfo>> = BTreeMap::new();
+    let mut missing_bundle_items = Vec::new();
+    let mut completed_bundles = 0usize;
+    for b in &raw.bundles {
+        if b.is_complete {
+            completed_bundles += 1;
+        } else {
+            let rl = room_key_to_cn(&b.room_key).to_string();
+            for item in &b.items {
+                if !item.submitted {
+                    missing_bundle_items.push(MissingBundleItem {
+                        room_label: rl.clone(),
+                        bundle_name: b.name.clone(),
+                        item_name: item.display_name.clone(),
+                        count: item.count,
+                        quality_label: quality_to_cn(item.quality),
+                    });
+                }
+            }
+        }
+        room_map.entry(b.room_key.clone()).or_default().push(b.clone());
+    }
+
+    let mut room_summaries: Vec<BundleRoomSummary> = room_map
+        .into_iter()
+        .map(|(rk, mut bundles)| {
+            bundles.sort_by_key(|b| (b.is_complete, b.bundle_id));
+            let done = bundles.iter().filter(|b| b.is_complete).count();
+            let tot = bundles.len();
+            BundleRoomSummary {
+                room_label: room_key_to_cn(&rk).to_string(),
+                room_key: rk,
+                completed: done,
+                total: tot,
+                bundles,
+            }
+        })
+        .collect();
+    room_summaries.sort_by_key(|r| (r.completed == r.total, r.room_label.clone()));
+
+    let mut npcs_sorted = raw.npcs.clone();
+    npcs_sorted.sort_by(|a, b| {
+        b.is_birthday_today
+            .cmp(&a.is_birthday_today)
+            .then_with(|| b.points.cmp(&a.points))
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+
+    let npc_talked_today = npcs_sorted.iter().filter(|n| n.talked_today).count();
+    let npc_gifted_today = npcs_sorted.iter().filter(|n| n.gifts_today > 0).count();
+    let npc_maxed_hearts = npcs_sorted
+        .iter()
+        .filter(|n| n.max_hearts > 0 && n.hearts >= n.max_hearts)
+        .count();
+
+    DerivedDashboard {
+        calendar_label,
+        time_label,
+        luck_tier,
+        luck_label,
+        luck_percent_label,
+        weather_today_label,
+        weather_tomorrow_label,
+        weather_island_label,
+        today_reminders,
+        farm_todo_count,
+        room_summaries,
+        total_bundles: raw.bundles.len(),
+        completed_bundles,
+        missing_bundle_items,
+        npcs_sorted,
+        npc_talked_today,
+        npc_gifted_today,
+        npc_maxed_hearts,
+    }
+}
+
+// ==================== Save-MTIME-Aware Persistent Cache ====================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheFreshness {
+    /// Live stream from running game
+    Live,
+    /// Offline cache matches save file mtime exactly (instant resume without opening save!)
+    ExactMatch,
+    /// Save file was modified after last cache capture
+    SaveUpdated,
+    /// Cached save folder no longer exists on disk
+    SaveMissing,
+}
+
+impl CacheFreshness {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::Live => "● 实时同步中",
+            Self::ExactMatch => "离线缓存 · 存档未变",
+            Self::SaveUpdated => "存档已更新 · 进入游戏自动同步",
+            Self::SaveMissing => "历史缓存",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedCompanionRecord {
+    pub save_folder: String,
+    pub save_mtime_secs: u64,
+    pub cached_at_unix: u64,
+    pub state: RawGameState,
+}
+
+pub fn companion_cache_dir() -> PathBuf {
+    let dir = AppConfig::data_root_dir().join("companion_cache");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// Computes the latest modification timestamp (Unix seconds) of a Stardew Valley save folder
+/// by checking its main save XML and SaveGameInfo files.
+pub fn compute_save_mtime(save_roots: &[PathBuf], save_folder: &str) -> Option<u64> {
+    if save_folder.is_empty() {
+        return None;
+    }
+    let mut newest: Option<u64> = None;
+    for root in save_roots {
+        let dir = root.join(save_folder);
+        if !dir.is_dir() {
+            continue;
+        }
+        for candidate in [dir.join(save_folder), dir.join("SaveGameInfo")] {
+            if let Ok(meta) = fs::metadata(&candidate) {
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
+                        let secs = dur.as_secs();
+                        newest = Some(newest.map_or(secs, |prev| prev.max(secs)));
+                    }
+                }
+            }
+        }
+    }
+    newest
+}
+
+pub fn sanitize_cache_filename(save_folder: &str) -> String {
+    save_folder
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub fn save_cached_state(
+    cache_dir: &Path,
+    save_roots: &[PathBuf],
+    state: &RawGameState,
+) -> Result<(), String> {
+    if !state.is_loaded || state.save_folder.trim().is_empty() {
+        return Ok(());
+    }
+    let _ = fs::create_dir_all(cache_dir);
+    let mtime = compute_save_mtime(save_roots, &state.save_folder).unwrap_or(0);
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let record = CachedCompanionRecord {
+        save_folder: state.save_folder.clone(),
+        save_mtime_secs: mtime,
+        cached_at_unix: now_unix,
+        state: state.clone(),
+    };
+    let filename = format!("{}.json", sanitize_cache_filename(&state.save_folder));
+    let target = cache_dir.join(filename);
+    let json = serde_json::to_string(&record).map_err(|e| format!("缓存序列化失败: {e}"))?;
+    fs::write(&target, json).map_err(|e| format!("写入看板缓存失败: {e}"))
+}
+
+pub fn load_all_cached_states(
+    cache_dir: &Path,
+    save_roots: &[PathBuf],
+) -> Vec<(CachedCompanionRecord, CacheFreshness)> {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(rec) = serde_json::from_str::<CachedCompanionRecord>(&raw) else {
+            continue;
+        };
+        let freshness = match compute_save_mtime(save_roots, &rec.save_folder) {
+            None => CacheFreshness::SaveMissing,
+            Some(cur_mtime) if rec.save_mtime_secs == 0 || cur_mtime == rec.save_mtime_secs => {
+                CacheFreshness::ExactMatch
+            }
+            Some(_) => CacheFreshness::SaveUpdated,
+        };
+        out.push((rec, freshness));
+    }
+    out.sort_by(|a, b| b.0.cached_at_unix.cmp(&a.0.cached_at_unix));
+    out
+}
+
+// ==================== Companion Mod Installation (Direct to Game Dir) ====================
+
+#[derive(Debug, Clone)]
+pub enum CompanionInstallStatus {
+    Installed {
+        path: PathBuf,
+        version: String,
+        has_dll: bool,
+        gmcm_takeover: bool,
+    },
+    NotInstalled {
+        target_path: PathBuf,
+    },
+    NoGameDir,
+}
+
+/// Locates the bundled JunimoBox.Companion mod folder (or dev build folder).
+pub fn locate_companion_source_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(contents) = exe.parent().and_then(|p| p.parent()) {
+            candidates.push(contents.join("Resources/Companion"));
+            candidates.push(contents.join("Resources/GmcmBridge"));
+        }
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("Companion"));
+            candidates.push(dir.join("GmcmBridge"));
+        }
+    }
+    candidates.push(PathBuf::from("companion_mod/bin/Release/net6.0"));
+    candidates.push(PathBuf::from("dist/Companion"));
+    candidates.push(PathBuf::from("companion_mod"));
+
+    // Prefer a directory that already contains the compiled DLL
+    if let Some(found) = candidates.iter().find(|p| {
+        p.join("JunimoBox.Companion.dll").is_file() && p.join("manifest.json").is_file()
+    }) {
+        return Some(found.clone());
+    }
+    // Fallback to source/manifest directory so installation status & packaging remain transparent
+    candidates
+        .into_iter()
+        .find(|p| p.join("manifest.json").is_file())
+}
+
+fn dir_has_standalone_gmcm(mods_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(mods_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if name.contains("genericmodconfigmenu")
+            && name != "junimobox.gmcmbridge"
+            && name != "junimobox.companion"
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn copy_dir_contents(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("创建目录失败: {e}"))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("读取伴生模组源目录失败: {e}"))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        // Skip source/build junk if copying from dev tree
+        if matches!(
+            name_str.as_ref(),
+            "bin" | "obj" | ".DS_Store" | "ModEntry.cs" | "IGenericModConfigMenuApi.cs" | "JunimoBox.Companion.csproj"
+        ) {
+            continue;
+        }
+        let target = dst.join(&name);
+        if p.is_file() {
+            fs::copy(&p, &target).map_err(|e| format!("复制伴生模组文件失败: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_companion_manifest(dst_dir: &Path, gmcm_takeover: bool) -> Result<(), String> {
+    let unique_id = if gmcm_takeover {
+        "spacechase0.GenericModConfigMenu"
+    } else {
+        "JunimoBox.Companion"
+    };
+    let manifest = serde_json::json!({
+        "Name": "JunimoBox Companion",
+        "Author": "JunimoBox",
+        "Version": COMPANION_VERSION,
+        "MinimumApiVersion": "4.0.0",
+        "Description": "Unified high-performance companion gateway for JunimoBox: live HUD & telemetry, GMCM bridge, screenshots, and UpdateTicked live commands.",
+        "UniqueID": unique_id,
+        "EntryDll": "JunimoBox.Companion.dll"
+    });
+    let pretty = serde_json::to_string_pretty(&manifest).map_err(|e| format!("{e}"))?;
+    fs::write(dst_dir.join("manifest.json"), pretty)
+        .map_err(|e| format!("写入伴生模组 manifest.json 失败: {e}"))
+}
+
+fn remove_path_safely(p: &Path) -> Result<(), String> {
+    let Ok(meta) = fs::symlink_metadata(p) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() {
+        #[cfg(target_os = "windows")]
+        {
+            fs::remove_dir(p)
+                .or_else(|_| fs::remove_file(p))
+                .map_err(|e| format!("移除链接失败: {e}"))?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            fs::remove_file(p).map_err(|e| format!("移除符号链接失败: {e}"))?;
+        }
+    } else if meta.is_dir() {
+        fs::remove_dir_all(p).map_err(|e| format!("移除目录失败: {e}"))?;
+    } else {
+        fs::remove_file(p).map_err(|e| format!("移除文件失败: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Installs JunimoBox.Companion directly into `<game_dir>/Mods/JunimoBox.Companion`.
+pub fn install_companion_to_game_dir(game_dir: &Path) -> Result<CompanionInstallStatus, String> {
+    let mods_dir = game_dir.join("Mods");
+    fs::create_dir_all(&mods_dir).map_err(|e| format!("无法创建游戏 Mods 目录: {e}"))?;
+
+    // Clean up legacy JunimoBox.GmcmBridge if present
+    let _ = remove_path_safely(&mods_dir.join("JunimoBox.GmcmBridge"));
+
+    let dst = mods_dir.join(COMPANION_MOD_FOLDER);
+    let _ = remove_path_safely(&dst);
+    fs::create_dir_all(&dst).map_err(|e| format!("创建伴生模组目录失败: {e}"))?;
+
+    if let Some(src) = locate_companion_source_dir() {
+        copy_dir_contents(&src, &dst)?;
+    }
+
+    let gmcm_takeover = !dir_has_standalone_gmcm(&mods_dir);
+    write_companion_manifest(&dst, gmcm_takeover)?;
+
+    Ok(inspect_companion_status(Some(game_dir)))
+}
+
+/// Uninstalls JunimoBox.Companion directly from `<game_dir>/Mods/JunimoBox.Companion`.
+pub fn uninstall_companion_from_game_dir(game_dir: &Path) -> Result<(), String> {
+    let mods_dir = game_dir.join("Mods");
+    remove_path_safely(&mods_dir.join(COMPANION_MOD_FOLDER))?;
+    let _ = remove_path_safely(&mods_dir.join("JunimoBox.GmcmBridge"));
+    Ok(())
+}
+
+/// Ensures JunimoBox.Companion is linked into an isolated `--mods-path` profile directory
+/// from the game directory's `Mods/JunimoBox.Companion` when enabled, or removed when disabled.
+pub fn ensure_companion_in_profile(
+    game_dir: &Path,
+    profile_mods_dir: &Path,
+    enabled: bool,
+) -> Result<bool, String> {
+    let profile_dst = profile_mods_dir.join(COMPANION_MOD_FOLDER);
+    let _ = remove_path_safely(&profile_mods_dir.join("JunimoBox.GmcmBridge"));
+
+    if !enabled {
+        let _ = remove_path_safely(&profile_dst);
+        return Ok(false);
+    }
+
+    let game_companion = game_dir.join("Mods").join(COMPANION_MOD_FOLDER);
+    if !game_companion.join("manifest.json").is_file() {
+        install_companion_to_game_dir(game_dir)?;
+    }
+    if !game_companion.join("JunimoBox.Companion.dll").is_file() {
+        // Source-only dev tree without compiled DLL yet: don't break SMAPI launch
+        let _ = remove_path_safely(&profile_dst);
+        return Ok(false);
+    }
+
+    // Ensure conflict-free UniqueID if this profile includes standalone GMCM
+    let gmcm_takeover = !dir_has_standalone_gmcm(profile_mods_dir);
+    let _ = write_companion_manifest(&game_companion, gmcm_takeover);
+
+    let _ = remove_path_safely(&profile_dst);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&game_companion, &profile_dst)
+            .map_err(|e| format!("链接伴生模组到方案目录失败: {e}"))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::profiles::create_windows_junction_or_copy(&game_companion, &profile_dst)
+            .map_err(|e| format!("链接伴生模组到方案目录失败: {e}"))?;
+    }
+    Ok(true)
+}
+
+pub fn inspect_companion_status(game_dir: Option<&Path>) -> CompanionInstallStatus {
+    let Some(gd) = game_dir else {
+        return CompanionInstallStatus::NoGameDir;
+    };
+    let dst = gd.join("Mods").join(COMPANION_MOD_FOLDER);
+    let manifest_path = dst.join("manifest.json");
+    if !manifest_path.is_file() {
+        return CompanionInstallStatus::NotInstalled { target_path: dst };
+    }
+    let has_dll = dst.join("JunimoBox.Companion.dll").is_file();
+    let (version, gmcm_takeover) = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .map(|v| {
+            let ver = v
+                .get("Version")
+                .and_then(|x| x.as_str())
+                .unwrap_or(COMPANION_VERSION)
+                .to_string();
+            let uid = v.get("UniqueID").and_then(|x| x.as_str()).unwrap_or("");
+            (ver, uid.eq_ignore_ascii_case("spacechase0.GenericModConfigMenu"))
+        })
+        .unwrap_or_else(|| (COMPANION_VERSION.to_string(), false));
+
+    CompanionInstallStatus::Installed {
+        path: dst,
+        version,
+        has_dll,
+        gmcm_takeover,
+    }
+}
+
+// ==================== Single-Channel Unified Gateway Client + Push Receiver ====================
+
+pub enum GatewayRequest {
+    PollState { since_seq: u64 },
+    TestConnection,
+    ApplyGodEdit(GodEditPayload),
+    GiveItem(GiveItemPayload),
+    FetchGameItems,
+    SendCommand(UnifiedCommandPayload),
+    TakeScreenshot,
+    FetchGmcmMods,
+    SetGmcmOption { mod_id: String, field_id: String, value: Value },
+    ResetGmcmMod { mod_id: String },
+}
+
+pub enum CompanionEvent {
+    StateUpdated {
+        state: RawGameState,
+        latency_ms: u32,
+        via_push: bool,
+    },
+    PollUnchanged {
+        latency_ms: u32,
+    },
+    Disconnected,
+    TestResult(Result<String, String>),
+    GodEditDone(Result<String, String>),
+    GiveItemDone(Result<String, String>),
+    GameItemsLoaded(Vec<GameItemEntry>),
+    CommandDone(Result<String, String>),
+    ScreenshotDone(Result<String, String>),
+    GmcmMods(Result<Vec<GmcmModSchema>, String>),
+}
+
+pub struct CompanionGatewayClient {
+    req_tx: Sender<GatewayRequest>,
+    evt_rx: Receiver<CompanionEvent>,
+    pub push_port: u16,
+    pub connected: bool,
+    pub latency_ms: u32,
+    pub snapshot_seq: u64,
+    pub push_events_count: u64,
+    pub last_poll_at: Instant,
+    pub live_state: Option<RawGameState>,
+    pub last_cached_seq: u64,
+}
+
+impl CompanionGatewayClient {
+    pub fn start() -> Self {
+        let (req_tx, req_rx) = mpsc::channel::<GatewayRequest>();
+        let (evt_tx, evt_rx) = mpsc::channel::<CompanionEvent>();
+
+        // 1. Start lightweight loopback push receiver (ephemeral port, zero conflicts!)
+        let push_port = Self::spawn_push_receiver(evt_tx.clone()).unwrap_or(0);
+        let push_url = if push_port > 0 {
+            Some(format!("http://127.0.0.1:{push_port}/companion/push"))
+        } else {
+            None
+        };
+
+        // 2. Start single persistent Keep-Alive HTTP worker thread
+        thread::spawn(move || {
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_millis(350))
+                .timeout_read(Duration::from_millis(1200))
+                .timeout_write(Duration::from_millis(800))
+                .build();
+
+            let mut subscribed = false;
+
+            while let Ok(req) = req_rx.recv() {
+                match req {
+                    GatewayRequest::TestConnection => {
+                        let t0 = Instant::now();
+                        match agent.get(&format!("{COMPANION_GATEWAY_BASE}/v1/health")).call() {
+                            Ok(resp) => {
+                                let ms = t0.elapsed().as_millis().min(9999) as u32;
+                                let v: Value = resp.into_json().unwrap_or(Value::Null);
+                                let ver = v.get("modVersion").and_then(|x| x.as_str()).unwrap_or("3.x");
+                                let loaded = v.get("saveLoaded").and_then(|x| x.as_bool()).unwrap_or(false);
+                                let msg = format!(
+                                    "✓ 伴生网关连接正常（v{ver} · 延迟 {ms}ms · {}）",
+                                    if loaded { "已进入存档" } else { "标题界面/未载入存档" }
+                                );
+                                let _ = evt_tx.send(CompanionEvent::PollUnchanged { latency_ms: ms });
+                                let _ = evt_tx.send(CompanionEvent::TestResult(Ok(msg)));
+                            }
+                            Err(ureq::Error::Status(404, _)) => {
+                                // Legacy GmcmBridge listening on 24649
+                                let ms = t0.elapsed().as_millis().min(9999) as u32;
+                                let _ = evt_tx.send(CompanionEvent::PollUnchanged { latency_ms: ms });
+                                let _ = evt_tx.send(CompanionEvent::TestResult(Ok(
+                                    format!("✓ 检测到旧版 GMCM 桥接在线（延迟 {ms}ms），建议重新安装新版伴生 MOD 以启用实时看板")
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = evt_tx.send(CompanionEvent::Disconnected);
+                                let _ = evt_tx.send(CompanionEvent::TestResult(Err(format!("{e}"))));
+                            }
+                        }
+                    }
+                    GatewayRequest::PollState { since_seq } => {
+                        let t0 = Instant::now();
+                        let url = format!("{COMPANION_GATEWAY_BASE}/v1/state?since={since_seq}");
+                        match agent.get(&url).call() {
+                            Ok(resp) => {
+                                let latency_ms = t0.elapsed().as_millis().min(9999) as u32;
+                                if resp.status() == 304 {
+                                    let _ = evt_tx.send(CompanionEvent::PollUnchanged { latency_ms });
+                                } else if let Ok(state) = resp.into_json::<RawGameState>() {
+                                    let _ = evt_tx.send(CompanionEvent::StateUpdated {
+                                        state,
+                                        latency_ms,
+                                        via_push: false,
+                                    });
+                                }
+                                if !subscribed {
+                                    if let Some(ref pu) = push_url {
+                                        if agent
+                                            .post(&format!("{COMPANION_GATEWAY_BASE}/v1/subscribe"))
+                                            .send_json(serde_json::json!({ "pushUrl": pu }))
+                                            .is_ok()
+                                        {
+                                            subscribed = true;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(ureq::Error::Status(304, _)) => {
+                                let latency_ms = t0.elapsed().as_millis().min(9999) as u32;
+                                let _ = evt_tx.send(CompanionEvent::PollUnchanged { latency_ms });
+                            }
+                            Err(_) => {
+                                subscribed = false;
+                                let _ = evt_tx.send(CompanionEvent::Disconnected);
+                            }
+                        }
+                    }
+                    GatewayRequest::GiveItem(payload) => {
+                        let res = agent
+                            .post(&format!("{COMPANION_GATEWAY_BASE}/v1/god/give"))
+                            .send_json(serde_json::to_value(&payload).unwrap_or(Value::Null))
+                            .map_err(|e| format!("发放物品请求失败: {e}"))
+                            .and_then(|r| {
+                                let v: Value = r.into_json().unwrap_or(Value::Null);
+                                if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                                    Ok(format!("已实时发放物品 {} ×{}", payload.item_id, payload.count))
+                                } else {
+                                    Err(v.get("error").and_then(|x| x.as_str()).unwrap_or("游戏未载入存档").to_string())
+                                }
+                            });
+                        let _ = evt_tx.send(CompanionEvent::GiveItemDone(res));
+                    }
+                    GatewayRequest::FetchGameItems => {
+                        let item_agent = ureq::AgentBuilder::new()
+                            .timeout_connect(Duration::from_millis(400))
+                            .timeout_read(Duration::from_secs(4))
+                            .build();
+                        if let Ok(r) = item_agent.get(&format!("{COMPANION_GATEWAY_BASE}/v1/items")).call() {
+                            if let Ok(list) = r.into_json::<Vec<GameItemEntry>>() {
+                                if !list.is_empty() {
+                                    let _ = evt_tx.send(CompanionEvent::GameItemsLoaded(list));
+                                }
+                            }
+                        }
+                    }
+                    GatewayRequest::ApplyGodEdit(payload) => {
+                        let res = agent
+                            .post(&format!("{COMPANION_GATEWAY_BASE}/v1/god/apply"))
+                            .send_json(serde_json::to_value(&payload).unwrap_or(Value::Null))
+                            .map_err(|e| format!("实时修改请求失败: {e}"))
+                            .and_then(|r| {
+                                let v: Value = r.into_json().unwrap_or(Value::Null);
+                                if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                                    Ok("已通过 UpdateTicked 实时生效".to_string())
+                                } else {
+                                    Err(v
+                                        .get("error")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("游戏端拒绝修改")
+                                        .to_string())
+                                }
+                            });
+                        let _ = evt_tx.send(CompanionEvent::GodEditDone(res));
+                    }
+                    GatewayRequest::SendCommand(payload) => {
+                        let res = agent
+                            .post(&format!("{COMPANION_GATEWAY_BASE}/v1/command"))
+                            .send_json(serde_json::to_value(&payload).unwrap_or(Value::Null))
+                            .map_err(|e| format!("指令下发失败: {e}"))
+                            .map(|_| "指令已执行".to_string());
+                        let _ = evt_tx.send(CompanionEvent::CommandDone(res));
+                    }
+                    GatewayRequest::TakeScreenshot => {
+                        let shot_agent = ureq::AgentBuilder::new()
+                            .timeout_connect(Duration::from_millis(500))
+                            .timeout_read(Duration::from_secs(5))
+                            .build();
+                        let res = shot_agent
+                            .get(&format!("{COMPANION_GATEWAY_BASE}/v1/screenshot"))
+                            .call()
+                            .map_err(|e| format!("截图请求失败: {e}"))
+                            .and_then(|r| {
+                                let v: Value = r.into_json().unwrap_or(Value::Null);
+                                if let Some(p) = v.get("path").and_then(|x| x.as_str()) {
+                                    Ok(p.to_string())
+                                } else {
+                                    Err(v
+                                        .get("error")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("截图失败")
+                                        .to_string())
+                                }
+                            });
+                        let _ = evt_tx.send(CompanionEvent::ScreenshotDone(res));
+                    }
+                    GatewayRequest::FetchGmcmMods => {
+                        let res = agent
+                            .get(&format!("{COMPANION_GATEWAY_BASE}/v1/gmcm/mods"))
+                            .call()
+                            .map_err(|e| format!("{e}"))
+                            .and_then(|r| r.into_json::<Vec<GmcmModSchema>>().map_err(|e| format!("{e}")));
+                        let _ = evt_tx.send(CompanionEvent::GmcmMods(res));
+                    }
+                    GatewayRequest::SetGmcmOption { mod_id, field_id, value } => {
+                        let _ = agent
+                            .post(&format!("{COMPANION_GATEWAY_BASE}/v1/gmcm/set"))
+                            .send_json(serde_json::json!({
+                                "modId": mod_id,
+                                "fieldId": field_id,
+                                "value": value,
+                            }));
+                    }
+                    GatewayRequest::ResetGmcmMod { mod_id } => {
+                        let _ = agent
+                            .post(&format!("{COMPANION_GATEWAY_BASE}/v1/gmcm/reset"))
+                            .send_json(serde_json::json!({ "modId": mod_id }));
+                    }
+                }
+            }
+        });
+
+        Self {
+            req_tx,
+            evt_rx,
+            push_port,
+            connected: false,
+            latency_ms: 0,
+            snapshot_seq: 0,
+            push_events_count: 0,
+            last_poll_at: Instant::now() - Duration::from_secs(5),
+            live_state: None,
+            last_cached_seq: 0,
+        }
+    }
+
+    fn spawn_push_receiver(evt_tx: Sender<CompanionEvent>) -> Option<u16> {
+        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        let port = listener.local_addr().ok()?.port();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                let mut reader = BufReader::new(stream);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                let mut content_len: usize = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if content_len > 0 && content_len <= 4 * 1024 * 1024 {
+                    let mut body = vec![0u8; content_len];
+                    if reader.read_exact(&mut body).is_ok() {
+                        if let Ok(state) = serde_json::from_slice::<RawGameState>(&body) {
+                            let _ = evt_tx.send(CompanionEvent::StateUpdated {
+                                state,
+                                latency_ms: 1,
+                                via_push: true,
+                            });
+                        }
+                    }
+                }
+                let mut stream = reader.into_inner();
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+        Some(port)
+    }
+
+    pub fn poll_if_due(&mut self, game_running: bool) {
+        let interval = if game_running || self.connected {
+            Duration::from_millis(1200)
+        } else {
+            Duration::from_millis(3000)
+        };
+        if self.last_poll_at.elapsed() >= interval {
+            self.last_poll_at = Instant::now();
+            let _ = self.req_tx.send(GatewayRequest::PollState {
+                since_seq: self.snapshot_seq,
+            });
+        }
+    }
+
+    pub fn force_poll(&mut self) {
+        self.last_poll_at = Instant::now();
+        let _ = self.req_tx.send(GatewayRequest::PollState { since_seq: 0 });
+    }
+
+    pub fn test_connection(&mut self) {
+        self.last_poll_at = Instant::now();
+        let _ = self.req_tx.send(GatewayRequest::TestConnection);
+    }
+
+    pub fn send_god_edit(&self, payload: GodEditPayload) {
+        let _ = self.req_tx.send(GatewayRequest::ApplyGodEdit(payload));
+    }
+
+    pub fn give_item(&self, payload: GiveItemPayload) {
+        let _ = self.req_tx.send(GatewayRequest::GiveItem(payload));
+    }
+
+    pub fn request_game_items(&self) {
+        let _ = self.req_tx.send(GatewayRequest::FetchGameItems);
+    }
+
+    pub fn send_command(&self, command: &str, bool_value: Option<bool>) {
+        let _ = self.req_tx.send(GatewayRequest::SendCommand(UnifiedCommandPayload {
+            command: command.to_string(),
+            bool_value,
+            int_value: None,
+            string_value: None,
+        }));
+    }
+
+    pub fn request_screenshot(&self) {
+        let _ = self.req_tx.send(GatewayRequest::TakeScreenshot);
+    }
+
+    pub fn request_gmcm_mods(&self) {
+        let _ = self.req_tx.send(GatewayRequest::FetchGmcmMods);
+    }
+
+    pub fn set_gmcm_option(&self, mod_id: String, field_id: String, value: Value) {
+        let _ = self
+            .req_tx
+            .send(GatewayRequest::SetGmcmOption { mod_id, field_id, value });
+    }
+
+    pub fn reset_gmcm_mod(&self, mod_id: String) {
+        let _ = self.req_tx.send(GatewayRequest::ResetGmcmMod { mod_id });
+    }
+
+    pub fn drain_events(&mut self) -> Vec<CompanionEvent> {
+        let mut out = Vec::new();
+        while let Ok(evt) = self.evt_rx.try_recv() {
+            match &evt {
+                CompanionEvent::StateUpdated {
+                    state,
+                    latency_ms,
+                    via_push,
+                } => {
+                    self.connected = true;
+                    self.latency_ms = *latency_ms;
+                    self.snapshot_seq = state.snapshot_seq;
+                    if *via_push {
+                        self.push_events_count += 1;
+                    }
+                    self.live_state = Some(state.clone());
+                }
+                CompanionEvent::PollUnchanged { latency_ms } => {
+                    self.connected = true;
+                    self.latency_ms = *latency_ms;
+                }
+                CompanionEvent::Disconnected => {
+                    self.connected = false;
+                }
+                _ => {}
+            }
+            out.push(evt);
+        }
+        out
+    }
+
+    pub fn is_live_save_loaded(&self) -> bool {
+        self.connected
+            && self
+                .live_state
+                .as_ref()
+                .map(|s| s.is_loaded)
+                .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_derived_dashboard_analytics_in_rust() {
+        let raw = RawGameState {
+            is_loaded: true,
+            save_folder: "Pelican_12345".into(),
+            player_name: "Farmer".into(),
+            farm_name: "Pelican".into(),
+            year: 2,
+            season: "spring".into(),
+            day_of_month: 14,
+            time_of_day: 930,
+            daily_luck: 0.085,
+            weather_today: "Sun".into(),
+            weather_tomorrow: "Storm".into(),
+            weather_island_tomorrow: "Rain".into(),
+            traveling_cart_today: true,
+            birthday_npcs: vec!["Haley".into()],
+            money: 45200,
+            shipping_bin_value: 8400,
+            farm_crops_ready: 12,
+            machines_ready: 5,
+            animals_unpetted: 3,
+            bundles: vec![
+                RawBundleInfo {
+                    bundle_id: 0,
+                    room_key: "Crafts Room".into(),
+                    name: "春季觅食收集包".into(),
+                    required_count: 4,
+                    completed_slots: 2,
+                    is_complete: false,
+                    items: vec![
+                        RawBundleItem {
+                            item_id: "16".into(),
+                            display_name: "野山葵".into(),
+                            count: 1,
+                            quality: 0,
+                            submitted: true,
+                        },
+                        RawBundleItem {
+                            item_id: "18".into(),
+                            display_name: "黄水仙".into(),
+                            count: 1,
+                            quality: 0,
+                            submitted: false,
+                        },
+                    ],
+                },
+                RawBundleInfo {
+                    bundle_id: 1,
+                    room_key: "Vault".into(),
+                    name: "2,500G 收集包".into(),
+                    required_count: 1,
+                    completed_slots: 1,
+                    is_complete: true,
+                    items: vec![],
+                },
+            ],
+            npcs: vec![
+                RawNpcInfo {
+                    name: "Lewis".into(),
+                    display_name: "刘易斯".into(),
+                    points: 1000,
+                    hearts: 4,
+                    max_hearts: 10,
+                    talked_today: true,
+                    ..Default::default()
+                },
+                RawNpcInfo {
+                    name: "Haley".into(),
+                    display_name: "海莉".into(),
+                    points: 500,
+                    hearts: 2,
+                    max_hearts: 10,
+                    is_birthday_today: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let d = compute_derived(&raw);
+        assert_eq!(d.time_label, "09:30");
+        assert!(d.calendar_label.contains("第 2 年") && d.calendar_label.contains("春季 第 14 日"));
+        assert_eq!(d.luck_tier, 4);
+        assert_eq!(d.luck_percent_label, "+9%");
+        assert_eq!(d.weather_tomorrow_label, "雷雨");
+        assert_eq!(d.weather_island_label, "下雨");
+        assert_eq!(d.farm_todo_count, 20);
+        assert_eq!(d.completed_bundles, 1);
+        assert_eq!(d.total_bundles, 2);
+        assert_eq!(d.missing_bundle_items.len(), 1);
+        assert_eq!(d.missing_bundle_items[0].item_name, "黄水仙");
+        // Birthday NPC sorted first
+        assert_eq!(d.npcs_sorted[0].name, "Haley");
+    }
+
+    #[test]
+    fn caches_telemetry_and_validates_save_mtime_offline() {
+        let base = std::env::temp_dir().join(format!("junimobox_comp_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let saves_root = base.join("Saves");
+        let save_dir = saves_root.join("StarFarm_999");
+        let cache_dir = base.join("cache");
+        fs::create_dir_all(&save_dir).unwrap();
+        let main_xml = save_dir.join("StarFarm_999");
+        fs::write(&main_xml, "<SaveGame/>").unwrap();
+
+        let state = RawGameState {
+            is_loaded: true,
+            save_folder: "StarFarm_999".into(),
+            farm_name: "StarFarm".into(),
+            money: 12345,
+            ..Default::default()
+        };
+        save_cached_state(&cache_dir, &[saves_root.clone()], &state).unwrap();
+
+        let loaded = load_all_cached_states(&cache_dir, &[saves_root.clone()]);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0.state.money, 12345);
+        assert_eq!(loaded[0].1, CacheFreshness::ExactMatch);
+
+        // Removing the save marks cache as SaveMissing (still readable!)
+        let _ = fs::remove_dir_all(&save_dir);
+        let loaded2 = load_all_cached_states(&cache_dir, &[saves_root]);
+        assert_eq!(loaded2.len(), 1);
+        assert_eq!(loaded2[0].1, CacheFreshness::SaveMissing);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn installs_and_uninstalls_companion_mod_directly_in_game_dir() {
+        let base = std::env::temp_dir().join(format!("junimobox_comp_inst_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let game_dir = base.join("StardewValley");
+        fs::create_dir_all(&game_dir).unwrap();
+
+        let st = install_companion_to_game_dir(&game_dir).unwrap();
+        match st {
+            CompanionInstallStatus::Installed { path, gmcm_takeover, .. } => {
+                assert!(path.join("manifest.json").is_file());
+                assert!(gmcm_takeover);
+            }
+            other => panic!("expected Installed, got {other:?}"),
+        }
+
+        // If standalone GMCM exists in game Mods/, Companion switches to non-conflicting UniqueID
+        fs::create_dir_all(game_dir.join("Mods/GenericModConfigMenu")).unwrap();
+        let st2 = install_companion_to_game_dir(&game_dir).unwrap();
+        match st2 {
+            CompanionInstallStatus::Installed { gmcm_takeover, .. } => {
+                assert!(!gmcm_takeover);
+            }
+            other => panic!("expected Installed, got {other:?}"),
+        }
+
+        uninstall_companion_from_game_dir(&game_dir).unwrap();
+        assert!(!game_dir.join("Mods").join(COMPANION_MOD_FOLDER).exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+}

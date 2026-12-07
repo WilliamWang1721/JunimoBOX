@@ -1,0 +1,9 @@
+{
+  "Name": "JunimoBox Companion",
+  "Author": "JunimoBox",
+  "Version": "3.6.0",
+  "MinimumApiVersion": "4.0.0",
+  "Description": "Unified high-performance companion gateway for JunimoBox: live HUD & telemetry, GMCM bridge, screenshots, and UpdateTicked live commands.",
+  "UniqueID": "JunimoBox.Companion",
+  "EntryDll": "JunimoBox.Companion.dll"
+}

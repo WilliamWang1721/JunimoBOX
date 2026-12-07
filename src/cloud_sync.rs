@@ -1,0 +1,415 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncProtocol {
+    ICloud,
+    OneDrive,
+    GoogleDrive,
+    SmbFolder,
+    WebDav,
+    Ftp,
+}
+
+impl SyncProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ICloud => "iCloud Drive",
+            Self::OneDrive => "OneDrive",
+            Self::GoogleDrive => "Google Drive",
+            Self::SmbFolder => "SMB / 共享目录",
+            Self::WebDav => "WebDAV (坚果云/NAS)",
+            Self::Ftp => "FTP / FTPS",
+        }
+    }
+
+    pub fn all() -> [Self; 6] {
+        [
+            Self::ICloud,
+            Self::OneDrive,
+            Self::GoogleDrive,
+            Self::SmbFolder,
+            Self::WebDav,
+            Self::Ftp,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudSyncConfig {
+    pub protocol: SyncProtocol,
+    pub target_path_or_url: String,
+    pub username: String,
+    pub password: String,
+    pub sync_saves: bool,
+    pub sync_mods: bool,
+    pub sync_config: bool,
+}
+
+impl Default for CloudSyncConfig {
+    fn default() -> Self {
+        Self {
+            protocol: SyncProtocol::ICloud,
+            target_path_or_url: detect_default_cloud_dir(SyncProtocol::ICloud)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            username: String::new(),
+            password: String::new(),
+            sync_saves: true,
+            sync_mods: true,
+            sync_config: true,
+        }
+    }
+}
+
+pub fn detect_default_cloud_dir(proto: SyncProtocol) -> Option<PathBuf> {
+    let home = crate::config::user_home_dir()?;
+    match proto {
+        SyncProtocol::ICloud => {
+            let p = home.join("Library/Mobile Documents/com~apple~CloudDocs/JunimoBoxSync");
+            Some(p)
+        }
+        SyncProtocol::OneDrive => {
+            let mac = home.join("Library/CloudStorage");
+            if let Ok(rd) = fs::read_dir(&mac) {
+                for e in rd.flatten() {
+                    if e.file_name().to_string_lossy().starts_with("OneDrive") {
+                        return Some(e.path().join("JunimoBoxSync"));
+                    }
+                }
+            }
+            Some(home.join("OneDrive/JunimoBoxSync"))
+        }
+        SyncProtocol::GoogleDrive => {
+            let mac = home.join("Library/CloudStorage");
+            if let Ok(rd) = fs::read_dir(&mac) {
+                for e in rd.flatten() {
+                    if e.file_name().to_string_lossy().starts_with("GoogleDrive") {
+                        return Some(e.path().join("My Drive/JunimoBoxSync"));
+                    }
+                }
+            }
+            Some(home.join("Google Drive/JunimoBoxSync"))
+        }
+        SyncProtocol::SmbFolder => Some(PathBuf::from("/Volumes/NAS/JunimoBoxSync")),
+        SyncProtocol::WebDav => Some(PathBuf::from("https://dav.jianguoyun.com/dav/JunimoBoxSync")),
+        SyncProtocol::Ftp => Some(PathBuf::from("ftp://192.168.1.2/JunimoBoxSync")),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum SyncDirection {
+    Upload,
+    Download,
+}
+
+fn copy_tree_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
+    if !src.exists() {
+        return Ok(0);
+    }
+    fs::create_dir_all(dst).map_err(|e| format!("创建目标目录失败: {e}"))?;
+    let mut copied = 0usize;
+    let entries = fs::read_dir(src).map_err(|e| format!("读取目录失败: {e}"))?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name();
+        let ns = name.to_string_lossy();
+        if ns == ".DS_Store" || ns == "__MACOSX" {
+            continue;
+        }
+        let target = dst.join(&name);
+        if p.is_dir() {
+            copied += copy_tree_recursive(&p, &target)?;
+        } else if p.is_file() {
+            // Skip identical mtime & size for fast incremental sync
+            let skip = match (fs::metadata(&p), fs::metadata(&target)) {
+                (Ok(ms), Ok(mt)) => {
+                    ms.len() == mt.len() && ms.modified().ok() == mt.modified().ok()
+                }
+                _ => false,
+            };
+            if !skip {
+                fs::copy(&p, &target).map_err(|e| format!("复制文件失败: {e}"))?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+fn pack_sync_bundle_zip(
+    saves_dir: Option<&Path>,
+    library_dir: &Path,
+    data_root: &Path,
+    cfg: &CloudSyncConfig,
+) -> Result<PathBuf, String> {
+    let out_zip = std::env::temp_dir().join("junimobox_cloud_bundle.zip");
+    let file = fs::File::create(&out_zip).map_err(|e| format!("创建同步包失败: {e}"))?;
+    let mut zw = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+
+    if cfg.sync_config {
+        let cfg_file = data_root.join("config.json");
+        if cfg_file.is_file() {
+            add_file_to_zip(&mut zw, &cfg_file, "config/config.json", opts)?;
+        }
+        let prof_file = data_root.join("profiles.json");
+        if prof_file.is_file() {
+            add_file_to_zip(&mut zw, &prof_file, "config/profiles.json", opts)?;
+        }
+    }
+    if cfg.sync_saves {
+        if let Some(sd) = saves_dir {
+            if sd.is_dir() {
+                add_dir_to_zip(&mut zw, sd, "saves", opts)?;
+            }
+        }
+    }
+    if cfg.sync_mods && library_dir.is_dir() {
+        add_dir_to_zip(&mut zw, library_dir, "mods", opts)?;
+    }
+    zw.finish().map_err(|e| format!("打包同步文件失败: {e}"))?;
+    Ok(out_zip)
+}
+
+fn add_file_to_zip<W: Write + std::io::Seek>(
+    zw: &mut zip::ZipWriter<W>,
+    path: &Path,
+    name: &str,
+    opts: zip::write::SimpleFileOptions,
+) -> Result<(), String> {
+    zw.start_file(name, opts).map_err(|e| format!("{e}"))?;
+    let mut f = fs::File::open(path).map_err(|e| format!("{e}"))?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).map_err(|e| format!("{e}"))?;
+    zw.write_all(&buf).map_err(|e| format!("{e}"))
+}
+
+fn add_dir_to_zip<W: Write + std::io::Seek>(
+    zw: &mut zip::ZipWriter<W>,
+    dir: &Path,
+    prefix: &str,
+    opts: zip::write::SimpleFileOptions,
+) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(dir) else { return Ok(()) };
+    for e in entries.flatten() {
+        let p = e.path();
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n == ".DS_Store" || n == "__MACOSX" { continue; }
+        let rel = format!("{prefix}/{n}");
+        if p.is_dir() {
+            add_dir_to_zip(zw, &p, &rel, opts)?;
+        } else if p.is_file() {
+            add_file_to_zip(zw, &p, &rel, opts)?;
+        }
+    }
+    Ok(())
+}
+
+fn unpack_sync_bundle_zip(
+    zip_path: &Path,
+    saves_dir: Option<&Path>,
+    library_dir: &Path,
+    data_root: &Path,
+    cfg: &CloudSyncConfig,
+) -> Result<usize, String> {
+    let f = fs::File::open(zip_path).map_err(|e| format!("打开同步包失败: {e}"))?;
+    let mut za = zip::ZipArchive::new(f).map_err(|e| format!("解析同步包失败: {e}"))?;
+    let mut count = 0usize;
+    for i in 0..za.len() {
+        let mut entry = za.by_index(i).map_err(|e| format!("{e}"))?;
+        let name = entry.name().to_string();
+        if name.contains("..") { continue; }
+        let dst = if let Some(rel) = name.strip_prefix("config/") {
+            if !cfg.sync_config { continue; }
+            data_root.join(rel)
+        } else if let Some(rel) = name.strip_prefix("saves/") {
+            if !cfg.sync_saves { continue; }
+            let Some(sd) = saves_dir else { continue };
+            sd.join(rel)
+        } else if let Some(rel) = name.strip_prefix("mods/") {
+            if !cfg.sync_mods { continue; }
+            library_dir.join(rel)
+        } else {
+            continue;
+        };
+        if let Some(parent) = dst.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut out = fs::File::create(&dst).map_err(|e| format!("{e}"))?;
+        std::io::copy(&mut entry, &mut out).map_err(|e| format!("{e}"))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+pub fn spawn_cloud_sync(
+    cfg: CloudSyncConfig,
+    direction: SyncDirection,
+    saves_dir: Option<PathBuf>,
+    library_dir: PathBuf,
+    data_root: PathBuf,
+) -> Receiver<Result<String, String>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let res = run_sync_blocking(&cfg, direction, saves_dir.as_deref(), &library_dir, &data_root);
+        let _ = tx.send(res);
+    });
+    rx
+}
+
+pub fn run_sync_blocking(
+    cfg: &CloudSyncConfig,
+    direction: SyncDirection,
+    saves_dir: Option<&Path>,
+    library_dir: &Path,
+    data_root: &Path,
+) -> Result<String, String> {
+    let target = cfg.target_path_or_url.trim();
+    if target.is_empty() {
+        return Err("请先填写同步目标路径或服务器地址".into());
+    }
+
+    match cfg.protocol {
+        SyncProtocol::ICloud | SyncProtocol::OneDrive | SyncProtocol::GoogleDrive | SyncProtocol::SmbFolder => {
+            let remote_root = PathBuf::from(target);
+            fs::create_dir_all(&remote_root).map_err(|e| format!("无法访问同步目录 {}: {e}", remote_root.display()))?;
+            let mut total_files = 0usize;
+            match direction {
+                SyncDirection::Upload => {
+                    if cfg.sync_config {
+                        let dst_cfg = remote_root.join("config");
+                        let _ = fs::create_dir_all(&dst_cfg);
+                        for fname in ["config.json", "profiles.json"] {
+                            let src = data_root.join(fname);
+                            if src.is_file() {
+                                let _ = fs::copy(&src, dst_cfg.join(fname));
+                                total_files += 1;
+                            }
+                        }
+                    }
+                    if cfg.sync_saves {
+                        if let Some(sd) = saves_dir {
+                            total_files += copy_tree_recursive(sd, &remote_root.join("saves"))?;
+                        }
+                    }
+                    if cfg.sync_mods {
+                        total_files += copy_tree_recursive(library_dir, &remote_root.join("mods"))?;
+                    }
+                    Ok(format!("✓ 已通过 {} 增量上传 {total_files} 个变更文件", cfg.protocol.label()))
+                }
+                SyncDirection::Download => {
+                    if cfg.sync_config {
+                        let src_cfg = remote_root.join("config");
+                        for fname in ["config.json", "profiles.json"] {
+                            let s = src_cfg.join(fname);
+                            if s.is_file() {
+                                let _ = fs::copy(&s, data_root.join(fname));
+                                total_files += 1;
+                            }
+                        }
+                    }
+                    if cfg.sync_saves {
+                        if let Some(sd) = saves_dir {
+                            total_files += copy_tree_recursive(&remote_root.join("saves"), sd)?;
+                        }
+                    }
+                    if cfg.sync_mods {
+                        total_files += copy_tree_recursive(&remote_root.join("mods"), library_dir)?;
+                    }
+                    Ok(format!("✓ 已从 {} 增量拉取 {total_files} 个文件", cfg.protocol.label()))
+                }
+            }
+        }
+        SyncProtocol::WebDav | SyncProtocol::Ftp => {
+            let base = target.trim_end_matches('/');
+            let remote_file = format!("{base}/junimobox_sync_bundle.zip");
+            match direction {
+                SyncDirection::Upload => {
+                    let zip_path = pack_sync_bundle_zip(saves_dir, library_dir, data_root, cfg)?;
+                    let mut cmd = Command::new("curl");
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                    }
+                    cmd.args(["-fsSL", "--max-time", "120"]);
+                    if matches!(cfg.protocol, SyncProtocol::Ftp) {
+                        cmd.arg("--ftp-create-dirs");
+                    }
+                    if !cfg.username.trim().is_empty() {
+                        cmd.args(["-u", &format!("{}:{}", cfg.username.trim(), cfg.password)]);
+                    }
+                    cmd.args(["-T", &zip_path.to_string_lossy(), &remote_file]);
+                    let out = cmd.output().map_err(|e| format!("调用传输组件失败: {e}"))?;
+                    let _ = fs::remove_file(&zip_path);
+                    if out.status.success() {
+                        Ok(format!("✓ 已通过 {} 上传完整同步包至 {remote_file}", cfg.protocol.label()))
+                    } else {
+                        Err(format!("{} 上传失败: {}", cfg.protocol.label(), String::from_utf8_lossy(&out.stderr).trim()))
+                    }
+                }
+                SyncDirection::Download => {
+                    let dl_zip = std::env::temp_dir().join("junimobox_cloud_dl.zip");
+                    let mut cmd = Command::new("curl");
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                    }
+                    cmd.args(["-fsSL", "--max-time", "120"]);
+                    if !cfg.username.trim().is_empty() {
+                        cmd.args(["-u", &format!("{}:{}", cfg.username.trim(), cfg.password)]);
+                    }
+                    cmd.args(["-o", &dl_zip.to_string_lossy(), &remote_file]);
+                    let out = cmd.output().map_err(|e| format!("下载同步包失败: {e}"))?;
+                    if !out.status.success() {
+                        return Err(format!("{} 拉取失败: {}", cfg.protocol.label(), String::from_utf8_lossy(&out.stderr).trim()));
+                    }
+                    let cnt = unpack_sync_bundle_zip(&dl_zip, saves_dir, library_dir, data_root, cfg)?;
+                    let _ = fs::remove_file(&dl_zip);
+                    Ok(format!("✓ 已从 {} 拉取并恢复 {cnt} 个文件", cfg.protocol.label()))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn syncs_saves_mods_and_config_incrementally_via_folder_backend() {
+        let base = std::env::temp_dir().join(format!("junimobox_sync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let saves = base.join("Saves");
+        let lib = base.join("Library");
+        let data = base.join("Data");
+        let remote = base.join("CloudRemote");
+        fs::create_dir_all(saves.join("Farm_1")).unwrap();
+        fs::create_dir_all(lib.join("TestMod")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(saves.join("Farm_1/Farm_1"), "<SaveGame/>").unwrap();
+        fs::write(lib.join("TestMod/config.json"), "{}").unwrap();
+        fs::write(data.join("config.json"), "{}").unwrap();
+
+        let cfg = CloudSyncConfig {
+            protocol: SyncProtocol::SmbFolder,
+            target_path_or_url: remote.display().to_string(),
+            ..Default::default()
+        };
+        let up = run_sync_blocking(&cfg, SyncDirection::Upload, Some(&saves), &lib, &data).unwrap();
+        assert!(up.contains("上传"));
+        assert!(remote.join("mods/TestMod/config.json").is_file());
+        assert!(remote.join("saves/Farm_1/Farm_1").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

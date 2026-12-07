@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "id": "minimal-shadcn",
+  "name": "简约主题",
+  "version": "3.3.0",
+  "author": "JunimoBox",
+  "description": "去除全部星露谷元素，保持相同布局，基于 React + shadcn/ui 组件构建。",
+  "engine": "web-bridge",
+  "entry": "dist/index.html",
+  "tags": ["简约", "React", "shadcn/ui", "系统自带"]
+}

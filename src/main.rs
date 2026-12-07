@@ -1,0 +1,74 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod app_log;
+mod backup;
+mod companion;
+mod checkup;
+mod compat_db;
+mod farm_planner;
+mod i18n_audit;
+mod cloud_sync;
+mod keybinds;
+mod predictor;
+mod process_ctrl;
+mod save_slimmer;
+mod timelapse;
+mod xnb;
+mod config;
+mod cp_preview;
+mod diagnostics;
+mod editor;
+mod env_check;
+mod gmcm;
+mod i18n;
+mod macos_menu;
+mod mods;
+mod nexus;
+mod nexus_thumbs;
+mod p2p;
+mod perf;
+mod profiler_debug;
+mod self_update;
+mod pixel_icons;
+mod presets;
+mod profiles;
+mod smapi;
+mod smapi_log;
+mod smapi_shortlink;
+mod vfs;
+mod theme;
+mod theme_bridge;
+mod theme_registry;
+mod translate;
+mod updates;
+mod wiki;
+
+fn main() -> eframe::Result {
+    let mut got_nxm = false;
+    for arg in std::env::args().skip(1) {
+        if arg.starts_with("nxm://") {
+            nexus::enqueue_nxm_url(&arg);
+            got_nxm = true;
+        }
+    }
+    if macos_menu::windows_single_instance_mutex_already_running() && got_nxm {
+        return Ok(());
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("JunimoBox · 星露谷助手")
+            .with_inner_size([1120.0, 760.0])
+            .with_min_inner_size([860.0, 580.0])
+            .with_transparent(false)
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "JunimoBox",
+        options,
+        Box::new(|cc| Ok(Box::new(app::JunimoApp::new(cc)))),
+    )
+}

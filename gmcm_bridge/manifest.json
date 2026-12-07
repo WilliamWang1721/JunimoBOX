@@ -1,0 +1,9 @@
+{
+  "Name": "JunimoBox GMCM Bridge (Generic Mod Config Menu)",
+  "Author": "JunimoBox (based on spacechase0 GMCM API)",
+  "Version": "1.14.1",
+  "MinimumApiVersion": "4.0.0",
+  "Description": "Built-in GMCM API provider for JunimoBox: exposes live mod config controls directly inside JunimoBox without installing standalone GMCM.",
+  "UniqueID": "spacechase0.GenericModConfigMenu",
+  "EntryDll": "JunimoBox.GmcmBridge.dll"
+}
