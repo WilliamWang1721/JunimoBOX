@@ -16,8 +16,12 @@ pub const COMPANION_MOD_FOLDER: &str = "JunimoBox.Companion";
 pub const COMPANION_VERSION: &str = "3.6.0";
 /// UniqueID of the standalone third-party config-menu mod (MIT, credited in the licenses page).
 pub const STANDALONE_CONFIG_MENU_ID: &str = "spacechase0.GenericModConfigMenu";
+/// Nexus Mods page id of the standalone config menu, used to install it for sync mode.
+pub const STANDALONE_CONFIG_MENU_NEXUS_ID: u64 = 5098;
 /// File in the companion folder that tells the C# side which settings-hub mode to run.
 pub const COMPANION_MODE_FILE: &str = "junimo_config_mode.txt";
+/// The companion's own UniqueID, used in every mode.
+pub const COMPANION_UNIQUE_ID: &str = "JunimoBox.Companion";
 
 // ==================== Raw Telemetry DTOs (1:1 with C# Companion Mod) ====================
 
@@ -784,7 +788,8 @@ pub enum CompanionInstallStatus {
         path: PathBuf,
         version: String,
         has_dll: bool,
-        gmcm_takeover: bool,
+        /// Mode the companion was last installed with ("sync", "standalone" or "off").
+        bridge_mode: String,
     },
     NotInstalled {
         target_path: PathBuf,
@@ -798,11 +803,9 @@ pub fn locate_companion_source_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(contents) = exe.parent().and_then(|p| p.parent()) {
             candidates.push(contents.join("Resources/Companion"));
-            candidates.push(contents.join("Resources/GmcmBridge"));
         }
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("Companion"));
-            candidates.push(dir.join("GmcmBridge"));
         }
     }
     candidates.push(PathBuf::from("companion_mod/bin/Release/net6.0"));
@@ -874,23 +877,15 @@ fn manifest_unique_id(manifest: &Path) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-/// What the companion should do, given the user's choice and whether a standalone
-/// config-menu mod will be loaded alongside it.
-/// Returns (`takeover`, companion mode string written to [`COMPANION_MODE_FILE`]).
-pub fn resolve_companion_mode(mode: Option<ConfigBridgeMode>, standalone_present: bool) -> (bool, &'static str) {
-    if standalone_present {
-        // Never share a UniqueID with an installed standalone menu: that makes SMAPI skip both.
-        match mode {
-            Some(ConfigBridgeMode::Mirror) => (false, "mirror"),
-            // Undecided or "builtin" with the standalone mod back: stay out of the way
-            // until the user picks an option in the conflict dialog.
-            _ => (false, "off"),
-        }
-    } else {
-        match mode {
-            Some(ConfigBridgeMode::Off) => (false, "off"),
-            _ => (true, "builtin"),
-        }
+/// Mode string written to [`COMPANION_MODE_FILE`] for the companion to read at startup.
+/// The companion's UniqueID never changes; only how it serves config menus does.
+pub fn resolve_companion_mode(mode: Option<ConfigBridgeMode>, standalone_present: bool) -> &'static str {
+    match mode {
+        Some(ConfigBridgeMode::Off) => "off",
+        // A standalone menu that is actually installed always wins: mirror it.
+        _ if standalone_present => "sync",
+        Some(ConfigBridgeMode::Sync) => "sync",
+        Some(ConfigBridgeMode::Standalone) | None => "standalone",
     }
 }
 
@@ -920,25 +915,20 @@ fn write_companion_manifest(
     dst_dir: &Path,
     mode: Option<ConfigBridgeMode>,
     standalone_present: bool,
-) -> Result<bool, String> {
-    let (takeover, companion_mode) = resolve_companion_mode(mode, standalone_present);
-    let unique_id = if takeover {
-        STANDALONE_CONFIG_MENU_ID
-    } else {
-        "JunimoBox.Companion"
-    };
+) -> Result<&'static str, String> {
+    let companion_mode = resolve_companion_mode(mode, standalone_present);
     let mut manifest = serde_json::json!({
         "Name": "JunimoBox Companion",
         "Author": "JunimoBox",
         "Version": COMPANION_VERSION,
         "MinimumApiVersion": "4.0.0",
         "Description": "Unified high-performance companion gateway for JunimoBox: live HUD & telemetry, Junimo Config settings hub, screenshots, and UpdateTicked live commands.",
-        "UniqueID": unique_id,
+        "UniqueID": COMPANION_UNIQUE_ID,
         "EntryDll": "JunimoBox.Companion.dll"
     });
-    if companion_mode == "mirror" {
-        // Optional dependency so the standalone menu loads first and its API type
-        // exists when the companion hooks it in Entry.
+    if companion_mode != "off" {
+        // Optional dependency: when the standalone menu is installed it loads first,
+        // so its API type exists when the companion hooks it in Entry.
         manifest["Dependencies"] = serde_json::json!([
             { "UniqueID": STANDALONE_CONFIG_MENU_ID, "IsRequired": false }
         ]);
@@ -948,7 +938,7 @@ fn write_companion_manifest(
         .map_err(|e| format!("写入伴生模组 manifest.json 失败: {e}"))?;
     fs::write(dst_dir.join(COMPANION_MODE_FILE), companion_mode)
         .map_err(|e| format!("写入伴生模组模式文件失败: {e}"))?;
-    Ok(takeover)
+    Ok(companion_mode)
 }
 
 fn remove_path_safely(p: &Path) -> Result<(), String> {
@@ -1062,7 +1052,7 @@ pub fn inspect_companion_status(game_dir: Option<&Path>) -> CompanionInstallStat
         return CompanionInstallStatus::NotInstalled { target_path: dst };
     }
     let has_dll = dst.join("JunimoBox.Companion.dll").is_file();
-    let (version, gmcm_takeover) = fs::read_to_string(&manifest_path)
+    let version = fs::read_to_string(&manifest_path)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .map(|v| {
@@ -1071,16 +1061,18 @@ pub fn inspect_companion_status(game_dir: Option<&Path>) -> CompanionInstallStat
                 .and_then(|x| x.as_str())
                 .unwrap_or(COMPANION_VERSION)
                 .to_string();
-            let uid = v.get("UniqueID").and_then(|x| x.as_str()).unwrap_or("");
-            (ver, uid.eq_ignore_ascii_case(STANDALONE_CONFIG_MENU_ID))
+            ver
         })
-        .unwrap_or_else(|| (COMPANION_VERSION.to_string(), false));
+        .unwrap_or_else(|| COMPANION_VERSION.to_string());
+    let bridge_mode = fs::read_to_string(dst.join(COMPANION_MODE_FILE))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
 
     CompanionInstallStatus::Installed {
         path: dst,
         version,
         has_dll,
-        gmcm_takeover,
+        bridge_mode,
     }
 }
 
@@ -1634,14 +1626,17 @@ mod tests {
 
         let st = install_companion_to_game_dir(&game_dir, None).unwrap();
         match st {
-            CompanionInstallStatus::Installed { path, gmcm_takeover, .. } => {
+            CompanionInstallStatus::Installed { path, bridge_mode, .. } => {
                 assert!(path.join("manifest.json").is_file());
-                assert!(gmcm_takeover);
+                assert_eq!(bridge_mode, "standalone");
+                let manifest: Value =
+                    serde_json::from_str(&fs::read_to_string(path.join("manifest.json")).unwrap()).unwrap();
+                assert_eq!(manifest["UniqueID"], COMPANION_UNIQUE_ID);
             }
             other => panic!("expected Installed, got {other:?}"),
         }
 
-        // A standalone config menu, even renamed and nested, makes the Companion use its own UniqueID
+        // A standalone config menu, even renamed and nested, switches the Companion to sync mode
         let nested = game_dir.join("Mods/Frameworks/Some Renamed Menu");
         fs::create_dir_all(&nested).unwrap();
         fs::write(
@@ -1652,18 +1647,20 @@ mod tests {
         assert_eq!(find_standalone_config_menu(&game_dir.join("Mods")), vec![nested.clone()]);
         let st2 = install_companion_to_game_dir(&game_dir, None).unwrap();
         match st2 {
-            CompanionInstallStatus::Installed { gmcm_takeover, .. } => {
-                assert!(!gmcm_takeover);
+            CompanionInstallStatus::Installed { bridge_mode, .. } => {
+                assert_eq!(bridge_mode, "sync");
             }
             other => panic!("expected Installed, got {other:?}"),
         }
 
         let mode_file = game_dir.join("Mods").join(COMPANION_MOD_FOLDER).join(COMPANION_MODE_FILE);
-        assert_eq!(fs::read_to_string(&mode_file).unwrap(), "off");
+        assert_eq!(fs::read_to_string(&mode_file).unwrap(), "sync");
 
-        // Mirror mode keeps its own UniqueID and declares an optional dependency
-        install_companion_to_game_dir(&game_dir, Some(ConfigBridgeMode::Mirror)).unwrap();
-        assert_eq!(fs::read_to_string(&mode_file).unwrap(), "mirror");
+        // Off mode: no dependency; sync mode: own UniqueID plus an optional dependency
+        install_companion_to_game_dir(&game_dir, Some(ConfigBridgeMode::Off)).unwrap();
+        assert_eq!(fs::read_to_string(&mode_file).unwrap(), "off");
+        install_companion_to_game_dir(&game_dir, Some(ConfigBridgeMode::Sync)).unwrap();
+        assert_eq!(fs::read_to_string(&mode_file).unwrap(), "sync");
         let manifest = fs::read_to_string(game_dir.join("Mods").join(COMPANION_MOD_FOLDER).join("manifest.json")).unwrap();
         assert!(manifest.contains("\"JunimoBox.Companion\""));
         assert!(manifest.contains("\"IsRequired\": false"));
@@ -1680,13 +1677,22 @@ mod config_bridge_mode_tests {
 
     #[test]
     fn resolves_companion_mode_for_every_choice() {
-        assert_eq!(resolve_companion_mode(None, false), (true, "builtin"));
-        assert_eq!(resolve_companion_mode(None, true), (false, "off"));
-        assert_eq!(resolve_companion_mode(Some(ConfigBridgeMode::Builtin), false), (true, "builtin"));
-        assert_eq!(resolve_companion_mode(Some(ConfigBridgeMode::Builtin), true), (false, "off"));
-        assert_eq!(resolve_companion_mode(Some(ConfigBridgeMode::Mirror), true), (false, "mirror"));
-        assert_eq!(resolve_companion_mode(Some(ConfigBridgeMode::Mirror), false), (true, "builtin"));
-        assert_eq!(resolve_companion_mode(Some(ConfigBridgeMode::Off), true), (false, "off"));
-        assert_eq!(resolve_companion_mode(Some(ConfigBridgeMode::Off), false), (false, "off"));
+        use ConfigBridgeMode::*;
+        assert_eq!(resolve_companion_mode(None, false), "standalone");
+        assert_eq!(resolve_companion_mode(None, true), "sync");
+        assert_eq!(resolve_companion_mode(Some(Sync), false), "sync");
+        assert_eq!(resolve_companion_mode(Some(Sync), true), "sync");
+        assert_eq!(resolve_companion_mode(Some(Standalone), false), "standalone");
+        assert_eq!(resolve_companion_mode(Some(Standalone), true), "sync");
+        assert_eq!(resolve_companion_mode(Some(Off), true), "off");
+        assert_eq!(resolve_companion_mode(Some(Off), false), "off");
+    }
+
+    #[test]
+    fn old_saved_modes_still_load() {
+        let m: ConfigBridgeMode = serde_json::from_str("\"mirror\"").unwrap();
+        assert_eq!(m, ConfigBridgeMode::Sync);
+        let m: ConfigBridgeMode = serde_json::from_str("\"builtin\"").unwrap();
+        assert_eq!(m, ConfigBridgeMode::Standalone);
     }
 }

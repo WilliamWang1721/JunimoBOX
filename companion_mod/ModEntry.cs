@@ -20,6 +20,7 @@ using StardewModdingAPI.Utilities;
 using StardewValley;
 using StardewValley.Buildings;
 using StardewValley.Locations;
+using StardewValley.Menus;
 using StardewValley.TerrainFeatures;
 
 namespace JunimoBox.Companion
@@ -40,7 +41,7 @@ namespace JunimoBox.Companion
 
         /// <summary>UniqueID of the standalone in-game config menu mod (third-party, MIT).</summary>
         private const string StandaloneMenuId = "spacechase0.GenericModConfigMenu";
-        /// <summary>Written by JunimoBox next to manifest.json: builtin | mirror | off.</summary>
+        /// <summary>Written by JunimoBox next to manifest.json: sync | standalone | off.</summary>
         private const string ModeFileName = "junimo_config_mode.txt";
 
         /// <summary>Junimo Config mode for this session.</summary>
@@ -49,11 +50,13 @@ namespace JunimoBox.Companion
         // Mirror mode: Harmony prefixes copy every registration made through the standalone
         // menu's API into the Junimo Config store, keyed by the original method's metadata token.
         private static GmcmBridgeApi? s_mirrorStore;
+        // Standalone mode: answers other mods' API requests for the config menu's UniqueID.
+        private static GmcmBridgeApi? s_standaloneApi;
         private static FieldInfo? s_standaloneApiModField;
         private static readonly Dictionary<int, MethodInfo> s_mirrorTargets = new();
         private static readonly HashSet<string> MirroredMethodNames = new(StringComparer.Ordinal)
         {
-            "Register", "Unregister", "AddSectionTitle", "AddParagraph", "AddBoolOption", "AddNumberOption",
+            "Register", "Unregister", "AddSectionTitle", "AddSubHeader", "AddParagraph", "AddBoolOption", "AddNumberOption",
             "AddTextOption", "AddKeybind", "AddKeybindList", "AddPage", "OnFieldChanged"
         };
         private readonly ConcurrentQueue<Action> _mainThreadQueue = new();
@@ -100,28 +103,34 @@ namespace JunimoBox.Companion
             helper.Events.Display.RenderedHud += OnRenderedHud;
 
             _configMode = ReadConfigMode(helper);
-            if (_configMode == "mirror")
+            if (_configMode == "sync")
                 InstallMirror();
+            else if (_configMode == "standalone")
+                InstallStandaloneApi();
 
             StartGateway();
             Monitor.Log($"JunimoBox Companion v{ModVersion} unified gateway active on http://127.0.0.1:{GatewayPort} (Junimo Config: {_configMode})", LogLevel.Info);
         }
 
-        /// <summary>Only built-in mode serves other mods' config registrations directly.</summary>
-        public override object? GetApi() => _configMode == "builtin" ? _gmcm : null;
+        /// <summary>The companion never offers an API under its own UniqueID.</summary>
+        public override object? GetApi() => null;
 
         private string ReadConfigMode(IModHelper helper)
         {
-            bool ownIdIsMenuId = string.Equals(ModManifest.UniqueID, StandaloneMenuId, StringComparison.OrdinalIgnoreCase);
-            string mode = ownIdIsMenuId ? "builtin" : "off";
+            string mode = "standalone";
             try
             {
                 var file = Path.Combine(helper.DirectoryPath, ModeFileName);
                 if (File.Exists(file))
                 {
                     var raw = File.ReadAllText(file).Trim().ToLowerInvariant();
-                    if (raw is "builtin" or "mirror" or "off")
-                        mode = raw;
+                    mode = raw switch
+                    {
+                        "sync" or "mirror" => "sync",
+                        "standalone" or "builtin" => "standalone",
+                        "off" => "off",
+                        _ => mode
+                    };
                 }
             }
             catch (Exception ex)
@@ -129,13 +138,55 @@ namespace JunimoBox.Companion
                 Monitor.Log($"Junimo Config: could not read {ModeFileName}: {ex.Message}", LogLevel.Trace);
             }
 
-            // Safety: built-in mode only makes sense when this mod answers for the menu's UniqueID,
-            // and mirror mode needs the standalone menu to be loaded.
-            if (mode == "builtin" && !ownIdIsMenuId)
-                mode = "off";
-            if (mode == "mirror" && !helper.ModRegistry.IsLoaded(StandaloneMenuId))
-                mode = "off";
-            return mode;
+            if (mode == "off")
+                return mode;
+            // Whatever was chosen, an installed standalone menu is mirrored, never replaced;
+            // without it, sync falls back to standalone so settings still reach JunimoBox.
+            return helper.ModRegistry.IsLoaded(StandaloneMenuId) ? "sync" : "standalone";
+        }
+
+        /// <summary>
+        /// Standalone mode: patches SMAPI's mod registry so that when another mod asks for the
+        /// config menu's API (and that menu is not installed), it gets Junimo Config instead.
+        /// The companion keeps its own UniqueID; SMAPI wraps the object in its usual proxy.
+        /// </summary>
+        private void InstallStandaloneApi()
+        {
+            try
+            {
+                var registryType = AccessTools.TypeByName("StardewModdingAPI.Framework.ModHelpers.ModRegistryHelper");
+                var getApi = registryType?
+                    .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                    .FirstOrDefault(m => m.Name == "GetApi"
+                        && !m.IsGenericMethodDefinition
+                        && m.GetParameters().Length == 1
+                        && m.GetParameters()[0].ParameterType == typeof(string));
+                if (getApi is null)
+                {
+                    Monitor.Log("Junimo Config standalone mode: SMAPI's API lookup was not found; settings hub is off this session.", LogLevel.Warn);
+                    _configMode = "off";
+                    return;
+                }
+
+                s_standaloneApi = _gmcm;
+                var harmony = new Harmony(ModManifest.UniqueID + ".ConfigStandalone");
+                harmony.Patch(getApi, prefix: new HarmonyMethod(typeof(ModEntry).GetMethod(nameof(StandaloneGetApiPrefix), BindingFlags.NonPublic | BindingFlags.Static)));
+                Monitor.Log("Junimo Config standalone mode: answering config-menu API requests.", LogLevel.Info);
+            }
+            catch (Exception ex)
+            {
+                Monitor.Log($"Junimo Config standalone mode failed to start: {ex}", LogLevel.Warn);
+                _configMode = "off";
+            }
+        }
+
+        /// <summary>Harmony prefix on ModRegistryHelper.GetApi(string uniqueID).</summary>
+        private static bool StandaloneGetApiPrefix(string __0, ref object? __result)
+        {
+            if (s_standaloneApi is null || !string.Equals(__0, StandaloneMenuId, StringComparison.OrdinalIgnoreCase))
+                return true;
+            __result = s_standaloneApi;
+            return false;
         }
 
         /// <summary>
@@ -1361,6 +1412,9 @@ namespace JunimoBox.Companion
         public void AddSectionTitle(IManifest mod, Func<string> text, Func<string>? tooltip = null)
             => AddOpt(mod, new OptionEntry { FieldId = NextId(mod, null), Kind = "section", Name = text, Tooltip = tooltip });
 
+        public void AddSubHeader(IManifest mod, Func<string> text)
+            => AddOpt(mod, new OptionEntry { FieldId = NextId(mod, null), Kind = "section", Name = text });
+
         public void AddParagraph(IManifest mod, Func<string> text)
             => AddOpt(mod, new OptionEntry { FieldId = NextId(mod, null), Kind = "paragraph", Name = text });
 
@@ -1478,6 +1532,10 @@ namespace JunimoBox.Companion
 
         public void AddPageLink(IManifest mod, string pageId, Func<string> text, Func<string>? tooltip = null) { }
         public void AddComplexOption(IManifest mod, Func<string> name, Action<SpriteBatch, Vector2> draw, Func<string>? tooltip = null, Action? beforeMenuOpened = null, Action? beforeSave = null, Action? afterSave = null, Action? beforeReset = null, Action? afterReset = null, Action? beforeMenuClosed = null, Func<int>? height = null, string? fieldId = null) { }
+        public void AddComplexOptionWithGamepadSupport(IManifest mod, Func<string> name, Action<SpriteBatch, Vector2> draw, Func<string>? tooltip = null,
+            Action? beforeMenuOpened = null, Action? beforeSave = null, Action? afterSave = null, Action? beforeReset = null, Action? afterReset = null, Action? beforeMenuClosed = null,
+            Func<IEnumerable<ClickableComponent>>? snapRegionsOverride = null, Func<bool>? snapRegionsNeedRefreshing = null, Func<bool?>? usingGamepadMovement = null,
+            Func<int>? height = null, string? fieldId = null) { }
         public void SetTitleScreenOnlyForNextOptions(IManifest mod, bool titleScreenOnly) { }
 
         public void OnFieldChanged(IManifest mod, Action<string, object> onChange)
@@ -1486,6 +1544,7 @@ namespace JunimoBox.Companion
         }
 
         public void OpenModMenu(IManifest mod) { }
+        public void OpenModMenuAsChildMenu(IManifest mod) { }
         public bool TryGetCurrentMenu(out IManifest? mod, out string? page) { mod = null; page = null; return false; }
 
         private void AddOpt(IManifest mod, OptionEntry entry)

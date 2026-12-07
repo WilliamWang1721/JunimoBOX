@@ -72,16 +72,6 @@ if command -v dotnet >/dev/null && [ -f "companion_mod/JunimoBox.Companion.cspro
   fi
 fi
 
-# Build & bundle embedded JunimoBox.GmcmBridge SMAPI mod if dotnet SDK is available
-if command -v dotnet >/dev/null && [ -f "gmcm_bridge/JunimoBox.GmcmBridge.csproj" ]; then
-  echo "Building embedded JunimoBox.GmcmBridge..."
-  if dotnet build gmcm_bridge/JunimoBox.GmcmBridge.csproj -c Release; then
-    mkdir -p "$APP_BUNDLE/Contents/Resources/GmcmBridge"
-    cp gmcm_bridge/bin/Release/net6.0/JunimoBox.GmcmBridge.dll "$APP_BUNDLE/Contents/Resources/GmcmBridge/" 2>/dev/null || true
-    cp gmcm_bridge/manifest.json "$APP_BUNDLE/Contents/Resources/GmcmBridge/"
-  fi
-fi
-
 if command -v dotnet >/dev/null && [ -f "embedded_mods/Profiler/Profiler.csproj" ]; then
   echo "Building embedded MIT Profiler..."
   if dotnet build embedded_mods/Profiler/Profiler.csproj -c Release; then
