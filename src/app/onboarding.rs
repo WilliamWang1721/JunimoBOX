@@ -700,11 +700,17 @@ impl JunimoApp {
                     self.start_smapi_install();
                 }
                 ui.add_space(6.0);
-                let l = match &latest {
-                    Some(v) => format!("{} {v}", t("最新版", "Latest")),
-                    None => t("正在查询最新版…", "Checking latest version…"),
-                };
-                ui.label(RichText::new(l).size(12.5).color(INK_MUTED));
+                match &latest {
+                    Some(v) => {
+                        ui.label(RichText::new(format!("{} {v}", t("最新版", "Latest"))).size(12.5).color(INK_MUTED));
+                    }
+                    None => {
+                        ui.horizontal(|ui| {
+                            crate::loading_anim::junimo_spinner(ui, 18.0);
+                            ui.label(RichText::new(t("正在查询最新版", "Checking latest version")).size(12.5).color(INK_MUTED));
+                        });
+                    }
+                }
             }
         });
         if self.install_rx.is_some() || !self.install_stage.is_empty() {
@@ -1099,10 +1105,12 @@ impl JunimoApp {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let busy = self.env_check_rx.is_some();
-                if pixel_chip_button(ui, &if busy { t("检测中…", "Checking…") } else { t("重新检测", "Check again") }, PixelBtnStyle::Parchment)
-                    .clicked()
-                    && !busy
-                {
+                let clicked = pixel_chip_button(ui, &if busy { t("检测中", "Checking") } else { t("重新检测", "Check again") }, PixelBtnStyle::Parchment)
+                    .clicked();
+                if busy {
+                    crate::loading_anim::junimo_spinner(ui, 20.0);
+                }
+                if clicked && !busy {
                     self.env_report = None;
                     self.env_check_rx = Some(spawn_silent_env_check(self.paths.game_dir.clone(), self.library_dir.clone()));
                 }
