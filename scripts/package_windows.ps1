@@ -18,4 +18,17 @@ if (Get-Command dotnet -ErrorAction SilentlyContinue) {
     }
 }
 
+$ZipPath = Join-Path $DistRoot "JunimoBox-Windows-x64.zip"
+if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
+$ZipItems = @($SingleExe)
+$CompDll = Join-Path $PSScriptRoot "..\companion_mod\bin\Release\net6.0\JunimoBox.Companion.dll"
+if (Test-Path $CompDll) {
+    $CompStage = Join-Path $DistRoot "Companion"
+    New-Item -ItemType Directory -Path $CompStage -Force | Out-Null
+    Copy-Item (Join-Path $PSScriptRoot "..\companion_mod\bin\Release\net6.0\*") $CompStage -Recurse -Force
+    $ZipItems += $CompStage
+}
+Compress-Archive -Path $ZipItems -DestinationPath $ZipPath -Force
+
 Write-Host "Done! Clean single-file Windows executable ready at: $SingleExe" -ForegroundColor Green
+Write-Host "Release archive: $ZipPath" -ForegroundColor Green
