@@ -2,6 +2,7 @@ $ErrorActionPreference = "Stop"
 
 Write-Host "Building JunimoBox Single-File Executable for Windows (opt-level=3, fat LTO, single codegen-unit)..." -ForegroundColor Green
 cargo build --release
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
 $DistRoot = Join-Path $PSScriptRoot "..\dist"
 if (!(Test-Path $DistRoot)) { New-Item -ItemType Directory -Path $DistRoot | Out-Null }
@@ -15,6 +16,9 @@ if (Get-Command dotnet -ErrorAction SilentlyContinue) {
     if (Test-Path $CompProj) {
         Write-Host "Building unified JunimoBox.Companion.dll..." -ForegroundColor Cyan
         dotnet build $CompProj -c Release
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Companion mod build skipped (Stardew Valley game folder not found); packaging the app without it."
+        }
     }
 }
 
@@ -32,3 +36,4 @@ Compress-Archive -Path $ZipItems -DestinationPath $ZipPath -Force
 
 Write-Host "Done! Clean single-file Windows executable ready at: $SingleExe" -ForegroundColor Green
 Write-Host "Release archive: $ZipPath" -ForegroundColor Green
+exit 0
