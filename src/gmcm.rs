@@ -91,12 +91,12 @@ pub fn ensure_bridge_injected(profile_mods_dir: &Path) -> Result<bool, String> {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&bridge_src, &dst)
-            .map_err(|e| format!("注入内置 GMCM 桥接模组失败: {e}"))?;
+            .map_err(|e| format!("注入内置设置桥接模组失败: {e}"))?;
     }
     #[cfg(target_os = "windows")]
     {
         crate::profiles::create_windows_junction_or_copy(&bridge_src, &dst)
-            .map_err(|e| format!("注入内置 GMCM 桥接模组失败: {e}"))?;
+            .map_err(|e| format!("注入内置设置桥接模组失败: {e}"))?;
     }
     Ok(true)
 }

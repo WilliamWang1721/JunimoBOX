@@ -11,14 +11,14 @@ use crate::compat_db::{spawn_sync_compat_db, CompatDatabase, CompatStatus};
 use crate::farm_planner::{FarmPlannerGrid, PlannerTool, PLANNER_H, PLANNER_W};
 use crate::i18n_audit::{scan_all_mods_i18n, ModI18nAuditReport};
 use crate::predictor::{predict_from_save_xml, SeedPredictionReport};
-use crate::config::{AppConfig, BackupTier, GameKind};
+use crate::config::{AppConfig, BackupTier, ConfigBridgeMode, GameKind};
 use crate::cp_preview::{load_cp_skin_previews, mod_has_previewable_skins};
 use crate::diagnostics::{all_preset_bug_solutions, export_full_error_report, match_bug_solution, BugFixAction, BugSolution};
 use crate::macos_menu::{drain_menu_actions, install_native_macos_menu, switch_to_english_ime, MenuAction};
 use crate::companion::{
     companion_cache_dir, compute_derived, ensure_companion_in_profile, inspect_companion_status,
     install_companion_to_game_dir, load_all_cached_states, save_cached_state,
-    uninstall_companion_from_game_dir, CacheFreshness, CachedCompanionRecord, CompanionEvent,
+    uninstall_companion_from_game_dir, STANDALONE_CONFIG_MENU_ID, CacheFreshness, CachedCompanionRecord, CompanionEvent,
     builtin_stardew_items, CompanionGatewayClient, CompanionInstallStatus, GameItemEntry,
     GiveItemPayload, GodEditPayload, RawGameState,
     COMPANION_GATEWAY_BASE,
@@ -322,6 +322,10 @@ pub struct JunimoApp {
 
     // Open-source licenses modal
     show_licenses_modal: bool,
+    /// Standalone config-menu mods currently enabled in the active profile (conflict with Junimo Config).
+    config_bridge_conflict: Vec<PathBuf>,
+    /// "Later" pressed in the conflict dialog: hide it until the next app start.
+    config_bridge_dialog_snoozed: bool,
 
     // Discreet system framework drawer & essential base mods installer
     show_framework_drawer: bool,
@@ -617,6 +621,8 @@ impl JunimoApp {
             perf_rx: None,
             perf_last_poll: Instant::now() - Duration::from_secs(5),
             show_licenses_modal: false,
+            config_bridge_conflict: Vec::new(),
+            config_bridge_dialog_snoozed: false,
             show_framework_drawer: false,
             show_essentials_modal: false,
             essential_selected: ESSENTIAL_BASE_MODS
@@ -717,7 +723,7 @@ impl JunimoApp {
         if app.config.enable_companion_mod {
             if let Some(gd) = app.paths.game_dir.clone() {
                 if matches!(inspect_companion_status(Some(&gd)), CompanionInstallStatus::NotInstalled { .. }) {
-                    let _ = install_companion_to_game_dir(&gd);
+                    let _ = install_companion_to_game_dir(&gd, app.config.config_bridge_mode);
                 }
             }
         }
@@ -789,6 +795,7 @@ impl JunimoApp {
         self.conflicts = detect_mod_conflicts(&self.mods);
         let _ = self.profiles.materialize_active_profile(&self.library_dir);
         self.confirm_delete = None;
+        self.refresh_config_bridge_conflict();
 
         // Lazy thumbnail prefetch: only warm up first 18 visible mods to prevent network storms on 1000+ mod collections
         for m in self.mods.iter().take(18) {
@@ -957,7 +964,12 @@ impl JunimoApp {
                 return;
             }
         };
-        let _ = ensure_companion_in_profile(&game_dir, &isolated_mods_dir, self.config.enable_companion_mod);
+        let _ = ensure_companion_in_profile(
+            &game_dir,
+            &isolated_mods_dir,
+            self.config.enable_companion_mod,
+            self.config.config_bridge_mode,
+        );
         let _ = ensure_profiler_injected(&isolated_mods_dir, self.config.show_mod_profiler);
         let _ = ensure_debug_mode_injected(&isolated_mods_dir, self.config.enable_debug_mode);
 
@@ -2137,8 +2149,8 @@ impl JunimoApp {
                         });
                     } else {
                         stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                            ui.label("该 Mod 暂无 config.json，且尚未在运行中的游戏注册 GMCM 选项。");
-                            ui.label(RichText::new("提示：首次启动游戏后，支持配置的 Mod 会自动生成 config.json 或接入内置 GMCM。").size(12.5).color(INK_MUTED));
+                            ui.label("该 Mod 暂无 config.json，且尚未在运行中的游戏注册设置选项。");
+                            ui.label(RichText::new("提示：首次启动游戏后，支持配置的 Mod 会自动生成 config.json 或接入祝尼魔设置中心。").size(12.5).color(INK_MUTED));
                         });
                     }
                 });
@@ -2899,6 +2911,10 @@ impl eframe::App for JunimoApp {
 
         if self.show_web_log_modal {
             self.render_web_log_parser_modal(ctx);
+        }
+
+        if self.config_bridge_dialog_needed() {
+            self.render_config_bridge_conflict_modal(ctx);
         }
 
         if self.external_import_modal.is_some() {
@@ -6688,7 +6704,7 @@ impl JunimoApp {
             return;
         };
         if self.config.enable_companion_mod {
-            match install_companion_to_game_dir(&gd) {
+            match install_companion_to_game_dir(&gd, self.config.config_bridge_mode) {
                 Ok(st) => {
                     self.companion_install_status = st;
                     self.set_status("已将伴生 MOD 安装到星露谷游戏目录", false);
@@ -6767,7 +6783,7 @@ impl JunimoApp {
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new("唯一直接安装在星露谷游戏目录（Mods/JunimoBox.Companion）的伴生模组，不出现在「MOD 库」中；统一承载实时看板、游戏内浮屏、GMCM 接管、截图与实时上帝编辑（全部计算在 Rust 端执行）。")
+                RichText::new("唯一直接安装在星露谷游戏目录（Mods/JunimoBox.Companion）的伴生模组，不出现在「MOD 库」中；统一承载实时看板、游戏内浮屏、祝尼魔设置中心、截图与实时上帝编辑（全部计算在 Rust 端执行）。")
                     .size(12.0)
                     .color(INK_MUTED),
             );
@@ -6793,9 +6809,12 @@ impl JunimoApp {
                         pixel_badge(
                             ui,
                             if *gmcm_takeover {
-                                "GMCM 接管：内置开启"
+                                ConfigBridgeMode::Builtin.label()
                             } else {
-                                "GMCM 兼容共存模式"
+                                match self.config.config_bridge_mode {
+                                    Some(ConfigBridgeMode::Builtin) | None => "祝尼魔设置中心：待选择",
+                                    Some(m) => m.label(),
+                                }
                             },
                             HONEY_SOFT,
                             WOOD_DARK,
@@ -6830,6 +6849,38 @@ impl JunimoApp {
                             .size(12.0)
                             .color(BERRY_WARN),
                     );
+                }
+            }
+
+            // Junimo Config: how to coexist with a standalone in-game config menu
+            ui.add_space(8.0);
+            let mut bridge_choice: Option<ConfigBridgeMode> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("祝尼魔设置中心：").size(12.5).color(INK_PRIMARY));
+                let cur = self.config.config_bridge_mode;
+                let has_conflict = !self.config_bridge_conflict.is_empty();
+                let pick = |m: ConfigBridgeMode| if cur == Some(m) { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment };
+                if pixel_chip_button(ui, "内置模式", pick(ConfigBridgeMode::Builtin)).clicked() {
+                    bridge_choice = Some(ConfigBridgeMode::Builtin);
+                }
+                if pixel_chip_button(ui, "同步模式", pick(ConfigBridgeMode::Mirror)).clicked() {
+                    bridge_choice = Some(ConfigBridgeMode::Mirror);
+                }
+                if pixel_chip_button(ui, "关闭", pick(ConfigBridgeMode::Off)).clicked() {
+                    bridge_choice = Some(ConfigBridgeMode::Off);
+                }
+                if has_conflict {
+                    ui.label(RichText::new("已检测到独立设置菜单").size(11.5).color(BERRY_WARN));
+                }
+            });
+            if let Some(mode) = bridge_choice {
+                if mode == ConfigBridgeMode::Builtin && !self.config_bridge_conflict.is_empty() {
+                    // Built-in mode needs the standalone menu removed: ask through the conflict dialog.
+                    self.config.config_bridge_mode = None;
+                    self.config.save();
+                    self.config_bridge_dialog_snoozed = false;
+                } else {
+                    self.apply_config_bridge_choice(mode);
                 }
             }
 
@@ -8966,6 +9017,156 @@ impl JunimoApp {
                 self.set_status(msg, false);
             }
             self.conflict_gallery_idx = None;
+        }
+    }
+
+    /// Finds standalone config-menu mods enabled in the active profile (matched by
+    /// UniqueID from each manifest, so renamed or nested folders are caught too).
+    fn refresh_config_bridge_conflict(&mut self) {
+        let mut found: Vec<PathBuf> = self
+            .mods
+            .iter()
+            .filter(|m| {
+                m.enabled
+                    && m.unique_ids
+                        .iter()
+                        .any(|u| u.eq_ignore_ascii_case(STANDALONE_CONFIG_MENU_ID))
+            })
+            .map(|m| m.path.clone())
+            .collect();
+        found.sort();
+        found.dedup();
+        self.config_bridge_conflict = found;
+    }
+
+    /// The conflict dialog shows while a standalone config menu is enabled and the user
+    /// has not chosen to keep it (sync mode) or to turn Junimo Config off.
+    fn config_bridge_dialog_needed(&self) -> bool {
+        !self.config_bridge_dialog_snoozed
+            && self.config.enable_companion_mod
+            && !self.config_bridge_conflict.is_empty()
+            && !matches!(
+                self.config.config_bridge_mode,
+                Some(ConfigBridgeMode::Mirror) | Some(ConfigBridgeMode::Off)
+            )
+    }
+
+    fn apply_config_bridge_choice(&mut self, mode: ConfigBridgeMode) {
+        let mut failed: Vec<String> = Vec::new();
+        let mut removed = 0usize;
+        if mode == ConfigBridgeMode::Builtin {
+            // Remove every copy of the standalone menu from the library (enabled or not).
+            let targets: Vec<(String, PathBuf)> = self
+                .mods
+                .iter()
+                .filter(|m| {
+                    m.unique_ids
+                        .iter()
+                        .any(|u| u.eq_ignore_ascii_case(STANDALONE_CONFIG_MENU_ID))
+                })
+                .map(|m| (m.dir_name.clone(), m.path.clone()))
+                .collect();
+            for (dir, path) in targets {
+                match fs::remove_dir_all(&path) {
+                    Ok(()) => {
+                        self.profiles.remove_mod_from_all_profiles(&dir);
+                        removed += 1;
+                    }
+                    Err(e) => failed.push(format!("{}：{e}", path.display())),
+                }
+            }
+        }
+        if !failed.is_empty() {
+            self.reload_mods();
+            self.set_status(format!("删除独立设置菜单失败，未做更改：{}", failed.join("；")), true);
+            return;
+        }
+        self.config.config_bridge_mode = Some(mode);
+        self.config.save();
+        self.config_bridge_dialog_snoozed = false;
+        self.reload_mods();
+        let mut msg = match mode {
+            ConfigBridgeMode::Builtin => format!("已删除 {removed} 个独立设置菜单，改用祝尼魔设置中心"),
+            ConfigBridgeMode::Mirror => "已切换为同步模式：保留独立设置菜单，设置同步到 JunimoBox".to_string(),
+            ConfigBridgeMode::Off => "已关闭祝尼魔设置中心".to_string(),
+        };
+        if self.smapi_proc.is_some() {
+            msg.push_str("（重启游戏后生效）");
+        }
+        self.set_status(msg, false);
+    }
+
+    fn render_config_bridge_conflict_modal(&mut self, ctx: &egui::Context) {
+        let mut choice: Option<ConfigBridgeMode> = None;
+        let mut snooze = false;
+        let paths = self.config_bridge_conflict.clone();
+        let game_running = self.smapi_proc.is_some();
+
+        egui::Window::new("检测到设置菜单冲突")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(580.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("你的 MOD 库里启用了一个独立的游戏内设置菜单 MOD。它和祝尼魔设置中心都会接管其他 Mod 的设置，不能同时以内置方式运行。请选择处理方式：")
+                        .size(13.0)
+                        .color(INK_PRIMARY),
+                );
+                ui.add_space(4.0);
+                for p in &paths {
+                    ui.label(RichText::new(format!("· {}", p.display())).size(11.5).color(INK_MUTED));
+                }
+                ui.add_space(10.0);
+
+                if pixel_button(ui, "1. 删除独立设置菜单，改用祝尼魔设置中心", PixelBtnStyle::Red).clicked() {
+                    choice = Some(ConfigBridgeMode::Builtin);
+                }
+                ui.label(
+                    RichText::new("从 MOD 库里永久删除上面的文件夹（所有方案一起移除，无法恢复）。")
+                        .size(12.0)
+                        .color(INK_MUTED),
+                );
+                ui.add_space(8.0);
+
+                if pixel_button(ui, "2. 保留独立设置菜单，同步设置到 JunimoBox（推荐）", PixelBtnStyle::Green).clicked() {
+                    choice = Some(ConfigBridgeMode::Mirror);
+                }
+                ui.label(
+                    RichText::new("游戏内照常使用原来的设置菜单；伴生 MOD 用自己的身份同步一份，JunimoBox 里也能读写同样的设置。")
+                        .size(12.0)
+                        .color(INK_MUTED),
+                );
+                ui.add_space(8.0);
+
+                if pixel_button(ui, "3. 关闭祝尼魔设置中心", PixelBtnStyle::Wood).clicked() {
+                    choice = Some(ConfigBridgeMode::Off);
+                }
+                ui.label(
+                    RichText::new("只保留独立设置菜单，JunimoBox 不再读写其他 Mod 的设置。之后可在「系统设置 › 伴生 MOD」里改回。")
+                        .size(12.0)
+                        .color(INK_MUTED),
+                );
+
+                if game_running {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("游戏正在运行：所选方式会在下次启动游戏时生效。")
+                            .size(12.0)
+                            .color(BERRY_WARN),
+                    );
+                }
+                ui.add_space(10.0);
+                ui.separator();
+                if pixel_chip_button(ui, "稍后再说", PixelBtnStyle::Parchment).clicked() {
+                    snooze = true;
+                }
+            });
+
+        if let Some(mode) = choice {
+            self.apply_config_bridge_choice(mode);
+        } else if snooze {
+            self.config_bridge_dialog_snoozed = true;
         }
     }
 

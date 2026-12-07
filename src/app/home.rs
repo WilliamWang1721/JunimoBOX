@@ -1164,14 +1164,14 @@ impl JunimoApp {
         let in_game_ready = self.companion.connected || self.runtime_status.game_ready;
         c.horizontal(|ui| {
             draw_pixel_icon(ui, PixelIcon::Gear, 1.8);
-            pixel_bold_label(ui, "快捷模组设置", 14.0, INK_PRIMARY);
+            pixel_bold_label(ui, "祝尼魔设置中心", 14.0, INK_PRIMARY);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if pixel_chip_button(ui, "刷新", PixelBtnStyle::Parchment).clicked() {
                     self.companion.request_gmcm_mods();
                     self.companion.force_poll();
                 }
                 if self.gmcm_connected && !self.gmcm_mods.is_empty() {
-                    pixel_badge(ui, &format!("GMCM 实时 · {} 个", self.gmcm_mods.len()), JUNIMO_SOFT, JUNIMO_GREEN);
+                    pixel_badge(ui, &format!("实时同步 · {} 个", self.gmcm_mods.len()), JUNIMO_SOFT, JUNIMO_GREEN);
                 } else if in_game_ready {
                     pixel_badge(ui, "config.json 快捷调参", JUNIMO_SOFT, JUNIMO_GREEN);
                 } else {
@@ -1218,7 +1218,7 @@ impl JunimoApp {
                 });
             }
         } else {
-            c.label(RichText::new(i18n::localize_str("游戏加载完成后，可调参数的 Mod 会出现在这里。")).size(12.0).color(INK_MUTED));
+            c.label(RichText::new(i18n::localize_str("游戏加载完成后，接入祝尼魔设置中心或含 config.json 的 Mod 会出现在这里。")).size(12.0).color(INK_MUTED));
         }
     }
 

@@ -201,7 +201,7 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         "查看伴生 MOD 设置" => "Companion Settings",
         "实时性能占用" => "Live Performance",
         "Mod 耗时与负载" => "Mod Timing & Load",
-        "运行中 · 快捷模组设置 (GMCM)" => "Live Mod Config (GMCM)",
+        "运行中 · 祝尼魔设置中心" => "Live Mod Settings (Junimo Config)",
 
         // Page Headers & Subtitles
         "磁贴管理 · 汉化合并 · 依赖检查" => "Tiles · Translations · Dependencies",
