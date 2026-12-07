@@ -689,8 +689,8 @@ impl JunimoApp {
         } else {
             String::new()
         };
-        let inner = group_card(ui.painter(), r, PixelIcon::Calendar, "挂机与省电", &right);
-        let cols = split_cols(inner, 2, 6.0);
+        let inner = group_card(ui.painter(), r, PixelIcon::Calendar, "挂机与快捷控制", &right);
+        let cols = split_cols(inner, 3, 6.0);
 
         // Timed AFK
         let body = cell_bg(ui.painter(), cols[0], Color32::from_rgb(226, 238, 248), false);
@@ -738,6 +738,21 @@ impl JunimoApp {
             if pixel_chip_button(&mut c, "立即冻结", PixelBtnStyle::Gold).clicked() {
                 self.toggle_freeze();
             }
+        }
+
+        // Instant Warp-to-Bed -> Sleep -> Save -> Exit
+        let body = cell_bg(ui.painter(), cols[2], JUNIMO_SOFT, false);
+        let mut c = ui.new_child(UiBuilder::new().max_rect(body.shrink2(Vec2::new(8.0, 5.0))).layout(Layout::top_down(Align::Min)));
+        c.set_clip_rect(body.shrink(2.0));
+        c.spacing_mut().item_spacing.y = 3.0;
+        pixel_bold_label(&mut c, "回床保存退出", 13.5, INK_PRIMARY);
+        c.label(RichText::new(i18n::localize_str("传送回床立刻睡眠，存档完成自动退出")).size(11.5).color(INK_MUTED));
+        if pixel_chip_button(&mut c, "立即回床保存", PixelBtnStyle::Green).clicked() {
+            if self.game_frozen {
+                self.toggle_freeze();
+            }
+            self.companion.send_command("quick_sleep_exit", None);
+            self.set_status("已发送「回床保存退出」：角色将传送回床睡眠，存档后自动退出游戏", false);
         }
     }
 

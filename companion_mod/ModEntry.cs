@@ -71,6 +71,10 @@ namespace JunimoBox.Companion
         private volatile bool _snapshotDirty = true;
         private volatile bool _hudEnabled = true;
         private volatile bool _timeFrozen;
+        private bool _pendingSleepAfterWarp;
+        private int _sleepWarpTimeoutTicks;
+        private bool _exitAfterSave;
+        private int _exitCountdownTicks;
         private int _frozenTimeOfDay = 600;
         private string? _pushUrl;
 
@@ -93,11 +97,20 @@ namespace JunimoBox.Companion
         {
             helper.Events.GameLoop.UpdateTicked += OnUpdateTicked;
             helper.Events.GameLoop.OneSecondUpdateTicked += OnOneSecondUpdateTicked;
-            helper.Events.GameLoop.SaveLoaded += (_, _) => { _timeFrozen = false; MarkDirty(immediate: true); };
+            helper.Events.GameLoop.SaveLoaded += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _exitCountdownTicks = 0; MarkDirty(immediate: true); };
             helper.Events.GameLoop.DayStarted += (_, _) => MarkDirty(immediate: true);
             helper.Events.GameLoop.TimeChanged += (_, _) => MarkDirty(immediate: true);
-            helper.Events.GameLoop.Saved += (_, _) => MarkDirty(immediate: true);
-            helper.Events.GameLoop.ReturnedToTitle += (_, _) => { _timeFrozen = false; MarkDirty(immediate: true); };
+            helper.Events.GameLoop.Saved += (_, _) =>
+            {
+                MarkDirty(immediate: true);
+                if (_exitAfterSave)
+                {
+                    _exitAfterSave = false;
+                    _exitCountdownTicks = 20;
+                    Monitor.Log("JunimoBox: Save completed, exiting Stardew Valley cleanly.", LogLevel.Info);
+                }
+            };
+            helper.Events.GameLoop.ReturnedToTitle += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _exitCountdownTicks = 0; MarkDirty(immediate: true); };
             helper.Events.Player.InventoryChanged += (_, _) => MarkDirty(immediate: false);
             helper.Events.Input.ButtonPressed += OnButtonPressed;
             helper.Events.Display.RenderedHud += OnRenderedHud;
@@ -292,10 +305,82 @@ namespace JunimoBox.Companion
                 Game1.gameTimeInterval = 0;
             }
 
+            // 3b. Drive instant warp-to-bed -> sleep -> save -> exit state machine
+            TickQuickSleepExit(e);
+
             // 4. Refresh pre-serialized snapshot immediately after mutations
             if (mutated)
             {
                 CaptureRawSnapshot();
+            }
+        }
+
+        private void StartQuickSleepAndExit()
+        {
+            if (!Context.IsWorldReady)
+                return;
+            _timeFrozen = false;
+            _exitAfterSave = true;
+            _exitCountdownTicks = 0;
+            if (Game1.activeClickableMenu is not null)
+                Game1.exitActiveMenu();
+
+            FarmHouse? home = Utility.getHomeOfFarmer(Game1.player);
+            Point bed = home?.getBedSpot() ?? new Point(9, 9);
+            Game1.addHUDMessage(new HUDMessage("JunimoBox: 正在回床睡眠并保存退出...", HUDMessage.newQuest_type));
+
+            if (home is not null && Game1.currentLocation == home)
+            {
+                Game1.player.setTileLocation(new Vector2(bed.X, bed.Y));
+                TriggerImmediateSleep();
+            }
+            else
+            {
+                _pendingSleepAfterWarp = true;
+                _sleepWarpTimeoutTicks = 180;
+                string targetLoc = home?.NameOrUniqueName ?? "FarmHouse";
+                Game1.warpFarmer(targetLoc, bed.X, bed.Y, false);
+            }
+        }
+
+        private void TriggerImmediateSleep()
+        {
+            if (Game1.activeClickableMenu is not null)
+                Game1.exitActiveMenu();
+            Game1.player.isInBed.Value = true;
+            Game1.player.sleptInBed.Value = true;
+            Game1.NewDay(0f);
+        }
+
+        private void TickQuickSleepExit(UpdateTickedEventArgs e)
+        {
+            if (_pendingSleepAfterWarp)
+            {
+                _sleepWarpTimeoutTicks--;
+                if ((Context.IsWorldReady && !Game1.isWarping && Game1.currentLocation is FarmHouse) || _sleepWarpTimeoutTicks <= 0)
+                {
+                    _pendingSleepAfterWarp = false;
+                    TriggerImmediateSleep();
+                }
+            }
+
+            if (_exitAfterSave && e.IsMultipleOf(15))
+            {
+                if (Game1.activeClickableMenu is ShippingMenu sm && sm.okButton is not null)
+                {
+                    sm.receiveLeftClick(sm.okButton.bounds.Center.X, sm.okButton.bounds.Center.Y, true);
+                }
+                else if (Game1.activeClickableMenu is LevelUpMenu lm && lm.okButton is not null)
+                {
+                    lm.receiveLeftClick(lm.okButton.bounds.Center.X, lm.okButton.bounds.Center.Y, true);
+                }
+            }
+
+            if (_exitCountdownTicks > 0)
+            {
+                _exitCountdownTicks--;
+                if (_exitCountdownTicks == 0)
+                    Game1.quit = true;
             }
         }
 
@@ -1052,6 +1137,9 @@ namespace JunimoBox.Companion
                                 if (Context.IsWorldReady)
                                     Game1.warpFarmer("Farm", 64, 15, false);
                             });
+                            break;
+                        case "quick_sleep_exit":
+                            _mainThreadQueue.Enqueue(StartQuickSleepAndExit);
                             break;
                         default:
                             WriteJson(ctx.Response, 400, new { ok = false, error = $"unknown command: {req.Command}" });
