@@ -3,13 +3,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const WIKI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const CACHE_TTL_SECS: u64 = 60 * 60 * 24 * 7; // 7 days local cache
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -364,31 +363,117 @@ pub fn search_wiki(lang: WikiLang, query: &str) -> Result<Vec<WikiSearchHit>, St
     Ok(hits)
 }
 
+/// Marker put in the error text when the wiki says the requested title does not exist,
+/// so the UI can turn it into a search instead of a dead end.
+pub const MISSING_TITLE_MARKER: &str = "[missingtitle]";
+
+/// Normalizes a page title the way MediaWiki treats it for lookups: trims, drops any
+/// `#anchor`, turns `_` into spaces, collapses runs of whitespace and ignores case.
+/// Plain titles normalize exactly as the cache key always did, so old cache files still hit.
+pub fn normalize_title_key(title: &str) -> String {
+    let no_anchor = title.split('#').next().unwrap_or_default();
+    no_anchor
+        .replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn page_cache_path(root: &Path, lang: WikiLang, title: &str) -> PathBuf {
+    let key = format!("{}_{}", lang.code(), fnv1a_hex(&normalize_title_key(title)));
+    root.join("pages").join(format!("{key}.json"))
+}
+
+fn read_cached_page(path: &Path) -> Option<WikiPage> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut page = serde_json::from_str::<WikiPage>(&raw).ok()?;
+    page.from_cache = true;
+    Some(page)
+}
+
+/// Returns a page that was saved before, however old, without touching the network.
+pub fn load_cached_page(lang: WikiLang, title: &str) -> Option<WikiPage> {
+    read_cached_page(&page_cache_path(&wiki_cache_root(), lang, title))
+}
+
+fn search_cache_path(root: &Path, lang: WikiLang, query: &str) -> PathBuf {
+    let key = format!("{}_{}", lang.code(), fnv1a_hex(&normalize_title_key(query)));
+    root.join("searches").join(format!("{key}.json"))
+}
+
+/// Search with a local cache in front: a query searched before answers from disk at once;
+/// the wiki is only asked for new queries, and a cached answer covers a failed request.
+pub fn search_wiki_cached(lang: WikiLang, query: &str) -> Result<Vec<WikiSearchHit>, String> {
+    search_wiki_cached_with(&wiki_cache_root(), lang, query, |q| search_wiki(lang, q))
+}
+
+fn search_wiki_cached_with(
+    root: &Path,
+    lang: WikiLang,
+    query: &str,
+    search: impl Fn(&str) -> Result<Vec<WikiSearchHit>, String>,
+) -> Result<Vec<WikiSearchHit>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let path = search_cache_path(root, lang, q);
+    let cached = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<WikiSearchHit>>(&raw).ok())
+        .filter(|hits| !hits.is_empty());
+    if let Some(hits) = cached.clone() {
+        return Ok(hits);
+    }
+    match search(q) {
+        Ok(hits) => {
+            if !hits.is_empty() {
+                if let Ok(raw) = serde_json::to_string(&hits) {
+                    let _ = fs::create_dir_all(root.join("searches"));
+                    let _ = fs::write(&path, raw);
+                }
+            }
+            Ok(hits)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Fetch a Stardew Valley Wiki page via MediaWiki `action=parse` API with local JSON disk caching.
+///
+/// A page that was opened before always opens from the local cache, whatever its age; only
+/// `force_refresh` (the 刷新 button) goes back to the wiki. If the wiki can't be reached or
+/// answers with an error, any cached copy is shown instead of an error.
 pub fn fetch_wiki_page(
     lang: WikiLang,
     title: &str,
     force_refresh: bool,
 ) -> Result<WikiPage, String> {
-    let clean_title = title.trim().replace('_', " ");
+    fetch_wiki_page_with(&wiki_cache_root(), lang, title, force_refresh, |url| {
+        fetch_wiki_json(url, lang)
+    })
+}
+
+fn fetch_wiki_page_with(
+    root: &Path,
+    lang: WikiLang,
+    title: &str,
+    force_refresh: bool,
+    fetch_json: impl Fn(&str) -> Result<Value, String>,
+) -> Result<WikiPage, String> {
+    let clean_title = title.split('#').next().unwrap_or_default().trim().replace('_', " ");
     let clean_title = if clean_title.is_empty() {
         lang.default_home_page().replace('_', " ")
     } else {
         clean_title
     };
 
-    let cache_key = format!("{}_{}", lang.code(), fnv1a_hex(&clean_title.to_lowercase()));
-    let cache_path = wiki_cache_root().join("pages").join(format!("{cache_key}.json"));
+    let cache_path = page_cache_path(root, lang, &clean_title);
 
-    if !force_refresh && cache_path.is_file() {
-        if let Ok(raw) = fs::read_to_string(&cache_path) {
-            if let Ok(mut cached) = serde_json::from_str::<WikiPage>(&raw) {
-                let age = now_unix_secs().saturating_sub(cached.fetched_at);
-                if age < CACHE_TTL_SECS {
-                    cached.from_cache = true;
-                    return Ok(cached);
-                }
-            }
+    if !force_refresh {
+        if let Some(cached) = read_cached_page(&cache_path) {
+            return Ok(cached);
         }
     }
 
@@ -398,27 +483,43 @@ pub fn fetch_wiki_page(
         url_encode(&clean_title)
     );
 
-    let resp: Value = match fetch_wiki_json(&url, lang) {
-        Ok(v) => v,
+    let fetched = fetch_json(&url).and_then(|resp| parse_page_response(&resp, lang, &clean_title));
+    let page = match fetched {
+        Ok(page) => page,
         Err(e) => {
-            // Offline graceful fallback to stale cache if available
-            if cache_path.is_file() {
-                if let Ok(raw) = fs::read_to_string(&cache_path) {
-                    if let Ok(mut cached) = serde_json::from_str::<WikiPage>(&raw) {
-                        cached.from_cache = true;
-                        return Ok(cached);
-                    }
-                }
+            // Offline / rate-limited / API hiccup: a copy we already have beats an error.
+            if let Some(cached) = read_cached_page(&cache_path) {
+                return Ok(cached);
             }
             return Err(e);
         }
     };
 
+    if let Ok(serialized) = serde_json::to_string(&page) {
+        let _ = fs::create_dir_all(root.join("pages"));
+        let _ = fs::write(&cache_path, &serialized);
+        // Also file it under the title the wiki redirected to, so opening it by that name
+        // (links, the language switch, the refresh button) finds it in the cache too.
+        let canonical_path = page_cache_path(root, lang, &page.title);
+        if canonical_path != cache_path {
+            let _ = fs::write(&canonical_path, &serialized);
+        }
+    }
+
+    Ok(page)
+}
+
+fn parse_page_response(resp: &Value, lang: WikiLang, clean_title: &str) -> Result<WikiPage, String> {
+    let clean_title = clean_title.to_string();
     if let Some(err) = resp.get("error") {
+        let code = err.get("code").and_then(|v| v.as_str()).unwrap_or_default();
         let info = err
             .get("info")
             .and_then(|v| v.as_str())
             .unwrap_or("未找到对应词条");
+        if code == "missingtitle" || code == "invalidtitle" {
+            return Err(format!("{MISSING_TITLE_MARKER} 百科里没有叫「{clean_title}」的词条"));
+        }
         return Err(format!("Wiki 词条「{clean_title}」加载失败: {info}"));
     }
 
@@ -503,10 +604,6 @@ pub fn fetch_wiki_page(
         image_urls,
         langlinks,
     };
-
-    if let Ok(serialized) = serde_json::to_string(&page) {
-        let _ = fs::write(&cache_path, serialized);
-    }
 
     Ok(page)
 }
@@ -1129,6 +1226,20 @@ fn normalize_inline_space(s: &str) -> String {
 }
 
 /// Async manager for egui native Wiki tab (non-blocking search, page fetch, and image decoding).
+/// What the article view should draw for one wiki image.
+pub enum WikiImageState {
+    Ready(egui::TextureHandle),
+    Loading,
+    Failed,
+}
+
+/// Most pages kept in memory for instant back/forward and re-opening in one session.
+const MEM_PAGE_CAP: usize = 64;
+/// GPU texture cap for wiki images (least recently drawn are dropped first).
+const TEXTURE_CAP: usize = 48;
+
+type PageResult = (String, Result<WikiPage, String>);
+
 pub struct WikiManager {
     pub lang: WikiLang,
     pub query: String,
@@ -1137,14 +1248,25 @@ pub struct WikiManager {
     pub current_page: Option<WikiPage>,
     pub loading_page: bool,
     pub last_error: Option<String>,
+    /// A friendly, non-alarming note (e.g. "no such entry, searched for you instead").
+    pub notice: Option<String>,
     pub history: Vec<(WikiLang, String)>,
     pub history_idx: Option<usize>,
     pub textures: HashMap<String, egui::TextureHandle>,
+    texture_last_used: HashMap<String, u64>,
+    frame: u64,
     in_flight_images: HashSet<String>,
+    failed_images: HashSet<String>,
+    mem_pages: HashMap<String, WikiPage>,
+    mem_order: Vec<String>,
     search_rx: Option<Receiver<Result<Vec<WikiSearchHit>, String>>>,
-    page_rx: Option<Receiver<Result<WikiPage, String>>>,
+    page_rx: Option<Receiver<PageResult>>,
     img_tx: mpsc::Sender<(String, Option<egui::ColorImage>)>,
     img_rx: Receiver<(String, Option<egui::ColorImage>)>,
+}
+
+fn mem_key(lang: WikiLang, title: &str) -> String {
+    format!("{}|{}", lang.code(), normalize_title_key(title))
 }
 
 impl WikiManager {
@@ -1158,10 +1280,16 @@ impl WikiManager {
             current_page: None,
             loading_page: false,
             last_error: None,
+            notice: None,
             history: Vec::new(),
             history_idx: None,
             textures: HashMap::new(),
+            texture_last_used: HashMap::new(),
+            frame: 0,
             in_flight_images: HashSet::new(),
+            failed_images: HashSet::new(),
+            mem_pages: HashMap::new(),
+            mem_order: Vec::new(),
             search_rx: None,
             page_rx: None,
             img_tx,
@@ -1180,14 +1308,42 @@ impl WikiManager {
         self.searching = true;
         self.search_rx = Some(rx);
         thread::spawn(move || {
-            let _ = tx.send(search_wiki(lang, &q));
+            let _ = tx.send(search_wiki_cached(lang, &q));
         });
+    }
+
+    /// True when this title was opened before (this session or any earlier one).
+    pub fn has_cached_page(&self, lang: WikiLang, title: &str) -> bool {
+        self.mem_pages.contains_key(&mem_key(lang, title))
+            || page_cache_path(&wiki_cache_root(), lang, title).is_file()
+    }
+
+    fn remember_page(&mut self, requested_title: &str, page: &WikiPage) {
+        for title in [requested_title, page.title.as_str()] {
+            let key = mem_key(page.lang, title);
+            if !self.mem_pages.contains_key(&key) {
+                self.mem_order.push(key.clone());
+            }
+            self.mem_pages.insert(key, page.clone());
+        }
+        while self.mem_order.len() > MEM_PAGE_CAP {
+            let oldest = self.mem_order.remove(0);
+            self.mem_pages.remove(&oldest);
+        }
+    }
+
+    fn show_page(&mut self, page: WikiPage) {
+        let imgs = page.image_urls.clone();
+        self.current_page = Some(page);
+        for u in imgs.into_iter().take(24) {
+            self.ensure_image_loaded(&u);
+        }
     }
 
     pub fn open_page(&mut self, lang: WikiLang, title: String, force_refresh: bool, push_history: bool) {
         self.lang = lang;
-        self.loading_page = true;
         self.last_error = None;
+        self.notice = None;
         if push_history {
             if let Some(idx) = self.history_idx {
                 self.history.truncate(idx + 1);
@@ -1195,10 +1351,21 @@ impl WikiManager {
             self.history.push((lang, title.clone()));
             self.history_idx = Some(self.history.len() - 1);
         }
+        // Opened before in this session: show it at once, no loading screen, no request.
+        if !force_refresh {
+            if let Some(page) = self.mem_pages.get(&mem_key(lang, &title)).cloned() {
+                self.page_rx = None;
+                self.loading_page = false;
+                self.show_page(page);
+                return;
+            }
+        }
+        self.loading_page = true;
         let (tx, rx) = mpsc::channel();
         self.page_rx = Some(rx);
         thread::spawn(move || {
-            let _ = tx.send(fetch_wiki_page(lang, &title, force_refresh));
+            let res = fetch_wiki_page(lang, &title, force_refresh);
+            let _ = tx.send((title, res));
         });
     }
 
@@ -1249,6 +1416,7 @@ impl WikiManager {
         if url.is_empty()
             || self.textures.contains_key(url)
             || self.in_flight_images.contains(url)
+            || self.failed_images.contains(url)
         {
             return;
         }
@@ -1256,19 +1424,66 @@ impl WikiManager {
         let url_owned = url.to_string();
         let tx = self.img_tx.clone();
         thread::spawn(move || {
-            let decoded = fetch_or_load_cached_image(&url_owned)
-                .ok()
-                .and_then(|(bytes, _)| image::load_from_memory(&bytes).ok())
-                .map(|img| {
-                    let rgba = img.to_rgba8();
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
-                });
+            let decoded = fetch_or_load_cached_image(&url_owned).ok().and_then(|(bytes, path)| {
+                match image::load_from_memory(&bytes) {
+                    Ok(img) => {
+                        let rgba = img.to_rgba8();
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+                    }
+                    Err(_) => {
+                        // A cut-off or bad download would otherwise fail forever: drop it so
+                        // the next session fetches it again (gif/svg just aren't supported).
+                        let low = url_owned.to_ascii_lowercase();
+                        if !low.ends_with(".gif") && !low.ends_with(".svg") {
+                            let _ = fs::remove_file(&path);
+                        }
+                        None
+                    }
+                }
+            });
             let _ = tx.send((url_owned, decoded));
         });
     }
 
+    /// Texture for `url` if loaded; otherwise starts loading it and says whether it's coming.
+    /// Call this only for images on screen, so long pages don't load everything at once.
+    pub fn image_state(&mut self, url: &str) -> WikiImageState {
+        if let Some(tex) = self.textures.get(url) {
+            self.texture_last_used.insert(url.to_string(), self.frame);
+            return WikiImageState::Ready(tex.clone());
+        }
+        if self.failed_images.contains(url) {
+            return WikiImageState::Failed;
+        }
+        self.ensure_image_loaded(url);
+        WikiImageState::Loading
+    }
+
+    /// Like [`image_state`], but only starts a download when the image is on screen,
+    /// so a long article doesn't fetch (and evict) every picture at once.
+    pub fn image_state_if_visible(&mut self, url: &str, visible: bool) -> WikiImageState {
+        if visible {
+            return self.image_state(url);
+        }
+        match self.texture(url) {
+            Some(tex) => WikiImageState::Ready(tex),
+            None if self.failed_images.contains(url) => WikiImageState::Failed,
+            None => WikiImageState::Loading,
+        }
+    }
+
+    /// Texture for `url` only if it is already loaded (no request is made).
+    pub fn texture(&mut self, url: &str) -> Option<egui::TextureHandle> {
+        let tex = self.textures.get(url).cloned();
+        if tex.is_some() {
+            self.texture_last_used.insert(url.to_string(), self.frame);
+        }
+        tex
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context) {
+        self.frame = self.frame.wrapping_add(1);
         if let Some(rx) = &self.search_rx {
             if let Ok(res) = rx.try_recv() {
                 self.searching = false;
@@ -1281,16 +1496,20 @@ impl WikiManager {
             }
         }
         if let Some(rx) = &self.page_rx {
-            if let Ok(res) = rx.try_recv() {
+            if let Ok((requested, res)) = rx.try_recv() {
                 self.loading_page = false;
                 self.page_rx = None;
                 match res {
                     Ok(page) => {
-                        let imgs = page.image_urls.clone();
-                        self.current_page = Some(page);
-                        for u in imgs.into_iter().take(24) {
-                            self.ensure_image_loaded(&u);
-                        }
+                        self.remember_page(&requested, &page);
+                        self.show_page(page);
+                    }
+                    Err(e) if e.starts_with(MISSING_TITLE_MARKER) => {
+                        // Not a real failure: the name just isn't a page title. Search for it.
+                        let msg = e.trim_start_matches(MISSING_TITLE_MARKER).trim();
+                        self.notice = Some(format!("{msg}，帮你搜了一下相近的词条"));
+                        self.query = requested;
+                        self.trigger_search();
                     }
                     Err(e) => self.last_error = Some(e),
                 }
@@ -1298,20 +1517,30 @@ impl WikiManager {
             }
         }
         while let Ok((url, maybe_img)) = self.img_rx.try_recv() {
-            if let Some(color_img) = maybe_img {
-                if self.textures.len() >= 48 {
-                    if let Some(evict_key) = self.textures.keys().next().cloned() {
-                        self.textures.remove(&evict_key);
-                    }
-                }
-                let handle = ctx.load_texture(
-                    format!("wiki_img_{}", fnv1a_hex(&url)),
-                    color_img,
-                    egui::TextureOptions::NEAREST,
-                );
-                self.textures.insert(url, handle);
+            self.in_flight_images.remove(&url);
+            let Some(color_img) = maybe_img else {
+                self.failed_images.insert(url);
                 ctx.request_repaint();
+                continue;
+            };
+            while self.textures.len() >= TEXTURE_CAP {
+                let oldest = self
+                    .textures
+                    .keys()
+                    .min_by_key(|k| self.texture_last_used.get(*k).copied().unwrap_or(0))
+                    .cloned();
+                let Some(evict_key) = oldest else { break };
+                self.textures.remove(&evict_key);
+                self.texture_last_used.remove(&evict_key);
             }
+            let handle = ctx.load_texture(
+                format!("wiki_img_{}", fnv1a_hex(&url)),
+                color_img,
+                egui::TextureOptions::NEAREST,
+            );
+            self.texture_last_used.insert(url.clone(), self.frame);
+            self.textures.insert(url, handle);
+            ctx.request_repaint();
         }
     }
 }
@@ -1348,5 +1577,120 @@ mod tests {
         assert_eq!(imgs.len(), 1);
         assert!(blocks.iter().any(|b| matches!(b, WikiBlock::Heading { level: 2, text } if text == "用途")));
         assert!(blocks.iter().any(|b| matches!(b, WikiBlock::Table { headers, rows } if headers.len() == 2 && rows.len() == 1)));
+    }
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("junimobox_wiki_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("pages")).expect("temp cache dir");
+        dir
+    }
+
+    fn parse_json(title: &str, html: &str) -> Value {
+        serde_json::json!({
+            "parse": {
+                "title": title,
+                "displaytitle": title,
+                "text": html,
+                "sections": [],
+                "langlinks": [{"lang": "en", "title": "Fish"}]
+            }
+        })
+    }
+
+    fn no_network(_: &str) -> Result<Value, String> {
+        panic!("a cached page must not go to the network")
+    }
+
+    #[test]
+    fn opened_page_reopens_from_cache_without_network_even_when_old() {
+        let root = temp_root("reopen");
+        let first = fetch_wiki_page_with(&root, WikiLang::Zh, "铱锭", false, |_| {
+            Ok(parse_json("铱锭", "<p>稀有金属</p>"))
+        })
+        .expect("first load");
+        assert!(!first.from_cache);
+
+        // Age the file well past the old 7-day limit: it must still open from disk.
+        let path = page_cache_path(&root, WikiLang::Zh, "铱锭");
+        let mut aged: WikiPage = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        aged.fetched_at = 0;
+        fs::write(&path, serde_json::to_string(&aged).unwrap()).unwrap();
+
+        let again = fetch_wiki_page_with(&root, WikiLang::Zh, "铱锭", false, no_network).expect("from cache");
+        assert!(again.from_cache);
+        assert_eq!(again.title, "铱锭");
+        // Same entry reached through a link written differently still hits the cache.
+        let via_link = fetch_wiki_page_with(&root, WikiLang::Zh, " 铱锭#用途", false, no_network).expect("anchor link");
+        assert!(via_link.from_cache);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redirected_page_is_cached_under_its_real_title_too() {
+        let root = temp_root("redirect");
+        fetch_wiki_page_with(&root, WikiLang::Zh, "鱼", false, |_| Ok(parse_json("鱼类", "<p>鱼</p>")))
+            .expect("load via redirect");
+        let by_real_name = fetch_wiki_page_with(&root, WikiLang::Zh, "鱼类", false, no_network)
+            .expect("real title opens from cache");
+        assert!(by_real_name.from_cache);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refresh_falls_back_to_cache_on_network_or_api_errors() {
+        let root = temp_root("fallback");
+        fetch_wiki_page_with(&root, WikiLang::En, "Iridium Bar", false, |_| {
+            Ok(parse_json("Iridium Bar", "<p>bar</p>"))
+        })
+        .expect("first load");
+        let offline = fetch_wiki_page_with(&root, WikiLang::En, "Iridium Bar", true, |_| {
+            Err("无法连接 Stardew Valley Wiki API: status code 429".to_string())
+        })
+        .expect("offline refresh keeps the cached copy");
+        assert!(offline.from_cache);
+        let api_err = fetch_wiki_page_with(&root, WikiLang::En, "Iridium Bar", true, |_| {
+            Ok(serde_json::json!({"error": {"code": "ratelimited", "info": "slow down"}}))
+        })
+        .expect("API error keeps the cached copy");
+        assert!(api_err.from_cache);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_title_is_reported_so_the_ui_can_search_instead() {
+        let root = temp_root("missing");
+        let err = fetch_wiki_page_with(&root, WikiLang::Zh, "鱼", false, |_| {
+            Ok(serde_json::json!({"error": {"code": "missingtitle", "info": "The page you specified doesn't exist."}}))
+        })
+        .expect_err("no such page");
+        assert!(err.starts_with(MISSING_TITLE_MARKER));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn title_keys_match_the_old_cache_file_names() {
+        // Old builds hashed `title.trim().replace('_', " ").to_lowercase()`; keep finding those files.
+        for t in ["Iridium_Bar", "铱锭", "Modding:Player Guide/Getting Started", " Crops "] {
+            let old = t.trim().replace('_', " ").to_lowercase();
+            assert_eq!(normalize_title_key(t), old);
+        }
+        assert_eq!(normalize_title_key("Iridium  Bar#Uses"), "iridium bar");
+    }
+
+    #[test]
+    fn repeated_search_answers_from_cache() {
+        let root = temp_root("search");
+        let hits = search_wiki_cached_with(&root, WikiLang::Zh, "鱼", |_| {
+            Ok(vec![WikiSearchHit { title: "鱼类".into(), snippet: String::new() }])
+        })
+        .expect("first search");
+        assert_eq!(hits.len(), 1);
+        let again = search_wiki_cached_with(&root, WikiLang::Zh, " 鱼 ", |_| -> Result<Vec<WikiSearchHit>, String> {
+            panic!("a cached search must not go to the network")
+        })
+        .expect("cached search");
+        assert_eq!(again[0].title, "鱼类");
+        let _ = fs::remove_dir_all(&root);
     }
 }

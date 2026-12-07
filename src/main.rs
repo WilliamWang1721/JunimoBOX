@@ -44,6 +44,7 @@ mod theme_registry;
 mod translate;
 mod updates;
 mod wiki;
+mod loading_anim;
 
 fn main() -> eframe::Result {
     let mut got_nxm = false;

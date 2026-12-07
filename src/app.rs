@@ -96,7 +96,8 @@ use crate::theme_registry::{
     InstalledTheme, ThemeEngine, DEFAULT_THEME_ID,
 };
 use crate::updates::{spawn_batch_update_check, ModUpdateInfo};
-use crate::wiki::{WikiBlock, WikiInline, WikiLang, WikiManager};
+use crate::wiki::{WikiBlock, WikiImageState, WikiInline, WikiLang, WikiManager};
+use crate::loading_anim::{junimo_image_placeholder, junimo_loader, junimo_spinner};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, RichText, Stroke, Vec2,
 };
@@ -2667,7 +2668,10 @@ impl eframe::App for JunimoApp {
                         .stroke(Stroke::new(2.0_f32, WOOD_BORDER)),
                 )
                 .show(ctx, |ui| {
-                    pixel_progress_bar(ui, self.nexus_progress, &self.nexus_stage, JUNIMO_GREEN);
+                    ui.horizontal(|ui| {
+                        junimo_spinner(ui, 22.0);
+                        pixel_progress_bar(ui, self.nexus_progress, &self.nexus_stage, JUNIMO_GREEN);
+                    });
                 });
         }
 
@@ -6266,14 +6270,11 @@ impl JunimoApp {
                 if ui.input(|i| i.key_pressed(Key::Enter)) && !self.wiki.query.trim().is_empty() {
                     run_search = true;
                 }
-                if pixel_button(
-                    ui,
-                    if self.wiki.searching { "搜索中…" } else { "搜索" },
-                    PixelBtnStyle::Green,
-                )
-                .clicked()
-                {
+                if pixel_button(ui, "搜索", PixelBtnStyle::Green).clicked() {
                     run_search = true;
+                }
+                if self.wiki.searching {
+                    junimo_spinner(ui, 22.0);
                 }
             });
             if run_search {
@@ -6316,9 +6317,17 @@ impl JunimoApp {
                 self.config.save();
             }
             if let Some(t) = quick_pick {
-                self.wiki.search_hits.clear();
+                // A recent search is a search term, not always a page title: open it straight
+                // from the cache when it was opened before, otherwise search for it again
+                // (searches are cached too, so this is instant for terms seen before).
                 let lang = self.wiki.lang;
-                self.wiki.open_page(lang, t, false, true);
+                if self.wiki.has_cached_page(lang, &t) {
+                    self.wiki.search_hits.clear();
+                    self.wiki.open_page(lang, t, false, true);
+                } else {
+                    self.wiki.query = t;
+                    self.wiki.trigger_search();
+                }
             }
 
             // Search hits list
@@ -6370,13 +6379,16 @@ impl JunimoApp {
             ui.add_space(6.0);
         }
 
+        if let Some(note) = self.wiki.notice.clone() {
+            stardew_card(ui, HONEY_SOFT, WOOD_BORDER, |ui| {
+                ui.label(RichText::new(note).size(13.0).color(INK_PRIMARY));
+            });
+            ui.add_space(6.0);
+        }
+
         if self.wiki.loading_page {
             stardew_panel(ui, |ui| {
-                ui.label(
-                    RichText::new("正在通过 MediaWiki API 拉取词条富文本与图片缓存…")
-                        .size(14.5)
-                        .color(INK_PRIMARY),
-                );
+                junimo_loader(ui, Some("朱尼莫正在翻百科"));
             });
             return;
         }
@@ -6475,12 +6487,19 @@ impl JunimoApp {
                                                             }
                                                         }
                                                         WikiInline::InlineImage { url, alt } => {
-                                                            if let Some(tex) = self.wiki.textures.get(url) {
-                                                                let sz = tex.size_vec2();
-                                                                let scale = (20.0 / sz.y.max(1.0)).min(1.0);
-                                                                ui.image((tex.id(), sz * scale));
-                                                            } else if !alt.is_empty() {
-                                                                ui.label(RichText::new(format!("[{alt}]")).size(11.5).color(INK_MUTED));
+                                                            let on_screen = ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, Vec2::splat(20.0)));
+                                                            match self.wiki.image_state_if_visible(url, on_screen) {
+                                                                WikiImageState::Ready(tex) => {
+                                                                    let sz = tex.size_vec2();
+                                                                    let scale = (20.0 / sz.y.max(1.0)).min(1.0);
+                                                                    ui.image((tex.id(), sz * scale));
+                                                                }
+                                                                WikiImageState::Loading => junimo_spinner(ui, 18.0),
+                                                                WikiImageState::Failed => {
+                                                                    if !alt.is_empty() {
+                                                                        ui.label(RichText::new(format!("[{alt}]")).size(11.5).color(INK_MUTED));
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -6528,10 +6547,15 @@ impl JunimoApp {
                                                                 ui.label(RichText::new(text).size(13.5).color(INK_PRIMARY));
                                                             }
                                                             WikiInline::InlineImage { url, .. } => {
-                                                                if let Some(tex) = self.wiki.textures.get(url) {
-                                                                    let sz = tex.size_vec2();
-                                                                    let scale = (18.0 / sz.y.max(1.0)).min(1.0);
-                                                                    ui.image((tex.id(), sz * scale));
+                                                                let on_screen = ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, Vec2::splat(18.0)));
+                                                                match self.wiki.image_state_if_visible(url, on_screen) {
+                                                                    WikiImageState::Ready(tex) => {
+                                                                        let sz = tex.size_vec2();
+                                                                        let scale = (18.0 / sz.y.max(1.0)).min(1.0);
+                                                                        ui.image((tex.id(), sz * scale));
+                                                                    }
+                                                                    WikiImageState::Loading => junimo_spinner(ui, 18.0),
+                                                                    WikiImageState::Failed => {}
                                                                 }
                                                             }
                                                         }
@@ -6547,11 +6571,23 @@ impl JunimoApp {
                                             ui.add_space(4.0);
                                         }
                                         WikiBlock::Image { url, alt, caption } => {
-                                            if let Some(tex) = self.wiki.textures.get(url) {
-                                                let sz = tex.size_vec2();
-                                                let max_w = (left_w - 48.0).min(360.0);
-                                                let scale = (max_w / sz.x.max(1.0)).min(1.0);
-                                                ui.image((tex.id(), sz * scale));
+                                            let ph = Vec2::new(120.0, 84.0);
+                                            let on_screen = ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, ph));
+                                            let shown = match self.wiki.image_state_if_visible(url, on_screen) {
+                                                WikiImageState::Ready(tex) => {
+                                                    let sz = tex.size_vec2();
+                                                    let max_w = (left_w - 48.0).min(360.0);
+                                                    let scale = (max_w / sz.x.max(1.0)).min(1.0);
+                                                    ui.image((tex.id(), sz * scale));
+                                                    true
+                                                }
+                                                WikiImageState::Loading => {
+                                                    junimo_image_placeholder(ui, ph);
+                                                    true
+                                                }
+                                                WikiImageState::Failed => false,
+                                            };
+                                            if shown {
                                                 if !caption.is_empty() || !alt.is_empty() {
                                                     ui.label(
                                                         RichText::new(if !caption.is_empty() { caption } else { alt })
@@ -6607,13 +6643,22 @@ impl JunimoApp {
                                             ui.add_space(4.0);
                                         }
                                         if let Some(img_url) = &ib.image_url {
-                                            if let Some(tex) = self.wiki.textures.get(img_url) {
-                                                let sz = tex.size_vec2();
-                                                let scale = (96.0 / sz.x.max(sz.y).max(1.0)).min(2.0);
-                                                ui.centered_and_justified(|ui| {
-                                                    ui.image((tex.id(), sz * scale));
-                                                });
-                                                ui.add_space(6.0);
+                                            match self.wiki.image_state(img_url) {
+                                                WikiImageState::Ready(tex) => {
+                                                    let sz = tex.size_vec2();
+                                                    let scale = (96.0 / sz.x.max(sz.y).max(1.0)).min(2.0);
+                                                    ui.centered_and_justified(|ui| {
+                                                        ui.image((tex.id(), sz * scale));
+                                                    });
+                                                    ui.add_space(6.0);
+                                                }
+                                                WikiImageState::Loading => {
+                                                    ui.vertical_centered(|ui| {
+                                                        junimo_image_placeholder(ui, Vec2::splat(96.0));
+                                                    });
+                                                    ui.add_space(6.0);
+                                                }
+                                                WikiImageState::Failed => {}
                                             }
                                         }
                                         for row in &ib.rows {
@@ -6764,14 +6809,13 @@ impl JunimoApp {
             ui.horizontal(|ui| {
                 pixel_bold_label(ui, "SMAPI 日志一键短链（smapi.io/log）", 15.5, INK_PRIMARY);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let lbl = if self.shortlink_rx.is_some() {
-                        "正在上传生成…"
-                    } else {
-                        "一键生成短链"
-                    };
-                    if pixel_chip_button(ui, lbl, PixelBtnStyle::Green).clicked()
-                        && self.shortlink_rx.is_none()
-                    {
+                    let uploading = self.shortlink_rx.is_some();
+                    let lbl = if uploading { "正在上传" } else { "一键生成短链" };
+                    let clicked = pixel_chip_button(ui, lbl, PixelBtnStyle::Green).clicked();
+                    if uploading {
+                        junimo_spinner(ui, 20.0);
+                    }
+                    if clicked && !uploading {
                         let fallback_txt: String = self
                             .console_logs
                             .iter()
@@ -8221,7 +8265,11 @@ impl JunimoApp {
                 ui.checkbox(&mut self.config.cloud_sync.sync_config, "同步 JunimoBox 配置");
                 ui.add_space(8.0);
                 let busy = self.cloud_sync_rx.is_some();
-                if pixel_chip_button(ui, if busy { "同步中…" } else { "⬆ 上传至云端" }, PixelBtnStyle::Green).clicked() && !busy {
+                let clicked = pixel_chip_button(ui, if busy { "同步中" } else { "⬆ 上传至云端" }, PixelBtnStyle::Green).clicked();
+                if busy {
+                    junimo_spinner(ui, 20.0);
+                }
+                if clicked && !busy {
                     self.config.save();
                     self.cloud_sync_rx = Some(spawn_cloud_sync(
                         self.config.cloud_sync.clone(),
@@ -8857,14 +8905,16 @@ impl JunimoApp {
                         trigger_fetch = true;
                     }
                     let busy = self.web_log_rx.is_some();
-                    if pixel_button(
+                    let clicked = pixel_button(
                         ui,
-                        if busy { "解析中…" } else { "开始解析" },
+                        if busy { "解析中" } else { "开始解析" },
                         PixelBtnStyle::Green,
                     )
-                    .clicked()
-                        && !busy
-                    {
+                    .clicked();
+                    if busy {
+                        junimo_spinner(ui, 22.0);
+                    }
+                    if clicked && !busy {
                         trigger_fetch = true;
                     }
                 });

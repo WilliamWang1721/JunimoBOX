@@ -1228,7 +1228,8 @@ impl JunimoApp {
                         pixel_badge(ui, &crate::theme::truncate_ellipsis(&m.name, 18), JUNIMO_SOFT, JUNIMO_LO);
                     }
                     if n == 0 && self.runtime_status.skipped_mods.is_empty() {
-                        ui.label(RichText::new(i18n::localize_str("游戏加载中，Mod 会陆续出现在这里…")).size(12.0).color(INK_MUTED));
+                        crate::loading_anim::junimo_spinner(ui, 18.0);
+                        ui.label(RichText::new(i18n::localize_str("游戏加载中，Mod 会陆续出现在这里")).size(12.0).color(INK_MUTED));
                     }
                 });
             });

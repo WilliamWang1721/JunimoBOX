@@ -69,7 +69,7 @@ impl JunimoApp {
         let tools: [(PixelIcon, &str, &str, Color32); 4] = [
             (
                 PixelIcon::Scroll,
-                if uploading { "正在上传日志…" } else { "生成日志短链" },
+                if uploading { "正在上传日志" } else { "生成日志短链" },
                 "把本次 SMAPI 日志上传到 smapi.io，得到一个可以发给别人的链接",
                 JUNIMO_GREEN,
             ),
@@ -113,7 +113,11 @@ impl JunimoApp {
                     sh.xywh(body.left() + 3.0, body.top() + 3.0, 5.0, body.height() - 6.0, accent);
                     sh.paint(ui.painter());
                     let p = ui.painter();
-                    paint_pixel_icon_at(p, icon, Pos2::new(body.left() + 20.0, body.top() + 18.0), 3.2);
+                    if i == 0 && uploading {
+                        crate::loading_anim::paint_hopping_junimo(ui, p, Pos2::new(body.left() + 36.0, body.top() + 50.0), 3.2);
+                    } else {
+                        paint_pixel_icon_at(p, icon, Pos2::new(body.left() + 20.0, body.top() + 18.0), 3.2);
+                    }
                     let tx = body.left() + 66.0;
                     let f = FontId::new(17.0, FontFamily::Proportional);
                     p.text(Pos2::new(tx, body.top() + 30.0), Align2::LEFT_CENTER, title, f.clone(), INK_PRIMARY);
