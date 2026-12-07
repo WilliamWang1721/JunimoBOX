@@ -31,7 +31,7 @@ use crate::keybinds::{scan_all_keybinds, KeybindEntry, KeybindOwnerKind};
 use crate::process_ctrl::{format_duration_hms, freeze_game_process, resume_game_process, set_game_window_visible};
 use crate::save_slimmer::slim_stardew_save;
 use crate::timelapse::{
-    export_timelapse_media, frame_existing_screenshot, list_timelapse_frames,
+    export_timelapse_media_to, frame_existing_screenshot_to, list_timelapse_frames,
     parse_farm_layout_from_xml, render_farm_snapshot_png, timelapse_dir_for_save,
 };
 use crate::perf::{spawn_perf_sample, PerfHistory, PerfSample};
@@ -54,15 +54,24 @@ use crate::nexus::{
     spawn_nxm_download_with_cookie, validate_api_key, NexusEvent, NexusUser, ESSENTIAL_BASE_MODS,
 };
 use crate::nexus_thumbs::ThumbManager;
+use crate::coop_crypto::compute_mod_content_hash;
 use crate::p2p::{
-    compute_mod_diff, decode_peer_code, start_p2p_session, NatType, P2pEvent, P2pRole,
-    P2pTunnelHandle, PeerModSummary,
+    compute_mod_diff, decode_peer_code, start_coop_session, CheckStatus, CoopSessionMode,
+    CoopStartConfig, CoopTransportMode, LanRoomScanner, NatType, P2pEvent, P2pRole,
+    P2pTunnelHandle, PeerHandshakeSnapshot, PeerModSummary,
 };
+use crate::tailscale::{TailscaleBackend, TailscaleManager, TailscaleState};
 use crate::app_log;
 use crate::profiler_debug::{
     ensure_debug_mode_injected, ensure_profiler_injected, estimate_mod_load_weights, ModProfilerData,
 };
-use crate::pixel_icons::{draw_pixel_farmer, draw_pixel_icon, PixelIcon};
+use crate::changelog::{load_bundled_changelog, ChangelogEntry};
+use crate::mod_org::{ModOrgStore, PRESET_TAG_COLORS};
+use crate::mod_versions::{
+    archive_mod_version, delete_stored_version, list_stored_versions, switch_to_stored_version,
+    StoredModVersion,
+};
+use crate::pixel_icons::{draw_mod_badge_icon, draw_pixel_farmer, draw_pixel_icon, ModBadgeIcon, PixelIcon};
 use crate::presets::{
     decode_preset_share_code, encode_preset_share_code, export_preset_to_file,
     import_preset_from_file, ModPreset, PresetStore,
@@ -127,6 +136,16 @@ impl ActiveView {
             v => v,
         }
     }
+}
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/AppIcon.png");
+
+#[derive(Clone)]
+enum PendingSaveAction {
+    CompanionScreenshot,
+    FrameScreenshot(PathBuf),
+    ExportTimelapse(String, String),
+    ExportPreset(ModPreset),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -292,7 +311,18 @@ pub struct JunimoApp {
     last_exported_preset_code: String,
     preset_missing_mods: Vec<(String, Option<u64>)>,
 
-    // Guided P2P Co-op
+    // Upgraded Multi-Transport Co-op (LAN / STUN P2P / Tailscale + Duo/Multiplayer + Handshake)
+    coop_transport: CoopTransportMode,
+    coop_session_mode: CoopSessionMode,
+    coop_max_players: u8,
+    coop_display_name: String,
+    coop_room_name: String,
+    coop_encrypt_traffic: bool,
+    coop_peers: Vec<PeerHandshakeSnapshot>,
+    coop_selected_peer: Option<std::net::SocketAddr>,
+    coop_lan_scanner: LanRoomScanner,
+    tailscale: TailscaleManager,
+    tailscale_opened_url: String,
     p2p_role: Option<P2pRole>,
     p2p_handle: Option<P2pTunnelHandle>,
     p2p_my_code: String,
@@ -301,6 +331,26 @@ pub struct JunimoApp {
     p2p_peer_input: String,
     p2p_status: String,
     p2p_connected_hint: Option<String>,
+
+    // Bundled Changelog, About App Icon, Categorized Settings, Default Save Dir
+    changelog_entries: Vec<ChangelogEntry>,
+    show_changelog_modal: bool,
+    app_icon_texture: Option<egui::TextureHandle>,
+    settings_category: usize,
+    show_save_dir_modal: bool,
+    pending_save_action: Option<PendingSaveAction>,
+
+    // Mod Organization (Tags / Custom Categories / Preset Pixel Icons) & Multi-Version Vault
+    mod_org: ModOrgStore,
+    custom_cat_filter: Option<String>,
+    tag_filter: Option<String>,
+    show_tag_manager_modal: bool,
+    new_tag_name: String,
+    new_tag_color: [u8; 3],
+    new_cat_name: String,
+    editing_mod_org: Option<(String, String)>,
+    version_mgr_mod: Option<(String, String, String, PathBuf)>,
+    version_mgr_list: Vec<StoredModVersion>,
 
     // Live Embedded GMCM Controller
     gmcm_mods: Vec<GmcmModSchema>,
@@ -379,8 +429,8 @@ pub struct JunimoApp {
     // Translation drawer
     show_unmatched_tr_drawer: bool,
     // P2P UDP mutual-consent mod sync & transfer state
-    p2p_incoming_sync_req: Option<Vec<String>>,
-    p2p_transfer_progress: Option<(String, f32, bool)>,
+    p2p_incoming_sync_req: Option<(std::net::SocketAddr, Vec<String>)>,
+    p2p_transfer_progress: Option<(std::net::SocketAddr, String, f32, bool)>,
     // Stardew Checkup (auto-watching local saves + Perfection + Grandpa + Charging/Profit Calculators)
     checkup_report: Option<CheckupReport>,
     predictor_report: Option<SeedPredictionReport>,
@@ -514,6 +564,8 @@ impl JunimoApp {
             crate::theme::apply_native_theme_tokens(&cc.egui_ctx, active_theme_meta.manifest.native_tokens.as_ref());
         }
 
+        let show_changelog_on_start = config.onboarding_dismissed
+            && config.last_seen_changelog_version != env!("CARGO_PKG_VERSION");
         let mut app = Self {
             config,
             paths,
@@ -608,6 +660,19 @@ impl JunimoApp {
             preset_import_code: String::new(),
             last_exported_preset_code: String::new(),
             preset_missing_mods: Vec::new(),
+            coop_transport: CoopTransportMode::Lan,
+            coop_session_mode: CoopSessionMode::Duo,
+            coop_max_players: 4,
+            coop_display_name: std::env::var("USER")
+                .or_else(|_| std::env::var("USERNAME"))
+                .unwrap_or_else(|_| "农场主".into()),
+            coop_room_name: String::new(),
+            coop_encrypt_traffic: true,
+            coop_peers: Vec::new(),
+            coop_selected_peer: None,
+            coop_lan_scanner: LanRoomScanner::new(),
+            tailscale: TailscaleManager::new(),
+            tailscale_opened_url: String::new(),
             p2p_role: None,
             p2p_handle: None,
             p2p_my_code: String::new(),
@@ -616,6 +681,22 @@ impl JunimoApp {
             p2p_peer_input: String::new(),
             p2p_status: String::new(),
             p2p_connected_hint: None,
+            changelog_entries: load_bundled_changelog(),
+            show_changelog_modal: show_changelog_on_start,
+            app_icon_texture: None,
+            settings_category: 0,
+            show_save_dir_modal: false,
+            pending_save_action: None,
+            mod_org: ModOrgStore::load(),
+            custom_cat_filter: None,
+            tag_filter: None,
+            show_tag_manager_modal: false,
+            new_tag_name: String::new(),
+            new_tag_color: PRESET_TAG_COLORS[0].1,
+            new_cat_name: String::new(),
+            editing_mod_org: None,
+            version_mgr_mod: None,
+            version_mgr_list: Vec::new(),
             gmcm_mods: Vec::new(),
             gmcm_selected_mod_id: None,
             gmcm_rx: None,
@@ -1728,52 +1809,100 @@ impl JunimoApp {
             self.push_console_line(&note);
         }
 
+        if self.view == ActiveView::P2p {
+            self.coop_lan_scanner.poll();
+            if self.tailscale.poll() {
+                if let TailscaleState::WaitingForSignIn { ref auth_url } = self.tailscale.snapshot.state {
+                    if !auth_url.is_empty() && self.tailscale_opened_url != *auth_url {
+                        self.tailscale_opened_url = auth_url.clone();
+                        open_url_in_browser(auth_url);
+                    }
+                }
+            }
+            if matches!(self.tailscale.snapshot.state, TailscaleState::WaitingForSignIn { .. })
+                || self.tailscale.busy
+            {
+                ctx.request_repaint_after(Duration::from_millis(400));
+            }
+        }
+
         if let Some(handle) = &self.p2p_handle {
             let events: Vec<P2pEvent> = std::iter::from_fn(|| handle.rx.try_recv().ok()).collect();
             let mut failed = false;
             for ev in events {
                 match ev {
-                    P2pEvent::StunReady {
-                        public_addr,
+                    P2pEvent::EndpointReady {
+                        bind_addr,
                         share_code,
                         nat_type,
                         local_game_port,
+                        transport,
                     } => {
                         self.p2p_my_code = share_code;
-                        self.p2p_nat_label = format!("{} ({public_addr})", nat_type.label());
+                        self.p2p_nat_label = format!("{} ({bind_addr})", nat_type.label());
                         self.p2p_nat_hard = nat_type == NatType::SymmetricHard;
-                        self.p2p_status = match self.p2p_role {
-                            Some(P2pRole::Host) => "已生成房主码，发给好友并填入对方回传码".into(),
-                            _ => format!("已生成好友码（本地端口 {local_game_port}），互换后点打洞"),
+                        self.p2p_status = match (self.p2p_role, transport) {
+                            (Some(P2pRole::Host), CoopTransportMode::Lan) => {
+                                "局域网房间已广播，同网段好友可直接发现加入，或复制联机码".into()
+                            }
+                            (Some(P2pRole::Host), CoopTransportMode::Tailscale) => {
+                                "Tailscale 房间已就绪，发给好友联机码即可直连并自动握手".into()
+                            }
+                            (Some(P2pRole::Host), CoopTransportMode::StunP2p) => {
+                                "已生成打洞房主码，发给好友并填入对方回传码".into()
+                            }
+                            (_, CoopTransportMode::StunP2p) => {
+                                format!("已生成好友码（本地端口 {local_game_port}），互换后点开始直连")
+                            }
+                            _ => format!("好友端点已就绪（本地端口 {local_game_port}），请选择房间或填入房主码"),
                         };
                     }
                     P2pEvent::Status(s) => self.p2p_status = s,
+                    P2pEvent::PeerUpdated(snap) => {
+                        let addr = snap.peer_addr;
+                        if let Some(existing) = self.coop_peers.iter_mut().find(|p| p.peer_addr == addr) {
+                            *existing = snap;
+                        } else {
+                            self.coop_peers.push(snap);
+                        }
+                        if self.coop_selected_peer.is_none() {
+                            self.coop_selected_peer = Some(addr);
+                        }
+                    }
+                    P2pEvent::PeerDisconnected { peer, reason } => {
+                        self.coop_peers.retain(|p| p.peer_addr != peer);
+                        if self.coop_selected_peer == Some(peer) {
+                            self.coop_selected_peer = self.coop_peers.first().map(|p| p.peer_addr);
+                        }
+                        self.p2p_status = format!("成员 {peer} 已断开：{reason}");
+                    }
                     P2pEvent::Connected {
                         peer,
                         rtt_ms,
                         local_join_hint,
                     } => {
-                        self.p2p_status = format!("✓ 直连成功 · {peer} ({rtt_ms} ms)");
+                        self.p2p_status = format!("✓ 握手通过，加密隧道已放行 · {peer} ({rtt_ms} ms)");
                         self.p2p_connected_hint = Some(local_join_hint);
                     }
-                    P2pEvent::PeerModsReceived(mods) => {
+                    P2pEvent::PeerModsReceived { peer, mods } => {
                         let cnt = mods.len();
                         self.peer_mods = Some(mods);
-                        self.set_status(format!("已收到对方 JunimoBox 同步的 {cnt} 个 Mod 清单"), false);
+                        self.coop_selected_peer = Some(peer);
+                        self.set_status(format!("已收到 {peer} 的 {cnt} 个 Mod 清单与内容哈希"), false);
                     }
-                    P2pEvent::SyncRequestedByPeer(ids) => {
-                        let cnt = ids.len();
-                        self.p2p_incoming_sync_req = Some(ids);
-                        self.set_status(format!("好友请求通过 P2P 直连同步 {cnt} 个缺失 Mod，请在「联机」页确认"), false);
+                    P2pEvent::SyncRequestedByPeer { peer, unique_ids } => {
+                        let cnt = unique_ids.len();
+                        self.p2p_incoming_sync_req = Some((peer, unique_ids));
+                        self.set_status(format!("成员 {peer} 请求加密直连同步 {cnt} 个缺失 Mod，请在「联机」页确认"), false);
                     }
-                    P2pEvent::SyncRejectedByPeer => {
+                    P2pEvent::SyncRejectedByPeer(_peer) => {
                         self.p2p_transfer_progress = None;
                         self.set_status("对方拒绝了本次 Mod 传输请求", true);
                     }
-                    P2pEvent::ModTransferProgress { mod_name, ratio, sending } => {
-                        self.p2p_transfer_progress = Some((mod_name, ratio, sending));
+                    P2pEvent::ModTransferProgress { peer, mod_name, ratio, sending } => {
+                        self.p2p_transfer_progress = Some((peer, mod_name, ratio, sending));
                     }
-                    P2pEvent::ModTransferReceived { mod_name, zip_bytes } => {
+                    P2pEvent::ModTransferReceived { peer: _, mod_name, zip_bytes } => {
                         self.p2p_transfer_progress = None;
                         let tmp_zip = std::env::temp_dir().join(format!(
                             "junimobox_p2p_{}.zip",
@@ -1787,7 +1916,7 @@ impl JunimoApp {
                                 Ok(installed_dir) => {
                                     self.profiles.set_enabled_in_active(&installed_dir, true);
                                     self.reload_mods();
-                                    self.set_status(format!("✓ 已通过 P2P 直连接收并自动安装启用：{mod_name}"), false);
+                                    self.set_status(format!("✓ 已通过加密直连接收并自动安装启用：{mod_name}"), false);
                                 }
                                 Err(e) => self.set_status(format!("P2P 解压安装 {mod_name} 失败: {e}"), true),
                             }
@@ -1861,7 +1990,7 @@ impl JunimoApp {
                 CompanionEvent::ScreenshotDone(res) => match res {
                     Ok(path) => {
                         if self.timelapse_auto_frame_border {
-                            match frame_existing_screenshot(Path::new(&path), "IN-GAME SHOT") {
+                            match frame_existing_screenshot_to(Path::new(&path), "IN-GAME SHOT", self.config.default_save_dir.as_deref()) {
                                 Ok(framed) => self.set_status(format!("已保存带 JunimoBox 边框的纯净截图：{}", framed.display()), false),
                                 Err(_) => self.set_status(format!("游戏截图已保存：{path}"), false),
                             }
@@ -1941,6 +2070,9 @@ impl JunimoApp {
         self.maybe_backup_on_action("导入Mod前");
         let mut installed = Vec::new();
         for path in paths {
+            if self.config.keep_old_mod_version {
+                self.archive_matching_existing_mod_before_install(path);
+            }
             if path.is_dir() {
                 match install_folder(path, &self.library_dir) {
                     Ok(name) => {
@@ -2698,6 +2830,11 @@ impl eframe::App for JunimoApp {
                 }
             });
 
+        self.render_changelog_modal(ctx);
+        self.render_save_dir_modal(ctx);
+        self.render_mod_org_modals(ctx);
+        self.render_mod_version_manager_modal(ctx);
+
         // Unified Add Mod Modal (Dimmed backdrop + Drag Zone + Smart Import + Bottom File Picker Bar!)
         if self.show_add_mod_popup {
             let screen = ctx.screen_rect();
@@ -3431,6 +3568,60 @@ impl JunimoApp {
 
         ui.add_space(8.0);
 
+        // Custom Category & Colored Tag Filter Row + Tag/Category Manager + Keep-Old-Version toggle
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if !self.mod_org.custom_categories.is_empty() {
+                ui.label(RichText::new("自定义分类：").size(11.5).color(INK_MUTED));
+                let cats = self.mod_org.custom_categories.clone();
+                for cat in cats {
+                    let active = self.custom_cat_filter.as_deref() == Some(cat.as_str());
+                    if pixel_chip_button(
+                        ui,
+                        &cat,
+                        if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                    )
+                    .clicked()
+                    {
+                        self.custom_cat_filter = if active { None } else { Some(cat) };
+                    }
+                }
+            }
+            if !self.mod_org.tags.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new("标签：").size(11.5).color(INK_MUTED));
+                let tags = self.mod_org.tags.clone();
+                for tag in tags {
+                    let active = self.tag_filter.as_deref() == Some(tag.id.as_str());
+                    let bg = Color32::from_rgb(tag.color[0], tag.color[1], tag.color[2]);
+                    let lbl = if active { format!("✓ {}", tag.name) } else { tag.name.clone() };
+                    let resp = pixel_badge(
+                        ui,
+                        &lbl,
+                        if active { bg } else { bg.gamma_multiply(0.85) },
+                        Color32::WHITE,
+                    )
+                    .interact(egui::Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        self.tag_filter = if active { None } else { Some(tag.id) };
+                    }
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if pixel_chip_button(ui, "管理标签与分类", PixelBtnStyle::Gold).clicked() {
+                    self.show_tag_manager_modal = true;
+                }
+                if ui
+                    .checkbox(&mut self.config.keep_old_mod_version, "安装新版保留旧版")
+                    .changed()
+                {
+                    self.config.save();
+                }
+            });
+        });
+        ui.add_space(6.0);
+
         // Filtered Indices: Main Gameplay / Functional / CP Visual Mods (hiding SMAPI built-ins & separating System Frameworks)
         let query = self.search.trim().to_lowercase();
         let filtered: Vec<usize> = self
@@ -3449,11 +3640,25 @@ impl JunimoApp {
                     FilterTab::Updatable => self.available_updates.contains_key(&m.dir_name),
                 };
                 let cat_ok = self.category_filter.map(|c| m.category == c).unwrap_or(true);
+                let mkey = m
+                    .unique_ids
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| m.dir_name.clone());
+                let meta = self.mod_org.get_meta(&mkey);
+                let custom_cat_ok = match &self.custom_cat_filter {
+                    None => true,
+                    Some(cf) => meta.and_then(|x| x.custom_category.as_deref()) == Some(cf.as_str()),
+                };
+                let tag_ok = match &self.tag_filter {
+                    None => true,
+                    Some(tf) => meta.map(|x| x.tags.iter().any(|t| t == tf)).unwrap_or(false),
+                };
                 let q_ok = query.is_empty()
                     || m.name.to_lowercase().contains(&query)
                     || m.author.to_lowercase().contains(&query)
                     || m.dir_name.to_lowercase().contains(&query);
-                tab_ok && cat_ok && q_ok
+                tab_ok && cat_ok && custom_cat_ok && tag_ok && q_ok
             })
             .map(|(i, _)| i)
             .collect();
@@ -3480,6 +3685,8 @@ impl JunimoApp {
         let mut action_skin: Option<(String, PathBuf)> = None;
         let action_config: Option<String> = None;
         let mut action_mod_settings: Option<String> = None;
+        let mut action_edit_org: Option<(String, String)> = None;
+        let mut action_open_versions: Option<(String, String, String, PathBuf)> = None;
         let mut chain_enable_dir: Option<String> = None;
         let mut chain_install_dep: Option<(String, Option<u64>)> = None;
 
@@ -3575,17 +3782,48 @@ impl JunimoApp {
 
                                     ui.add_space(4.0);
 
-                                    // Zone 2: Bold Title (truncated cleanly) + Distinct-Color Original English Name + Version/Author
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&disp_name)
-                                                .size(14.5)
-                                                .strong()
-                                                .color(if m.enabled { INK_PRIMARY } else { INK_MUTED }),
+                                    // Zone 2: Preset Pixel Icon + Bold Title + Custom Category & Colored Tags
+                                    let mkey = m
+                                        .unique_ids
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| m.dir_name.clone());
+                                    let umeta = self.mod_org.get_meta(&mkey).cloned();
+                                    ui.horizontal(|ui| {
+                                        if let Some(icon) = umeta.as_ref().and_then(|x| x.icon) {
+                                            draw_mod_badge_icon(ui, icon, 1.5);
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&disp_name)
+                                                    .size(14.5)
+                                                    .strong()
+                                                    .color(if m.enabled { INK_PRIMARY } else { INK_MUTED }),
+                                            )
+                                            .truncate(),
                                         )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(&m.name);
+                                        .on_hover_text(&m.name);
+                                    });
+                                    if let Some(ref um) = umeta {
+                                        if um.custom_category.is_some() || !um.tags.is_empty() {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 3.0;
+                                                if let Some(ref cc) = um.custom_category {
+                                                    pixel_badge(ui, cc, HONEY_SOFT, WOOD_DARK);
+                                                }
+                                                for tid in um.tags.iter().take(3) {
+                                                    if let Some(td) = self.mod_org.tags.iter().find(|t| &t.id == tid) {
+                                                        pixel_badge(
+                                                            ui,
+                                                            &td.name,
+                                                            Color32::from_rgb(td.color[0], td.color[1], td.color[2]),
+                                                            Color32::WHITE,
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
 
                                     if let Some(orig) = orig_name {
                                         ui.add(egui::Label::new(RichText::new(orig).size(11.0).color(orig_col)).truncate());
@@ -3611,6 +3849,12 @@ impl JunimoApp {
                                             ui.spacing_mut().item_spacing.x = 4.0;
                                             if pixel_chip_button(ui, "设置", PixelBtnStyle::Wood).clicked() {
                                                 action_mod_settings = Some(m.dir_name.clone());
+                                            }
+                                            if pixel_chip_button(ui, "标签", PixelBtnStyle::Gold).clicked() {
+                                                action_edit_org = Some((mkey.clone(), m.name.clone()));
+                                            }
+                                            if pixel_chip_button(ui, "版本", PixelBtnStyle::Parchment).clicked() {
+                                                action_open_versions = Some((mkey.clone(), m.name.clone(), m.version.clone(), m.path.clone()));
                                             }
                                             let chain_open = self.expanded_chain_dir.as_deref() == Some(m.dir_name.as_str());
                                             if pixel_chip_button(ui, if chain_open { "收起" } else { "链条" }, PixelBtnStyle::Parchment).clicked() {
@@ -3677,8 +3921,32 @@ impl JunimoApp {
                                 ui.add_space(4.0);
                                 ui.vertical(|ui| {
                                     ui.horizontal_wrapped(|ui| {
+                                        let mkey = m
+                                            .unique_ids
+                                            .first()
+                                            .cloned()
+                                            .unwrap_or_else(|| m.dir_name.clone());
+                                        let umeta = self.mod_org.get_meta(&mkey).cloned();
+                                        if let Some(icon) = umeta.as_ref().and_then(|x| x.icon) {
+                                            draw_mod_badge_icon(ui, icon, 1.5);
+                                        }
                                         let (display_name, orig_name) = self.translator.get_pair(&m.name, self.config.auto_translate_zh);
                                         pixel_bold_label(ui, &display_name, 14.5, if m.enabled { INK_PRIMARY } else { INK_MUTED });
+                                        if let Some(ref um) = umeta {
+                                            if let Some(ref cc) = um.custom_category {
+                                                pixel_badge(ui, cc, HONEY_SOFT, WOOD_DARK);
+                                            }
+                                            for tid in &um.tags {
+                                                if let Some(td) = self.mod_org.tags.iter().find(|t| &t.id == tid) {
+                                                    pixel_badge(
+                                                        ui,
+                                                        &td.name,
+                                                        Color32::from_rgb(td.color[0], td.color[1], td.color[2]),
+                                                        Color32::WHITE,
+                                                    );
+                                                }
+                                            }
+                                        }
                                         if let Some(orig) = orig_name {
                                             ui.label(RichText::new(orig).size(11.5).color(Color32::from_rgb(138, 96, 56)));
                                         }
@@ -3702,6 +3970,14 @@ impl JunimoApp {
                                     }
                                     if pixel_chip_button(ui, "设置", PixelBtnStyle::Wood).clicked() {
                                         action_mod_settings = Some(m.dir_name.clone());
+                                    }
+                                    if pixel_chip_button(ui, "标签/图标", PixelBtnStyle::Gold).clicked() {
+                                        let mkey = m.unique_ids.first().cloned().unwrap_or_else(|| m.dir_name.clone());
+                                        action_edit_org = Some((mkey, m.name.clone()));
+                                    }
+                                    if pixel_chip_button(ui, "版本", PixelBtnStyle::Parchment).clicked() {
+                                        let mkey = m.unique_ids.first().cloned().unwrap_or_else(|| m.dir_name.clone());
+                                        action_open_versions = Some((mkey, m.name.clone(), m.version.clone(), m.path.clone()));
                                     }
                                     let chain_open = self.expanded_chain_dir.as_deref() == Some(m.dir_name.as_str());
                                     if pixel_chip_button(ui, if chain_open { "收起链条" } else { "链条" }, PixelBtnStyle::Parchment).clicked() {
@@ -3851,6 +4127,13 @@ impl JunimoApp {
                 })
                 .collect();
             self.skin_preview_title = Some(title);
+        }
+        if let Some((mk, mn)) = action_edit_org {
+            self.editing_mod_org = Some((mk, mn));
+        }
+        if let Some((mk, mn, ver, path)) = action_open_versions {
+            self.version_mgr_list = list_stored_versions(&mk);
+            self.version_mgr_mod = Some((mk, mn, ver, path));
         }
         if let Some(dir) = action_mod_settings {
             self.open_unified_mod_settings(&dir);
@@ -4639,7 +4922,7 @@ impl JunimoApp {
         });
     }
 
-    /// Guided, Minimal-Text P2P Co-op Flow (no boring form!)
+    /// Builds local enabled Mod manifest with SHA-256 content hashes for Co-op handshake.
     fn build_local_peer_mods(&self) -> Vec<PeerModSummary> {
         self.mods
             .iter()
@@ -4653,8 +4936,51 @@ impl JunimoApp {
                 name: m.name.clone(),
                 version: m.version.clone(),
                 nexus_id: m.nexus_id,
+                content_hash: compute_mod_content_hash(&m.path),
             })
             .collect()
+    }
+
+    fn launch_coop_role(&mut self, role: P2pRole) {
+        if self.coop_transport == CoopTransportMode::Tailscale
+            && self.tailscale.snapshot.self_ip.is_none()
+        {
+            self.set_status("请先点击「Tailscale 登录 (Sign In)」获取 100.x.y.z 组网地址", true);
+            return;
+        }
+        let local_mods = self.build_local_peer_mods();
+        let session_mode = match self.coop_session_mode {
+            CoopSessionMode::Duo => CoopSessionMode::Duo,
+            CoopSessionMode::Multiplayer { .. } => CoopSessionMode::Multiplayer {
+                max_players: self.coop_max_players.clamp(2, 8),
+            },
+        };
+        let smapi_ver = self.paths.smapi_version.clone().unwrap_or_default();
+        self.p2p_role = Some(role);
+        self.p2p_my_code.clear();
+        self.p2p_connected_hint = None;
+        self.peer_mods = None;
+        self.coop_peers.clear();
+        self.coop_selected_peer = None;
+        self.p2p_incoming_sync_req = None;
+        self.p2p_transfer_progress = None;
+        self.p2p_status = match self.coop_transport {
+            CoopTransportMode::Lan => "正在初始化局域网直连…".into(),
+            CoopTransportMode::StunP2p => "正在探测公网地址与 NAT 类型…".into(),
+            CoopTransportMode::Tailscale => "正在初始化 Tailscale 异地组网端点…".into(),
+        };
+        self.p2p_handle = Some(start_coop_session(CoopStartConfig {
+            role,
+            transport: self.coop_transport,
+            session_mode,
+            display_name: self.coop_display_name.clone(),
+            room_name: self.coop_room_name.clone(),
+            smapi_version: smapi_ver,
+            game_version: "1.6".into(),
+            tailscale_ip: self.tailscale.snapshot.self_ip,
+            encrypt_traffic: self.coop_encrypt_traffic,
+            local_mods,
+        }));
     }
 
     fn render_p2p_view(&mut self, ui: &mut egui::Ui) {
@@ -4662,7 +4988,7 @@ impl JunimoApp {
             ui,
             PixelIcon::Coop,
             "联机",
-            "JunimoBox 专属直连 · 自动交换双方 Mod 清单校验差异",
+            "局域网 / P2P 打洞 / Tailscale 异地组网 · 双人与多人联机 · 版本/加密/Mod 四重握手",
             |_| {},
         );
 
@@ -4670,59 +4996,320 @@ impl JunimoApp {
             let full_w = ui.available_width().max(480.0);
             let gap = 8.0;
 
-            metro_tile(ui, full_w, 46.0, HONEY_SOFT, Some(WOOD_BORDER), |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label(
-                        RichText::new("★ 双方均需打开 JunimoBox「联机」：连接建立时自动交换已启用 Mod 清单校验差异，无需游戏内二次插件检查。")
-                            .size(12.5)
-                            .color(WOOD_DARK),
-                    );
+            // Row 1: 3-column flush Metro tiles for Connection Transport Mode
+            if self.p2p_role.is_none() {
+                let third = (full_w - gap * 2.0) / 3.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (mode, title, desc) in [
+                        (CoopTransportMode::Lan, "局域网直连", "同 Wi-Fi 自动发现房间，零延迟直连"),
+                        (CoopTransportMode::StunP2p, "P2P 打洞直连", "免服务器 STUN 穿透，适合圆锥型 NAT"),
+                        (CoopTransportMode::Tailscale, "Tailscale 异地组网", "一键登录组网，稳定穿透对称 NAT"),
+                    ] {
+                        let active = self.coop_transport == mode;
+                        let bg = if active { JUNIMO_SOFT } else { CREAM_CARD };
+                        let border = if active { JUNIMO_GREEN } else { WOOD_BORDER };
+                        let tile_min = ui.cursor().min;
+                        metro_tile(ui, third, 82.0, bg, Some(border), |ui| {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, title, 15.0, INK_PRIMARY);
+                                if active {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        pixel_badge(ui, "已选", JUNIMO_GREEN, Color32::WHITE);
+                                    });
+                                }
+                            });
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(desc).size(12.0).color(INK_MUTED));
+                        });
+                        let resp = ui
+                            .interact(
+                                egui::Rect::from_min_size(tile_min, Vec2::new(third, 82.0)),
+                                egui::Id::new(("coop_mode_tile", title)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            self.coop_transport = mode;
+                            if mode == CoopTransportMode::Tailscale {
+                                self.tailscale.refresh_status();
+                            }
+                        }
+                    }
                 });
-            });
-            ui.add_space(gap);
+                ui.add_space(gap);
 
+                // Row 2: Session scale (Duo vs Multiplayer) + Identity + Encryption option
+                stardew_panel(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        pixel_bold_label(ui, "联机人数：", 13.5, INK_PRIMARY);
+                        let is_duo = matches!(self.coop_session_mode, CoopSessionMode::Duo);
+                        if pixel_chip_button(
+                            ui,
+                            "双人联机 (1v1)",
+                            if is_duo { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                        )
+                        .clicked()
+                        {
+                            self.coop_session_mode = CoopSessionMode::Duo;
+                        }
+                        if pixel_chip_button(
+                            ui,
+                            &format!("多人联机 (最多 {} 人)", self.coop_max_players),
+                            if !is_duo { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                        )
+                        .clicked()
+                        {
+                            self.coop_session_mode = CoopSessionMode::Multiplayer {
+                                max_players: self.coop_max_players,
+                            };
+                        }
+                        if !is_duo {
+                            for n in [3u8, 4, 6, 8] {
+                                if pixel_chip_button(
+                                    ui,
+                                    &format!("{n}人"),
+                                    if self.coop_max_players == n {
+                                        PixelBtnStyle::Gold
+                                    } else {
+                                        PixelBtnStyle::Parchment
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    self.coop_max_players = n;
+                                    self.coop_session_mode = CoopSessionMode::Multiplayer { max_players: n };
+                                }
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.checkbox(&mut self.coop_encrypt_traffic, "端到端加密 (X25519 + ChaCha20-Poly1305)");
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("我的昵称：").size(12.5).color(INK_MUTED));
+                        ui.add_sized(
+                            Vec2::new(150.0, 26.0),
+                            egui::TextEdit::singleline(&mut self.coop_display_name).hint_text("农场主"),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("房间名（房主可见）：").size(12.5).color(INK_MUTED));
+                        ui.add_sized(
+                            Vec2::new(190.0, 26.0),
+                            egui::TextEdit::singleline(&mut self.coop_room_name).hint_text("默认使用昵称命名"),
+                        );
+                    });
+                });
+                ui.add_space(gap);
+            }
+
+            // Tailscale Integration Card (Sign In, status, online peers)
+            if self.coop_transport == CoopTransportMode::Tailscale {
+                let ts_snap = self.tailscale.snapshot.clone();
+                stardew_panel(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        pixel_bold_label(ui, "Tailscale 异地组网", 15.0, INK_PRIMARY);
+                        pixel_badge(
+                            ui,
+                            ts_snap.backend.label(),
+                            if ts_snap.backend == TailscaleBackend::NotFound { BERRY_SOFT } else { HONEY_SOFT },
+                            if ts_snap.backend == TailscaleBackend::NotFound { BERRY_WARN } else { WOOD_DARK },
+                        );
+                        match &ts_snap.state {
+                            TailscaleState::Running => {
+                                let ip_txt = ts_snap
+                                    .self_ip
+                                    .map(|ip| format!("已在线 · {ip}"))
+                                    .unwrap_or_else(|| "已在线".into());
+                                pixel_badge(ui, &ip_txt, JUNIMO_SOFT, JUNIMO_GREEN);
+                            }
+                            TailscaleState::WaitingForSignIn { .. } => {
+                                pixel_badge(ui, "等待浏览器授权…", HONEY_SOFT, WOOD_DARK);
+                            }
+                            TailscaleState::LoggedOut => {
+                                pixel_badge(ui, "未登录", BERRY_SOFT, BERRY_WARN);
+                            }
+                            TailscaleState::NotInstalled => {
+                                pixel_badge(ui, "需安装或打包内嵌 tsnet", BERRY_SOFT, BERRY_WARN);
+                            }
+                            TailscaleState::Error(e) => {
+                                pixel_badge(ui, e, BERRY_SOFT, BERRY_WARN);
+                            }
+                            TailscaleState::Unknown => {
+                                pixel_badge(ui, "检测中…", PARCHMENT_DIM, INK_MUTED);
+                            }
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ts_snap.state == TailscaleState::Running {
+                                if pixel_chip_button(ui, "退出登录", PixelBtnStyle::Red).clicked() {
+                                    self.tailscale.logout();
+                                }
+                            } else if ts_snap.backend != TailscaleBackend::NotFound {
+                                if pixel_button(ui, "Tailscale 登录 (Sign In)", PixelBtnStyle::Green).clicked() {
+                                    self.tailscale_opened_url.clear();
+                                    self.tailscale.start_sign_in();
+                                }
+                            } else if pixel_chip_button(ui, "下载 Tailscale", PixelBtnStyle::Gold).clicked() {
+                                open_url_in_browser("https://tailscale.com/download");
+                            }
+                            if pixel_chip_button(ui, "刷新", PixelBtnStyle::Parchment).clicked() {
+                                self.tailscale.redetect();
+                            }
+                        });
+                    });
+
+                    if let TailscaleState::WaitingForSignIn { ref auth_url } = ts_snap.state {
+                        ui.add_space(6.0);
+                        stardew_card(ui, HONEY_SOFT, JUNIMO_GREEN, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("请在浏览器完成 Tailscale Sign In 授权：").size(12.5).color(INK_PRIMARY));
+                                if pixel_chip_button(ui, "打开登录页", PixelBtnStyle::Green).clicked() {
+                                    open_url_in_browser(auth_url);
+                                }
+                                if pixel_chip_button(ui, "复制链接", PixelBtnStyle::Gold).clicked() {
+                                    ui.ctx().copy_text(auth_url.clone());
+                                    self.set_status("已复制 Tailscale 登录链接", false);
+                                }
+                            });
+                            ui.label(RichText::new(auth_url).size(11.5).color(INK_MUTED));
+                        });
+                    } else if ts_snap.backend == TailscaleBackend::NotFound {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("未检测到系统 Tailscale 或内嵌 junimobox-tsnet 组件。安装 Tailscale 客户端或使用 tsnet_helper 编译内嵌组件后点击「刷新」即可一键 Sign In 组网。")
+                                .size(12.0)
+                                .color(INK_MUTED),
+                        );
+                    } else if !ts_snap.peers.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Tailnet 设备（{} 台，在线 {} 台）：",
+                                ts_snap.peers.len(),
+                                ts_snap.peers.iter().filter(|p| p.online).count()
+                            ))
+                            .size(12.0)
+                            .color(INK_MUTED),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            for peer in ts_snap.peers.iter().take(8) {
+                                let lbl = format!(
+                                    "{} {} ({})",
+                                    if peer.online { "●" } else { "○" },
+                                    peer.hostname,
+                                    peer.ipv4
+                                );
+                                if pixel_chip_button(
+                                    ui,
+                                    &lbl,
+                                    if peer.online { PixelBtnStyle::Parchment } else { PixelBtnStyle::Gold },
+                                )
+                                .clicked()
+                                {
+                                    self.p2p_peer_input = format!("{}:", peer.ipv4);
+                                    self.set_status(format!("已填入 {} 的 Tailscale IP，补全对方端口或粘贴完整 JBOXTS 联机码", peer.hostname), false);
+                                }
+                            }
+                        });
+                    }
+                });
+                ui.add_space(gap);
+            }
+
+            // Role Selection (Host / Guest)
             if self.p2p_role.is_none() {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     let half = (full_w - gap) * 0.5;
+                    let host_sub = match self.coop_transport {
+                        CoopTransportMode::Lan => "自动广播局域网房间，好友一键发现加入",
+                        CoopTransportMode::Tailscale => "生成 Tailscale 联机码，支持双人/多人加密接入",
+                        CoopTransportMode::StunP2p => "生成 STUN 打洞联机码发给好友",
+                    };
+                    let guest_sub = match self.coop_transport {
+                        CoopTransportMode::Lan => "自动搜索附近局域网房间或输入房主码",
+                        CoopTransportMode::Tailscale => "填入房主 Tailscale 联机码自动握手直连",
+                        CoopTransportMode::StunP2p => "填入房主 JunimoBox 联机码开始打洞",
+                    };
                     for (role, title, sub) in [
-                        (P2pRole::Host, "我要建房（房主）", "生成 JunimoBox 联机码发给好友"),
-                        (P2pRole::Guest, "我要加入（好友）", "填入房主 JunimoBox 联机码直连"),
+                        (P2pRole::Host, "我要建房（房主）", host_sub),
+                        (P2pRole::Guest, "我要加入（好友）", guest_sub),
                     ] {
                         let tile_min = ui.cursor().min;
-                        metro_tile(ui, half, 152.0, CREAM_CARD, Some(WOOD_BORDER), |ui| {
+                        metro_tile(ui, half, 140.0, CREAM_CARD, Some(WOOD_BORDER), |ui| {
                             ui.vertical_centered(|ui| {
-                                ui.add_space(12.0);
-                                draw_pixel_icon(ui, PixelIcon::Coop, 3.8);
-                                ui.add_space(8.0);
-                                pixel_bold_label(ui, title, 18.0, INK_PRIMARY);
+                                ui.add_space(10.0);
+                                draw_pixel_icon(ui, PixelIcon::Coop, 3.4);
+                                ui.add_space(6.0);
+                                pixel_bold_label(ui, title, 17.5, INK_PRIMARY);
                                 ui.add_space(4.0);
-                                ui.label(RichText::new(sub).size(13.0).color(INK_MUTED));
+                                ui.label(RichText::new(sub).size(12.5).color(INK_MUTED));
                             });
                         });
-                        let resp = ui.interact(
-                            egui::Rect::from_min_size(tile_min, Vec2::new(half, 152.0)),
-                            egui::Id::new(("p2p_role_card", title)),
-                            egui::Sense::click(),
-                        ).on_hover_cursor(CursorIcon::PointingHand);
+                        let resp = ui
+                            .interact(
+                                egui::Rect::from_min_size(tile_min, Vec2::new(half, 140.0)),
+                                egui::Id::new(("p2p_role_card", title)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand);
                         if resp.clicked() {
-                            let local_mods = self.build_local_peer_mods();
-                            self.p2p_role = Some(role);
-                            self.p2p_my_code.clear();
-                            self.p2p_connected_hint = None;
-                            self.peer_mods = None;
-                            self.p2p_status = "正在探测公网地址…".into();
-                            self.p2p_handle = Some(start_p2p_session(role, None, local_mods));
+                            self.launch_coop_role(role);
                         }
                     }
                 });
+
+                // Nearby LAN Rooms preview even before clicking Guest
+                if self.coop_transport == CoopTransportMode::Lan {
+                    let rooms = self.coop_lan_scanner.active_rooms();
+                    if !rooms.is_empty() {
+                        ui.add_space(gap);
+                        stardew_panel(ui, |ui| {
+                            pixel_bold_label(ui, &format!("附近局域网房间（{}）", rooms.len()), 15.0, INK_PRIMARY);
+                            ui.add_space(6.0);
+                            for rm in rooms {
+                                stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                    ui.horizontal(|ui| {
+                                        pixel_bold_label(ui, &rm.room_name, 14.0, INK_PRIMARY);
+                                        pixel_badge(
+                                            ui,
+                                            &format!("{}/{} 人", rm.player_count, rm.max_players),
+                                            JUNIMO_SOFT,
+                                            JUNIMO_GREEN,
+                                        );
+                                        pixel_badge(
+                                            ui,
+                                            &format!("{} Mod · v{}", rm.mod_count, rm.app_version),
+                                            HONEY_SOFT,
+                                            WOOD_DARK,
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if pixel_button(ui, "一键加入", PixelBtnStyle::Green).clicked() {
+                                                self.launch_coop_role(P2pRole::Guest);
+                                                if let Some(h) = &self.p2p_handle {
+                                                    h.add_peer(rm.host_addr);
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
+                                ui.add_space(4.0);
+                            }
+                        });
+                    }
+                }
                 return;
             }
 
+            // Active Session Panel
             stardew_panel(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let role_txt = if self.p2p_role == Some(P2pRole::Host) { "房主模式" } else { "好友模式" };
                     pixel_bold_label(ui, role_txt, 17.0, INK_PRIMARY);
+                    pixel_badge(ui, self.coop_transport.label(), HONEY_SOFT, WOOD_DARK);
+                    pixel_badge(ui, &self.coop_session_mode.label(), CREAM_CARD, INK_PRIMARY);
                     if !self.p2p_nat_label.is_empty() {
                         pixel_badge(
                             ui,
@@ -4740,41 +5327,85 @@ impl JunimoApp {
                             self.p2p_my_code.clear();
                             self.p2p_connected_hint = None;
                             self.peer_mods = None;
+                            self.coop_peers.clear();
+                            self.coop_selected_peer = None;
+                            self.p2p_incoming_sync_req = None;
+                            self.p2p_transfer_progress = None;
                         }
                     });
                 });
 
-                ui.add_space(12.0);
+                ui.add_space(10.0);
 
                 if !self.p2p_my_code.is_empty() {
                     ui.horizontal(|ui| {
-                        ui.label("1. 发给对方:");
-                        ui.add_sized(Vec2::new(260.0, 28.0), egui::TextEdit::singleline(&mut self.p2p_my_code));
+                        ui.label("1. 我的联机码:");
+                        ui.add_sized(Vec2::new(280.0, 28.0), egui::TextEdit::singleline(&mut self.p2p_my_code));
                         if pixel_button(ui, "复制联机码", PixelBtnStyle::Gold).clicked() {
                             ui.ctx().copy_text(self.p2p_my_code.clone());
                             self.set_status("已复制 JunimoBox 联机码", false);
                         }
                     });
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label("2. 填入对方:");
-                        ui.add_sized(
-                            Vec2::new(260.0, 28.0),
-                            egui::TextEdit::singleline(&mut self.p2p_peer_input).hint_text("粘贴对方 JunimoBox 联机码…"),
-                        );
-                        if pixel_button(ui, "开始直连", PixelBtnStyle::Green).clicked() {
-                            if let Some(addr) = decode_peer_code(&self.p2p_peer_input) {
-                                if let Some(h) = &self.p2p_handle {
-                                    h.set_peer(addr);
-                                }
+                    let need_peer_input = self.p2p_role == Some(P2pRole::Guest)
+                        || self.coop_transport == CoopTransportMode::StunP2p;
+                    if need_peer_input {
+                        ui.horizontal(|ui| {
+                            let lbl = if self.p2p_role == Some(P2pRole::Host) {
+                                "2. 添加好友码:"
                             } else {
-                                self.set_status("联机码格式无效", true);
+                                "2. 填入房主码:"
+                            };
+                            ui.label(lbl);
+                            ui.add_sized(
+                                Vec2::new(280.0, 28.0),
+                                egui::TextEdit::singleline(&mut self.p2p_peer_input)
+                                    .hint_text("粘贴 JBOX 联机码或 IP:端口…"),
+                            );
+                            let btn_lbl = if self.p2p_role == Some(P2pRole::Host) {
+                                "添加并握手"
+                            } else {
+                                "连接并握手"
+                            };
+                            if pixel_button(ui, btn_lbl, PixelBtnStyle::Green).clicked() {
+                                if let Some(addr) = decode_peer_code(&self.p2p_peer_input) {
+                                    if let Some(h) = &self.p2p_handle {
+                                        h.add_peer(addr);
+                                    }
+                                    self.p2p_peer_input.clear();
+                                } else {
+                                    self.set_status("联机码或 IP:端口 格式无效", true);
+                                }
                             }
-                        }
-                    });
+                        });
+                    }
                 }
 
-                ui.add_space(12.0);
+                // LAN Guest room discovery inside active session
+                if self.p2p_role == Some(P2pRole::Guest) && self.coop_transport == CoopTransportMode::Lan {
+                    let rooms = self.coop_lan_scanner.active_rooms();
+                    if !rooms.is_empty() {
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("发现局域网房间：").size(12.5).color(INK_MUTED));
+                            for rm in rooms {
+                                if pixel_chip_button(
+                                    ui,
+                                    &format!("{} ({}/{})", rm.room_name, rm.player_count, rm.max_players),
+                                    PixelBtnStyle::Green,
+                                )
+                                .clicked()
+                                {
+                                    if let Some(h) = &self.p2p_handle {
+                                        h.add_peer(rm.host_addr);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+
+                ui.add_space(10.0);
                 stardew_card(
                     ui,
                     if self.p2p_connected_hint.is_some() { JUNIMO_SOFT } else { WARM_SURFACE },
@@ -4788,22 +5419,125 @@ impl JunimoApp {
                 );
             });
 
-            // Host Mutual-Consent Banner for Incoming P2P UDP Mod Transfer Request
-            if let Some(req_ids) = self.p2p_incoming_sync_req.clone() {
+            // Handshake & Multi-Peer Roster Panel (Version / Crypto / Mods / Admission)
+            if !self.coop_peers.is_empty() {
+                ui.add_space(gap);
+                let peers_snapshot = self.coop_peers.clone();
+                let is_host = self.p2p_role == Some(P2pRole::Host);
+                stardew_panel(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        pixel_bold_label(
+                            ui,
+                            &format!("联机握手与成员确认（{} 位）", peers_snapshot.len()),
+                            16.0,
+                            INK_PRIMARY,
+                        );
+                    });
+                    ui.add_space(8.0);
+                    for peer in peers_snapshot {
+                        let card_bg = if peer.admitted {
+                            JUNIMO_SOFT
+                        } else if peer.version_check.status == CheckStatus::Fail
+                            || peer.crypto_check.status == CheckStatus::Fail
+                        {
+                            BERRY_SOFT
+                        } else {
+                            CREAM_CARD
+                        };
+                        stardew_card(ui, card_bg, WOOD_BORDER, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                pixel_bold_label(
+                                    ui,
+                                    &format!("{} ({})", peer.display_name, peer.platform),
+                                    14.5,
+                                    INK_PRIMARY,
+                                );
+                                pixel_badge(
+                                    ui,
+                                    &format!("{} · {} ms", peer.peer_addr, peer.rtt_ms),
+                                    CREAM_CARD,
+                                    INK_MUTED,
+                                );
+                                if peer.admitted {
+                                    pixel_badge(ui, "✓ 已放行联机", JUNIMO_GREEN, Color32::WHITE);
+                                } else {
+                                    pixel_badge(ui, "等待握手/准入", HONEY_SOFT, WOOD_DARK);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if is_host {
+                                        if pixel_chip_button(ui, "踢出", PixelBtnStyle::Red).clicked() {
+                                            if let Some(h) = &self.p2p_handle {
+                                                h.kick_peer(peer.peer_addr, "房主移出了该成员");
+                                            }
+                                        }
+                                        if !peer.admitted
+                                            && peer.version_check.status != CheckStatus::Fail
+                                            && peer.crypto_check.status == CheckStatus::Pass
+                                        {
+                                            if pixel_chip_button(ui, "放行加入", PixelBtnStyle::Green).clicked() {
+                                                if let Some(h) = &self.p2p_handle {
+                                                    h.approve_peer(peer.peer_addr);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if peer.remote_mods.is_some() {
+                                        let selected = self.coop_selected_peer == Some(peer.peer_addr);
+                                        if pixel_chip_button(
+                                            ui,
+                                            if selected { "正在查看 Mod" } else { "查看 Mod 差异" },
+                                            if selected { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
+                                        )
+                                        .clicked()
+                                        {
+                                            self.coop_selected_peer = Some(peer.peer_addr);
+                                            self.peer_mods = peer.remote_mods.clone();
+                                        }
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for (prefix, item) in [
+                                    ("① 版本", &peer.version_check),
+                                    ("② 加密", &peer.crypto_check),
+                                    ("③ Mod", &peer.mods_check),
+                                ] {
+                                    let (bg, fg, icon) = match item.status {
+                                        CheckStatus::Pass => (JUNIMO_SOFT, JUNIMO_GREEN, "✓"),
+                                        CheckStatus::Warn => (HONEY_SOFT, WOOD_DARK, "⚠"),
+                                        CheckStatus::Fail => (BERRY_SOFT, BERRY_WARN, "✕"),
+                                        CheckStatus::Pending => (PARCHMENT_DIM, INK_MUTED, "…"),
+                                    };
+                                    pixel_badge(ui, &format!("{prefix} {icon} {}", item.summary), bg, fg);
+                                }
+                            });
+                            if let Some(ref rej) = peer.rejected_reason {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(format!("拒绝原因：{rej}")).size(12.0).color(BERRY_WARN));
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+                });
+            }
+
+            // Host Mutual-Consent Banner for Incoming Encrypted Mod Transfer Request
+            if let Some((req_peer, req_ids)) = self.p2p_incoming_sync_req.clone() {
                 ui.add_space(10.0);
                 stardew_card(ui, HONEY_SOFT, JUNIMO_GREEN, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        pixel_badge(ui, "P2P 直连同步请求", JUNIMO_GREEN, Color32::WHITE);
+                        pixel_badge(ui, "加密直连同步请求", JUNIMO_GREEN, Color32::WHITE);
                         pixel_bold_label(
                             ui,
-                            &format!("对方请求通过 P2P UDP 直连获取 {} 个缺失 Mod，是否同意发送？", req_ids.len()),
+                            &format!("成员 {req_peer} 请求通过加密通道获取 {} 个缺失 Mod，是否同意发送？", req_ids.len()),
                             14.0,
                             INK_PRIMARY,
                         );
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if pixel_button(ui, "同意并 P2P 直连发送", PixelBtnStyle::Green).clicked() {
+                        if pixel_button(ui, "同意并加密发送", PixelBtnStyle::Green).clicked() {
                             let mut to_send = Vec::new();
                             for uid in &req_ids {
                                 if let Some(m) = self.mods.iter().find(|m| {
@@ -4814,13 +5548,13 @@ impl JunimoApp {
                                 }
                             }
                             if let Some(h) = &self.p2p_handle {
-                                h.approve_mod_sync(to_send);
+                                h.approve_mod_sync(req_peer, to_send);
                             }
                             self.p2p_incoming_sync_req = None;
                         }
                         if pixel_button(ui, "拒绝", PixelBtnStyle::Red).clicked() {
                             if let Some(h) = &self.p2p_handle {
-                                h.reject_mod_sync();
+                                h.reject_mod_sync(req_peer);
                             }
                             self.p2p_incoming_sync_req = None;
                         }
@@ -4828,22 +5562,25 @@ impl JunimoApp {
                 });
             }
 
-            if let Some((ref mname, ratio, sending)) = self.p2p_transfer_progress.clone() {
+            if let Some((_peer, ref mname, ratio, sending)) = self.p2p_transfer_progress.clone() {
                 ui.add_space(8.0);
-                let dir_txt = if sending { "P2P 直连发送中" } else { "P2P 直连接收中" };
+                let dir_txt = if sending { "加密直连发送中" } else { "加密直连接收中" };
                 pixel_progress_bar(ui, ratio, &format!("{dir_txt}：{mname} ({:.0}%)", ratio * 100.0), JUNIMO_GREEN);
             }
 
-            // Clean-room JunimoBox-to-JunimoBox Mod Consistency Checker!
+            // Clean-room JunimoBox-to-JunimoBox Mod Consistency & Content-Hash Checker
             if let Some(remote_mods) = self.peer_mods.clone() {
                 ui.add_space(12.0);
                 let local_mods = self.build_local_peer_mods();
                 let diff = compute_mod_diff(&local_mods, &remote_mods);
+                let target_peer = self
+                    .coop_selected_peer
+                    .or_else(|| self.coop_peers.first().map(|p| p.peer_addr));
 
                 stardew_panel(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         draw_pixel_icon(ui, PixelIcon::Chest, 2.2);
-                        pixel_bold_label(ui, "双方 Mod 一致性校验", 16.0, INK_PRIMARY);
+                        pixel_bold_label(ui, "双方 Mod 内容与一致性校验", 16.0, INK_PRIMARY);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if diff.is_identical() {
                                 pixel_badge(ui, &format!("✓ 完全一致 ({} 个)", local_mods.len()), JUNIMO_SOFT, JUNIMO_GREEN);
@@ -4852,30 +5589,33 @@ impl JunimoApp {
                                     self.align_local_profile_to_remote(&remote_mods);
                                 }
                                 if !diff.missing_locally.is_empty() {
-                                    if pixel_chip_button(
-                                        ui,
-                                        &format!("P2P 直连拉取缺失 ({})", diff.missing_locally.len()),
-                                        PixelBtnStyle::Green,
-                                    )
-                                    .clicked()
-                                    {
-                                        let req_ids: Vec<String> = diff
-                                            .missing_locally
-                                            .iter()
-                                            .map(|m| m.unique_id.clone())
-                                            .collect();
-                                        if let Some(h) = &self.p2p_handle {
-                                            h.request_mod_sync(req_ids);
+                                    if let Some(tp) = target_peer {
+                                        if pixel_chip_button(
+                                            ui,
+                                            &format!("加密直连拉取缺失 ({})", diff.missing_locally.len()),
+                                            PixelBtnStyle::Green,
+                                        )
+                                        .clicked()
+                                        {
+                                            let req_ids: Vec<String> = diff
+                                                .missing_locally
+                                                .iter()
+                                                .map(|m| m.unique_id.clone())
+                                                .collect();
+                                            if let Some(h) = &self.p2p_handle {
+                                                h.request_mod_sync(tp, req_ids);
+                                            }
                                         }
                                     }
                                 }
                                 pixel_badge(
                                     ui,
                                     &format!(
-                                        "缺 {} · 多 {} · 版本差 {}",
+                                        "缺 {} · 多 {} · 版本差 {} · 内容差 {}",
                                         diff.missing_locally.len(),
                                         diff.extra_locally.len(),
-                                        diff.version_mismatch.len()
+                                        diff.version_mismatch.len(),
+                                        diff.content_mismatch.len()
                                     ),
                                     BERRY_SOFT,
                                     BERRY_WARN,
@@ -4887,7 +5627,7 @@ impl JunimoApp {
                     ui.add_space(8.0);
                     if diff.is_identical() {
                         ui.label(
-                            RichText::new("双方 JunimoBox 已启用的 Mod 清单完全一致，现在可以直接进游戏联机。")
+                            RichText::new("双方已启用的 Mod 清单、版本与内容哈希完全一致，可以直接进游戏联机。")
                                 .size(13.0)
                                 .color(JUNIMO_GREEN),
                         );
@@ -4916,7 +5656,7 @@ impl JunimoApp {
                                         self.pump_batch_update_queue();
                                         self.set_status(format!("已加入 {queued} 个缺失 Mod 到下载队列"), false);
                                     } else {
-                                        self.set_status("缺失 Mod 未包含 Nexus ID，请让对方导出预设包导入", true);
+                                        self.set_status("缺失 Mod 未包含 Nexus ID，可使用上方加密直连拉取", true);
                                     }
                                 }
                             });
@@ -4978,13 +5718,28 @@ impl JunimoApp {
                             for (rm, local_ver) in &diff.version_mismatch {
                                 ui.label(format!("• {}：本地 v{} ⇄ 对方 v{}", rm.name, local_ver, rm.version));
                             }
+                            ui.add_space(6.0);
+                        }
+
+                        if !diff.content_mismatch.is_empty() {
+                            pixel_bold_label(
+                                ui,
+                                &format!("文件内容哈希不一致（{} 个）", diff.content_mismatch.len()),
+                                14.0,
+                                BERRY_WARN,
+                            );
+                            for (rm, local_hash) in &diff.content_mismatch {
+                                ui.label(format!(
+                                    "• {} (v{})：本地 #{} ⇄ 对方 #{}",
+                                    rm.name, rm.version, local_hash, rm.content_hash
+                                ));
+                            }
                         }
                     }
                 });
             }
         });
     }
-
     fn apply_preset(&mut self, preset: &ModPreset) {
         self.maybe_backup_on_action("应用预设前");
         let mut missing = Vec::new();
@@ -5131,419 +5886,1146 @@ impl JunimoApp {
         });
     }
 
-    fn render_guide_view(&mut self, ui: &mut egui::Ui) {
-        page_header_banner(
-            ui,
-            PixelIcon::Gear,
-            "系统设置",
-            "便携模式 · 多游戏与存档路径 · Nexus 协议",
-            |ui| {
-                if pixel_button(ui, "Nexus 主页 ↗", PixelBtnStyle::Parchment)
-                    .on_hover_text("打开 JunimoBox Nexus Mods 官方页面 (#56529)")
-                    .clicked()
-                {
-                    open_url_in_browser(JUNIMOBOX_NEXUS_MOD_URL);
-                }
-                if pixel_button(ui, "功能导览", PixelBtnStyle::Green).clicked() {
-                    self.start_feature_tour();
-                }
-                if pixel_button(ui, "重新打开开机引导", PixelBtnStyle::Gold).clicked() {
-                    self.open_onboarding();
-                }
-            },
-        );
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            stardew_panel(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    pixel_bold_label(ui, "界面语言 (Language)", 15.5, INK_PRIMARY);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let cur_lang = i18n::active_lang();
-                        for lang in [AppLang::En, AppLang::ZhHant, AppLang::ZhHans] {
-                            if pixel_chip_button(
-                                ui,
-                                lang.label(),
-                                if cur_lang == lang { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                            )
-                            .clicked()
-                            {
-                                i18n::set_active_lang(lang);
-                                self.config.ui_lang = lang.code().to_string();
-                                if lang == AppLang::En {
-                                    self.wiki.lang = WikiLang::En;
-                                    self.config.wiki_lang = "en".to_string();
-                                } else {
-                                    self.wiki.lang = WikiLang::Zh;
-                                    self.config.wiki_lang = "zh".to_string();
-                                }
-                                self.config.save();
-                            }
-                        }
-                    });
-                });
-            });
-            ui.add_space(10.0);
-            self.render_companion_settings_panel(ui);
-            ui.add_space(10.0);
-            self.render_theme_settings_panel(ui);
-            ui.add_space(10.0);
-            self.render_vfs_and_shortlink_panel(ui);
-            ui.add_space(10.0);
-            self.render_app_log_and_rollback_panel(ui);
-            ui.add_space(10.0);
-            self.render_cloud_sync_panel(ui);
-            ui.add_space(10.0);
-            stardew_panel(ui, |ui| {
-                let portable = AppConfig::is_portable_active();
-                ui.horizontal(|ui| {
-                    pixel_bold_label(ui, "便携模式", 15.5, INK_PRIMARY);
-                    pixel_badge(ui, if portable { "已开启" } else { "本机模式" }, HONEY_SOFT, WOOD_DARK);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if portable {
-                            if pixel_chip_button(ui, "关闭便携", PixelBtnStyle::Red).clicked() {
-                                match AppConfig::disable_portable_mode() {
-                                    Ok(_) => self.show_important_notice("已关闭便携模式", "数据目录已切回本机默认位置，重启 JunimoBox 后生效。", false),
-                                    Err(e) => self.show_important_notice("关闭便携模式失败", e, true),
-                                }
-                            }
-                        } else if pixel_chip_button(ui, "开启便携", PixelBtnStyle::Green).clicked() {
-                            match AppConfig::enable_portable_mode() {
-                                Ok(dir) => {
-                                    self.config.save();
-                                    self.show_important_notice(
-                                        "已开启便携模式",
-                                        format!("配置、方案与备份已优雅保存在应用包内部：\n{}\n在 macOS 上无需新建外部文件夹，直接拷贝 JunimoBox.app 即可随插随玩。", dir.display()),
-                                        false,
-                                    );
-                                }
-                                Err(e) => self.show_important_notice("开启便携模式失败", e, true),
-                            }
-                        }
-                    });
-                });
-            });
-            ui.add_space(10.0);
-            stardew_panel(ui, |ui| {
-                ui.horizontal(|ui| {
-                    pixel_bold_label(ui, "启动游戏自动切换英文输入法", 15.5, INK_PRIMARY);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if toggle_switch(ui, self.config.auto_switch_english_ime).clicked() {
-                            self.config.auto_switch_english_ime = !self.config.auto_switch_english_ime;
-                            self.config.save();
-                        }
-                        ui.label(
-                            RichText::new(if self.config.auto_switch_english_ime {
-                                "已开启（启动时自动切回 ABC / 英文，防拼音误触）"
-                            } else {
-                                "已关闭（保持当前输入法）"
-                            })
-                            .size(12.5)
-                            .color(INK_MUTED),
-                        );
-                    });
-                });
-            });
-            ui.add_space(10.0);
-            stardew_panel(ui, |ui| {
-                ui.horizontal(|ui| {
-                    pixel_bold_label(ui, "Mod 性能分析图表（Profiler）", 15.5, INK_PRIMARY);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if toggle_switch(ui, self.config.show_mod_profiler).clicked() {
-                            self.config.show_mod_profiler = !self.config.show_mod_profiler;
-                            self.config.save();
-                        }
-                        ui.label(
-                            RichText::new(if self.config.show_mod_profiler {
-                                "已开启（首页简洁图表展示）"
-                            } else {
-                                "已隐藏（启动时不加载 Profiler）"
-                            })
-                            .size(12.5)
-                            .color(INK_MUTED),
-                        );
-                    });
-                });
-            });
-            ui.add_space(10.0);
-            stardew_panel(ui, |ui| {
-                ui.horizontal(|ui| {
-                    pixel_bold_label(ui, "上帝模式（作弊模式 · 实时属性与物品发放）", 15.5, INK_PRIMARY);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if toggle_switch(ui, self.config.god_mode_enabled).clicked() {
-                            if self.config.god_mode_enabled {
-                                self.config.god_mode_enabled = false;
-                                self.config.save();
-                                self.set_status("已关闭上帝模式", false);
-                            } else {
-                                self.show_god_mode_confirm_modal = true;
-                            }
-                        }
-                        ui.label(
-                            RichText::new(if self.config.god_mode_enabled {
-                                "已开启（可在上帝编辑页实时发放任意物品）"
-                            } else {
-                                "默认关闭（开启前会弹出作弊提示）"
-                            })
-                            .size(12.5)
-                            .color(INK_MUTED),
-                        );
-                    });
-                });
-            });
-            ui.add_space(10.0);
-            stardew_panel(ui, |ui| {
-                ui.horizontal(|ui| {
-                    pixel_bold_label(ui, "内置调试模式（Debug Mode）", 15.5, INK_PRIMARY);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if toggle_switch(ui, self.config.enable_debug_mode).clicked() {
-                            self.config.enable_debug_mode = !self.config.enable_debug_mode;
-                            self.config.save();
-                        }
-                        ui.label(
-                            RichText::new(if self.config.enable_debug_mode {
-                                "已开启（与 SMAPI 终端联动并写入技术报告）"
-                            } else {
-                                "默认关闭（按需开启）"
-                            })
-                            .size(12.5)
-                            .color(INK_MUTED),
-                        );
-                    });
-                });
-            });
-            ui.add_space(10.0);
-            stardew_panel(ui, |ui| {
-                ui.horizontal(|ui| {
-                    pixel_bold_label(ui, "Mod 名称与设置项中文翻译（可选）", 15.5, INK_PRIMARY);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if toggle_switch(ui, self.config.auto_translate_zh).clicked() {
-                            self.config.auto_translate_zh = !self.config.auto_translate_zh;
-                            self.config.save();
-                        }
-                        ui.label(
-                            RichText::new(if self.config.auto_translate_zh {
-                                "已开启 (Google / 微软翻译自动回退 · 保留原文)"
-                            } else {
-                                "默认关闭（保持原文）"
-                            })
-                            .size(12.5)
-                            .color(INK_MUTED),
-                        );
-                    });
-                });
-            });
-            ui.add_space(10.0);
-            stardew_panel(ui, |ui| {
-                ui.horizontal(|ui| {
-                    pixel_bold_label(ui, "导入 Mod 默认方式", 15.5, INK_PRIMARY);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pixel_chip_button(
-                            ui,
-                            "直接打开文件树",
-                            if self.config.import_prefer_file_tree { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                        )
-                        .clicked()
-                        {
-                            self.config.import_prefer_file_tree = true;
-                            self.config.save();
-                        }
-                        if pixel_chip_button(
-                            ui,
-                            "打开拖拽弹窗（推荐）",
-                            if !self.config.import_prefer_file_tree { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                        )
-                        .clicked()
-                        {
-                            self.config.import_prefer_file_tree = false;
-                            self.config.save();
-                        }
-                    });
-                });
-            });
-            ui.add_space(10.0);
-            stardew_panel(ui, |ui| {
-                pixel_bold_label(ui, "游戏与存档管理", 15.5, INK_PRIMARY);
-                ui.add_space(6.0);
-                let mut switch = None;
-                for g in &self.config.games {
-                    let cur = self.config.active_game_id.as_deref() == Some(&g.id);
-                    ui.horizontal(|ui| {
-                        pixel_badge(ui, g.kind.label(), if cur { JUNIMO_SOFT } else { WARM_SURFACE }, INK_PRIMARY);
-                        ui.label(&g.name);
-                        if !cur && pixel_chip_button(ui, "切换", PixelBtnStyle::Parchment).clicked() {
-                            switch = Some((g.id.clone(), g.game_dir.clone()));
-                        }
-                    });
-                }
-                if let Some((id, d)) = switch {
-                    self.config.active_game_id = Some(id);
-                    self.config.game_dir = Some(d.clone());
-                    self.config.save();
-                    self.paths = GamePaths::from_game_dir(d);
-                    if self.config.enable_companion_mod {
-                        self.apply_companion_install_toggle();
-                    } else {
-                        self.refresh_companion_status_and_cache();
-                    }
-                    self.reload_mods();
-                }
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    if pixel_button(ui, "+ Steam 游戏", PixelBtnStyle::Parchment).clicked() {
-                        self.add_game_folder_dialog(GameKind::Steam);
-                    }
-                    if pixel_button(ui, "+ 非 Steam 游戏", PixelBtnStyle::Parchment).clicked() {
-                        self.add_game_folder_dialog(GameKind::Standalone);
-                    }
-                    if pixel_button(ui, "+ 额外存档位置", PixelBtnStyle::Gold).clicked() {
-                        self.add_extra_save_dir_dialog();
-                    }
-                });
-            });
-            ui.add_space(10.0);
-            stardew_panel(ui, |ui| {
-                pixel_bold_label(ui, "Nexus 与 NXM 协议", 15.5, INK_PRIMARY);
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add_sized(Vec2::new(300.0, 28.0), egui::TextEdit::singleline(&mut self.config.nexus_api_key).password(true).hint_text("Nexus API Key"));
-                    if pixel_chip_button(ui, "验证保存", PixelBtnStyle::Green).clicked() {
-                        self.config.save();
-                        match validate_api_key(&self.config.nexus_api_key) {
-                            Ok(u) => {
-                                self.set_status(format!("已登录 Nexus: {}", u.name), false);
-                                self.nexus_user = Some(u);
-                            }
-                            Err(e) => self.set_status(e, true),
-                        }
-                    }
-                    let (nxm_lbl, nxm_style) = if self.nxm_registered {
-                        ("NXM 已注册", PixelBtnStyle::Green)
-                    } else {
-                        ("注册 NXM ?", PixelBtnStyle::Wood)
-                    };
-                    if pixel_chip_button(ui, nxm_lbl, nxm_style)
-                        .on_hover_text("什么是注册 NXM？\n注册后可在 Nexus 网页点「Mod Manager Download」直接跳回 JunimoBox 自动下载并安装。\n已注册时再点一次会重新注册。")
-                        .clicked()
-                    {
-                        match register_nxm_protocol() {
-                            Ok(m) => {
-                                self.nxm_registered = true;
-                                self.set_status(m, false)
-                            }
-                            Err(e) => self.set_status(e, true),
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add_sized(
-                        Vec2::new(300.0, 28.0),
-                        egui::TextEdit::singleline(&mut self.config.nexus_session_cookie)
-                            .password(true)
-                            .hint_text("可选：Nexus 浏览器 Cookie（免费账号免手动点击直链）"),
-                    );
-                    if pixel_chip_button(ui, "保存 Cookie", PixelBtnStyle::Parchment).clicked() {
-                        self.config.save();
-                        self.set_status("已保存 Nexus 免点击会话 Cookie", false);
-                    }
-                });
-            });
-            ui.add_space(10.0);
-            stardew_panel(ui, |ui| {
-                ui.horizontal(|ui| {
-                    pixel_bold_label(ui, "应用更新（覆盖式升级）", 15.5, INK_PRIMARY);
-                    pixel_badge(ui, concat!("当前 v", env!("CARGO_PKG_VERSION")), HONEY_SOFT, WOOD_DARK);
-                });
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("导入新版 JunimoBox 的 .dmg 安装镜像或 .app 应用包，自动覆盖旧版并重启，保留全部 Mod 与配置。")
-                        .size(12.5)
-                        .color(INK_MUTED),
-                );
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    #[cfg(target_os = "windows")]
-                    {
-                        if pixel_button(ui, "导入 .exe 覆盖更新", PixelBtnStyle::Green).clicked() {
-                            if let Some(exe) = rfd::FileDialog::new()
-                                .set_title("选择新版 JunimoBox.exe")
-                                .add_filter("Windows 可执行文件", &["exe"])
-                                .pick_file()
-                            {
-                                if let Err(e) = apply_overwrite_update(&exe) {
-                                    self.show_important_notice("覆盖更新失败", e, true);
-                                }
-                            }
-                        }
-                        if pixel_button(ui, "导入 .zip 便携包覆盖更新", PixelBtnStyle::Gold).clicked() {
-                            if let Some(zip_pkg) = rfd::FileDialog::new()
-                                .set_title("选择新版 JunimoBox Windows 便携压缩包 (.zip)")
-                                .add_filter("ZIP 压缩包", &["zip"])
-                                .pick_file()
-                            {
-                                if let Err(e) = apply_overwrite_update(&zip_pkg) {
-                                    self.show_important_notice("覆盖更新失败", e, true);
-                                }
-                            }
-                        }
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    {
-                        if pixel_button(ui, "导入 .dmg 覆盖更新", PixelBtnStyle::Green).clicked() {
-                            if let Some(dmg) = rfd::FileDialog::new()
-                                .set_title("选择新版 JunimoBox (.dmg)")
-                                .add_filter("macOS 磁盘镜像", &["dmg"])
-                                .pick_file()
-                            {
-                                if let Err(e) = apply_overwrite_update(&dmg) {
-                                    self.show_important_notice("覆盖更新失败", e, true);
-                                }
-                            }
-                        }
-                        if pixel_button(ui, "导入 .app 应用包覆盖更新", PixelBtnStyle::Gold).clicked() {
-                            if let Some(app_pkg) = rfd::FileDialog::new()
-                                .set_title("选择新版 JunimoBox.app")
-                                .pick_folder()
-                            {
-                                if let Err(e) = apply_overwrite_update(&app_pkg) {
-                                    self.show_important_notice("覆盖更新失败", e, true);
-                                }
-                            }
-                        }
-                    }
-                });
-            });
-            ui.add_space(10.0);
-            stardew_panel(ui, |ui| {
-                ui.horizontal(|ui| {
-                    pixel_bold_label(ui, "Nexus 官方页面与开源致谢", 15.5, INK_PRIMARY);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if pixel_chip_button(ui, "查看开源协议", PixelBtnStyle::Parchment).clicked() {
-                            self.show_licenses_modal = true;
-                        }
-                        if pixel_chip_button(ui, "前往 Nexus Mods (#56529) ↗", PixelBtnStyle::Gold).clicked() {
-                            open_url_in_browser(JUNIMOBOX_NEXUS_MOD_URL);
-                        }
-                    });
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("官方发布页：")
-                            .size(12.5)
-                            .color(INK_MUTED),
-                    );
-                    if ui.link(RichText::new(JUNIMOBOX_NEXUS_MOD_URL).size(12.5).color(JUNIMO_GREEN)).clicked() {
-                        open_url_in_browser(JUNIMOBOX_NEXUS_MOD_URL);
-                    }
-                });
-                ui.label(
-                    RichText::new("JunimoBox 基于 Rust / egui 与多个开源项目构建，点击右上角查看完整许可声明。")
-                        .size(12.0)
-                        .color(INK_MUTED),
-                );
-            });
-        });
+    fn ensure_app_icon_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
+        if self.app_icon_texture.is_none() {
+            if let Ok(img) = image::load_from_memory(APP_ICON_PNG) {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                let tex = ctx.load_texture("junimobox_app_icon", color_img, egui::TextureOptions::LINEAR);
+                self.app_icon_texture = Some(tex);
+            }
+        }
+        self.app_icon_texture.as_ref().map(|t| t.id())
     }
 
+    fn trigger_save_action(&mut self, action: PendingSaveAction) {
+        if self.config.default_save_dir.is_none() {
+            self.pending_save_action = Some(action);
+            self.show_save_dir_modal = true;
+            return;
+        }
+        self.execute_save_action(action);
+    }
+
+    fn execute_save_action(&mut self, action: PendingSaveAction) {
+        match action {
+            PendingSaveAction::CompanionScreenshot => {
+                self.companion.request_screenshot();
+            }
+            PendingSaveAction::FrameScreenshot(file) => {
+                match frame_existing_screenshot_to(
+                    &file,
+                    "STARDEW SNAP",
+                    self.config.default_save_dir.as_deref(),
+                ) {
+                    Ok(out) => self.set_status(format!("✓ 截图已保存到 {}", out.display()), false),
+                    Err(e) => self.set_status(e, true),
+                }
+            }
+            PendingSaveAction::ExportTimelapse(folder, ext) => {
+                match export_timelapse_media_to(
+                    &folder,
+                    &ext,
+                    self.config.default_save_dir.as_deref(),
+                ) {
+                    Ok(out) => self.set_status(format!("✓ 延时摄影已导出至 {}", out.display()), false),
+                    Err(e) => self.set_status(e, true),
+                }
+            }
+            PendingSaveAction::ExportPreset(preset) => {
+                if let Some(dir) = self.config.default_save_dir.clone() {
+                    let _ = fs::create_dir_all(&dir);
+                    let out = dir.join(format!("{}.junimopreset.json", preset.name));
+                    match export_preset_to_file(&preset, &out) {
+                        Ok(_) => self.set_status(format!("✓ 预设已保存到 {}", out.display()), false),
+                        Err(e) => self.set_status(e, true),
+                    }
+                }
+            }
+        }
+    }
+
+    fn archive_matching_existing_mod_before_install(&self, incoming_path: &Path) {
+        let stem = incoming_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if stem.is_empty() {
+            return;
+        }
+        for m in &self.mods {
+            let dn = m.dir_name.to_lowercase();
+            let mn = m.name.to_lowercase();
+            if stem == dn || stem.contains(&dn) || dn.contains(&stem) || stem.contains(&mn) {
+                let mkey = m
+                    .unique_ids
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| m.dir_name.clone());
+                let _ = archive_mod_version(&mkey, &m.version, &m.path);
+            }
+        }
+    }
+
+    fn render_guide_view(&mut self, ui: &mut egui::Ui) {
+        let app_icon_id = self.ensure_app_icon_texture(ui.ctx());
+
+        egui::ScrollArea::vertical()
+            .id_salt("settings_about_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let full_w = ui.available_width().max(520.0);
+                let gap = 10.0;
+
+                // ================================================================
+                // 1. ABOUT HERO PAGE (Landing view when clicking「系统设置」tab)
+                // ================================================================
+                ui.allocate_ui_with_layout(
+                    Vec2::new(full_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_min_width(full_w);
+                        stardew_panel(ui, |ui| {
+                            ui.set_min_width((full_w - 28.0).max(460.0));
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(10.0);
+                                if let Some(tid) = app_icon_id {
+                                    ui.image((tid, Vec2::splat(88.0)));
+                                } else {
+                                    draw_pixel_icon(ui, PixelIcon::Junimo, 6.0);
+                                }
+                                ui.add_space(10.0);
+                                pixel_bold_label(ui, "JunimoBox · 祝尼魔 BOX", 22.0, INK_PRIMARY);
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let badge_row_w = 240.0;
+                                    let pad = ((ui.available_width() - badge_row_w) * 0.5).max(0.0);
+                                    ui.add_space(pad);
+                                    pixel_badge(ui, concat!("版本 v", env!("CARGO_PKG_VERSION")), JUNIMO_SOFT, JUNIMO_GREEN);
+                                    pixel_badge(ui, "Rust / egui 原生", HONEY_SOFT, WOOD_DARK);
+                                    pixel_badge(ui, "零 GPL 开源", CREAM_CARD, INK_PRIMARY);
+                                });
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new("星露谷物语跨平台像素风 Mod 管理器 · 实时农场看板 · 局域网/Tailscale 联机助手")
+                                        .size(13.0)
+                                        .color(INK_MUTED),
+                                );
+                                ui.add_space(12.0);
+
+                                // Author & Project Information directly underneath JunimoBox info
+                                stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                    ui.set_min_width((full_w - 64.0).max(420.0));
+                                    ui.vertical_centered(|ui| {
+                                        pixel_bold_label(ui, "作者：William Wang (@WilliamWang1721)", 14.0, INK_PRIMARY);
+                                        ui.add_space(3.0);
+                                        ui.label(
+                                            RichText::new("支持 Apple Silicon macOS 与 Windows x64 · 由 GitHub Actions 双平台自动构建发布")
+                                                .size(12.0)
+                                                .color(INK_MUTED),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            let row_w = 450.0;
+                                            let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
+                                            ui.add_space(pad);
+                                            if pixel_chip_button(ui, "查看更新日志", PixelBtnStyle::Green).clicked() {
+                                                self.show_changelog_modal = true;
+                                            }
+                                            if pixel_chip_button(ui, "GitHub 仓库 ↗", PixelBtnStyle::Parchment).clicked() {
+                                                open_url_in_browser("https://github.com/WilliamWang1721/JunimoBox");
+                                            }
+                                            if pixel_chip_button(ui, "Nexus 主页 (#56529) ↗", PixelBtnStyle::Gold).clicked() {
+                                                open_url_in_browser(JUNIMOBOX_NEXUS_MOD_URL);
+                                            }
+                                            if pixel_chip_button(ui, "开源协议与致谢", PixelBtnStyle::Parchment).clicked() {
+                                                self.show_licenses_modal = true;
+                                            }
+                                        });
+                                    });
+                                });
+
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new("↓ 向下滚动进入分类系统设置 ↓")
+                                        .size(12.0)
+                                        .color(INK_MUTED),
+                                );
+                                ui.add_space(4.0);
+                            });
+                        });
+                    },
+                );
+
+                ui.add_space(14.0);
+
+                // ================================================================
+                // 2. SCROLLABLE CATEGORIZED SETTINGS (Uniform 100% Width Cards)
+                // ================================================================
+                let categories: [(usize, &str, &str); 6] = [
+                    (0, "常规与语言", "界面语言、输入法、翻译与导入"),
+                    (1, "文件与路径", "默认保存目录、便携模式、游戏与云同步"),
+                    (2, "外观与主题", "主题引擎切换与性能图表"),
+                    (3, "伴侣与工具", "Companion 网关、VFS、上帝与调试"),
+                    (4, "Nexus 与更新", "API Key、NXM 协议与覆盖升级"),
+                    (5, "日志与诊断", "运行日志记录与一键回滚"),
+                ];
+
+                // 3x2 flush equal-width category selector tiles
+                let cols = 3usize;
+                let tile_w = (full_w - 8.0 * (cols as f32 - 1.0)) / cols as f32;
+                for row in categories.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        for &(idx, title, desc) in row {
+                            let active = self.settings_category == idx;
+                            let bg = if active { JUNIMO_SOFT } else { CREAM_CARD };
+                            let border = if active { JUNIMO_GREEN } else { WOOD_BORDER };
+                            let tile_min = ui.cursor().min;
+                            metro_tile(ui, tile_w, 68.0, bg, Some(border), |ui| {
+                                ui.horizontal(|ui| {
+                                    pixel_bold_label(ui, title, 14.5, INK_PRIMARY);
+                                    if active {
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            pixel_badge(ui, "当前", JUNIMO_GREEN, Color32::WHITE);
+                                        });
+                                    }
+                                });
+                                ui.add_space(3.0);
+                                ui.label(RichText::new(desc).size(11.5).color(INK_MUTED));
+                            });
+                            let resp = ui
+                                .interact(
+                                    egui::Rect::from_min_size(tile_min, Vec2::new(tile_w, 68.0)),
+                                    egui::Id::new(("settings_cat_tile", idx)),
+                                    egui::Sense::click(),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            if resp.clicked() {
+                                self.settings_category = idx;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+
+                ui.add_space(4.0);
+
+                // Helper closure enforcing identical uniform width `full_w` for every settings card
+                let card_inner_w = (full_w - 28.0).max(460.0);
+                let uniform_card = |ui: &mut egui::Ui, add_contents: &mut dyn FnMut(&mut egui::Ui)| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(full_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_min_width(full_w);
+                            stardew_panel(ui, |ui| {
+                                ui.set_min_width(card_inner_w);
+                                add_contents(ui);
+                            });
+                        },
+                    );
+                };
+
+                match self.settings_category {
+                    // Category 0: General & Language
+                    0 => {
+                        uniform_card(ui, &mut |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                pixel_bold_label(ui, "界面语言 (Language)", 15.5, INK_PRIMARY);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let cur_lang = i18n::active_lang();
+                                    for lang in [AppLang::En, AppLang::ZhHant, AppLang::ZhHans] {
+                                        if pixel_chip_button(
+                                            ui,
+                                            lang.label(),
+                                            if cur_lang == lang { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                        )
+                                        .clicked()
+                                        {
+                                            i18n::set_active_lang(lang);
+                                            self.config.ui_lang = lang.code().to_string();
+                                            if lang == AppLang::En {
+                                                self.wiki.lang = WikiLang::En;
+                                                self.config.wiki_lang = "en".to_string();
+                                            } else {
+                                                self.wiki.lang = WikiLang::Zh;
+                                                self.config.wiki_lang = "zh".to_string();
+                                            }
+                                            self.config.save();
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(gap);
+
+                        uniform_card(ui, &mut |ui| {
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "启动游戏自动切换英文输入法", 15.5, INK_PRIMARY);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if toggle_switch(ui, self.config.auto_switch_english_ime).clicked() {
+                                        self.config.auto_switch_english_ime = !self.config.auto_switch_english_ime;
+                                        self.config.save();
+                                    }
+                                    ui.label(
+                                        RichText::new(if self.config.auto_switch_english_ime {
+                                            "已开启（防拼音误触）"
+                                        } else {
+                                            "已关闭"
+                                        })
+                                        .size(12.5)
+                                        .color(INK_MUTED),
+                                    );
+                                });
+                            });
+                        });
+                        ui.add_space(gap);
+
+                        uniform_card(ui, &mut |ui| {
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "Mod 名称与设置项中文翻译（可选）", 15.5, INK_PRIMARY);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if toggle_switch(ui, self.config.auto_translate_zh).clicked() {
+                                        self.config.auto_translate_zh = !self.config.auto_translate_zh;
+                                        self.config.save();
+                                    }
+                                    ui.label(
+                                        RichText::new(if self.config.auto_translate_zh {
+                                            "已开启（保留原文）"
+                                        } else {
+                                            "默认关闭"
+                                        })
+                                        .size(12.5)
+                                        .color(INK_MUTED),
+                                    );
+                                });
+                            });
+                        });
+                        ui.add_space(gap);
+
+                        uniform_card(ui, &mut |ui| {
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "导入 Mod 默认方式与版本保留", 15.5, INK_PRIMARY);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if pixel_chip_button(
+                                        ui,
+                                        "直接打开文件树",
+                                        if self.config.import_prefer_file_tree { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                    )
+                                    .clicked()
+                                    {
+                                        self.config.import_prefer_file_tree = true;
+                                        self.config.save();
+                                    }
+                                    if pixel_chip_button(
+                                        ui,
+                                        "打开拖拽弹窗（推荐）",
+                                        if !self.config.import_prefer_file_tree { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                    )
+                                    .clicked()
+                                    {
+                                        self.config.import_prefer_file_tree = false;
+                                        self.config.save();
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                            if ui
+                                .checkbox(&mut self.config.keep_old_mod_version, "安装/更新 Mod 时自动归档保留旧版本（支持版本管理器随时切换）")
+                                .changed()
+                            {
+                                self.config.save();
+                            }
+                        });
+                        ui.add_space(gap);
+
+                        uniform_card(ui, &mut |ui| {
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "新手引导与功能导览", 15.5, INK_PRIMARY);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if pixel_chip_button(ui, "重新打开开机引导", PixelBtnStyle::Gold).clicked() {
+                                        self.open_onboarding();
+                                    }
+                                    if pixel_chip_button(ui, "开始功能导览", PixelBtnStyle::Green).clicked() {
+                                        self.start_feature_tour();
+                                    }
+                                });
+                            });
+                        });
+                    }
+
+                    // Category 1: Files, Default Save Dir & Paths
+                    1 => {
+                        uniform_card(ui, &mut |ui| {
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "默认保存目录（截图 / 延时摄影 / 导出文件）", 15.5, INK_PRIMARY);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if pixel_chip_button(ui, "更改目录", PixelBtnStyle::Green).clicked() {
+                                        if let Some(dir) = rfd::FileDialog::new()
+                                            .set_title("选择 JunimoBox 默认保存目录")
+                                            .pick_folder()
+                                        {
+                                            self.config.default_save_dir = Some(dir);
+                                            self.config.save();
+                                            self.set_status("已更新默认保存目录", false);
+                                        }
+                                    }
+                                    if let Some(ref d) = self.config.default_save_dir {
+                                        if pixel_chip_button(ui, "打开目录", PixelBtnStyle::Parchment).clicked() {
+                                            Self::open_in_finder(d);
+                                        }
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            let dir_txt = self
+                                .config
+                                .default_save_dir
+                                .as_ref()
+                                .map(|d| d.display().to_string())
+                                .unwrap_or_else(|| "尚未设置（首次保存截图或导出文件时将引导您选择）".into());
+                            ui.label(RichText::new(format!("当前路径：{dir_txt}")).size(12.5).color(INK_MUTED));
+                        });
+                        ui.add_space(gap);
+
+                        uniform_card(ui, &mut |ui| {
+                            let portable = AppConfig::is_portable_active();
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "便携模式", 15.5, INK_PRIMARY);
+                                pixel_badge(ui, if portable { "已开启" } else { "本机模式" }, HONEY_SOFT, WOOD_DARK);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if portable {
+                                        if pixel_chip_button(ui, "关闭便携", PixelBtnStyle::Red).clicked() {
+                                            match AppConfig::disable_portable_mode() {
+                                                Ok(_) => self.show_important_notice("已关闭便携模式", "数据目录已切回本机默认位置，重启 JunimoBox 后生效。", false),
+                                                Err(e) => self.show_important_notice("关闭便携模式失败", e, true),
+                                            }
+                                        }
+                                    } else if pixel_chip_button(ui, "开启便携", PixelBtnStyle::Green).clicked() {
+                                        match AppConfig::enable_portable_mode() {
+                                            Ok(dir) => {
+                                                self.config.save();
+                                                self.show_important_notice(
+                                                    "已开启便携模式",
+                                                    format!("配置、方案与备份已保存在应用包内部：
+{}", dir.display()),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => self.show_important_notice("开启便携模式失败", e, true),
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(gap);
+
+                        uniform_card(ui, &mut |ui| {
+                            pixel_bold_label(ui, "游戏与存档管理", 15.5, INK_PRIMARY);
+                            ui.add_space(6.0);
+                            let mut switch = None;
+                            for g in &self.config.games {
+                                let cur = self.config.active_game_id.as_deref() == Some(&g.id);
+                                ui.horizontal(|ui| {
+                                    pixel_badge(ui, g.kind.label(), if cur { JUNIMO_SOFT } else { WARM_SURFACE }, INK_PRIMARY);
+                                    ui.label(&g.name);
+                                    if !cur && pixel_chip_button(ui, "切换", PixelBtnStyle::Parchment).clicked() {
+                                        switch = Some((g.id.clone(), g.game_dir.clone()));
+                                    }
+                                });
+                            }
+                            if let Some((id, d)) = switch {
+                                self.config.active_game_id = Some(id);
+                                self.config.game_dir = Some(d.clone());
+                                self.config.save();
+                                self.paths = GamePaths::from_game_dir(d);
+                                if self.config.enable_companion_mod {
+                                    self.apply_companion_install_toggle();
+                                } else {
+                                    self.refresh_companion_status_and_cache();
+                                }
+                                self.reload_mods();
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if pixel_button(ui, "+ Steam 游戏", PixelBtnStyle::Parchment).clicked() {
+                                    self.add_game_folder_dialog(GameKind::Steam);
+                                }
+                                if pixel_button(ui, "+ 非 Steam 游戏", PixelBtnStyle::Parchment).clicked() {
+                                    self.add_game_folder_dialog(GameKind::Standalone);
+                                }
+                                if pixel_button(ui, "+ 额外存档位置", PixelBtnStyle::Gold).clicked() {
+                                    self.add_extra_save_dir_dialog();
+                                }
+                            });
+                        });
+                        ui.add_space(gap);
+
+                        ui.allocate_ui_with_layout(Vec2::new(full_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                            ui.set_min_width(full_w);
+                            self.render_cloud_sync_panel(ui);
+                        });
+                    }
+
+                    // Category 2: Appearance & Themes
+                    2 => {
+                        ui.allocate_ui_with_layout(Vec2::new(full_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                            ui.set_min_width(full_w);
+                            self.render_theme_settings_panel(ui);
+                        });
+                        ui.add_space(gap);
+                        uniform_card(ui, &mut |ui| {
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "Mod 性能分析图表（Profiler）", 15.5, INK_PRIMARY);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if toggle_switch(ui, self.config.show_mod_profiler).clicked() {
+                                        self.config.show_mod_profiler = !self.config.show_mod_profiler;
+                                        self.config.save();
+                                    }
+                                    ui.label(
+                                        RichText::new(if self.config.show_mod_profiler { "已开启" } else { "已隐藏" })
+                                            .size(12.5)
+                                            .color(INK_MUTED),
+                                    );
+                                });
+                            });
+                        });
+                    }
+
+                    // Category 3: Companion & Tools
+                    3 => {
+                        ui.allocate_ui_with_layout(Vec2::new(full_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                            ui.set_min_width(full_w);
+                            self.render_companion_settings_panel(ui);
+                        });
+                        ui.add_space(gap);
+                        ui.allocate_ui_with_layout(Vec2::new(full_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                            ui.set_min_width(full_w);
+                            self.render_vfs_and_shortlink_panel(ui);
+                        });
+                        ui.add_space(gap);
+                        uniform_card(ui, &mut |ui| {
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "上帝模式（作弊模式 · 实时属性与物品发放）", 15.5, INK_PRIMARY);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if toggle_switch(ui, self.config.god_mode_enabled).clicked() {
+                                        if self.config.god_mode_enabled {
+                                            self.config.god_mode_enabled = false;
+                                            self.config.save();
+                                            self.set_status("已关闭上帝模式", false);
+                                        } else {
+                                            self.show_god_mode_confirm_modal = true;
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(gap);
+                        uniform_card(ui, &mut |ui| {
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "内置调试模式（Debug Mode）", 15.5, INK_PRIMARY);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if toggle_switch(ui, self.config.enable_debug_mode).clicked() {
+                                        self.config.enable_debug_mode = !self.config.enable_debug_mode;
+                                        self.config.save();
+                                    }
+                                });
+                            });
+                        });
+                    }
+
+                    // Category 4: Nexus & Updates
+                    4 => {
+                        uniform_card(ui, &mut |ui| {
+                            pixel_bold_label(ui, "Nexus 与 NXM 协议", 15.5, INK_PRIMARY);
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.add_sized(Vec2::new(300.0, 28.0), egui::TextEdit::singleline(&mut self.config.nexus_api_key).password(true).hint_text("Nexus API Key"));
+                                if pixel_chip_button(ui, "验证保存", PixelBtnStyle::Green).clicked() {
+                                    self.config.save();
+                                    match validate_api_key(&self.config.nexus_api_key) {
+                                        Ok(u) => {
+                                            self.set_status(format!("已登录 Nexus: {}", u.name), false);
+                                            self.nexus_user = Some(u);
+                                        }
+                                        Err(e) => self.set_status(e, true),
+                                    }
+                                }
+                                let (nxm_lbl, nxm_style) = if self.nxm_registered {
+                                    ("NXM 已注册", PixelBtnStyle::Green)
+                                } else {
+                                    ("注册 NXM ?", PixelBtnStyle::Wood)
+                                };
+                                if pixel_chip_button(ui, nxm_lbl, nxm_style).clicked() {
+                                    match register_nxm_protocol() {
+                                        Ok(m) => {
+                                            self.nxm_registered = true;
+                                            self.set_status(m, false);
+                                        }
+                                        Err(e) => self.set_status(e, true),
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    Vec2::new(300.0, 28.0),
+                                    egui::TextEdit::singleline(&mut self.config.nexus_session_cookie)
+                                        .password(true)
+                                        .hint_text("可选：Nexus 浏览器 Cookie（免费账号免手动点击直链）"),
+                                );
+                                if pixel_chip_button(ui, "保存 Cookie", PixelBtnStyle::Parchment).clicked() {
+                                    self.config.save();
+                                    self.set_status("已保存 Nexus 免点击会话 Cookie", false);
+                                }
+                            });
+                        });
+                        ui.add_space(gap);
+
+                        uniform_card(ui, &mut |ui| {
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "应用更新与更新日志", 15.5, INK_PRIMARY);
+                                pixel_badge(ui, concat!("当前 v", env!("CARGO_PKG_VERSION")), HONEY_SOFT, WOOD_DARK);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if pixel_chip_button(ui, "查看更新日志", PixelBtnStyle::Gold).clicked() {
+                                        self.show_changelog_modal = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("导入 GitHub Release 产出的新版安装包自动覆盖更新并保留全部 Mod 与配置。")
+                                    .size(12.5)
+                                    .color(INK_MUTED),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                #[cfg(target_os = "windows")]
+                                {
+                                    if pixel_button(ui, "导入 .exe 覆盖更新", PixelBtnStyle::Green).clicked() {
+                                        if let Some(exe) = rfd::FileDialog::new()
+                                            .set_title("选择新版 JunimoBox.exe")
+                                            .add_filter("Windows 可执行文件", &["exe"])
+                                            .pick_file()
+                                        {
+                                            if let Err(e) = apply_overwrite_update(&exe) {
+                                                self.show_important_notice("覆盖更新失败", e, true);
+                                            }
+                                        }
+                                    }
+                                    if pixel_button(ui, "导入 .zip 便携包覆盖更新", PixelBtnStyle::Gold).clicked() {
+                                        if let Some(zip_pkg) = rfd::FileDialog::new()
+                                            .set_title("选择新版 JunimoBox Windows 便携压缩包 (.zip)")
+                                            .add_filter("ZIP 压缩包", &["zip"])
+                                            .pick_file()
+                                        {
+                                            if let Err(e) = apply_overwrite_update(&zip_pkg) {
+                                                self.show_important_notice("覆盖更新失败", e, true);
+                                            }
+                                        }
+                                    }
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                {
+                                    if pixel_button(ui, "导入 .dmg 覆盖更新", PixelBtnStyle::Green).clicked() {
+                                        if let Some(dmg) = rfd::FileDialog::new()
+                                            .set_title("选择新版 JunimoBox (.dmg)")
+                                            .add_filter("macOS 磁盘镜像", &["dmg"])
+                                            .pick_file()
+                                        {
+                                            if let Err(e) = apply_overwrite_update(&dmg) {
+                                                self.show_important_notice("覆盖更新失败", e, true);
+                                            }
+                                        }
+                                    }
+                                    if pixel_button(ui, "导入 .app 应用包覆盖更新", PixelBtnStyle::Gold).clicked() {
+                                        if let Some(app_pkg) = rfd::FileDialog::new()
+                                            .set_title("选择新版 JunimoBox.app")
+                                            .pick_folder()
+                                        {
+                                            if let Err(e) = apply_overwrite_update(&app_pkg) {
+                                                self.show_important_notice("覆盖更新失败", e, true);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    }
+
+                    // Category 5: Logs & Rollback
+                    _ => {
+                        ui.allocate_ui_with_layout(Vec2::new(full_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                            ui.set_min_width(full_w);
+                            self.render_app_log_and_rollback_panel(ui);
+                        });
+                    }
+                }
+            });
+    }
+
+    fn render_changelog_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_changelog_modal {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("changelog_dim")))
+            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+
+        egui::Area::new(egui::Id::new("changelog_modal_card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(580.0);
+                stardew_panel(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_pixel_icon(ui, PixelIcon::Sparkle, 2.4);
+                        pixel_bold_label(ui, concat!("JunimoBox v", env!("CARGO_PKG_VERSION"), " 更新日志"), 18.0, INK_PRIMARY);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pixel_chip_button(ui, "知道了", PixelBtnStyle::Green).clicked() {
+                                self.show_changelog_modal = false;
+                                self.config.last_seen_changelog_version = env!("CARGO_PKG_VERSION").to_string();
+                                self.config.save();
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("changelog_scroll")
+                        .max_height(380.0)
+                        .show(ui, |ui| {
+                            if self.changelog_entries.is_empty() {
+                                ui.label(RichText::new("暂无内置更新日志记录").color(INK_MUTED));
+                            } else {
+                                for entry in &self.changelog_entries {
+                                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                        ui.horizontal(|ui| {
+                                            pixel_bold_label(ui, &format!("v{}", entry.version), 15.5, INK_PRIMARY);
+                                            pixel_badge(ui, &entry.date, HONEY_SOFT, WOOD_DARK);
+                                        });
+                                        if !entry.summary.is_empty() {
+                                            ui.label(RichText::new(&entry.summary).size(12.0).color(INK_MUTED));
+                                        }
+                                        ui.add_space(4.0);
+                                        for sec in &entry.sections {
+                                            pixel_bold_label(ui, &sec.title, 13.0, JUNIMO_GREEN);
+                                            for item in &sec.items {
+                                                ui.label(RichText::new(format!("• {item}")).size(12.5).color(INK_PRIMARY));
+                                            }
+                                            ui.add_space(4.0);
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                }
+                            }
+                        });
+                });
+            });
+    }
+
+    fn render_save_dir_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_save_dir_modal {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("save_dir_dim")))
+            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+
+        egui::Area::new(egui::Id::new("save_dir_modal_card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(500.0);
+                stardew_panel(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_pixel_icon(ui, PixelIcon::SaveBox, 2.4);
+                        pixel_bold_label(ui, "首次保存 · 请设置默认保存目录", 17.5, INK_PRIMARY);
+                    });
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("您正在首次保存截图或导出文件。请先选择一个默认保存目录，后续所有截图与导出文件将自动存入此处（随时可在「系统设置 → 文件与路径」更改）。")
+                            .size(13.0)
+                            .color(INK_MUTED),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if pixel_button(ui, "选择默认保存目录…", PixelBtnStyle::Green).clicked() {
+                            if let Some(dir) = rfd::FileDialog::new()
+                                .set_title("选择 JunimoBox 默认保存目录")
+                                .pick_folder()
+                            {
+                                self.config.default_save_dir = Some(dir);
+                                self.config.save();
+                                self.show_save_dir_modal = false;
+                                if let Some(act) = self.pending_save_action.take() {
+                                    self.execute_save_action(act);
+                                }
+                            }
+                        }
+                        if pixel_chip_button(ui, "取消", PixelBtnStyle::Parchment).clicked() {
+                            self.show_save_dir_modal = false;
+                            self.pending_save_action = None;
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_mod_org_modals(&mut self, ctx: &egui::Context) {
+        // 1. Global Tag & Custom Category Manager Modal
+        if self.show_tag_manager_modal {
+            let screen = ctx.screen_rect();
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("tag_mgr_dim")))
+                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+
+            egui::Area::new(egui::Id::new("tag_mgr_modal"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(540.0);
+                    stardew_panel(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            pixel_bold_label(ui, "管理 Mod 彩色标签与自定义分类", 17.5, INK_PRIMARY);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
+                                    self.show_tag_manager_modal = false;
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+                        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                            pixel_bold_label(ui, "新建彩色标签", 14.0, INK_PRIMARY);
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    Vec2::new(180.0, 26.0),
+                                    egui::TextEdit::singleline(&mut self.new_tag_name).hint_text("标签名（如 联机必装）"),
+                                );
+                                if pixel_chip_button(ui, "添加标签", PixelBtnStyle::Green).clicked() {
+                                    let nm = self.new_tag_name.clone();
+                                    self.mod_org.add_tag(&nm, self.new_tag_color);
+                                    self.new_tag_name.clear();
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("选择颜色：").size(12.0).color(INK_MUTED));
+                                for &(cname, rgb) in PRESET_TAG_COLORS {
+                                    let sel = self.new_tag_color == rgb;
+                                    let lbl = if sel { format!("✓ {cname}") } else { cname.to_string() };
+                                    let resp = pixel_badge(
+                                        ui,
+                                        &lbl,
+                                        Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                                        Color32::WHITE,
+                                    )
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                    if resp.clicked() {
+                                        self.new_tag_color = rgb;
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            let mut rm_tag = None;
+                            ui.horizontal_wrapped(|ui| {
+                                for t in &self.mod_org.tags {
+                                    let bg = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
+                                    if pixel_badge(ui, &format!("{} ×", t.name), bg, Color32::WHITE)
+                                        .interact(egui::Sense::click())
+                                        .on_hover_text("点击删除此标签")
+                                        .clicked()
+                                    {
+                                        rm_tag = Some(t.id.clone());
+                                    }
+                                }
+                            });
+                            if let Some(id) = rm_tag {
+                                self.mod_org.remove_tag(&id);
+                            }
+                        });
+                        ui.add_space(8.0);
+                        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                            pixel_bold_label(ui, "自定义分类", 14.0, INK_PRIMARY);
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    Vec2::new(180.0, 26.0),
+                                    egui::TextEdit::singleline(&mut self.new_cat_name).hint_text("分类名（如 养老种田）"),
+                                );
+                                if pixel_chip_button(ui, "添加分类", PixelBtnStyle::Green).clicked() {
+                                    let nm = self.new_cat_name.clone();
+                                    self.mod_org.add_category(&nm);
+                                    self.new_cat_name.clear();
+                                }
+                            });
+                            ui.add_space(6.0);
+                            let mut rm_cat = None;
+                            ui.horizontal_wrapped(|ui| {
+                                for c in &self.mod_org.custom_categories {
+                                    if pixel_chip_button(ui, &format!("{c} ×"), PixelBtnStyle::Parchment).clicked() {
+                                        rm_cat = Some(c.clone());
+                                    }
+                                }
+                            });
+                            if let Some(c) = rm_cat {
+                                self.mod_org.remove_category(&c);
+                            }
+                        });
+                    });
+                });
+        }
+
+        // 2. Per-Mod Tag / Category / Preset Pixel Icon Editor Modal
+        if let Some((mkey, mname)) = self.editing_mod_org.clone() {
+            let screen = ctx.screen_rect();
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("mod_org_dim")))
+                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+
+            egui::Area::new(egui::Id::new("mod_org_modal"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(540.0);
+                    stardew_panel(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            pixel_bold_label(ui, &format!("编辑标签与图标 · {mname}"), 16.5, INK_PRIMARY);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if pixel_chip_button(ui, "完成", PixelBtnStyle::Green).clicked() {
+                                    self.editing_mod_org = None;
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+                        let cur_meta = self.mod_org.get_meta(&mkey).cloned().unwrap_or_default();
+
+                        // Preset Pixel Icons
+                        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "预设像素风图标", 13.5, INK_PRIMARY);
+                                if cur_meta.icon.is_some()
+                                    && pixel_chip_button(ui, "清除图标", PixelBtnStyle::Parchment).clicked()
+                                {
+                                    self.mod_org.set_mod_icon(&mkey, None);
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                for &icon in ModBadgeIcon::ALL {
+                                    let active = cur_meta.icon == Some(icon);
+                                    let bg = if active { JUNIMO_SOFT } else { PARCHMENT_BG };
+                                    let border = if active { JUNIMO_GREEN } else { WOOD_BORDER };
+                                    let resp = egui::Frame::new()
+                                        .fill(bg)
+                                        .stroke(Stroke::new(1.5, border))
+                                        .inner_margin(Margin::symmetric(6, 4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                draw_mod_badge_icon(ui, icon, 1.6);
+                                                ui.label(RichText::new(icon.label()).size(11.5).color(INK_PRIMARY));
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click())
+                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                    if resp.clicked() {
+                                        self.mod_org.set_mod_icon(&mkey, Some(icon));
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+
+                        // Colored Tags
+                        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                            pixel_bold_label(ui, "打上彩色标签（可多选）", 13.5, INK_PRIMARY);
+                            ui.add_space(6.0);
+                            let tags = self.mod_org.tags.clone();
+                            ui.horizontal_wrapped(|ui| {
+                                for t in tags {
+                                    let has = cur_meta.tags.iter().any(|id| id == &t.id);
+                                    let bg = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
+                                    let lbl = if has { format!("✓ {}", t.name) } else { t.name.clone() };
+                                    if pixel_badge(
+                                        ui,
+                                        &lbl,
+                                        if has { bg } else { bg.gamma_multiply(0.55) },
+                                        Color32::WHITE,
+                                    )
+                                    .interact(egui::Sense::click())
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                    {
+                                        self.mod_org.toggle_mod_tag(&mkey, &t.id);
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+
+                        // Manual Custom Category
+                        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                            pixel_bold_label(ui, "手动归属分类", 13.5, INK_PRIMARY);
+                            ui.add_space(6.0);
+                            let cats = self.mod_org.custom_categories.clone();
+                            ui.horizontal_wrapped(|ui| {
+                                if pixel_chip_button(
+                                    ui,
+                                    "未分类",
+                                    if cur_meta.custom_category.is_none() { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                )
+                                .clicked()
+                                {
+                                    self.mod_org.set_mod_category(&mkey, None);
+                                }
+                                for c in cats {
+                                    let active = cur_meta.custom_category.as_deref() == Some(c.as_str());
+                                    if pixel_chip_button(
+                                        ui,
+                                        &c,
+                                        if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                    )
+                                    .clicked()
+                                    {
+                                        self.mod_org.set_mod_category(&mkey, Some(c));
+                                    }
+                                }
+                            });
+                        });
+                    });
+                });
+        }
+    }
+
+    fn render_mod_version_manager_modal(&mut self, ctx: &egui::Context) {
+        let Some((mkey, mname, cur_ver, cur_path)) = self.version_mgr_mod.clone() else {
+            return;
+        };
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("mod_ver_dim")))
+            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+
+        egui::Area::new(egui::Id::new("mod_ver_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(560.0);
+                stardew_panel(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_pixel_icon(ui, PixelIcon::Chest, 2.4);
+                        pixel_bold_label(ui, &format!("MOD 版本管理器 · {mname}"), 16.5, INK_PRIMARY);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
+                                self.version_mgr_mod = None;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    stardew_card(ui, JUNIMO_SOFT, JUNIMO_GREEN, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            pixel_badge(ui, "当前运行版本", JUNIMO_GREEN, Color32::WHITE);
+                            pixel_bold_label(ui, &format!("v{cur_ver}"), 15.0, INK_PRIMARY);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if pixel_chip_button(ui, "安装新版(保留当前版)", PixelBtnStyle::Green).clicked() {
+                                    let _ = archive_mod_version(&mkey, &cur_ver, &cur_path);
+                                    self.version_mgr_list = list_stored_versions(&mkey);
+                                    if let Some(files) = rfd::FileDialog::new()
+                                        .set_title(&format!("选择 {mname} 的新版压缩包"))
+                                        .add_filter("Mod 压缩包", &["zip", "7z", "rar", "gz", "tgz", "xz", "tar"])
+                                        .pick_files()
+                                    {
+                                        self.install_paths(&files);
+                                        self.version_mgr_list = list_stored_versions(&mkey);
+                                    }
+                                }
+                                if pixel_chip_button(ui, "归档当前版本快照", PixelBtnStyle::Gold).clicked() {
+                                    match archive_mod_version(&mkey, &cur_ver, &cur_path) {
+                                        Ok(_) => {
+                                            self.version_mgr_list = list_stored_versions(&mkey);
+                                            self.set_status(format!("已归档 {mname} v{cur_ver} 到本地版本库"), false);
+                                        }
+                                        Err(e) => self.set_status(e, true),
+                                    }
+                                }
+                            });
+                        });
+                    });
+
+                    ui.add_space(10.0);
+                    pixel_bold_label(
+                        ui,
+                        &format!("本地已存储版本（{} 个）", self.version_mgr_list.len()),
+                        14.0,
+                        INK_PRIMARY,
+                    );
+                    ui.add_space(6.0);
+
+                    let versions = self.version_mgr_list.clone();
+                    egui::ScrollArea::vertical()
+                        .id_salt("mod_ver_scroll")
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            if versions.is_empty() {
+                                ui.label(
+                                    RichText::new("暂无本地存档版本。开启「安装新版保留旧版」或点击上方「归档当前版本快照」后，即可在此随时切换启动不同版本。")
+                                        .size(12.5)
+                                        .color(INK_MUTED),
+                                );
+                            } else {
+                                for ver in versions {
+                                    let is_cur = ver.version == cur_ver;
+                                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                        ui.horizontal(|ui| {
+                                            pixel_bold_label(ui, &format!("v{}", ver.version), 14.5, INK_PRIMARY);
+                                            let kb = (ver.size_bytes / 1024).max(1);
+                                            pixel_badge(ui, &format!("{kb} KB"), HONEY_SOFT, WOOD_DARK);
+                                            if is_cur {
+                                                pixel_badge(ui, "与当前一致", JUNIMO_SOFT, JUNIMO_GREEN);
+                                            }
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if pixel_chip_button(ui, "删除", PixelBtnStyle::Red).clicked() {
+                                                    if delete_stored_version(&ver).is_ok() {
+                                                        self.version_mgr_list = list_stored_versions(&mkey);
+                                                    }
+                                                }
+                                                if pixel_chip_button(ui, "切换并启用此版本", PixelBtnStyle::Green).clicked() {
+                                                    match switch_to_stored_version(
+                                                        &mkey,
+                                                        &cur_ver,
+                                                        &cur_path,
+                                                        &ver,
+                                                        &self.library_dir,
+                                                    ) {
+                                                        Ok(dir_name) => {
+                                                            self.profiles.set_enabled_in_active(&dir_name, true);
+                                                            self.reload_mods();
+                                                            self.version_mgr_list = list_stored_versions(&mkey);
+                                                            self.version_mgr_mod = Some((
+                                                                mkey.clone(),
+                                                                mname.clone(),
+                                                                ver.version.clone(),
+                                                                self.library_dir.join(&dir_name),
+                                                            ));
+                                                            self.set_status(format!("✓ 已切换并启用 {mname} v{}", ver.version), false);
+                                                        }
+                                                        Err(e) => self.set_status(e, true),
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+                                }
+                            }
+                        });
+                });
+            });
+    }
     fn render_licenses_modal(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
         ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("licenses_dim")))
@@ -7032,7 +8514,7 @@ impl JunimoApp {
                 }
                 if self.companion.connected {
                     if pixel_chip_button(ui, "游戏内截图", PixelBtnStyle::Gold).clicked() {
-                        self.companion.request_screenshot();
+                        self.trigger_save_action(PendingSaveAction::CompanionScreenshot);
                     }
                 }
                 ui.add_space(10.0);
@@ -8348,7 +9830,7 @@ impl JunimoApp {
                         }
                         for (lbl, ext) in [("导出 GIF", "gif"), ("导出 MP4", "mp4"), ("导出 MOV", "mov")] {
                             if pixel_chip_button(ui, lbl, PixelBtnStyle::Gold).clicked() {
-                                match export_timelapse_media(&folder, ext) {
+                                match export_timelapse_media_to(&folder, ext, self.config.default_save_dir.as_deref()) {
                                     Ok(out) => {
                                         Self::open_in_finder(&out);
                                         self.last_timelapse_msg = format!("✓ 已合成带 JunimoBox 边框的延迟摄影：{}", out.display());
@@ -8386,7 +9868,7 @@ impl JunimoApp {
                 ui.horizontal_wrapped(|ui| {
                     if pixel_button(ui, "📸 立即通过伴生 MOD 截取纯净地图画面", PixelBtnStyle::Gold).clicked() {
                         if self.companion.is_live_save_loaded() {
-                            self.companion.request_screenshot();
+                            self.trigger_save_action(PendingSaveAction::CompanionScreenshot);
                         } else {
                             self.set_status("请先启动游戏并进入存档，伴生 MOD 将自动屏蔽 UI 截取纯净画面", true);
                         }
@@ -8397,7 +9879,7 @@ impl JunimoApp {
                             .add_filter("图片", &["png", "jpg", "jpeg"])
                             .pick_file()
                         {
-                            match frame_existing_screenshot(&file, "STARDEW SNAP") {
+                            match frame_existing_screenshot_to(&file, "STARDEW SNAP", self.config.default_save_dir.as_deref()) {
                                 Ok(out) => {
                                     Self::open_in_finder(&out);
                                     self.set_status("已生成带 JunimoBox Logo 边框的图片", false);
