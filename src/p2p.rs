@@ -953,7 +953,9 @@ fn run_coop_worker(
                         let _ = tx.send(P2pEvent::PeerDisconnected { peer: addr, reason });
                     }
                 }
-                P2pCommand::RequestModSync(addr, ids) => {
+                P2pCommand::RequestModSync(addr, mut ids) => {
+                    // Ask for no more Mods than one request may receive; the rest can follow in a later sync.
+                    ids.truncate(MAX_PULL_FILES as usize);
                     if let Some(p) = peers.get_mut(&addr) {
                         if p.crypto_confirmed {
                             if let Ok(payload) = serde_json::to_vec(&ids) {
@@ -961,7 +963,7 @@ fn run_coop_worker(
                                 let _ = sock.send_to(&pkt, addr);
                                 // Only now may this peer send us Mod files, and only as many as we asked for.
                                 p.recv_files.clear();
-                                p.pull_files_left = (ids.len() as u32).min(MAX_PULL_FILES);
+                                p.pull_files_left = ids.len() as u32;
                                 p.pull_deadline = Some(Instant::now() + PULL_REQUEST_TTL);
                                 let _ = tx.send(P2pEvent::Status(format!(
                                     "已向对方发起 {} 个缺失 Mod 的加密直连同步请求…",
