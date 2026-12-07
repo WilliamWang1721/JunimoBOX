@@ -1014,13 +1014,23 @@ pub fn ensure_companion_in_profile(
     }
 
     let game_companion = game_dir.join("Mods").join(COMPANION_MOD_FOLDER);
-    if !game_companion.join("manifest.json").is_file() {
+    // Refresh the game-folder copy whenever it is missing, lacks the DLL, or differs from the
+    // DLL bundled with this JunimoBox build (an older install must never shadow a newer one).
+    let bundled = locate_companion_source_dir().filter(|d| d.join(COMPANION_DLL).is_file());
+    let stale = match &bundled {
+        Some(src) => companion_dll_differs(&src.join(COMPANION_DLL), &game_companion.join(COMPANION_DLL)),
+        None => false,
+    };
+    if !game_companion.join("manifest.json").is_file() || !game_companion.join(COMPANION_DLL).is_file() || stale {
         install_companion_to_game_dir(game_dir, mode)?;
     }
-    if !game_companion.join("JunimoBox.Companion.dll").is_file() {
-        // Source-only dev tree without compiled DLL yet: don't break SMAPI launch
+    if !game_companion.join(COMPANION_DLL).is_file() {
+        // Don't break the SMAPI launch, but say why the companion is missing.
         let _ = remove_path_safely(&profile_dst);
-        return Ok(false);
+        return Err(format!(
+            "找不到编译好的伴生 Mod（{COMPANION_DLL}）：安装包里没有它，游戏目录 {} 里也没有。",
+            game_companion.display()
+        ));
     }
 
     // Never share a UniqueID with a standalone config menu loaded by this profile
@@ -1039,7 +1049,118 @@ pub fn ensure_companion_in_profile(
         crate::profiles::create_windows_junction_or_copy(&game_companion, &profile_dst)
             .map_err(|e| format!("链接伴生模组到方案目录失败: {e}"))?;
     }
+    if !profile_dst.join(COMPANION_DLL).is_file() {
+        return Err(format!("伴生 Mod 没能放进方案目录 {}", profile_mods_dir.display()));
+    }
     Ok(true)
+}
+
+const COMPANION_DLL: &str = "JunimoBox.Companion.dll";
+
+/// True when `installed` is missing or its bytes differ from the `bundled` DLL.
+fn companion_dll_differs(bundled: &Path, installed: &Path) -> bool {
+    match (fs::metadata(bundled), fs::metadata(installed)) {
+        (Ok(a), Ok(b)) if a.len() != b.len() => true,
+        (Ok(_), Ok(_)) => match (fs::read(bundled), fs::read(installed)) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => false,
+        },
+        (Ok(_), Err(_)) => true,
+        _ => false,
+    }
+}
+
+/// Why the companion gateway is not answering, worked out from what JunimoBox already knows
+/// about this launch (no need for the user to read the SMAPI console).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompanionDiagnosis {
+    /// Turned off in settings.
+    Disabled,
+    /// The game is not running through JunimoBox.
+    GameNotRunning,
+    /// No compiled DLL anywhere (neither bundled nor in the game folder).
+    MissingDll,
+    /// The companion was not placed in the mods folder SMAPI used for this launch.
+    NotInProfile(String),
+    /// SMAPI has not finished loading mods yet.
+    StillLoading,
+    /// SMAPI skipped the companion and said why.
+    Skipped(String),
+    /// SMAPI finished loading but the companion is not in its loaded-mods list.
+    NotLoaded,
+    /// The companion loaded but reported an error (e.g. the gateway port could not be opened).
+    CompanionError(String),
+    /// Loaded without errors, yet the gateway does not answer.
+    Unreachable,
+}
+
+pub struct CompanionFacts<'a> {
+    pub enabled: bool,
+    pub game_running: bool,
+    pub dll_available: bool,
+    /// `Err(reason)` when the launch could not put the companion into the profile.
+    pub linked: Result<(), &'a str>,
+    pub mods_loaded: bool,
+    pub loaded_mod_names: Vec<&'a str>,
+    pub skipped_mods: Vec<(&'a str, &'a str)>,
+    /// Warning/error lines the companion itself printed to the SMAPI console.
+    pub companion_errors: Vec<&'a str>,
+}
+
+pub fn diagnose_companion(f: &CompanionFacts) -> CompanionDiagnosis {
+    let is_companion = |name: &str| {
+        let n = name.to_lowercase();
+        n.contains("junimobox companion") || n.contains("junimobox.companion")
+    };
+    if !f.enabled {
+        return CompanionDiagnosis::Disabled;
+    }
+    if !f.dll_available {
+        return CompanionDiagnosis::MissingDll;
+    }
+    if !f.game_running {
+        return CompanionDiagnosis::GameNotRunning;
+    }
+    if let Err(reason) = f.linked {
+        return CompanionDiagnosis::NotInProfile(reason.to_string());
+    }
+    if let Some((_, reason)) = f.skipped_mods.iter().find(|(n, _)| is_companion(n)) {
+        return CompanionDiagnosis::Skipped(reason.to_string());
+    }
+    if !f.mods_loaded {
+        return CompanionDiagnosis::StillLoading;
+    }
+    if !f.loaded_mod_names.iter().any(|n| is_companion(n)) {
+        return CompanionDiagnosis::NotLoaded;
+    }
+    if let Some(err) = f.companion_errors.last() {
+        return CompanionDiagnosis::CompanionError(err.to_string());
+    }
+    CompanionDiagnosis::Unreachable
+}
+
+impl CompanionDiagnosis {
+    /// One plain sentence for the user, plus what JunimoBox will do / what to do next.
+    pub fn message(&self) -> String {
+        match self {
+            Self::Disabled => "伴生 Mod 已在「系统设置 → 伴生 Mod」中关闭。打开后重启游戏即可。".into(),
+            Self::GameNotRunning => "游戏还没有通过 JunimoBox 启动。启动游戏后会自动连接。".into(),
+            Self::MissingDll => "这个 JunimoBox 安装包里没有编译好的伴生 Mod。请重新下载完整安装包。".into(),
+            Self::NotInProfile(reason) => format!(
+                "本次启动时伴生 Mod 没有装进 Mod 方案（{reason}）。点「修复」后重启游戏即可生效。"
+            ),
+            Self::StillLoading => "SMAPI 还在加载 Mod，加载完成后会自动连接，请稍等。".into(),
+            Self::Skipped(reason) => format!("SMAPI 跳过了伴生 Mod：{reason}。点「修复」会重新安装，重启游戏后生效。"),
+            Self::NotLoaded => "SMAPI 已加载完 Mod，但列表里没有伴生 Mod。点「修复」后重启游戏即可生效。".into(),
+            Self::CompanionError(err) => format!("伴生 Mod 已加载，但启动时报错：{err}"),
+            Self::Unreachable => "伴生 Mod 已加载且没有报错，但 127.0.0.1:24649 没有回应。可能被防火墙或其他程序拦截，重启游戏通常能恢复。".into(),
+        }
+    }
+
+    /// Whether reinstalling the companion (and restarting the game) can fix it.
+    pub fn repairable(&self) -> bool {
+        matches!(self, Self::NotInProfile(_) | Self::Skipped(_) | Self::NotLoaded | Self::Unreachable)
+    }
 }
 
 pub fn inspect_companion_status(game_dir: Option<&Path>) -> CompanionInstallStatus {
@@ -1694,5 +1815,66 @@ mod config_bridge_mode_tests {
         assert_eq!(m, ConfigBridgeMode::Sync);
         let m: ConfigBridgeMode = serde_json::from_str("\"builtin\"").unwrap();
         assert_eq!(m, ConfigBridgeMode::Standalone);
+    }
+}
+
+#[cfg(test)]
+mod companion_diagnosis_tests {
+    use super::*;
+
+    fn facts<'a>() -> CompanionFacts<'a> {
+        CompanionFacts {
+            enabled: true,
+            game_running: true,
+            dll_available: true,
+            linked: Ok(()),
+            mods_loaded: true,
+            loaded_mod_names: vec!["Automate", "JunimoBox Companion"],
+            skipped_mods: vec![],
+            companion_errors: vec![],
+        }
+    }
+
+    #[test]
+    fn missing_from_profile_is_reported_first() {
+        let mut f = facts();
+        f.linked = Err("找不到 DLL");
+        f.loaded_mod_names = vec!["Automate"];
+        assert_eq!(diagnose_companion(&f), CompanionDiagnosis::NotInProfile("找不到 DLL".into()));
+        assert!(diagnose_companion(&f).repairable());
+    }
+
+    #[test]
+    fn not_in_loaded_list_after_loading() {
+        let mut f = facts();
+        f.loaded_mod_names = vec!["Automate", "Content Patcher"];
+        assert_eq!(diagnose_companion(&f), CompanionDiagnosis::NotLoaded);
+        f.mods_loaded = false;
+        assert_eq!(diagnose_companion(&f), CompanionDiagnosis::StillLoading);
+    }
+
+    #[test]
+    fn skipped_reason_and_companion_errors_are_surfaced() {
+        let mut f = facts();
+        f.skipped_mods = vec![("JunimoBox Companion", "requires SMAPI 9.0")];
+        assert_eq!(diagnose_companion(&f), CompanionDiagnosis::Skipped("requires SMAPI 9.0".into()));
+        let mut g = facts();
+        g.companion_errors = vec!["gateway failed: address in use"];
+        assert_eq!(diagnose_companion(&g), CompanionDiagnosis::CompanionError("gateway failed: address in use".into()));
+        assert_eq!(diagnose_companion(&facts()), CompanionDiagnosis::Unreachable);
+    }
+
+    #[test]
+    fn stale_dll_is_detected() {
+        let dir = std::env::temp_dir().join(format!("jb_dll_cmp_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let (a, b) = (dir.join("a.dll"), dir.join("b.dll"));
+        fs::write(&a, b"new build").unwrap();
+        assert!(companion_dll_differs(&a, &b), "missing install must refresh");
+        fs::write(&b, b"old build").unwrap();
+        assert!(companion_dll_differs(&a, &b), "same size, different bytes must refresh");
+        fs::write(&b, b"new build").unwrap();
+        assert!(!companion_dll_differs(&a, &b));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

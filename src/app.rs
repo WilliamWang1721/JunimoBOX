@@ -16,7 +16,8 @@ use crate::cp_preview::{load_cp_skin_previews, mod_has_previewable_skins};
 use crate::diagnostics::{all_preset_bug_solutions, export_full_error_report, match_bug_solution, BugFixAction, BugSolution};
 use crate::macos_menu::{drain_menu_actions, install_native_macos_menu, switch_to_english_ime, MenuAction};
 use crate::companion::{
-    companion_cache_dir, compute_derived, ensure_companion_in_profile, inspect_companion_status,
+    companion_cache_dir, compute_derived, diagnose_companion, ensure_companion_in_profile, inspect_companion_status,
+    locate_companion_source_dir, CompanionDiagnosis, CompanionFacts, COMPANION_MOD_FOLDER,
     install_companion_to_game_dir, load_all_cached_states, save_cached_state,
     uninstall_companion_from_game_dir, STANDALONE_CONFIG_MENU_ID, STANDALONE_CONFIG_MENU_NEXUS_ID, CacheFreshness, CachedCompanionRecord, CompanionEvent,
     builtin_stardew_items, CompanionGatewayClient, CompanionInstallStatus, GameItemEntry,
@@ -428,6 +429,12 @@ pub struct JunimoApp {
     // Freeze Mode (0% CPU) & Timed AFK Mode
     game_frozen: bool,
     game_launched_at: Option<Instant>,
+    /// Why the companion could not be put into this launch's mods folder (None = it was).
+    companion_link_error: Option<String>,
+    /// When SMAPI finished loading mods while the companion was still not connected.
+    companion_wait_since: Option<Instant>,
+    /// The automatic companion check already ran for this launch.
+    companion_watchdog_done: bool,
     freeze_started_at: Option<Instant>,
     total_frozen_secs: u64,
     afk_active: bool,
@@ -706,6 +713,9 @@ impl JunimoApp {
             cloud_sync_status: String::new(),
             game_frozen: false,
             game_launched_at: None,
+            companion_link_error: None,
+            companion_wait_since: None,
+            companion_watchdog_done: false,
             freeze_started_at: None,
             total_frozen_secs: 0,
             afk_active: false,
@@ -964,12 +974,18 @@ impl JunimoApp {
                 return;
             }
         };
-        let _ = ensure_companion_in_profile(
+        self.companion_link_error = match ensure_companion_in_profile(
             &game_dir,
             &isolated_mods_dir,
             self.config.enable_companion_mod,
             self.config.config_bridge_mode,
-        );
+        ) {
+            Ok(_) => None,
+            Err(err) => Some(err),
+        };
+        self.companion_wait_since = None;
+        self.companion_watchdog_done = false;
+        self.companion_install_status = inspect_companion_status(Some(&game_dir));
         let _ = ensure_profiler_injected(&isolated_mods_dir, self.config.show_mod_profiler);
         let _ = ensure_debug_mode_injected(&isolated_mods_dir, self.config.enable_debug_mode);
 
@@ -986,6 +1002,9 @@ impl JunimoApp {
                 }
                 self.smapi_proc = Some(proc);
                 self.game_launched_at = Some(Instant::now());
+                if let Some(err) = self.companion_link_error.clone() {
+                    self.push_console_line(&format!("[JunimoBox] 伴生 Mod 未能装入本次启动：{err}"));
+                }
                 self.view = ActiveView::Home;
                 self.set_status(format!("已按方案「{profile_name}」启动 SMAPI"), false);
             }
@@ -1174,6 +1193,112 @@ impl JunimoApp {
         Ok(format!("已自动关闭 {count} 个重复副本"))
     }
 
+    /// Works out why the companion gateway isn't answering from this launch's own SMAPI output.
+    fn diagnose_companion_now(&self) -> CompanionDiagnosis {
+        let dll_in_game = self
+            .paths
+            .game_dir
+            .as_ref()
+            .map(|g| g.join("Mods").join(COMPANION_MOD_FOLDER).join("JunimoBox.Companion.dll").is_file())
+            .unwrap_or(false);
+        let dll_bundled = locate_companion_source_dir()
+            .map(|d| d.join("JunimoBox.Companion.dll").is_file())
+            .unwrap_or(false);
+        let companion_errors: Vec<&str> = self
+            .console_logs
+            .iter()
+            .filter(|l| {
+                let about_companion = l.source.contains("JunimoBox Companion") || l.message.contains("JunimoBox Companion");
+                about_companion
+                    && (l.level == LogLevel::Error
+                        || l.message.contains("failed to bind")
+                        || l.message.contains("failed on entry"))
+            })
+            .map(|l| l.message.trim())
+            .collect();
+        let facts = CompanionFacts {
+            enabled: self.config.enable_companion_mod,
+            game_running: self.smapi_proc.is_some(),
+            dll_available: dll_in_game || dll_bundled,
+            linked: match &self.companion_link_error {
+                Some(e) => Err(e.as_str()),
+                None => Ok(()),
+            },
+            mods_loaded: self.runtime_status.expected_loaded_count.is_some() || self.runtime_status.game_ready,
+            loaded_mod_names: self.runtime_status.active_mods.iter().map(|m| m.name.as_str()).collect(),
+            skipped_mods: self
+                .runtime_status
+                .skipped_mods
+                .iter()
+                .map(|m| (m.name.as_str(), m.reason.as_str()))
+                .collect(),
+            companion_errors,
+        };
+        diagnose_companion(&facts)
+    }
+
+    /// Automatic check: once SMAPI has loaded mods, give the companion a few seconds to answer;
+    /// if it doesn't, diagnose why and post a smart alert with a repair button.
+    fn companion_watchdog(&mut self) {
+        if self.smapi_proc.is_none() || !self.config.enable_companion_mod || self.companion_watchdog_done {
+            return;
+        }
+        if self.companion.connected {
+            self.companion_watchdog_done = true;
+            return;
+        }
+        let mods_loaded = self.runtime_status.expected_loaded_count.is_some() || self.runtime_status.game_ready;
+        if !mods_loaded {
+            return;
+        }
+        let since = *self.companion_wait_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < Duration::from_secs(10) {
+            return;
+        }
+        self.companion_watchdog_done = true;
+        let diag = self.diagnose_companion_now();
+        if matches!(diag, CompanionDiagnosis::StillLoading | CompanionDiagnosis::GameNotRunning) {
+            self.companion_watchdog_done = false;
+            self.companion_wait_since = None;
+            return;
+        }
+        self.push_console_line(&format!("[JunimoBox] 伴生 Mod 未连接：{}", diag.message()));
+        self.raise_companion_alert(&diag);
+        self.set_status(format!("伴生 Mod 未启动：{}", diag.message()), true);
+    }
+
+    fn raise_companion_alert(&mut self, diag: &CompanionDiagnosis) {
+        let title = "伴生 Mod 没有启动".to_string();
+        if self.smart_alerts.iter().any(|a| !a.resolved && a.title == title) {
+            return;
+        }
+        self.smart_alerts.push(SmartAlert {
+            severity: AlertSeverity::Error,
+            mod_name: "JunimoBox Companion".into(),
+            title,
+            suggestion: diag.message(),
+            fix: if diag.repairable() { AutoFix::RepairCompanion } else { AutoFix::None },
+            resolved: false,
+            raw: String::new(),
+        });
+    }
+
+    /// Reinstalls the companion into the game folder and links it into the active profile.
+    /// Takes effect the next time the game starts (never kills a running game).
+    fn repair_companion(&mut self) -> Result<String, String> {
+        let game_dir = self.paths.game_dir.clone().ok_or("请先配置星露谷游戏目录")?;
+        install_companion_to_game_dir(&game_dir, self.config.config_bridge_mode)?;
+        let profile_mods = ProfileStore::profile_mods_dir(&self.profiles.active().id);
+        ensure_companion_in_profile(&game_dir, &profile_mods, true, self.config.config_bridge_mode)?;
+        self.companion_install_status = inspect_companion_status(Some(&game_dir));
+        self.companion_link_error = None;
+        Ok(if self.smapi_proc.is_some() {
+            "伴生 Mod 已重新安装。保存游戏后重启一次，就会自动连接。".to_string()
+        } else {
+            "伴生 Mod 已重新安装，下次启动游戏时自动生效。".to_string()
+        })
+    }
+
     fn apply_autofix(&mut self, alert_idx: usize) {
         let Some(fix) = self.smart_alerts.get(alert_idx).map(|a| a.fix.clone()) else {
             return;
@@ -1210,6 +1335,13 @@ impl JunimoApp {
                     }
                 }
             }
+            AutoFix::RepairCompanion => match self.repair_companion() {
+                Ok(msg) => {
+                    self.set_status(msg, false);
+                    mark_resolved = true;
+                }
+                Err(e) => self.set_status(e, true),
+            },
             AutoFix::UpdateMod { mod_name, nexus_id } => {
                 self.trigger_mod_update(mod_name, nexus_id);
                 mark_resolved = true;
@@ -1235,7 +1367,7 @@ impl JunimoApp {
             }
             if matches!(
                 self.smart_alerts[i].fix,
-                AutoFix::DisableMod(_) | AutoFix::DeduplicateMod(_) | AutoFix::FixPermissions
+                AutoFix::DisableMod(_) | AutoFix::DeduplicateMod(_) | AutoFix::FixPermissions | AutoFix::RepairCompanion
             ) {
                 self.apply_autofix(i);
                 fixed_count += 1;
@@ -1677,6 +1809,7 @@ impl JunimoApp {
 
         // Unified Single-Channel Companion Gateway: state telemetry, push receiver, GMCM, screenshots & live commands
         self.companion.poll_if_due(self.smapi_proc.is_some());
+        self.companion_watchdog();
         let comp_events = self.companion.drain_events();
         for evt in comp_events {
             match evt {
@@ -1755,18 +1888,14 @@ impl JunimoApp {
                         self.companion.force_poll();
                     }
                     Err(err) => {
-                        let has_dll = matches!(
-                            self.companion_install_status,
-                            CompanionInstallStatus::Installed { has_dll: true, .. }
-                        );
-                        let reason = if !has_dll {
-                            "检测失败：游戏目录中缺少编译后的 JunimoBox.Companion.dll（当前仅有 manifest.json）。请确保本机已安装 .NET 6 SDK 后重新构建或点击「安装/修复伴生 MOD」。".to_string()
-                        } else if self.smapi_proc.is_some() {
-                            format!("检测失败：游戏进程正在运行，但 127.0.0.1:24649 无响应（{err}）。请展开 SMAPI 终端确认是否已加载 JunimoBox Companion。")
-                        } else {
-                            format!("检测失败：127.0.0.1:24649 未监听（{err}）。请确认游戏已通过 SMAPI 启动。")
-                        };
-                        self.show_important_notice("伴生网关连接检测结果", reason, true);
+                        let diag = self.diagnose_companion_now();
+                        let mut reason = diag.message();
+                        if diag.repairable() {
+                            self.raise_companion_alert(&diag);
+                            reason.push_str("\n\n首页「诊断提醒」里已经放好了「修复」按钮。");
+                        }
+                        reason.push_str(&format!("\n\n（连接错误：{err}）"));
+                        self.show_important_notice("伴生 Mod 连接检测", reason, true);
                     }
                 }
                 CompanionEvent::PollUnchanged { .. } => {}

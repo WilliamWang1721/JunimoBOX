@@ -40,6 +40,8 @@ pub enum AutoFix {
     },
     DeduplicateMod(String),
     FixPermissions,
+    /// Reinstall the JunimoBox companion into the game folder and the active profile.
+    RepairCompanion,
 }
 
 #[derive(Debug, Clone)]
