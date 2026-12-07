@@ -494,6 +494,68 @@ pub fn luck_analysis(daily_luck: f64) -> (u8, &'static str, String) {
     }
 }
 
+/// A bundle item whose name the game could not resolve because the mod that added it is
+/// gone, so all we have is its raw ID (e.g. `FlashShifter.StardewValleyExpandedCP_Minnow`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrphanModItem {
+    /// UniqueID of the mod that added the item, e.g. `FlashShifter.StardewValleyExpandedCP`.
+    pub mod_id: String,
+    /// Readable guess at the mod's name, e.g. `Stardew Valley Expanded`.
+    pub mod_label: String,
+    /// Readable item name, e.g. `Minnow`.
+    pub name: String,
+}
+
+fn looks_like_raw_mod_id(s: &str) -> bool {
+    !s.is_empty() && s.is_ascii() && !s.contains(' ') && s.contains('.') && s.contains('_')
+}
+
+/// Recognises an unresolved modded item from its display name (or its ID when the name is empty).
+pub fn orphan_mod_item(item_id: &str, display_name: &str) -> Option<OrphanModItem> {
+    let raw = if looks_like_raw_mod_id(display_name) {
+        display_name
+    } else if display_name.trim().is_empty() || display_name == item_id {
+        item_id
+    } else {
+        return None;
+    };
+    // Drop a type qualifier such as "(O)".
+    let raw = match raw.strip_prefix('(') {
+        Some(rest) => rest.split_once(')').map(|(_, r)| r).unwrap_or(raw),
+        None => raw,
+    };
+    if !looks_like_raw_mod_id(raw) {
+        return None;
+    }
+    let (mod_id, item) = raw.split_once('_')?;
+    if !mod_id.contains('.') || item.is_empty() {
+        return None;
+    }
+    let name = item.replace('_', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let short = mod_id.rsplit('.').next().unwrap_or(mod_id);
+    let short = ["CP", "JA", "DGA", "FTM", "MFM"]
+        .iter()
+        .find_map(|suf| short.strip_suffix(suf).filter(|r| r.chars().last().map(|c| c.is_lowercase()).unwrap_or(false)))
+        .unwrap_or(short);
+    Some(OrphanModItem { mod_id: mod_id.to_string(), mod_label: split_camel(short), name })
+}
+
+fn split_camel(s: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if i > 0 && c.is_uppercase() {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).map(|n| n.is_lowercase()).unwrap_or(false);
+            if prev.is_lowercase() || prev.is_ascii_digit() || (prev.is_uppercase() && next_lower) {
+                out.push(' ');
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn room_key_to_cn(room_key: &str) -> &'static str {
     match room_key.trim().to_lowercase().as_str() {
         "crafts room" | "craftsroom" => "工艺室",
@@ -580,7 +642,9 @@ pub fn compute_derived(raw: &RawGameState) -> DerivedDashboard {
                     missing_bundle_items.push(MissingBundleItem {
                         room_label: rl.clone(),
                         bundle_name: b.name.clone(),
-                        item_name: item.display_name.clone(),
+                        item_name: orphan_mod_item(&item.item_id, &item.display_name)
+                            .map(|o| o.name)
+                            .unwrap_or_else(|| item.display_name.clone()),
                         count: item.count,
                         quality_label: quality_to_cn(item.quality),
                     });
@@ -1876,5 +1940,27 @@ mod companion_diagnosis_tests {
         fs::write(&b, b"new build").unwrap();
         assert!(!companion_dll_differs(&a, &b));
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod orphan_item_tests {
+    use super::*;
+
+    #[test]
+    fn recognises_items_from_removed_mods() {
+        let o = orphan_mod_item("FlashShifter.StardewValleyExpandedCP_Minnow", "FlashShifter.StardewValleyExpandedCP_Minnow").unwrap();
+        assert_eq!(o.mod_id, "FlashShifter.StardewValleyExpandedCP");
+        assert_eq!(o.mod_label, "Stardew Valley Expanded");
+        assert_eq!(o.name, "Minnow");
+        let o = orphan_mod_item("(O)FlashShifter.StardewValleyExpandedCP_Butternut_Squash", "").unwrap();
+        assert_eq!(o.name, "Butternut Squash");
+    }
+
+    #[test]
+    fn leaves_normal_items_alone() {
+        assert_eq!(orphan_mod_item("24", "防风草"), None);
+        assert_eq!(orphan_mod_item("(O)128", "Pufferfish"), None);
+        assert_eq!(orphan_mod_item("Some.Mod_Item", "Lovely Item"), None);
     }
 }

@@ -13,7 +13,7 @@ use crate::theme::{
 use egui::{Align2, FontFamily, FontId, Id, Pos2, Rect, Sense, UiBuilder};
 
 const COLS: usize = 4;
-const GAP: f32 = 8.0;
+pub(super) const GAP: f32 = 8.0;
 const FLOW_H: f32 = 108.0;
 const COOP_BLUE: Color32 = Color32::from_rgb(64, 142, 204);
 const STARDROP_PURPLE: Color32 = Color32::from_rgb(128, 84, 176);
@@ -22,21 +22,13 @@ const TILE_SHADOW: Color32 = Color32::from_rgba_premultiplied(40, 18, 6, 70);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tile {
     Hero,
-    Alerts,
     Digest,
-    Mods,
-    Backup,
     Wiki,
-    Coop,
-    God,
+    Features,
     Smapi,
-    Farm,
-    Tools,
     Terminal,
-    Health,
-    Cpu,
-    Mem,
-    Afk,
+    Monitor,
+    Rest,
     Loaded,
     Profiler,
     Gmcm,
@@ -81,7 +73,7 @@ fn ink_on(fill: Color32) -> (Color32, Color32, Option<Color32>) {
     }
 }
 
-fn text(p: &egui::Painter, pos: Pos2, align: Align2, s: &str, size: f32, color: Color32, bold: bool, shadow: Option<Color32>) {
+pub(super) fn text(p: &egui::Painter, pos: Pos2, align: Align2, s: &str, size: f32, color: Color32, bold: bool, shadow: Option<Color32>) {
     let f = FontId::new(size, FontFamily::Proportional);
     if let Some(sh) = shadow {
         p.text(pos + Vec2::new(1.0, 1.0), align, s, f.clone(), sh);
@@ -96,7 +88,7 @@ fn text(p: &egui::Painter, pos: Pos2, align: Align2, s: &str, size: f32, color: 
 }
 
 /// Bevelled pixel tile background; returns the (possibly lifted) body rect.
-fn tile_bg(p: &egui::Painter, rect: Rect, fill: Color32, hovered: bool, pressed: bool) -> Rect {
+pub(super) fn tile_bg(p: &egui::Painter, rect: Rect, fill: Color32, hovered: bool, pressed: bool) -> Rect {
     let body = if pressed {
         rect.translate(Vec2::new(0.0, 1.0))
     } else if hovered {
@@ -141,7 +133,7 @@ fn big_value(p: &egui::Painter, pos: Pos2, main: &str, unit: &str, size: f32, fg
     }
 }
 
-fn mini_bar(p: &egui::Painter, r: Rect, ratio: f32, fill: Color32, track: Color32) {
+pub(super) fn mini_bar(p: &egui::Painter, r: Rect, ratio: f32, fill: Color32, track: Color32) {
     let mut sh = PixelShapes::new();
     pixel_box(&mut sh, r, track, mix(track, WOOD_OUTLINE, 0.5), 1.0, 1.0);
     let w = ((r.width() - 2.0) * ratio.clamp(0.0, 1.0)).floor();
@@ -152,7 +144,7 @@ fn mini_bar(p: &egui::Painter, r: Rect, ratio: f32, fill: Color32, track: Color3
     sh.paint(p);
 }
 
-fn weather_icon(p: &egui::Painter, c: Pos2, label: &str, time: f32) {
+pub(super) fn weather_icon(p: &egui::Painter, c: Pos2, label: &str, time: f32) {
     let mut sh = PixelShapes::new();
     let (x, y) = (c.x.floor(), c.y.floor());
     let cloud = |sh: &mut PixelShapes, col: Color32| {
@@ -218,52 +210,23 @@ impl JunimoApp {
             1
         };
 
-        // Tile list (order matters: dense packing fills holes top-left first)
+        // Fixed layout: launch button top-left, "常用功能" always right under it.
         let mut tiles: Vec<(Tile, usize, usize)> = vec![(Tile::Hero, 2, 2)];
-        let alert_rows = if self.smart_alerts.is_empty() {
-            0
-        } else if self.smart_alerts.len() > 2 {
-            2
-        } else {
-            1
-        };
         if is_running {
-            tiles.extend([(Tile::Health, 1, 1), (Tile::Cpu, 1, 1), (Tile::Mem, 1, 1), (Tile::Afk, 1, 1)]);
-            if alert_rows > 0 {
-                tiles.push((Tile::Alerts, 4, alert_rows));
-            }
+            tiles.push((Tile::Monitor, 2, 2));
+            tiles.push((Tile::Features, 4, 1));
+            tiles.extend([(Tile::Rest, 2, 1), (Tile::Digest, 2, 1)]);
             if self.config.show_mod_profiler {
                 tiles.extend([(Tile::Loaded, 2, 1), (Tile::Profiler, 2, 1)]);
             } else {
                 tiles.push((Tile::Loaded, 4, 1));
             }
             tiles.push((Tile::Gmcm, 4, 1));
-            tiles.extend([
-                (Tile::Mods, 1, 1),
-                (Tile::Backup, 1, 1),
-                (Tile::Wiki, 2, 1),
-                (Tile::Digest, 2, 1),
-                (Tile::Smapi, 1, 1),
-                (Tile::Terminal, 1, 1),
-                (Tile::Coop, 1, 1),
-                (Tile::God, 1, 1),
-                (Tile::Farm, 1, 1),
-                (Tile::Tools, 1, 1),
-            ]);
+            tiles.extend([(Tile::Wiki, 2, 1), (Tile::Terminal, 2, 1)]);
         } else {
-            tiles.extend([(Tile::Digest, 2, 1), (Tile::Mods, 1, 1), (Tile::Backup, 1, 1)]);
-            if alert_rows > 0 {
-                tiles.push((Tile::Alerts, 4, alert_rows));
-            }
-            tiles.extend([
-                (Tile::Wiki, 2, 1),
-                (Tile::Coop, 1, 1),
-                (Tile::God, 1, 1),
-                (Tile::Smapi, 1, 1),
-                (Tile::Farm, 1, 1),
-                (Tile::Tools, 1, 1),
-                (Tile::Terminal, 1, 1),
-            ]);
+            tiles.extend([(Tile::Digest, 2, 1), (Tile::Wiki, 2, 1)]);
+            tiles.push((Tile::Features, 4, 1));
+            tiles.extend([(Tile::Smapi, 2, 1), (Tile::Terminal, 2, 1)]);
         }
         let spans: Vec<(usize, usize)> = tiles.iter().map(|t| (t.1, t.2)).collect();
         let (pos, rows) = pack(COLS, &spans);
@@ -276,10 +239,14 @@ impl JunimoApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let w = ui.available_width().max(480.0);
+                let top_y = ui.cursor().top();
+                self.home_header(ui, w, time);
+                self.home_alert_bar(ui, w, &mut actions);
+                let used = ui.cursor().top() - top_y;
                 let u = ((w - GAP * (COLS as f32 - 1.0)) / COLS as f32).floor();
                 // Stretch rows so the board fills one screen when it can.
-                let rh = ((view_h - FLOW_H - GAP - GAP * (rows as f32 - 1.0) - 4.0) / rows as f32)
-                    .clamp(86.0, 132.0)
+                let rh = ((view_h - used - FLOW_H - GAP - GAP * (rows as f32 - 1.0) - 4.0) / rows as f32)
+                    .clamp(98.0, 140.0)
                     .floor();
                 let grid_h = rows as f32 * rh + GAP * (rows as f32 - 1.0);
                 let (area, _) = ui.allocate_exact_size(Vec2::new(w, grid_h), Sense::hover());
@@ -323,53 +290,473 @@ impl JunimoApp {
         } else if let Some(i) = a.fix_idx {
             self.apply_autofix(i);
         }
+        for i in a.dismiss {
+            if let Some(alert) = self.smart_alerts.get_mut(i) {
+                alert.resolved = true;
+            }
+        }
+        if a.dismiss_all {
+            for alert in &mut self.smart_alerts {
+                alert.resolved = true;
+            }
+        }
     }
 
     fn home_tile(&mut self, ui: &mut egui::Ui, tile: Tile, r: Rect, time: f32, act: &mut HomeActions) {
         match tile {
             Tile::Hero => self.tile_hero(ui, r, time),
-            Tile::Alerts => self.tile_alerts(ui, r, act),
             Tile::Digest => self.tile_digest(ui, r, time, act),
-            Tile::Mods => self.tile_mods(ui, r, time, act),
-            Tile::Backup => self.tile_backup(ui, r, time, act),
             Tile::Wiki => self.tile_wiki(ui, r, time, act),
-            Tile::Coop => self.tile_simple_nav(
-                ui,
-                r,
-                time,
-                act,
-                "coop",
-                COOP_BLUE,
-                PixelIcon::Coop,
-                "联机",
-                if self.p2p_connected_hint.is_some() { "● 已连通" } else { "好友同玩" },
-                if self.p2p_connected_hint.is_some() { "通道已连通，可以互传 Mod" } else { "比对双方 Mod · 缺的直接互传" },
-                ActiveView::P2p,
-            ),
-            Tile::God => self.tile_simple_nav(
-                ui,
-                r,
-                time,
-                act,
-                "god",
-                STARDROP_PURPLE,
-                PixelIcon::Coin,
-                "上帝编辑",
-                if self.companion.is_live_save_loaded() { "● 实时" } else { "离线" },
-                if self.companion.is_live_save_loaded() { "游戏内实时修改已就绪" } else { "金钱、体力、好感等数值" },
-                ActiveView::Editor,
-            ),
+            Tile::Features => self.tile_features(ui, r, time, act),
             Tile::Smapi => self.tile_smapi(ui, r, time),
-            Tile::Farm => self.tile_farm(ui, r, time, act),
-            Tile::Tools => self.tile_tools(ui, r, time, act),
             Tile::Terminal => self.tile_terminal(ui, r, time),
-            Tile::Health => self.tile_health(ui, r),
-            Tile::Cpu => self.tile_perf(ui, r, true),
-            Tile::Mem => self.tile_perf(ui, r, false),
-            Tile::Afk => self.tile_afk(ui, r),
+            Tile::Monitor => self.tile_monitor(ui, r),
+            Tile::Rest => self.tile_rest(ui, r),
             Tile::Loaded => self.tile_loaded(ui, r),
             Tile::Profiler => self.tile_profiler(ui, r),
             Tile::Gmcm => self.tile_gmcm(ui, r, act),
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Page header (plain text, outside any card) and the slim alert bar
+    // ------------------------------------------------------------------------
+    fn home_header(&mut self, ui: &mut egui::Ui, w: f32, time: f32) {
+        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 54.0), Sense::hover());
+        let p = ui.painter();
+        let now = crate::seasons::local_now();
+        let greeting = match now.hour {
+            5..=10 => "早上好",
+            11..=12 => "中午好",
+            13..=17 => "下午好",
+            _ => "晚上好",
+        };
+        let running = self.smapi_proc.is_some();
+        let err_cnt = self.smart_alerts.iter().filter(|a| !a.resolved && a.severity == AlertSeverity::Error).count();
+        let status = if err_cnt > 0 || !self.runtime_status.skipped_mods.is_empty() {
+            "运行中发现了问题"
+        } else if running && self.game_frozen {
+            "星露谷已冻结省电"
+        } else if running && self.runtime_status.game_ready {
+            "星露谷正在运行"
+        } else if running {
+            "星露谷正在启动…"
+        } else {
+            "鹈鹕镇已就绪"
+        };
+        let hop = ((time * 2.4).sin().max(0.0) * 2.0).floor();
+        let mut js = PixelShapes::new();
+        junimo(&mut js, r.left() + 2.0, r.top() + 8.0 - hop, 3.0, JUNIMO_GREEN, (time * 10.0) as i32 % 47 == 0);
+        js.paint(p);
+        let tx = r.left() + 46.0;
+        let title = format!("{}，{}", i18n::localize_str(greeting), i18n::localize_str(status));
+        text(p, Pos2::new(tx, r.top() + 17.0), Align2::LEFT_CENTER, &title, 22.0, INK_PRIMARY, true, None);
+        let enabled_cnt = self
+            .mods
+            .iter()
+            .filter(|m| m.enabled && !is_smapi_builtin_mod(m) && m.category != ModCategory::Framework)
+            .count();
+        let sub = format!(
+            "{}月{}日 {} · {} · {} {} · {} {}",
+            now.month,
+            now.day,
+            now.weekday_label(),
+            now.season().label(),
+            i18n::localize_str("方案"),
+            self.profiles.active().name,
+            enabled_cnt,
+            i18n::localize_str("个 Mod 已启用")
+        );
+        text(p, Pos2::new(tx, r.top() + 42.0), Align2::LEFT_CENTER, &sub, 12.5, INK_MUTED, false, None);
+
+        let slot = Rect::from_min_max(Pos2::new(r.right() - 260.0, r.top() + 6.0), Pos2::new(r.right(), r.top() + 32.0));
+        let mut c = ui.new_child(UiBuilder::new().max_rect(slot).layout(Layout::right_to_left(Align::Center)));
+        if pixel_chip_button(&mut c, "Nexus 主页 ↗", PixelBtnStyle::Parchment).clicked() {
+            open_url_in_browser(JUNIMOBOX_NEXUS_MOD_URL);
+        }
+        if running && pixel_chip_button(&mut c, "检测连接", PixelBtnStyle::Parchment).clicked() {
+            self.companion.test_connection();
+        }
+        ui.add_space(4.0);
+    }
+
+    /// One slim bar: the most important alert, collapsed by default; expand to see all,
+    /// dismiss any you don't care about.
+    fn home_alert_bar(&mut self, ui: &mut egui::Ui, w: f32, act: &mut HomeActions) {
+        let mut idx: Vec<usize> = (0..self.smart_alerts.len()).filter(|&i| !self.smart_alerts[i].resolved).collect();
+        if idx.is_empty() {
+            return;
+        }
+        idx.sort_by_key(|&i| (self.smart_alerts[i].severity != AlertSeverity::Error, std::cmp::Reverse(i)));
+        let has_err = self.smart_alerts[idx[0]].severity == AlertSeverity::Error;
+        let fixable = idx.iter().filter(|&&i| self.smart_alerts[i].fix != AutoFix::None).count();
+        let open_id = Id::new("home_alerts_open");
+        let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+        let (accent, fill) = if has_err {
+            (BERRY_WARN, Color32::from_rgb(252, 234, 222))
+        } else {
+            (GOLD_COIN, Color32::from_rgb(252, 242, 214))
+        };
+        let badge = |ui: &mut egui::Ui, a: &SmartAlert| {
+            let (t, bg, fg) = if a.severity == AlertSeverity::Error {
+                ("报错", BERRY_SOFT, BERRY_WARN)
+            } else {
+                ("提示", HONEY_SOFT, WOOD_DARK)
+            };
+            pixel_badge(ui, t, bg, fg);
+        };
+        let resp = Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(2.0_f32, WOOD_OUTLINE))
+            .inner_margin(Margin { left: 16, right: 8, top: 5, bottom: 5 })
+            .show(ui, |ui| {
+                ui.set_width(w - 28.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if pixel_chip_button(ui, "全部忽略", PixelBtnStyle::Parchment)
+                            .on_hover_text(i18n::localize_str("本次不再提醒这些问题"))
+                            .clicked()
+                        {
+                            act.dismiss_all = true;
+                        }
+                        if idx.len() > 1 && pixel_chip_button(ui, if open { "收起" } else { "全部 ▾" }, PixelBtnStyle::Parchment).clicked() {
+                            open = !open;
+                        }
+                        if fixable > 0 && pixel_chip_button(ui, &format!("一键修复 ({fixable})"), PixelBtnStyle::Green).clicked() {
+                            act.fix_all = true;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            draw_pixel_icon(ui, PixelIcon::Alert, 1.6);
+                            let a = &self.smart_alerts[idx[0]];
+                            badge(ui, a);
+                            let head = if idx.len() > 1 {
+                                format!("{}  {} {} {}", a.title, i18n::localize_str("等"), idx.len(), i18n::localize_str("项"))
+                            } else {
+                                a.title.clone()
+                            };
+                            ui.add(egui::Label::new(RichText::new(head).size(13.5).strong().color(INK_PRIMARY)).truncate())
+                                .on_hover_text(&a.suggestion);
+                        });
+                    });
+                });
+                if open {
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical().id_salt("home_alert_list").max_height(6.0 * 30.0).show(ui, |ui| {
+                        for &i in &idx {
+                            let a = &self.smart_alerts[i];
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(26.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if pixel_chip_button(ui, "忽略", PixelBtnStyle::Parchment).clicked() {
+                                        act.dismiss.push(i);
+                                    }
+                                    if a.fix != AutoFix::None && pixel_chip_button(ui, "修复", PixelBtnStyle::Green).clicked() {
+                                        act.fix_idx = Some(i);
+                                    }
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        badge(ui, a);
+                                        ui.label(RichText::new(&a.title).size(13.0).strong().color(INK_PRIMARY));
+                                        if !a.suggestion.is_empty() {
+                                            ui.add(egui::Label::new(RichText::new(&a.suggestion).size(12.0).color(INK_MUTED)).truncate())
+                                                .on_hover_text(&a.suggestion);
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                    });
+                }
+            });
+        let r = resp.response.rect;
+        ui.painter().rect_filled(Rect::from_min_size(Pos2::new(r.left() + 2.0, r.top() + 2.0), Vec2::new(5.0, r.height() - 4.0)), 0.0, accent);
+        ui.data_mut(|d| d.insert_temp(open_id, open));
+        ui.add_space(GAP);
+    }
+
+    // ------------------------------------------------------------------------
+    // Grouped cards
+    // ------------------------------------------------------------------------
+
+    /// Fixed "常用功能" card: every feature page in one place, each cell with a live stat.
+    fn tile_features(&mut self, ui: &mut egui::Ui, r: Rect, time: f32, act: &mut HomeActions) {
+        let inner = group_card(ui.painter(), r, PixelIcon::Chest, "常用功能", "");
+        let visible = || self.mods.iter().filter(|m| !is_smapi_builtin_mod(m) && m.category != ModCategory::Framework);
+        let total = visible().count();
+        let enabled = visible().filter(|m| m.enabled).count();
+        let upd = self
+            .mods
+            .iter()
+            .filter(|m| !is_smapi_builtin_mod(m) && self.available_updates.contains_key(&m.dir_name))
+            .count();
+        let live = self.companion.is_live_save_loaded();
+        let farm_stat = if live {
+            "● 实时数据".to_string()
+        } else if let Some(rep) = &self.checkup_report {
+            format!("{:.0}% {}", rep.perfection_pct, i18n::localize_str("完美度"))
+        } else {
+            i18n::localize_str("运势 · 体检").into_owned()
+        };
+        let cells: [(PixelIcon, &str, String, Color32, ActiveView); 6] = [
+            (PixelIcon::Chest, "MOD 库", format!("{enabled}/{total} {}", i18n::localize_str("已启用")), GOLD_COIN, ActiveView::Mods),
+            (
+                PixelIcon::SaveBox,
+                "存档备份",
+                format!("{} {}", self.backups.len(), i18n::localize_str("份快照")),
+                WOOD_MID,
+                ActiveView::Backup,
+            ),
+            (PixelIcon::Calendar, "农场看板", farm_stat, JUNIMO_GREEN, ActiveView::Dashboard),
+            (
+                PixelIcon::Coop,
+                "联机",
+                i18n::localize_str(if self.p2p_connected_hint.is_some() { "● 已连通" } else { "好友同玩" }).into_owned(),
+                COOP_BLUE,
+                ActiveView::P2p,
+            ),
+            (
+                PixelIcon::Coin,
+                "上帝编辑",
+                i18n::localize_str(if live { "● 实时修改" } else { "金钱 · 好感" }).into_owned(),
+                STARDROP_PURPLE,
+                ActiveView::Editor,
+            ),
+            (PixelIcon::Gear, "工具棚", i18n::localize_str("摄影 · 快捷键 · 排障").into_owned(), HONEY_GOLD, ActiveView::Studio),
+        ];
+        let rects = split_cols(inner, cells.len(), 6.0);
+        for (k, (icon, title, stat, accent, target)) in cells.iter().enumerate() {
+            let cr = rects[k];
+            let mut resp = ui
+                .interact(cr, Id::new(("home_feature", k)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if *target == ActiveView::Backup {
+                resp = resp.on_hover_text(format!(
+                    "{} · {} {}",
+                    self.config.backup.tier.label(),
+                    i18n::localize_str("存档共"),
+                    format_bytes(self.saves_size_bytes)
+                ));
+            }
+            let hovered = ui.rect_contains_pointer(cr);
+            let body = cell_bg(ui.painter(), cr, PARCHMENT_CARD, hovered);
+            let p = ui.painter();
+            let mut sh = PixelShapes::new();
+            sh.xywh(body.left() + 2.0, body.top() + 2.0, body.width() - 4.0, 3.0, *accent);
+            sh.paint(p);
+            let big = body.height() >= 76.0;
+            let px = if big { 2.6 } else { 2.0 };
+            paint_pixel_icon_at(p, *icon, Pos2::new(body.left() + 9.0, body.top() + 11.0), px);
+            let tx = body.left() + 12.0 + px * 10.0;
+            text(p, Pos2::new(tx, body.top() + 11.0 + px * 5.0), Align2::LEFT_CENTER, &i18n::localize_str(title), 14.5, INK_PRIMARY, true, None);
+            let max_chars = ((body.width() - 18.0) / 10.5).max(3.0) as usize;
+            let backup_btn = *target == ActiveView::Backup && body.width() >= 128.0;
+            let stat_chars = if backup_btn { max_chars.saturating_sub(4) } else { max_chars };
+            let stat_col = if stat.starts_with('●') { JUNIMO_LO } else { INK_MUTED };
+            text(
+                p,
+                Pos2::new(body.left() + 9.0, body.bottom() - 13.0),
+                Align2::LEFT_CENTER,
+                &crate::theme::truncate_ellipsis(stat, stat_chars),
+                12.0,
+                stat_col,
+                false,
+                None,
+            );
+            if *target == ActiveView::Mods && upd > 0 {
+                let chip = format!("{upd}");
+                let cr2 = Rect::from_min_size(Pos2::new(body.right() - 26.0, body.top() + 9.0), Vec2::new(18.0, 16.0));
+                let mut s = PixelShapes::new();
+                pixel_box(&mut s, cr2, BERRY_WARN, WOOD_OUTLINE, 1.0, 1.0);
+                s.paint(p);
+                text(p, cr2.center(), Align2::CENTER_CENTER, &chip, 11.0, PARCHMENT_HI, true, None);
+            } else if hovered {
+                hover_arrow(p, body, *accent, time);
+            }
+            let mut quick_backup = false;
+            if backup_btn {
+                let br = Rect::from_min_size(Pos2::new(body.right() - 46.0, body.bottom() - 24.0), Vec2::new(40.0, 19.0));
+                let mut child = ui.new_child(UiBuilder::new().max_rect(br));
+                quick_backup = pixel_button_sized(&mut child, "备份", PixelBtnStyle::Green, br.size())
+                    .on_hover_text(i18n::localize_str("立即备份全部存档"))
+                    .clicked();
+            }
+            if quick_backup {
+                self.run_save_backup("首页备份");
+            } else if resp.clicked() {
+                act.go = Some(*target);
+            }
+        }
+    }
+
+    /// "运行监控" card while the game runs: health, CPU, memory and SMAPI together.
+    fn tile_monitor(&mut self, ui: &mut egui::Ui, r: Rect) {
+        let uptime = self
+            .game_launched_at
+            .map(|t| format!("{} {}", i18n::localize_str("已运行"), format_duration_hms(t.elapsed().as_secs())))
+            .unwrap_or_default();
+        let inner = group_card(ui.painter(), r, PixelIcon::Heart, "运行监控", &uptime);
+        let rows = split_rows(inner, 2, 6.0);
+        let top = split_cols(rows[0], 2, 6.0);
+        let bottom = split_cols(rows[1], 2, 6.0);
+
+        // Health
+        let health = summarize_smapi_health(&self.runtime_status, &self.smart_alerts);
+        let col = if health.health_score >= 85 {
+            JUNIMO_GREEN
+        } else if health.health_score >= 60 {
+            HONEY_GOLD
+        } else {
+            BERRY_WARN
+        };
+        let body = cell_bg(ui.painter(), top[0], mix(col, PARCHMENT_HI, 0.84), false);
+        let p = ui.painter();
+        text(p, Pos2::new(body.left() + 9.0, body.top() + 13.0), Align2::LEFT_CENTER, &i18n::localize_str("SMAPI 健康度"), 12.5, INK_MUTED, false, None);
+        let shown = ui.ctx().animate_value_with_time(Id::new("home_health"), health.health_score as f32, 0.8).round();
+        big_value(p, Pos2::new(body.left() + 9.0, body.center().y + 14.0), &format!("{shown:.0}"), "分", 28.0, col, INK_MUTED, None);
+        let cap = format!(
+            "{} {} · {} {} · {} {}",
+            i18n::localize_str("正常"),
+            health.active_count,
+            i18n::localize_str("警告"),
+            health.warning_count,
+            i18n::localize_str("异常"),
+            health.error_or_skipped_count
+        );
+        let cap = crate::theme::truncate_ellipsis(&cap, ((body.width() - 16.0) / 6.5) as usize);
+        text(p, Pos2::new(body.left() + 9.0, body.bottom() - 11.0), Align2::LEFT_CENTER, &cap, 11.0, INK_MUTED, false, None);
+
+        // SMAPI
+        let body = cell_bg(ui.painter(), top[1], PARCHMENT_CARD, false);
+        let p = ui.painter().clone();
+        text(&p, Pos2::new(body.left() + 9.0, body.top() + 13.0), Align2::LEFT_CENTER, "SMAPI", 12.5, INK_MUTED, false, None);
+        let ver = self.paths.smapi_version.clone().unwrap_or_else(|| "?".into());
+        text(&p, Pos2::new(body.left() + 9.0, body.center().y + 2.0), Align2::LEFT_CENTER, &ver, 21.0, INK_PRIMARY, true, None);
+        let procs = self.perf_history.latest.process_count.max(1);
+        let tag = if self.smapi_proc_second.is_some() {
+            format!("{} · {procs} {}", i18n::localize_str("双开"), i18n::localize_str("进程"))
+        } else {
+            format!("{procs} {}", i18n::localize_str("进程"))
+        };
+        if self.smapi_has_update() {
+            let slot = Rect::from_min_max(Pos2::new(body.left() + 6.0, body.bottom() - 24.0), Pos2::new(body.right() - 6.0, body.bottom() - 3.0));
+            let mut c = ui.new_child(UiBuilder::new().max_rect(slot).layout(Layout::left_to_right(Align::Center)));
+            if pixel_chip_button(&mut c, "有新版本", PixelBtnStyle::Gold).on_hover_text(i18n::localize_str("关闭游戏后再更新 SMAPI")).clicked() {
+                self.start_smapi_install();
+            }
+        } else {
+            text(&p, Pos2::new(body.left() + 9.0, body.bottom() - 11.0), Align2::LEFT_CENTER, &tag, 11.0, INK_MUTED, false, None);
+        }
+
+        // CPU / memory
+        for (k, cpu) in [(0usize, true), (1usize, false)] {
+            let body = cell_bg(ui.painter(), bottom[k], PARCHMENT_CARD, false);
+            let inner = body.shrink2(Vec2::new(8.0, 5.0));
+            let mut c = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
+            c.set_clip_rect(body.shrink(2.0));
+            let latest = &self.perf_history.latest;
+            let bars_h = (inner.height() - 26.0).max(14.0);
+            if cpu {
+                let v = latest.cpu_percent;
+                let colr = if v >= 140.0 { BERRY_WARN } else if v >= 75.0 { HONEY_GOLD } else { JUNIMO_GREEN };
+                c.horizontal(|ui| {
+                    ui.label(RichText::new("CPU").size(12.5).color(INK_MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        pixel_bold_label(ui, &format!("{v:.0}%"), 17.0, colr);
+                    });
+                });
+                let max_cpu = self.perf_history.cpu_points.iter().copied().fold(100.0_f32, f32::max);
+                pixel_perf_bars(&mut c, &self.perf_history.cpu_points, max_cpu, colr, bars_h);
+            } else {
+                let mem = latest.mem_mb;
+                let peak = self.perf_history.peak_mem_mb.max(mem);
+                c.horizontal(|ui| {
+                    ui.label(RichText::new(i18n::localize_str("内存")).size(12.5).color(INK_MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let t = if mem >= 1024.0 { format!("{:.2} GB", mem / 1024.0) } else { format!("{mem:.0} MB") };
+                        pixel_bold_label(ui, &t, 17.0, COOP_BLUE);
+                    });
+                });
+                pixel_perf_bars(&mut c, &self.perf_history.mem_points, (peak * 1.15).max(512.0), COOP_BLUE, bars_h);
+            }
+        }
+    }
+
+    /// "挂机与省电": timed AFK and freeze side by side (they're the same kind of thing).
+    fn tile_rest(&mut self, ui: &mut egui::Ui, r: Rect) {
+        let frozen_now = self.freeze_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+        let total_frozen = self.total_frozen_secs + if self.game_frozen { frozen_now } else { 0 };
+        let right = if total_frozen > 0 {
+            format!("{} {}", i18n::localize_str("累计冻结"), format_duration_hms(total_frozen))
+        } else {
+            String::new()
+        };
+        let inner = group_card(ui.painter(), r, PixelIcon::Calendar, "挂机与省电", &right);
+        let cols = split_cols(inner, 2, 6.0);
+
+        // Timed AFK
+        let body = cell_bg(ui.painter(), cols[0], Color32::from_rgb(226, 238, 248), false);
+        let mut c = ui.new_child(UiBuilder::new().max_rect(body.shrink2(Vec2::new(8.0, 5.0))).layout(Layout::top_down(Align::Min)));
+        c.set_clip_rect(body.shrink(2.0));
+        c.spacing_mut().item_spacing.y = 3.0;
+        pixel_bold_label(&mut c, "定时挂机", 13.5, INK_PRIMARY);
+        if self.afk_active {
+            let el = self.afk_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            c.horizontal(|ui| {
+                pixel_bold_label(ui, &format_duration_hms(el), 16.0, COOP_BLUE);
+                ui.label(RichText::new(format!("/ {} {}", self.afk_target_minutes, i18n::localize_str("分"))).size(11.5).color(INK_MUTED));
+            });
+            if pixel_chip_button(&mut c, "停止挂机", PixelBtnStyle::Red).clicked() {
+                set_game_window_visible(true);
+                self.afk_active = false;
+            }
+        } else {
+            c.label(RichText::new(i18n::localize_str("隐藏窗口，游戏照常走，到点自动冻结")).size(11.5).color(INK_MUTED));
+            c.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut self.afk_target_minutes).range(1..=600).suffix(" 分"));
+                if pixel_chip_button(ui, "开始", PixelBtnStyle::Green).clicked() && !self.game_frozen {
+                    set_game_window_visible(false);
+                    self.afk_active = true;
+                    self.afk_started_at = Some(Instant::now());
+                    self.set_status(format!("已开启后台挂机（{} 分钟后自动冻结提醒）", self.afk_target_minutes), false);
+                }
+            });
+        }
+
+        // Freeze
+        let fill = if self.game_frozen { Color32::from_rgb(214, 232, 248) } else { PARCHMENT_CARD };
+        let body = cell_bg(ui.painter(), cols[1], fill, false);
+        let mut c = ui.new_child(UiBuilder::new().max_rect(body.shrink2(Vec2::new(8.0, 5.0))).layout(Layout::top_down(Align::Min)));
+        c.set_clip_rect(body.shrink(2.0));
+        c.spacing_mut().item_spacing.y = 3.0;
+        pixel_bold_label(&mut c, "冻结省电", 13.5, INK_PRIMARY);
+        if self.game_frozen {
+            c.label(RichText::new(format!("{} {}", i18n::localize_str("已冻结"), format_duration_hms(frozen_now))).size(11.5).color(COOP_BLUE));
+            if pixel_chip_button(&mut c, "恢复运行", PixelBtnStyle::Green).clicked() {
+                self.toggle_freeze();
+            }
+        } else {
+            c.label(RichText::new(i18n::localize_str("暂停游戏并隐藏窗口，CPU 归零")).size(11.5).color(INK_MUTED));
+            if pixel_chip_button(&mut c, "立即冻结", PixelBtnStyle::Gold).clicked() {
+                self.toggle_freeze();
+            }
+        }
+    }
+
+    fn toggle_freeze(&mut self) {
+        let Some(pid) = self.smapi_proc.as_ref().map(|p| p.pid()) else {
+            return;
+        };
+        if self.game_frozen {
+            if resume_game_process(pid, true).is_ok() {
+                self.total_frozen_secs += self.freeze_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                self.freeze_started_at = None;
+                self.game_frozen = false;
+                self.set_status("已恢复星露谷运行与窗口", false);
+            }
+        } else if freeze_game_process(pid, true).is_ok() {
+            self.game_frozen = true;
+            self.freeze_started_at = Some(Instant::now());
+            self.afk_active = false;
+            self.set_status("已冻结星露谷并隐藏窗口（CPU 归零）", false);
         }
     }
 
@@ -463,28 +850,21 @@ impl JunimoApp {
             .iter()
             .filter(|m| m.enabled && !is_smapi_builtin_mod(m) && m.category != ModCategory::Framework)
             .count();
-        let err_cnt = self
-            .smart_alerts
-            .iter()
-            .filter(|a| !a.resolved && a.severity == AlertSeverity::Error)
-            .count();
-        let title = if err_cnt > 0 || !self.runtime_status.skipped_mods.is_empty() {
-            "发现运行异常"
-        } else if running && self.runtime_status.game_ready {
-            "星露谷运行中"
-        } else if running {
-            "正在启动星露谷…"
+        let title = if running {
+            match self.game_launched_at {
+                Some(t0) => format!("{} {}", i18n::localize_str("已运行"), format_duration_hms(t0.elapsed().as_secs())),
+                None => i18n::localize_str("星露谷正在运行").into_owned(),
+            }
         } else {
-            "鹈鹕镇已就绪"
+            format!("{}「{}」", i18n::localize_str("方案"), self.profiles.active().name)
         };
         let tx = ai.left() + 18.0;
-        text(p, Pos2::new(tx, ai.top() + 24.0), Align2::LEFT_CENTER, &i18n::localize_str(title), 21.0, fg, true, shadow);
+        let title = crate::theme::truncate_ellipsis(&title, ((ai.width() - 90.0) / 20.0).max(6.0) as usize);
+        text(p, Pos2::new(tx, ai.top() + 24.0), Align2::LEFT_CENTER, &title, 21.0, fg, true, shadow);
         let smapi = self.paths.smapi_version.clone().unwrap_or_else(|| "未安装".into());
-        let mut info = format!("SMAPI {smapi}  ·  {enabled_cnt} 个 Mod  ·  {}", self.profiles.active().name);
-        if running {
-            if let Some(t0) = self.game_launched_at {
-                info = format!("{}  ·  {info}", format_duration_hms(t0.elapsed().as_secs()));
-            }
+        let mut info = format!("SMAPI {smapi}  ·  {enabled_cnt} {}", i18n::localize_str("个 Mod 已启用"));
+        if running && self.smapi_proc_second.is_some() {
+            info = format!("{}  ·  {info}", i18n::localize_str("双开中"));
         }
         let info = crate::theme::truncate_ellipsis(&info, ((ai.width() - 110.0) / 7.0).max(12.0) as usize);
         text(p, Pos2::new(tx, ai.top() + 50.0), Align2::LEFT_CENTER, &info, 13.0, sub, false, None);
@@ -533,48 +913,30 @@ impl JunimoApp {
 
     fn tile_hero_notch(&mut self, ui: &mut egui::Ui, r: Rect, time: f32) {
         let running = self.smapi_proc.is_some();
+        let dual = self.smapi_proc_second.is_some() || self.pending_second_launch_at.is_some();
         let (fill, title, sub) = if !running {
             (GOLD_COIN, "一键双开", "本地测试联机")
-        } else if self.game_frozen {
-            (JUNIMO_GREEN, "恢复运行", "解冻并显示窗口")
+        } else if dual {
+            (PARCHMENT_CARD, "双开中", "两个窗口都在运行")
         } else {
-            (COOP_BLUE, "冻结省电", "隐藏窗口 · CPU 归零")
+            (GOLD_COIN, "+ 第 2 窗口", "再开一个测试联机")
         };
         let resp = ui
             .interact(r, Id::new("home_hero_notch"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let hovered = ui.rect_contains_pointer(r);
+            .on_hover_cursor(if running && dual { CursorIcon::Default } else { CursorIcon::PointingHand });
+        let hovered = ui.rect_contains_pointer(r) && !(running && dual);
         let body = tile_bg(ui.painter(), r, if hovered { mix(fill, Color32::WHITE, 0.15) } else { fill }, hovered, resp.is_pointer_button_down_on());
         let (fg, subc, shadow) = ink_on(fill);
         let p = ui.painter();
-        let icon = if !running { PixelIcon::Coop } else { PixelIcon::Gear };
-        paint_pixel_icon_at(p, icon, Pos2::new(body.left() + 12.0, body.center().y - 13.0), 2.6);
+        paint_pixel_icon_at(p, PixelIcon::Coop, Pos2::new(body.left() + 12.0, body.center().y - 13.0), 2.6);
         let tx = body.left() + 46.0;
         text(p, Pos2::new(tx, body.center().y - 8.0), Align2::LEFT_CENTER, &i18n::localize_str(title), 16.0, fg, true, shadow);
         text(p, Pos2::new(tx, body.center().y + 12.0), Align2::LEFT_CENTER, &i18n::localize_str(sub), 11.5, subc, false, None);
         if hovered {
             hover_arrow(p, body, fg, time);
         }
-        if resp.clicked() {
-            if !running {
-                self.start_dual_embedded_smapi();
-            } else if self.game_frozen {
-                if let Some(proc) = &self.smapi_proc {
-                    if resume_game_process(proc.pid(), true).is_ok() {
-                        self.total_frozen_secs += self.freeze_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                        self.freeze_started_at = None;
-                        self.game_frozen = false;
-                        self.set_status("已恢复星露谷运行与窗口", false);
-                    }
-                }
-            } else if let Some(proc) = &self.smapi_proc {
-                if freeze_game_process(proc.pid(), true).is_ok() {
-                    self.game_frozen = true;
-                    self.freeze_started_at = Some(Instant::now());
-                    self.afk_active = false;
-                    self.set_status("已冻结星露谷并隐藏窗口（CPU 归零）", false);
-                }
-            }
+        if resp.clicked() && !(running && dual) {
+            self.start_dual_embedded_smapi();
         }
     }
 
@@ -590,101 +952,6 @@ impl JunimoApp {
         let hovered = ui.rect_contains_pointer(r);
         let body = tile_bg(ui.painter(), r, fill, hovered, resp.is_pointer_button_down_on());
         (body, hovered, resp.clicked())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn tile_simple_nav(
-        &mut self,
-        ui: &mut egui::Ui,
-        r: Rect,
-        time: f32,
-        act: &mut HomeActions,
-        key: &str,
-        fill: Color32,
-        icon: PixelIcon,
-        title: &str,
-        badge: &str,
-        caption: &str,
-        target: ActiveView,
-    ) {
-        let (body, hovered, clicked) = Self::nav_shell(ui, r, key, fill);
-        let (fg, sub, shadow) = ink_on(fill);
-        let p = ui.painter();
-        // Oversized faded icon as tile art
-        let mut faint = p.clone();
-        faint.multiply_opacity(0.22);
-        let art_px = (body.height() / 18.0).clamp(3.0, 5.5);
-        paint_pixel_icon_at(&faint, icon, Pos2::new(body.right() - art_px * 10.0 - 6.0, body.bottom() - art_px * 10.0 - 4.0), art_px);
-        tile_header(p, body, icon, title, fg, shadow);
-        text(p, Pos2::new(body.left() + 12.0, body.center().y + 6.0), Align2::LEFT_CENTER, &i18n::localize_str(badge), 22.0, fg, true, shadow);
-        let cap = crate::theme::truncate_ellipsis(&i18n::localize_str(caption), ((body.width() - 20.0) / 11.5) as usize);
-        text(p, Pos2::new(body.left() + 12.0, body.bottom() - 16.0), Align2::LEFT_CENTER, &cap, 12.0, sub, false, None);
-        if hovered {
-            hover_arrow(p, body, fg, time);
-        }
-        if clicked {
-            act.go = Some(target);
-        }
-    }
-
-    fn tile_mods(&mut self, ui: &mut egui::Ui, r: Rect, time: f32, act: &mut HomeActions) {
-        let visible = || self.mods.iter().filter(|m| !is_smapi_builtin_mod(m) && m.category != ModCategory::Framework);
-        let total = visible().count();
-        let enabled = visible().filter(|m| m.enabled).count();
-        let upd = self
-            .mods
-            .iter()
-            .filter(|m| !is_smapi_builtin_mod(m) && self.available_updates.contains_key(&m.dir_name))
-            .count();
-        let fill = GOLD_COIN;
-        let (body, hovered, clicked) = Self::nav_shell(ui, r, "mods", fill);
-        let (fg, sub, shadow) = ink_on(fill);
-        let p = ui.painter();
-        tile_header(p, body, PixelIcon::Chest, "MOD 库", fg, shadow);
-        let shown = ui.ctx().animate_value_with_time(Id::new("home_mods_count"), enabled as f32, 0.6).round() as usize;
-        big_value(p, Pos2::new(body.left() + 12.0, body.center().y + 16.0), &shown.to_string(), &format!("/ {total}"), 30.0, fg, sub, shadow);
-        let bar = Rect::from_min_size(Pos2::new(body.left() + 12.0, body.bottom() - 16.0), Vec2::new(body.width() - 24.0, 7.0));
-        mini_bar(p, bar, if total == 0 { 0.0 } else { enabled as f32 / total as f32 }, JUNIMO_GREEN, mix(fill, WOOD_OUTLINE, 0.25));
-        if upd > 0 {
-            let chip = format!("{upd} {}", i18n::localize_str("可更新"));
-            let g = p.layout_no_wrap(chip.clone(), FontId::new(11.5, FontFamily::Proportional), PARCHMENT_HI);
-            let cr = Rect::from_min_size(Pos2::new(body.right() - g.size().x - 22.0, body.top() + 34.0), Vec2::new(g.size().x + 12.0, 18.0));
-            let mut sh = PixelShapes::new();
-            pixel_box(&mut sh, cr, BERRY_WARN, WOOD_OUTLINE, 1.5, 2.0);
-            sh.paint(p);
-            p.galley(Pos2::new(cr.left() + 6.0, cr.center().y - g.size().y * 0.5), g, PARCHMENT_HI);
-        }
-        if hovered {
-            hover_arrow(p, body, fg, time);
-        }
-        if clicked {
-            act.go = Some(ActiveView::Mods);
-        }
-    }
-
-    fn tile_backup(&mut self, ui: &mut egui::Ui, r: Rect, time: f32, act: &mut HomeActions) {
-        let fill = WOOD_MID;
-        let (body, hovered, clicked) = Self::nav_shell(ui, r, "backup", fill);
-        let (fg, sub, shadow) = ink_on(fill);
-        let p = ui.painter().clone();
-        tile_header(&p, body, PixelIcon::SaveBox, "存档备份", fg, shadow);
-        big_value(&p, Pos2::new(body.left() + 12.0, body.center().y + 14.0), &self.backups.len().to_string(), "份快照", 28.0, fg, sub, shadow);
-        let cap = format!("{} · {}", self.config.backup.tier.label(), format_bytes(self.saves_size_bytes));
-        text(&p, Pos2::new(body.left() + 12.0, body.bottom() - 15.0), Align2::LEFT_CENTER, &cap, 12.0, sub, false, None);
-        // Quick action docked in the corner
-        let btn = Rect::from_min_size(Pos2::new(body.right() - 58.0, body.bottom() - 30.0), Vec2::new(48.0, 22.0));
-        let mut child = ui.new_child(UiBuilder::new().max_rect(btn));
-        if pixel_button_sized(&mut child, "备份", PixelBtnStyle::Green, btn.size())
-            .on_hover_text("立即备份全部存档")
-            .clicked()
-        {
-            self.run_save_backup("首页备份");
-        } else if clicked {
-            act.go = Some(ActiveView::Backup);
-        }
-        if hovered {
-            hover_arrow(&p, body, fg, time);
-        }
     }
 
     /// Live tile that flips between today's luck/weather, money and bundle progress.
@@ -891,66 +1158,6 @@ impl JunimoApp {
         let _ = (hovered, time);
     }
 
-    fn tile_farm(&mut self, ui: &mut egui::Ui, r: Rect, time: f32, act: &mut HomeActions) {
-        let fill = Color32::from_rgb(226, 240, 206);
-        let (body, hovered, clicked) = Self::nav_shell(ui, r, "farm", fill);
-        let p = ui.painter();
-        tile_header(p, body, PixelIcon::Heart, "农场看板", INK_PRIMARY, None);
-        if let Some(rep) = &self.checkup_report {
-            big_value(p, Pos2::new(body.left() + 12.0, body.center().y + 14.0), &format!("{:.0}", rep.perfection_pct), "% 完美度", 28.0, JUNIMO_LO, INK_MUTED, None);
-            // Grandpa's candles
-            let mut sh = PixelShapes::new();
-            for k in 0..4u8 {
-                let x = body.left() + 12.0 + k as f32 * 14.0;
-                let y = body.bottom() - 22.0;
-                sh.xywh(x, y + 4.0, 6.0, 10.0, if k < rep.grandpa_candles { PARCHMENT_HI } else { PARCHMENT_DIM });
-                if k < rep.grandpa_candles {
-                    let fl = ((time * 8.0 + k as f32).sin() * 0.8).round();
-                    sh.xywh(x + 2.0, y - 1.0 + fl, 2.0, 4.0, GOLD_COIN);
-                }
-            }
-            sh.paint(p);
-            text(p, Pos2::new(body.left() + 70.0, body.bottom() - 15.0), Align2::LEFT_CENTER, &i18n::localize_str("爷爷的蜡烛"), 11.5, INK_MUTED, false, None);
-        } else {
-            text(p, Pos2::new(body.left() + 12.0, body.center().y + 4.0), Align2::LEFT_CENTER, &i18n::localize_str("体检 · 预测"), 20.0, INK_PRIMARY, true, None);
-            text(p, Pos2::new(body.left() + 12.0, body.bottom() - 15.0), Align2::LEFT_CENTER, &i18n::localize_str("完美度、运势、矿层"), 12.0, INK_MUTED, false, None);
-        }
-        if hovered {
-            hover_arrow(p, body, INK_PRIMARY, time);
-        }
-        if clicked {
-            act.go = Some(if self.checkup_report.is_some() { ActiveView::Checkup } else { ActiveView::Dashboard });
-        }
-    }
-
-    fn tile_tools(&mut self, ui: &mut egui::Ui, r: Rect, time: f32, act: &mut HomeActions) {
-        let fill = Color32::from_rgb(240, 222, 196);
-        let (body, hovered, clicked) = Self::nav_shell(ui, r, "tools", fill);
-        let p = ui.painter();
-        tile_header(p, body, PixelIcon::Gear, "工具棚", INK_PRIMARY, None);
-        let icons = [PixelIcon::Camera, PixelIcon::Keyboard, PixelIcon::Alert];
-        let n = icons.len() as f32;
-        let slot = ((body.width() - 24.0 - 6.0 * (n - 1.0)) / n).min(40.0).floor();
-        for (i, icon) in icons.iter().enumerate() {
-            let x = body.left() + 12.0 + i as f32 * (slot + 6.0);
-            let y = body.center().y - slot * 0.5 + 4.0;
-            let b = if hovered { ((time * 5.0 + i as f32 * 1.1).sin() * 2.0).round() } else { 0.0 };
-            let sr = Rect::from_min_size(Pos2::new(x, y + b), Vec2::splat(slot));
-            let mut sh = PixelShapes::new();
-            slot_frame(&mut sh, sr, PARCHMENT_HI, WOOD_MID, 1.5);
-            sh.paint(p);
-            let px = (slot / 14.0).max(1.4);
-            paint_pixel_icon_at(p, *icon, sr.center() - Vec2::splat(px * 5.0), px);
-        }
-        text(p, Pos2::new(body.left() + 12.0, body.bottom() - 13.0), Align2::LEFT_CENTER, &i18n::localize_str("延迟摄影 · 快捷键 · 排障"), 11.5, INK_MUTED, false, None);
-        if hovered {
-            hover_arrow(p, body, INK_PRIMARY, time);
-        }
-        if clicked {
-            act.go = Some(ActiveView::Studio);
-        }
-    }
-
     fn tile_terminal(&mut self, ui: &mut egui::Ui, r: Rect, time: f32) {
         let fill = TERM_BG;
         let resp = ui
@@ -994,100 +1201,6 @@ impl JunimoApp {
     // ------------------------------------------------------------------------
     // Running-state tiles
     // ------------------------------------------------------------------------
-
-    fn tile_health(&mut self, ui: &mut egui::Ui, r: Rect) {
-        let health = summarize_smapi_health(&self.runtime_status, &self.smart_alerts);
-        let col = if health.health_score >= 85 {
-            JUNIMO_GREEN
-        } else if health.health_score >= 60 {
-            HONEY_GOLD
-        } else {
-            BERRY_WARN
-        };
-        let body = tile_bg(ui.painter(), r, mix(col, PARCHMENT_HI, 0.82), false, false);
-        let p = ui.painter();
-        tile_header(p, body, PixelIcon::Heart, "SMAPI 健康度", INK_PRIMARY, None);
-        let shown = ui.ctx().animate_value_with_time(Id::new("home_health"), health.health_score as f32, 0.8).round();
-        big_value(p, Pos2::new(body.left() + 12.0, body.center().y + 16.0), &format!("{shown:.0}"), "分", 32.0, col, INK_MUTED, None);
-        let cap = format!(
-            "{} {} · {} {} · {} {}",
-            i18n::localize_str("正常"),
-            health.active_count,
-            i18n::localize_str("警告"),
-            health.warning_count,
-            i18n::localize_str("异常"),
-            health.error_or_skipped_count
-        );
-        text(p, Pos2::new(body.left() + 12.0, body.bottom() - 15.0), Align2::LEFT_CENTER, &cap, 11.5, INK_MUTED, false, None);
-    }
-
-    fn tile_perf(&mut self, ui: &mut egui::Ui, r: Rect, cpu: bool) {
-        let body = tile_bg(ui.painter(), r, PARCHMENT_CARD, false, false);
-        let inner = Rect::from_min_max(Pos2::new(body.left() + 10.0, body.top() + 8.0), Pos2::new(body.right() - 10.0, body.bottom() - 8.0));
-        let mut c = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
-        c.set_clip_rect(body.shrink(2.0));
-        let latest = &self.perf_history.latest;
-        if cpu {
-            let v = latest.cpu_percent;
-            let colr = if v >= 140.0 { BERRY_WARN } else if v >= 75.0 { HONEY_GOLD } else { JUNIMO_GREEN };
-            c.horizontal(|ui| {
-                pixel_bold_label(ui, "CPU", 13.5, INK_PRIMARY);
-                let procs = latest.process_count.max(1);
-                let tag = if self.smapi_proc_second.is_some() { format!("双开 · {procs} 进程") } else { format!("{procs} 进程") };
-                ui.label(RichText::new(tag).size(11.0).color(INK_MUTED));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    pixel_bold_label(ui, &format!("{v:.0}%"), 19.0, colr);
-                });
-            });
-            let max_cpu = self.perf_history.cpu_points.iter().copied().fold(100.0_f32, f32::max);
-            pixel_perf_bars(&mut c, &self.perf_history.cpu_points, max_cpu, colr, (inner.height() - 30.0).max(20.0));
-        } else {
-            let mem = latest.mem_mb;
-            let peak = self.perf_history.peak_mem_mb.max(mem);
-            c.horizontal(|ui| {
-                pixel_bold_label(ui, "内存", 13.5, INK_PRIMARY);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let t = if mem >= 1024.0 { format!("{:.2} GB", mem / 1024.0) } else { format!("{mem:.0} MB") };
-                    pixel_bold_label(ui, &t, 19.0, COOP_BLUE);
-                });
-            });
-            pixel_perf_bars(&mut c, &self.perf_history.mem_points, (peak * 1.15).max(512.0), COOP_BLUE, (inner.height() - 30.0).max(20.0));
-        }
-    }
-
-    fn tile_afk(&mut self, ui: &mut egui::Ui, r: Rect) {
-        let body = tile_bg(ui.painter(), r, Color32::from_rgb(222, 236, 246), false, false);
-        let p = ui.painter().clone();
-        tile_header(&p, body, PixelIcon::Calendar, "定时挂机", INK_PRIMARY, None);
-        let inner = Rect::from_min_max(Pos2::new(body.left() + 10.0, body.top() + 32.0), Pos2::new(body.right() - 10.0, body.bottom() - 6.0));
-        let mut c = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
-        c.set_clip_rect(body.shrink(2.0));
-        let frozen_now = self.freeze_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-        let total_frozen = self.total_frozen_secs + if self.game_frozen { frozen_now } else { 0 };
-        if self.afk_active {
-            let el = self.afk_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-            pixel_bold_label(&mut c, &format_duration_hms(el), 18.0, COOP_BLUE);
-            c.label(RichText::new(format!("/ {} {}", self.afk_target_minutes, i18n::localize_str("分钟后冻结"))).size(11.5).color(INK_MUTED));
-            if pixel_chip_button(&mut c, "停止挂机", PixelBtnStyle::Red).clicked() {
-                set_game_window_visible(true);
-                self.afk_active = false;
-            }
-        } else if self.game_frozen {
-            pixel_bold_label(&mut c, "已冻结", 18.0, COOP_BLUE);
-            c.label(RichText::new(format!("{} {}", i18n::localize_str("累计"), format_duration_hms(total_frozen))).size(11.5).color(INK_MUTED));
-        } else {
-            c.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut self.afk_target_minutes).range(1..=600).suffix(" 分"));
-                if pixel_chip_button(ui, "开始", PixelBtnStyle::Green).clicked() {
-                    set_game_window_visible(false);
-                    self.afk_active = true;
-                    self.afk_started_at = Some(Instant::now());
-                    self.set_status(format!("已开启后台挂机（{} 分钟后自动冻结提醒）", self.afk_target_minutes), false);
-                }
-            });
-            c.label(RichText::new(i18n::localize_str("隐藏窗口，游戏时间继续走")).size(11.5).color(INK_MUTED));
-        }
-    }
 
     fn tile_loaded(&mut self, ui: &mut egui::Ui, r: Rect) {
         let body = tile_bg(ui.painter(), r, PARCHMENT_CARD, false, false);
@@ -1222,53 +1335,6 @@ impl JunimoApp {
         }
     }
 
-    fn tile_alerts(&mut self, ui: &mut egui::Ui, r: Rect, act: &mut HomeActions) {
-        let unresolved_err = self.smart_alerts.iter().any(|a| !a.resolved && a.severity == AlertSeverity::Error);
-        let fill = if unresolved_err { Color32::from_rgb(252, 226, 214) } else { HONEY_SOFT };
-        let body = tile_bg(ui.painter(), r, fill, false, false);
-        let mut sh = PixelShapes::new();
-        sh.xywh(body.left() + 3.0, body.top() + 3.0, 5.0, body.height() - 6.0, if unresolved_err { BERRY_WARN } else { GOLD_COIN });
-        sh.paint(ui.painter());
-        let inner = Rect::from_min_max(Pos2::new(body.left() + 16.0, body.top() + 8.0), Pos2::new(body.right() - 10.0, body.bottom() - 6.0));
-        let mut c = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
-        c.set_clip_rect(body.shrink(2.0));
-        let fixable = self.smart_alerts.iter().filter(|a| !a.resolved && a.fix != AutoFix::None).count();
-        c.horizontal(|ui| {
-            draw_pixel_icon(ui, PixelIcon::Alert, 1.8);
-            pixel_bold_label(ui, &format!("诊断提醒 ({})", self.smart_alerts.len()), 14.5, INK_PRIMARY);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if fixable > 0 && pixel_chip_button(ui, &format!("一键修复 ({fixable})"), PixelBtnStyle::Green).clicked() {
-                    act.fix_all = true;
-                }
-            });
-        });
-        c.add_space(4.0);
-        let max_rows = (((inner.height() - 28.0) / 24.0).floor() as usize).max(1);
-        egui::ScrollArea::vertical()
-            .id_salt("home_alerts_sc")
-            .max_height(inner.height() - 28.0)
-            .show(&mut c, |ui| {
-                for (idx, a) in self.smart_alerts.iter().enumerate().rev().take(max_rows.max(5)) {
-                    ui.horizontal(|ui| {
-                        pixel_badge(
-                            ui,
-                            if a.resolved { "已修" } else if a.severity == AlertSeverity::Error { "报错" } else { "提示" },
-                            if a.resolved { JUNIMO_SOFT } else if a.severity == AlertSeverity::Error { BERRY_SOFT } else { HONEY_SOFT },
-                            INK_PRIMARY,
-                        );
-                        ui.add(egui::Label::new(RichText::new(&a.title).size(12.5).color(INK_PRIMARY)).truncate());
-                        if !a.resolved && a.fix != AutoFix::None {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if pixel_chip_button(ui, "修复", PixelBtnStyle::Green).clicked() {
-                                    act.fix_idx = Some(idx);
-                                }
-                            });
-                        }
-                    });
-                }
-            });
-    }
-
     // ------------------------------------------------------------------------
     // Terminal drawer (full width under the board)
     // ------------------------------------------------------------------------
@@ -1355,6 +1421,52 @@ struct HomeActions {
     cfg_dir: Option<String>,
     fix_all: bool,
     fix_idx: Option<usize>,
+    dismiss: Vec<usize>,
+    dismiss_all: bool,
+}
+
+/// Group card shell with a small title row; returns the content area for its cells.
+pub(super) fn group_card(p: &egui::Painter, rect: Rect, icon: PixelIcon, title: &str, right: &str) -> Rect {
+    let body = tile_bg(p, rect, PARCHMENT_BG, false, false);
+    paint_pixel_icon_at(p, icon, Pos2::new(body.left() + 10.0, body.top() + 7.0), 1.7);
+    text(p, Pos2::new(body.left() + 32.0, body.top() + 16.0), Align2::LEFT_CENTER, &i18n::localize_str(title), 13.5, INK_PRIMARY, true, None);
+    if !right.is_empty() {
+        text(p, Pos2::new(body.right() - 12.0, body.top() + 16.0), Align2::RIGHT_CENTER, right, 11.5, INK_MUTED, false, None);
+    }
+    Rect::from_min_max(Pos2::new(body.left() + 7.0, body.top() + 29.0), Pos2::new(body.right() - 7.0, body.bottom() - 7.0))
+}
+
+/// Inset cell inside a group card.
+pub(super) fn cell_bg(p: &egui::Painter, r: Rect, fill: Color32, hovered: bool) -> Rect {
+    let body = if hovered { r.translate(Vec2::new(0.0, -1.0)) } else { r };
+    let mut sh = PixelShapes::new();
+    let outline = if hovered { GOLD_LO } else { mix(fill, WOOD_OUTLINE, 0.45) };
+    slot_frame(&mut sh, body, if hovered { mix(fill, Color32::WHITE, 0.35) } else { fill }, outline, 1.5);
+    sh.paint(p);
+    body
+}
+
+/// Splits `r` into `n` equal columns (the last one absorbs rounding) separated by `gap`.
+pub(super) fn split_cols(r: Rect, n: usize, gap: f32) -> Vec<Rect> {
+    let w = ((r.width() - gap * (n as f32 - 1.0)) / n as f32).floor();
+    (0..n)
+        .map(|k| {
+            let x = r.left() + k as f32 * (w + gap);
+            let right = if k + 1 == n { r.right() } else { x + w };
+            Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(right, r.bottom()))
+        })
+        .collect()
+}
+
+pub(super) fn split_rows(r: Rect, n: usize, gap: f32) -> Vec<Rect> {
+    let h = ((r.height() - gap * (n as f32 - 1.0)) / n as f32).floor();
+    (0..n)
+        .map(|k| {
+            let y = r.top() + k as f32 * (h + gap);
+            let bottom = if k + 1 == n { r.bottom() } else { y + h };
+            Rect::from_min_max(Pos2::new(r.left(), y), Pos2::new(r.right(), bottom))
+        })
+        .collect()
 }
 
 #[cfg(test)]
