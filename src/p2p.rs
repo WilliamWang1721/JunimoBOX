@@ -44,6 +44,8 @@ const PULL_REQUEST_TTL: Duration = Duration::from_secs(600);
 /// How long an accepted transfer may stall before it is dropped.
 const PULL_IDLE_TTL: Duration = Duration::from_secs(120);
 const MOD_LIST_CHUNK_SIZE: usize = 960;
+/// Largest Mod manifest accepted from a peer, in chunks (about 3.75 MiB).
+const MAX_MOD_LIST_CHUNKS: u16 = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CoopTransportMode {
@@ -984,6 +986,13 @@ fn run_coop_worker(
                         )));
                         for (name, path) in mods {
                             if let Ok(zip_bytes) = zip_mod_folder_to_bytes(&path) {
+                                // The receiver refuses anything above its size cap, so don't send it.
+                                if zip_bytes.len() > MAX_RECV_FILE_CHUNKS as usize * CHUNK_SIZE {
+                                    let _ = tx.send(P2pEvent::Status(format!(
+                                        "{name} 打包后超过 64 MB，无法通过直连发送，已跳过"
+                                    )));
+                                    continue;
+                                }
                                 let fid = p.next_file_id;
                                 p.next_file_id = p.next_file_id.wrapping_add(1).max(1);
                                 p.send_queue.push_back((fid, name, zip_bytes));
@@ -1236,10 +1245,16 @@ fn run_coop_worker(
                             if raw.len() >= 4 {
                                 let idx = u16::from_be_bytes([raw[0], raw[1]]);
                                 let total = u16::from_be_bytes([raw[2], raw[3]]).max(1);
-                                p.recv_mod_total = Some(total);
-                                p.recv_mod_chunks.insert(idx, raw[4..].to_vec());
+                                let admissible = mod_list_chunk_admissible(idx, total, raw.len() - 4);
+                                if admissible {
+                                    if p.recv_mod_total.is_some_and(|t| t != total) {
+                                        p.recv_mod_chunks.clear();
+                                    }
+                                    p.recv_mod_total = Some(total);
+                                    p.recv_mod_chunks.insert(idx, raw[4..].to_vec());
+                                }
 
-                                if p.recv_mod_chunks.len() == total as usize {
+                                if admissible && p.recv_mod_chunks.len() == total as usize {
                                     let ack_pkt = p.seal_or_plain(PKT_MODS_ACK, b"ok");
                                     let _ = sock.send_to(&ack_pkt, from);
 
@@ -1592,6 +1607,12 @@ fn zip_dir_recursive<W: Write + std::io::Seek>(
     Ok(())
 }
 
+/// Whether a received Mod-manifest chunk may be stored: index inside the
+/// declared total, total and chunk size within limits.
+fn mod_list_chunk_admissible(idx: u16, total: u16, data_len: usize) -> bool {
+    total <= MAX_MOD_LIST_CHUNKS && idx < total && data_len <= MOD_LIST_CHUNK_SIZE
+}
+
 /// Whether a received Mod file chunk may be stored. A chunk is accepted only while
 /// a sync request we sent is still open, for at most as many files as we asked for,
 /// within the size limit, and with a bounded number of files in flight.
@@ -1630,6 +1651,14 @@ mod tests {
         assert!(!super::file_chunk_admissible(2, expired, now, 0, None, 0, 4, 1024));
         // Open request accepts.
         assert!(super::file_chunk_admissible(2, open, now, 0, None, 0, 4, 1024));
+    }
+
+    #[test]
+    fn mod_list_chunks_are_bounded() {
+        assert!(super::mod_list_chunk_admissible(0, 3, super::MOD_LIST_CHUNK_SIZE));
+        assert!(!super::mod_list_chunk_admissible(3, 3, 10));
+        assert!(!super::mod_list_chunk_admissible(0, super::MAX_MOD_LIST_CHUNKS + 1, 10));
+        assert!(!super::mod_list_chunk_admissible(0, 3, super::MOD_LIST_CHUNK_SIZE + 1));
     }
 
     #[test]
