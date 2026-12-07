@@ -18,7 +18,7 @@ use crate::macos_menu::{drain_menu_actions, install_native_macos_menu, switch_to
 use crate::companion::{
     companion_cache_dir, compute_derived, ensure_companion_in_profile, inspect_companion_status,
     install_companion_to_game_dir, load_all_cached_states, save_cached_state,
-    uninstall_companion_from_game_dir, STANDALONE_CONFIG_MENU_ID, CacheFreshness, CachedCompanionRecord, CompanionEvent,
+    uninstall_companion_from_game_dir, STANDALONE_CONFIG_MENU_ID, STANDALONE_CONFIG_MENU_NEXUS_ID, CacheFreshness, CachedCompanionRecord, CompanionEvent,
     builtin_stardew_items, CompanionGatewayClient, CompanionInstallStatus, GameItemEntry,
     GiveItemPayload, GodEditPayload, RawGameState,
     COMPANION_GATEWAY_BASE,
@@ -7904,7 +7904,7 @@ impl JunimoApp {
                     path,
                     version,
                     has_dll,
-                    gmcm_takeover,
+                    bridge_mode,
                 } => {
                     ui.horizontal_wrapped(|ui| {
                         pixel_badge(
@@ -7916,16 +7916,17 @@ impl JunimoApp {
                             if *has_dll { JUNIMO_SOFT } else { HONEY_SOFT },
                             if *has_dll { JUNIMO_GREEN } else { WOOD_DARK },
                         );
+                        let chosen = self.config.config_bridge_mode;
+                        let bridge_label = match (chosen, bridge_mode.as_str()) {
+                            (None, _) => "祝尼魔设置中心：待选择".to_string(),
+                            (Some(ConfigBridgeMode::Standalone), "sync") => {
+                                "祝尼魔设置中心：检测到独立设置菜单，已自动用同步模式".to_string()
+                            }
+                            (Some(m), _) => m.label().to_string(),
+                        };
                         pixel_badge(
                             ui,
-                            if *gmcm_takeover {
-                                ConfigBridgeMode::Builtin.label()
-                            } else {
-                                match self.config.config_bridge_mode {
-                                    Some(ConfigBridgeMode::Builtin) | None => "祝尼魔设置中心：待选择",
-                                    Some(m) => m.label(),
-                                }
-                            },
+                            &bridge_label,
                             HONEY_SOFT,
                             WOOD_DARK,
                         );
@@ -7962,36 +7963,39 @@ impl JunimoApp {
                 }
             }
 
-            // Junimo Config: how to coexist with a standalone in-game config menu
+            // Junimo Config: sync with an installed config menu, run standalone, or off
             ui.add_space(8.0);
             let mut bridge_choice: Option<ConfigBridgeMode> = None;
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("祝尼魔设置中心：").size(12.5).color(INK_PRIMARY));
                 let cur = self.config.config_bridge_mode;
-                let has_conflict = !self.config_bridge_conflict.is_empty();
                 let pick = |m: ConfigBridgeMode| if cur == Some(m) { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment };
-                if pixel_chip_button(ui, "内置模式", pick(ConfigBridgeMode::Builtin)).clicked() {
-                    bridge_choice = Some(ConfigBridgeMode::Builtin);
+                if pixel_chip_button(ui, "同步模式", pick(ConfigBridgeMode::Sync)).clicked() {
+                    bridge_choice = Some(ConfigBridgeMode::Sync);
                 }
-                if pixel_chip_button(ui, "同步模式", pick(ConfigBridgeMode::Mirror)).clicked() {
-                    bridge_choice = Some(ConfigBridgeMode::Mirror);
+                if pixel_chip_button(ui, "独立模式", pick(ConfigBridgeMode::Standalone)).clicked() {
+                    bridge_choice = Some(ConfigBridgeMode::Standalone);
                 }
                 if pixel_chip_button(ui, "关闭", pick(ConfigBridgeMode::Off)).clicked() {
                     bridge_choice = Some(ConfigBridgeMode::Off);
                 }
-                if has_conflict {
-                    ui.label(RichText::new("已检测到独立设置菜单").size(11.5).color(BERRY_WARN));
-                }
             });
+            ui.label(
+                RichText::new("同步：安装独立设置菜单，游戏里照常用它，伴生 MOD 复制一份到 JunimoBox 读写。独立：不装独立设置菜单，由伴生 MOD 直接接收其他 Mod 的设置。")
+                    .size(11.5)
+                    .color(INK_MUTED),
+            );
+            if !self.config_bridge_conflict.is_empty()
+                && self.config.config_bridge_mode == Some(ConfigBridgeMode::Standalone)
+            {
+                ui.label(
+                    RichText::new("已启用独立设置菜单，独立模式会自动改用同步模式。")
+                        .size(11.5)
+                        .color(BERRY_WARN),
+                );
+            }
             if let Some(mode) = bridge_choice {
-                if mode == ConfigBridgeMode::Builtin && !self.config_bridge_conflict.is_empty() {
-                    // Built-in mode needs the standalone menu removed: ask through the conflict dialog.
-                    self.config.config_bridge_mode = None;
-                    self.config.save();
-                    self.config_bridge_dialog_snoozed = false;
-                } else {
-                    self.apply_config_bridge_choice(mode);
-                }
+                self.apply_config_bridge_choice(mode);
             }
 
             ui.add_space(8.0);
@@ -10149,57 +10153,73 @@ impl JunimoApp {
         self.config_bridge_conflict = found;
     }
 
-    /// The conflict dialog shows while a standalone config menu is enabled and the user
-    /// has not chosen to keep it (sync mode) or to turn Junimo Config off.
+    /// Asks once which Junimo Config mode to use, after onboarding, while the
+    /// companion is enabled and no mode has been chosen yet.
     fn config_bridge_dialog_needed(&self) -> bool {
         !self.config_bridge_dialog_snoozed
+            && !self.show_onboarding
             && self.config.enable_companion_mod
-            && !self.config_bridge_conflict.is_empty()
-            && !matches!(
-                self.config.config_bridge_mode,
-                Some(ConfigBridgeMode::Mirror) | Some(ConfigBridgeMode::Off)
-            )
+            && self.config.config_bridge_mode.is_none()
+    }
+
+    /// Sync mode needs the standalone config menu: enable a library copy if there is
+    /// one, otherwise queue it for download from Nexus. Returns a status note.
+    fn ensure_standalone_config_menu_installed(&mut self) -> String {
+        if !self.config_bridge_conflict.is_empty() {
+            return "已检测到独立设置菜单".to_string();
+        }
+        let existing = self
+            .mods
+            .iter()
+            .find(|m| {
+                m.unique_ids
+                    .iter()
+                    .any(|u| u.eq_ignore_ascii_case(STANDALONE_CONFIG_MENU_ID))
+            })
+            .map(|m| m.dir_name.clone());
+        if let Some(dir) = existing {
+            self.profiles.set_enabled_in_active(&dir, true);
+            self.profiles.save();
+            return "已在当前方案里启用独立设置菜单".to_string();
+        }
+        let queued = self
+            .batch_update_queue
+            .iter()
+            .any(|(_, nid)| *nid == STANDALONE_CONFIG_MENU_NEXUS_ID);
+        if !queued {
+            self.batch_update_queue
+                .push_back(("Generic Mod Config Menu".to_string(), STANDALONE_CONFIG_MENU_NEXUS_ID));
+            self.pump_batch_update_queue();
+        }
+        "正在下载安装独立设置菜单".to_string()
     }
 
     fn apply_config_bridge_choice(&mut self, mode: ConfigBridgeMode) {
-        let mut failed: Vec<String> = Vec::new();
-        let mut removed = 0usize;
-        if mode == ConfigBridgeMode::Builtin {
-            // Remove every copy of the standalone menu from the library (enabled or not).
-            let targets: Vec<(String, PathBuf)> = self
-                .mods
-                .iter()
-                .filter(|m| {
-                    m.unique_ids
-                        .iter()
-                        .any(|u| u.eq_ignore_ascii_case(STANDALONE_CONFIG_MENU_ID))
-                })
-                .map(|m| (m.dir_name.clone(), m.path.clone()))
-                .collect();
-            for (dir, path) in targets {
-                match fs::remove_dir_all(&path) {
-                    Ok(()) => {
-                        self.profiles.remove_mod_from_all_profiles(&dir);
-                        removed += 1;
-                    }
-                    Err(e) => failed.push(format!("{}：{e}", path.display())),
-                }
-            }
-        }
-        if !failed.is_empty() {
-            self.reload_mods();
-            self.set_status(format!("删除独立设置菜单失败，未做更改：{}", failed.join("；")), true);
-            return;
-        }
         self.config.config_bridge_mode = Some(mode);
         self.config.save();
         self.config_bridge_dialog_snoozed = false;
-        self.reload_mods();
         let mut msg = match mode {
-            ConfigBridgeMode::Builtin => format!("已删除 {removed} 个独立设置菜单，改用祝尼魔设置中心"),
-            ConfigBridgeMode::Mirror => "已切换为同步模式：保留独立设置菜单，设置同步到 JunimoBox".to_string(),
+            ConfigBridgeMode::Sync => {
+                let note = self.ensure_standalone_config_menu_installed();
+                format!("已切换为同步模式：{note}，设置会同步到 JunimoBox")
+            }
+            ConfigBridgeMode::Standalone => {
+                if self.config_bridge_conflict.is_empty() {
+                    "已切换为独立模式：由伴生 MOD 直接接收其他 Mod 的设置".to_string()
+                } else {
+                    "已切换为独立模式；当前方案启用了独立设置菜单，会先自动用同步模式".to_string()
+                }
+            }
             ConfigBridgeMode::Off => "已关闭祝尼魔设置中心".to_string(),
         };
+        self.reload_mods();
+        if let Some(gd) = self.paths.game_dir.clone() {
+            if self.config.enable_companion_mod {
+                if let Ok(st) = install_companion_to_game_dir(&gd, self.config.config_bridge_mode) {
+                    self.companion_install_status = st;
+                }
+            }
+        }
         if self.smapi_proc.is_some() {
             msg.push_str("（重启游戏后生效）");
         }
@@ -10209,51 +10229,59 @@ impl JunimoApp {
     fn render_config_bridge_conflict_modal(&mut self, ctx: &egui::Context) {
         let mut choice: Option<ConfigBridgeMode> = None;
         let mut snooze = false;
-        let paths = self.config_bridge_conflict.clone();
+        let menu_present = !self.config_bridge_conflict.is_empty();
         let game_running = self.smapi_proc.is_some();
 
-        egui::Window::new("检测到设置菜单冲突")
+        egui::Window::new("选择祝尼魔设置中心的工作方式")
             .collapsible(false)
             .resizable(false)
             .default_width(580.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("你的 MOD 库里启用了一个独立的游戏内设置菜单 MOD。它和祝尼魔设置中心都会接管其他 Mod 的设置，不能同时以内置方式运行。请选择处理方式：")
+                    RichText::new("祝尼魔设置中心让你在 JunimoBox 里读写其他 Mod 的设置。请选择它和游戏内设置菜单的配合方式，之后可在「系统设置 › 伴生 MOD」里随时更改：")
                         .size(13.0)
                         .color(INK_PRIMARY),
                 );
-                ui.add_space(4.0);
-                for p in &paths {
-                    ui.label(RichText::new(format!("· {}", p.display())).size(11.5).color(INK_MUTED));
+                if menu_present {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("当前方案已启用独立设置菜单。")
+                            .size(12.0)
+                            .color(INK_MUTED),
+                    );
                 }
                 ui.add_space(10.0);
 
-                if pixel_button(ui, "1. 删除独立设置菜单，改用祝尼魔设置中心", PixelBtnStyle::Red).clicked() {
-                    choice = Some(ConfigBridgeMode::Builtin);
+                if pixel_button(ui, "1. 同步模式（推荐）", PixelBtnStyle::Green).clicked() {
+                    choice = Some(ConfigBridgeMode::Sync);
                 }
                 ui.label(
-                    RichText::new("从 MOD 库里永久删除上面的文件夹（所有方案一起移除，无法恢复）。")
+                    RichText::new(if menu_present {
+                        "游戏内照常用已装的设置菜单；伴生 MOD 用自己的身份复制一份，JunimoBox 里也能读写同样的设置。"
+                    } else {
+                        "自动下载安装独立设置菜单，游戏内照常用它；伴生 MOD 用自己的身份复制一份，JunimoBox 里也能读写同样的设置。"
+                    })
+                    .size(12.0)
+                    .color(INK_MUTED),
+                );
+                ui.add_space(8.0);
+
+                if pixel_button(ui, "2. 独立模式", PixelBtnStyle::Wood).clicked() {
+                    choice = Some(ConfigBridgeMode::Standalone);
+                }
+                ui.label(
+                    RichText::new("不装独立设置菜单，由伴生 MOD 直接接收其他 Mod 的设置，只在 JunimoBox 里调整。把设置菜单设为「必需前置」的 Mod 仍需要同步模式。")
                         .size(12.0)
                         .color(INK_MUTED),
                 );
                 ui.add_space(8.0);
 
-                if pixel_button(ui, "2. 保留独立设置菜单，同步设置到 JunimoBox（推荐）", PixelBtnStyle::Green).clicked() {
-                    choice = Some(ConfigBridgeMode::Mirror);
-                }
-                ui.label(
-                    RichText::new("游戏内照常使用原来的设置菜单；伴生 MOD 用自己的身份同步一份，JunimoBox 里也能读写同样的设置。")
-                        .size(12.0)
-                        .color(INK_MUTED),
-                );
-                ui.add_space(8.0);
-
-                if pixel_button(ui, "3. 关闭祝尼魔设置中心", PixelBtnStyle::Wood).clicked() {
+                if pixel_button(ui, "3. 关闭祝尼魔设置中心", PixelBtnStyle::Parchment).clicked() {
                     choice = Some(ConfigBridgeMode::Off);
                 }
                 ui.label(
-                    RichText::new("只保留独立设置菜单，JunimoBox 不再读写其他 Mod 的设置。之后可在「系统设置 › 伴生 MOD」里改回。")
+                    RichText::new("JunimoBox 不再读写其他 Mod 的设置。")
                         .size(12.0)
                         .color(INK_MUTED),
                 );

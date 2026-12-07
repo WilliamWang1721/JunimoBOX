@@ -109,17 +109,19 @@ impl BackupSettings {
     }
 }
 
-/// How JunimoBox's own in-game mod settings hub (Junimo Config) coexists with a
-/// separately installed standalone config-menu mod.
+/// How JunimoBox's in-game mod settings hub (Junimo Config) works. The companion
+/// always keeps its own UniqueID (`JunimoBox.Companion`) in every mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigBridgeMode {
-    /// JunimoBox's built-in settings hub serves other mods' config registrations
-    /// (the standalone menu mod has been removed).
-    Builtin,
-    /// Keep the standalone menu mod; the companion mirrors its registrations
-    /// so JunimoBox can still read and write those settings.
-    Mirror,
+    /// The standalone config-menu mod is installed and used in game; the companion
+    /// copies every registration so JunimoBox can read and write the same settings.
+    #[serde(alias = "mirror")]
+    Sync,
+    /// No standalone config-menu mod: the companion answers other mods' requests for
+    /// the config-menu API itself, so their settings still show in JunimoBox.
+    #[serde(alias = "builtin")]
+    Standalone,
     /// Turn JunimoBox's settings hub off entirely.
     Off,
 }
@@ -127,8 +129,8 @@ pub enum ConfigBridgeMode {
 impl ConfigBridgeMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Builtin => "祝尼魔设置中心：内置模式",
-            Self::Mirror => "祝尼魔设置中心：同步模式",
+            Self::Sync => "祝尼魔设置中心：同步模式",
+            Self::Standalone => "祝尼魔设置中心：独立模式",
             Self::Off => "祝尼魔设置中心：已关闭",
         }
     }
