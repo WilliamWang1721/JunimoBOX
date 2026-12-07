@@ -33,6 +33,16 @@ const PKT_FILE_CHUNK: &[u8; 4] = b"JBFT";
 const PKT_FILE_ACK: &[u8; 4] = b"JBFA";
 const PKT_LAN_BEACON: &[u8; 4] = b"JBLN";
 const CHUNK_SIZE: usize = 1024;
+/// Largest Mod ZIP accepted over a direct transfer, in chunks (64 MiB).
+const MAX_RECV_FILE_CHUNKS: u32 = 65_536;
+/// Incomplete Mod ZIPs one peer may have in flight at once.
+const MAX_CONCURRENT_RECV_FILES: usize = 2;
+/// Most Mods one sync request may pull in.
+const MAX_PULL_FILES: u32 = 64;
+/// How long a sync request stays open before the first chunk arrives.
+const PULL_REQUEST_TTL: Duration = Duration::from_secs(600);
+/// How long an accepted transfer may stall before it is dropped.
+const PULL_IDLE_TTL: Duration = Duration::from_secs(120);
 const MOD_LIST_CHUNK_SIZE: usize = 960;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -511,6 +521,10 @@ struct PeerSession {
     next_file_id: u16,
     active_send: Option<(u16, String, Vec<u8>, u32, u32, Instant)>,
     recv_files: HashMap<u16, (String, u32, Vec<Option<Vec<u8>>>)>,
+    /// Mod ZIPs this side asked for and still accepts (set only by our own RequestModSync).
+    pull_files_left: u32,
+    /// When the pull permission lapses; None means no transfer was requested.
+    pull_deadline: Option<Instant>,
 }
 
 impl PeerSession {
@@ -560,7 +574,15 @@ impl PeerSession {
             next_file_id: 1,
             active_send: None,
             recv_files: HashMap::new(),
+            pull_files_left: 0,
+            pull_deadline: None,
         }
+    }
+
+    fn clear_pull(&mut self) {
+        self.pull_files_left = 0;
+        self.pull_deadline = None;
+        self.recv_files.clear();
     }
 
     fn snapshot(&self) -> PeerHandshakeSnapshot {
@@ -935,6 +957,10 @@ fn run_coop_worker(
                             if let Ok(payload) = serde_json::to_vec(&ids) {
                                 let pkt = p.seal_or_plain(PKT_SYNC_REQ, &payload);
                                 let _ = sock.send_to(&pkt, addr);
+                                // Only now may this peer send us Mod files, and only as many as we asked for.
+                                p.recv_files.clear();
+                                p.pull_files_left = (ids.len() as u32).min(MAX_PULL_FILES);
+                                p.pull_deadline = Some(Instant::now() + PULL_REQUEST_TTL);
                                 let _ = tx.send(P2pEvent::Status(format!(
                                     "已向对方发起 {} 个缺失 Mod 的加密直连同步请求…",
                                     ids.len()
@@ -1002,6 +1028,14 @@ fn run_coop_worker(
                     let _ = sock.send_to(&pkt, addr);
                 }
                 p.last_mods_send = Instant::now();
+            }
+
+            // Drop a requested transfer that never started or stalled
+            if p.pull_deadline.is_some_and(|d| Instant::now() >= d) {
+                if !p.recv_files.is_empty() {
+                    let _ = tx.send(P2pEvent::Status("Mod 传输超时，已丢弃未完成的文件".into()));
+                }
+                p.clear_pull();
             }
 
             // Drive reliable chunked Mod ZIP transfer
@@ -1301,6 +1335,7 @@ fn run_coop_worker(
                         }
                     } else if tag == PKT_SYNC_REJ && p.crypto_confirmed {
                         if p.open_or_plain(PKT_SYNC_REJ, &buf[4..n]).is_some() {
+                            p.clear_pull();
                             let _ = tx.send(P2pEvent::SyncRejectedByPeer(from));
                         }
                     } else if tag == PKT_FILE_ACK && p.crypto_confirmed {
@@ -1340,7 +1375,24 @@ fn run_coop_worker(
                                 let idx = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]);
                                 let total = u32::from_be_bytes([raw[6], raw[7], raw[8], raw[9]]).max(1);
                                 let name_len = u16::from_be_bytes([raw[10], raw[11]]) as usize;
-                                if 12 + name_len <= raw.len() && total <= 65536 {
+                                let known = p.recv_files.get(&fid).map(|e| e.1);
+                                let admissible = 12 + name_len <= raw.len()
+                                    && file_chunk_admissible(
+                                        p.pull_files_left,
+                                        p.pull_deadline,
+                                        Instant::now(),
+                                        p.recv_files.len(),
+                                        known,
+                                        idx,
+                                        total,
+                                        raw.len() - 12 - name_len,
+                                    );
+                                if admissible {
+                                    p.pull_deadline = Some(
+                                        p.pull_deadline
+                                            .unwrap_or_else(Instant::now)
+                                            .max(Instant::now() + PULL_IDLE_TTL),
+                                    );
                                     let name = String::from_utf8_lossy(&raw[12..12 + name_len]).into_owned();
                                     let data = raw[12 + name_len..].to_vec();
                                     let mut ack_raw = [0u8; 6];
@@ -1367,6 +1419,10 @@ fn run_coop_worker(
                                     }
                                     if got == entry.1 as usize {
                                         if let Some((done_name, _, chunks)) = p.recv_files.remove(&fid) {
+                                            p.pull_files_left = p.pull_files_left.saturating_sub(1);
+                                            if p.pull_files_left == 0 {
+                                                p.clear_pull();
+                                            }
                                             let mut full = Vec::new();
                                             for c in chunks.into_iter().flatten() {
                                                 full.extend_from_slice(&c);
@@ -1536,8 +1592,62 @@ fn zip_dir_recursive<W: Write + std::io::Seek>(
     Ok(())
 }
 
+/// Whether a received Mod file chunk may be stored. A chunk is accepted only while
+/// a sync request we sent is still open, for at most as many files as we asked for,
+/// within the size limit, and with a bounded number of files in flight.
+#[allow(clippy::too_many_arguments)]
+fn file_chunk_admissible(
+    pull_files_left: u32,
+    pull_deadline: Option<Instant>,
+    now: Instant,
+    in_flight: usize,
+    known_total: Option<u32>,
+    idx: u32,
+    total: u32,
+    data_len: usize,
+) -> bool {
+    let open = pull_files_left > 0 && pull_deadline.is_some_and(|d| now < d);
+    if !open || total == 0 || total > MAX_RECV_FILE_CHUNKS || idx >= total || data_len > CHUNK_SIZE {
+        return false;
+    }
+    match known_total {
+        Some(t) => t == total,
+        None => in_flight < MAX_CONCURRENT_RECV_FILES && in_flight < pull_files_left as usize,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_chunks_need_an_open_request() {
+        let now = Instant::now();
+        let open = Some(now + Duration::from_secs(60));
+        let expired = Some(now - Duration::from_secs(1));
+        // Nothing requested: refuse, even a well-formed chunk.
+        assert!(!super::file_chunk_admissible(0, None, now, 0, None, 0, 4, 1024));
+        assert!(!super::file_chunk_admissible(0, open, now, 0, None, 0, 4, 1024));
+        // Request lapsed.
+        assert!(!super::file_chunk_admissible(2, expired, now, 0, None, 0, 4, 1024));
+        // Open request accepts.
+        assert!(super::file_chunk_admissible(2, open, now, 0, None, 0, 4, 1024));
+    }
+
+    #[test]
+    fn file_chunks_are_bounded() {
+        let now = Instant::now();
+        let open = Some(now + Duration::from_secs(60));
+        // Oversized file, bad index, oversized chunk.
+        assert!(!super::file_chunk_admissible(2, open, now, 0, None, 0, super::MAX_RECV_FILE_CHUNKS + 1, 10));
+        assert!(!super::file_chunk_admissible(2, open, now, 0, None, 4, 4, 10));
+        assert!(!super::file_chunk_admissible(2, open, now, 0, None, 0, 4, super::CHUNK_SIZE + 1));
+        // No more new files than asked for, nor than the in-flight cap.
+        assert!(!super::file_chunk_admissible(1, open, now, 1, None, 0, 4, 10));
+        assert!(!super::file_chunk_admissible(9, open, now, super::MAX_CONCURRENT_RECV_FILES, None, 0, 4, 10));
+        // A file already in flight keeps going, but its size can't change.
+        assert!(super::file_chunk_admissible(1, open, now, 1, Some(4), 3, 4, 10));
+        assert!(!super::file_chunk_admissible(1, open, now, 1, Some(4), 3, 5, 10));
+    }
+
     use super::*;
 
     #[test]
