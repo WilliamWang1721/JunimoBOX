@@ -136,6 +136,23 @@ impl ConfigBridgeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Preview,
+}
+
+impl UpdateChannel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "正式版 (Stable)",
+            Self::Preview => "预览版 (Preview)",
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     pub game_dir: Option<PathBuf>,
@@ -204,6 +221,12 @@ pub struct AppConfig {
     /// When installing a new version of an existing Mod, archive and keep the previous version.
     #[serde(default = "default_true")]
     pub keep_old_mod_version: bool,
+    #[serde(default)]
+    pub update_channel: UpdateChannel,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub enable_ui_sfx: bool,
 }
 
 

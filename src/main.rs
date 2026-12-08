@@ -35,6 +35,7 @@ mod tailscale;
 mod perf;
 mod profiler_debug;
 mod self_update;
+mod sfx;
 mod pixel_icons;
 mod presets;
 mod seasons;
