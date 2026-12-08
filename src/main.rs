@@ -64,13 +64,18 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("JunimoBox · 星露谷助手")
+        .with_inner_size([1120.0, 760.0])
+        .with_min_inner_size([860.0, 580.0])
+        .with_transparent(false)
+        .with_drag_and_drop(true);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("JunimoBox · 星露谷助手")
-            .with_inner_size([1120.0, 760.0])
-            .with_min_inner_size([860.0, 580.0])
-            .with_transparent(false)
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
 
@@ -79,4 +84,19 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(app::JunimoApp::new(cc)))),
     )
+}
+
+fn load_window_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/AppIcon.png");
+    let img = image::load_from_memory(bytes).ok()?.resize_exact(
+        256,
+        256,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let rgba = img.to_rgba8();
+    Some(egui::IconData {
+        rgba: rgba.into_raw(),
+        width: 256,
+        height: 256,
+    })
 }

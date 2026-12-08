@@ -106,6 +106,34 @@ pub fn install_native_macos_menu() {
             f(obj, s)
         }
 
+        unsafe fn set_dock_icon(ns_app: Id) {
+            if ns_app.is_null() {
+                return;
+            }
+            let png = include_bytes!("../assets/AppIcon.png");
+            let data_cls = cls("NSData");
+            let img_cls = cls("NSImage");
+            if data_cls.is_null() || img_cls.is_null() {
+                return;
+            }
+            let f_data: extern "C" fn(Id, Sel, *const c_void, usize) -> Id =
+                std::mem::transmute(objc_msgSend as *const ());
+            let ns_data = f_data(
+                data_cls,
+                sel("dataWithBytes:length:"),
+                png.as_ptr() as *const c_void,
+                png.len(),
+            );
+            if ns_data.is_null() {
+                return;
+            }
+            let alloc = msg0(img_cls, sel("alloc"));
+            let ns_img = msg1_id(alloc, sel("initWithData:"), ns_data);
+            if !ns_img.is_null() {
+                let _ = msg1_id(ns_app, sel("setApplicationIconImage:"), ns_img);
+            }
+        }
+
         unsafe fn nsstring(text: &str) -> Id {
             let ns_str_cls = cls("NSString");
             let c = CString::new(text).unwrap_or_else(|_| CString::new("").unwrap());
@@ -202,6 +230,7 @@ pub fn install_native_macos_menu() {
 
         pub unsafe fn setup_menu() {
             let ns_app = msg0(cls("NSApplication"), sel("sharedApplication"));
+            set_dock_icon(ns_app);
             if ns_app.is_null() {
                 return;
             }
