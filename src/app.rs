@@ -91,7 +91,7 @@ use crate::env_check::{spawn_silent_env_check, EnvCheckReport, IssueSeverity};
 use crate::vfs::{sync_vfs_overwrite_on_exit, VfsSummary};
 use crate::theme::{
     draw_pixel_junimo, metro_tile, page_header_banner, paint_desk_pattern, paint_sidebar_wood_grain,
-    pixel_badge, pixel_bold_label, pixel_button, pixel_button_sized, pixel_chip_button,
+    paint_pixel_check, paint_pixel_flag, pixel_badge, pixel_bold_label, pixel_button, pixel_button_sized, pixel_checkbox, pixel_chip_button, pixel_select_chip,
     pixel_kpi_card, pixel_perf_bars, pixel_pie_chart, pixel_progress_bar, format_gold_compact, pixel_search_box, truncate_ellipsis,
     show_pixel_toast, sidebar_calendar_hud, sidebar_garden_strip, sidebar_pixel_tab_with_icon, stardew_card, stardew_gold_coin_bar,
     stardew_hero_button, stardew_mod_card, stardew_panel, stardew_stage_flowchart, toggle_switch, PixelBtnStyle, BERRY_SOFT, BERRY_WARN,
@@ -339,6 +339,7 @@ pub struct JunimoApp {
     show_changelog_modal: bool,
     app_icon_texture: Option<egui::TextureHandle>,
     settings_category: usize,
+    show_lang_modal: bool,
     show_save_dir_modal: bool,
     pending_save_action: Option<PendingSaveAction>,
 
@@ -708,6 +709,7 @@ impl JunimoApp {
             show_changelog_modal: show_changelog_on_start,
             app_icon_texture: None,
             settings_category: 0,
+            show_lang_modal: false,
             show_save_dir_modal: false,
             pending_save_action: None,
             mod_org: ModOrgStore::load(),
@@ -2916,6 +2918,7 @@ impl eframe::App for JunimoApp {
             });
 
         self.render_auto_update_modal(ctx);
+        self.render_lang_modal(ctx);
         self.render_changelog_modal(ctx);
         self.render_save_dir_modal(ctx);
         self.render_mod_org_modals(ctx);
@@ -3585,7 +3588,7 @@ impl JunimoApp {
                             Vec2::new(190.0, 26.0),
                             egui::TextEdit::singleline(&mut self.new_profile_name).hint_text("新方案名称"),
                         );
-                        ui.checkbox(&mut self.new_profile_copy_current, "复制当前启用项");
+                        pixel_checkbox(ui, &mut self.new_profile_copy_current, "复制当前启用项");
                         if pixel_chip_button(ui, "创建", PixelBtnStyle::Green).clicked()
                             && !self.new_profile_name.trim().is_empty()
                         {
@@ -3698,8 +3701,7 @@ impl JunimoApp {
                 if pixel_chip_button(ui, "管理标签与分类", PixelBtnStyle::Gold).clicked() {
                     self.show_tag_manager_modal = true;
                 }
-                if ui
-                    .checkbox(&mut self.config.keep_old_mod_version, "安装新版保留旧版")
+                if pixel_checkbox(ui, &mut self.config.keep_old_mod_version, "安装新版保留旧版")
                     .changed()
                 {
                     self.config.save();
@@ -4419,9 +4421,9 @@ impl JunimoApp {
                             ui.add_space(10.0);
                             let mut changed = false;
                             ui.horizontal_wrapped(|ui| {
-                                changed |= ui.checkbox(&mut self.config.backup.on_launch, "启动前").changed();
-                                changed |= ui.checkbox(&mut self.config.backup.on_mod_action, "Mod变动前").changed();
-                                changed |= ui.checkbox(&mut self.config.backup.periodic_enabled, "定时").changed();
+                                changed |= pixel_checkbox(ui, &mut self.config.backup.on_launch, "启动前").changed();
+                                changed |= pixel_checkbox(ui, &mut self.config.backup.on_mod_action, "Mod变动前").changed();
+                                changed |= pixel_checkbox(ui, &mut self.config.backup.periodic_enabled, "定时").changed();
                                 if self.config.backup.periodic_enabled {
                                     changed |= ui
                                         .add(egui::DragValue::new(&mut self.config.backup.periodic_minutes).range(5..=60).suffix("分"))
@@ -5170,7 +5172,7 @@ impl JunimoApp {
                             }
                         }
                         ui.add_space(8.0);
-                        ui.checkbox(&mut self.coop_encrypt_traffic, "端到端加密 (X25519 + ChaCha20-Poly1305)");
+                        pixel_checkbox(ui, &mut self.coop_encrypt_traffic, "端到端加密 (X25519 + ChaCha20-Poly1305)");
                     });
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
@@ -5880,7 +5882,7 @@ impl JunimoApp {
                     ui.horizontal_wrapped(|ui| {
                         for m in &self.mods {
                             let mut c = self.preset_selected_dirs.contains(&m.dir_name);
-                            if ui.checkbox(&mut c, &m.name).changed() {
+                            if pixel_checkbox(ui, &mut c, &m.name).changed() {
                                 if c {
                                     self.preset_selected_dirs.insert(m.dir_name.clone());
                                 } else {
@@ -6252,34 +6254,47 @@ impl JunimoApp {
                     );
                 };
 
+                // Clear category banner for the active settings group
+                let (cat_title, cat_desc) = categories
+                    .get(self.settings_category)
+                    .map(|&(_, t, d)| (t, d))
+                    .unwrap_or(("常规与语言", "界面语言、输入法、翻译与导入"));
+                let cat_icon = match self.settings_category {
+                    0 => PixelIcon::Book,
+                    1 => PixelIcon::SaveBox,
+                    2 => PixelIcon::Sparkle,
+                    3 => PixelIcon::Junimo,
+                    4 => PixelIcon::Chest,
+                    _ => PixelIcon::Scroll,
+                };
+                stardew_card(ui, HONEY_SOFT, WOOD_BORDER, |ui| {
+                    ui.set_min_width((full_w - 28.0).max(460.0));
+                    ui.horizontal(|ui| {
+                        draw_pixel_icon(ui, cat_icon, 2.2);
+                        ui.add_space(4.0);
+                        ui.vertical(|ui| {
+                            pixel_bold_label(ui, cat_title, 16.0, INK_PRIMARY);
+                            ui.label(RichText::new(crate::i18n::localize_str(cat_desc).as_ref()).size(12.0).color(INK_MUTED));
+                        });
+                    });
+                });
+                ui.add_space(gap);
+
                 match self.settings_category {
                     // Category 0: General & Language
                     0 => {
                         uniform_card(ui, &mut |ui| {
-                            ui.horizontal_wrapped(|ui| {
+                            ui.horizontal(|ui| {
                                 pixel_bold_label(ui, "界面语言 (Language)", 15.5, INK_PRIMARY);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let cur_lang = i18n::active_lang();
-                                    for lang in AppLang::all().into_iter().rev() {
-                                        if pixel_chip_button(
-                                            ui,
-                                            lang.label(),
-                                            if cur_lang == lang { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                                        )
-                                        .clicked()
-                                        {
-                                            i18n::set_active_lang(lang);
-                                            self.config.ui_lang = lang.code().to_string();
-                                            if lang.is_chinese() {
-                                                self.wiki.lang = WikiLang::Zh;
-                                                self.config.wiki_lang = "zh".to_string();
-                                            } else {
-                                                self.wiki.lang = WikiLang::En;
-                                                self.config.wiki_lang = "en".to_string();
-                                            }
-                                            self.config.save();
-                                        }
+                                    if pixel_chip_button(ui, "切换语言", PixelBtnStyle::Gold).clicked() {
+                                        self.show_lang_modal = true;
                                     }
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(cur_lang.label()).size(13.0).color(INK_PRIMARY));
+                                    let (flag_rect, _) = ui.allocate_exact_size(Vec2::new(24.0, 16.0), egui::Sense::hover());
+                                    paint_pixel_flag(ui.painter(), flag_rect, cur_lang);
                                 });
                             });
                         });
@@ -6376,8 +6391,7 @@ impl JunimoApp {
                                 });
                             });
                             ui.add_space(6.0);
-                            if ui
-                                .checkbox(&mut self.config.keep_old_mod_version, "安装/更新 Mod 时自动归档保留旧版本（支持版本管理器随时切换）")
+                            if pixel_checkbox(ui, &mut self.config.keep_old_mod_version, "安装/更新 Mod 时自动归档保留旧版本（支持版本管理器随时切换）")
                                 .changed()
                             {
                                 self.config.save();
@@ -6665,7 +6679,7 @@ impl JunimoApp {
                                     }
                                 }
                                 ui.add_space(8.0);
-                                if ui.checkbox(&mut self.config.auto_check_updates, "启动时自动检测更新").changed() {
+                                if pixel_checkbox(ui, &mut self.config.auto_check_updates, "启动时自动检测更新").changed() {
                                     self.config.save();
                                 }
                             });
@@ -6770,6 +6784,93 @@ impl JunimoApp {
                         });
                     }
                 }
+            });
+    }
+
+    fn render_lang_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_lang_modal {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("lang_modal_dim")))
+            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+
+        egui::Area::new(egui::Id::new("lang_modal_card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(500.0);
+                stardew_panel(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_pixel_icon(ui, PixelIcon::Book, 2.2);
+                        pixel_bold_label(ui, "选择界面语言", 17.0, INK_PRIMARY);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
+                                self.show_lang_modal = false;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(crate::i18n::tr(
+                            "点击任意语言立即切换界面与内置百科默认语言。",
+                            "點擊任意語言立即切換介面與內建百科預設語言。",
+                            "Choose a display language for JunimoBOX and the built-in Wiki.",
+                        ))
+                        .size(12.0)
+                        .color(INK_MUTED),
+                    );
+                    ui.add_space(10.0);
+                    let cur_lang = i18n::active_lang();
+                    let langs = AppLang::all();
+                    let card_w = 224.0;
+                    for pair in langs.chunks(2) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            for &lang in pair {
+                                let active = cur_lang == lang;
+                                let bg = if active { JUNIMO_SOFT } else { CREAM_CARD };
+                                let border = if active { JUNIMO_GREEN } else { WOOD_BORDER };
+                                let tile_min = ui.cursor().min;
+                                metro_tile(ui, card_w, 46.0, bg, Some(border), |ui| {
+                                    ui.horizontal_centered(|ui| {
+                                        let (fr, _) = ui.allocate_exact_size(Vec2::new(26.0, 18.0), egui::Sense::hover());
+                                        paint_pixel_flag(ui.painter(), fr, lang);
+                                        ui.add_space(6.0);
+                                        ui.label(RichText::new(lang.label()).size(13.5).color(INK_PRIMARY));
+                                        if active {
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                let (cr, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), egui::Sense::hover());
+                                                paint_pixel_check(ui.painter(), cr.center(), 10.5, JUNIMO_GREEN);
+                                            });
+                                        }
+                                    });
+                                });
+                                let resp = ui
+                                    .interact(
+                                        egui::Rect::from_min_size(tile_min, Vec2::new(card_w, 46.0)),
+                                        egui::Id::new(("lang_pick_tile", lang.code())),
+                                        egui::Sense::click(),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                if resp.clicked() {
+                                    i18n::set_active_lang(lang);
+                                    self.config.ui_lang = lang.code().to_string();
+                                    if lang.is_chinese() {
+                                        self.wiki.lang = WikiLang::Zh;
+                                        self.config.wiki_lang = "zh".to_string();
+                                    } else {
+                                        self.wiki.lang = WikiLang::En;
+                                        self.config.wiki_lang = "en".to_string();
+                                    }
+                                    self.config.save();
+                                    self.show_lang_modal = false;
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                });
             });
     }
 
@@ -7412,7 +7513,7 @@ impl JunimoApp {
                                 pixel_badge(ui, "已安装 ✓", JUNIMO_SOFT, JUNIMO_GREEN);
                             } else {
                                 let mut checked = self.essential_selected.contains(&def.nexus_id);
-                                if ui.checkbox(&mut checked, "").changed() {
+                                if pixel_checkbox(ui, &mut checked, "").changed() {
                                     if checked {
                                         self.essential_selected.insert(def.nexus_id);
                                     } else {
@@ -7572,7 +7673,7 @@ fn render_json_visual_fields(ui: &mut egui::Ui, val: &mut Value, prefix: &str) {
             let label = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
             match v {
                 Value::Bool(b) => {
-                    ui.checkbox(b, &label);
+                    pixel_checkbox(ui, b, &label);
                 }
                 Value::Number(n) => {
                     ui.horizontal(|ui| {
@@ -9663,8 +9764,8 @@ impl JunimoApp {
                                             self.profit_method = pm;
                                         }
                                     }
-                                    ui.checkbox(&mut self.profit_tiller, "耕种者(+10%)");
-                                    ui.checkbox(&mut self.calc_artisan, "工匠(+40%)");
+                                    pixel_checkbox(ui, &mut self.profit_tiller, "耕种者(+10%)");
+                                    pixel_checkbox(ui, &mut self.calc_artisan, "工匠(+40%)");
                                 });
                                 ui.add_space(6.0);
 
@@ -10036,9 +10137,9 @@ impl JunimoApp {
 
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.config.cloud_sync.sync_saves, "同步存档");
-                ui.checkbox(&mut self.config.cloud_sync.sync_mods, "同步 MOD 库");
-                ui.checkbox(&mut self.config.cloud_sync.sync_config, "同步 JunimoBox 配置");
+                pixel_checkbox(ui, &mut self.config.cloud_sync.sync_saves, "同步存档");
+                pixel_checkbox(ui, &mut self.config.cloud_sync.sync_mods, "同步 MOD 库");
+                pixel_checkbox(ui, &mut self.config.cloud_sync.sync_config, "同步 JunimoBox 配置");
                 ui.add_space(8.0);
                 let busy = self.cloud_sync_rx.is_some();
                 let clicked = pixel_chip_button(ui, if busy { "同步中" } else { "⬆ 上传至云端" }, PixelBtnStyle::Green).clicked();
@@ -10868,9 +10969,9 @@ impl JunimoApp {
             });
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.farm_planner.show_sprinkler_overlay, "显示洒水器灌溉区");
-                ui.checkbox(&mut self.farm_planner.show_scarecrow_overlay, "显示稻草人防护区");
-                ui.checkbox(&mut self.farm_planner.show_junimo_overlay, "显示祝尼魔收获区");
+                pixel_checkbox(ui, &mut self.farm_planner.show_sprinkler_overlay, "显示洒水器灌溉区");
+                pixel_checkbox(ui, &mut self.farm_planner.show_scarecrow_overlay, "显示稻草人防护区");
+                pixel_checkbox(ui, &mut self.farm_planner.show_junimo_overlay, "显示祝尼魔收获区");
                 ui.separator();
                 pixel_badge(ui, &format!("农田 {crops}（已灌溉 {watered}）"), JUNIMO_SOFT, JUNIMO_GREEN);
                 pixel_badge(ui, &format!("洒水器 {sprinklers} · 建筑 {buildings}"), HONEY_SOFT, WOOD_DARK);

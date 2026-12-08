@@ -783,12 +783,26 @@ pub fn toggle_switch(ui: &mut Ui, on: bool) -> Response {
 /// Sharp pixel badge tag with crisp dark outline.
 pub fn pixel_badge(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) -> Response {
     let loc = crate::i18n::localize_str(text);
-    let text = loc.as_ref();
+    let raw = loc.as_ref();
+    let has_check = raw.starts_with("✓ ") || raw.ends_with(" ✓") || raw == "✓";
+    let clean = raw.trim_start_matches("✓ ").trim_end_matches(" ✓");
+    let clean = if raw == "✓" { "" } else { clean };
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let resp = Frame::new()
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(12.5).color(fg));
+            if has_check {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let (cr, _) = ui.allocate_exact_size(Vec2::new(10.0, 12.0), Sense::hover());
+                    paint_pixel_check(ui.painter(), cr.center(), 9.0, fg);
+                    if !clean.is_empty() {
+                        ui.label(egui::RichText::new(clean).size(12.5).color(fg));
+                    }
+                });
+            } else {
+                ui.label(egui::RichText::new(clean).size(12.5).color(fg));
+            }
         })
         .response;
     let r = resp.rect;
@@ -1049,18 +1063,249 @@ pub fn show_pixel_toast(ctx: &egui::Context, msg: &str, is_err: bool) -> bool {
     dismissed
 }
 
-/// Crisp double-pass bold pixel text (makes Mod names pop cleanly without blur).
+fn has_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+        )
+    })
+}
+
+/// Crisp pixel bold label. Avoids horizontal double-strike on small dense CJK
+/// glyphs (<= 15.5px, e.g. 「工具棚」) so 12px pixel glyphs never blur into solid blocks.
 pub fn pixel_bold_label(ui: &mut Ui, text: &str, size: f32, color: Color32) {
     let loc = crate::i18n::localize_str(text);
-    let text = loc.as_ref();
+    let raw = loc.as_ref();
+    let (lead_check, clean) = if let Some(rest) = raw.strip_prefix("✓ ") {
+        (true, rest)
+    } else {
+        (false, raw)
+    };
+    let check_w = if lead_check { size * 0.9 + 4.0 } else { 0.0 };
     let font = FontId::new(size, FontFamily::Proportional);
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), color);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 2.0, galley.size().y + 2.0), Sense::hover());
+    let galley = ui.painter().layout_no_wrap(clean.to_string(), font.clone(), color);
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(galley.size().x + check_w + 2.0, galley.size().y + 2.0),
+        Sense::hover(),
+    );
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
-        p.text(Pos2::new(rect.left(), rect.center().y), Align2::LEFT_CENTER, text, font.clone(), color);
-        p.text(Pos2::new(rect.left() + 0.9, rect.center().y), Align2::LEFT_CENTER, text, font, color);
+        if lead_check {
+            paint_pixel_check(p, Pos2::new(rect.left() + size * 0.45, rect.center().y), (size * 0.72).clamp(8.0, 14.0), color);
+        }
+        let tx = rect.left() + check_w;
+        if size <= 15.5 && has_cjk(clean) {
+            // Subtle crisp vertical shadow keeps dense CJK strokes razor-sharp.
+            let shadow = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 38);
+            p.text(Pos2::new(tx, rect.center().y + 0.8), Align2::LEFT_CENTER, clean, font.clone(), shadow);
+            p.text(Pos2::new(tx, rect.center().y), Align2::LEFT_CENTER, clean, font, color);
+        } else {
+            p.text(Pos2::new(tx, rect.center().y), Align2::LEFT_CENTER, clean, font.clone(), color);
+            p.text(Pos2::new(tx + 0.75, rect.center().y), Align2::LEFT_CENTER, clean, font, color);
+        }
     }
+}
+
+/// Crisp custom-painted pixel checkmark (replaces Unicode ✓ which is missing in pixel fonts).
+pub fn paint_pixel_check(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let px = (size / 7.0).clamp(1.2, 2.6);
+    let ox = (center.x - px * 3.5).round();
+    let oy = (center.y - px * 3.0).round();
+    // 7x6 pixel checkmark bitmap
+    const PIXELS: [(f32, f32); 9] = [
+        (0.0, 3.0), (1.0, 4.0), (2.0, 5.0),
+        (3.0, 4.0), (4.0, 3.0), (5.0, 2.0), (6.0, 1.0),
+        (2.0, 4.0), (3.0, 3.0),
+    ];
+    for (cx, cy) in PIXELS {
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(ox + cx * px, oy + cy * px), Vec2::splat(px.ceil())),
+            0.0,
+            color,
+        );
+    }
+}
+
+/// Stardew pixel-style checkbox replacing native egui `ui.checkbox`.
+pub fn pixel_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
+    let loc = crate::i18n::localize_str(label);
+    let text = loc.as_ref();
+    let box_side = 16.0_f32;
+    let font = FontId::new(13.0, FontFamily::Proportional);
+    let galley = if text.is_empty() {
+        None
+    } else {
+        Some(ui.painter().layout_no_wrap(text.to_string(), font.clone(), INK_PRIMARY))
+    };
+    let text_w = galley.as_ref().map(|g| g.size().x + 6.0).unwrap_or(0.0);
+    let h = galley.as_ref().map(|g| g.size().y.max(box_side + 2.0)).unwrap_or(box_side + 2.0);
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(box_side + text_w, h), Sense::click());
+    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let box_rect = Rect::from_min_size(
+            Pos2::new(rect.left(), rect.center().y - box_side * 0.5),
+            Vec2::splat(box_side),
+        );
+        let hovered = resp.hovered();
+        let fill = if *checked {
+            if hovered { JUNIMO_HI } else { JUNIMO_GREEN }
+        } else if hovered {
+            PARCHMENT_HI
+        } else {
+            PARCHMENT_INPUT
+        };
+        let mut sh = PixelShapes::new();
+        pixel_box(&mut sh, box_rect, fill, WOOD_OUTLINE, 1.5, 1.5);
+        let inner = box_rect.shrink(1.5);
+        sh.rect(
+            Rect::from_min_max(inner.min, Pos2::new(inner.right(), inner.top() + 1.5)),
+            if *checked { mix(JUNIMO_HI, Color32::WHITE, 0.35) } else { PARCHMENT_DIM },
+        );
+        let p = ui.painter();
+        sh.paint(p);
+        if *checked {
+            paint_pixel_check(p, box_rect.center(), 10.0, Color32::WHITE);
+        }
+        if !text.is_empty() {
+            p.text(
+                Pos2::new(box_rect.right() + 6.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                text,
+                font,
+                INK_PRIMARY,
+            );
+        }
+    }
+    resp
+}
+
+/// Selectable pixel chip button with custom-painted pixel checkmark when selected (zero tofu squares).
+pub fn pixel_select_chip(ui: &mut Ui, text: &str, selected: bool, style: PixelBtnStyle) -> Response {
+    let font = FontId::new(13.0, FontFamily::Proportional);
+    let loc = crate::i18n::localize_str(text);
+    let clean = loc.trim_start_matches("✓ ").trim_end_matches(" ✓");
+    let galley = ui.painter().layout_no_wrap(clean.to_string(), font.clone(), Color32::WHITE);
+    let check_pad = if selected { 14.0 } else { 0.0 };
+    let desired = Vec2::new(galley.size().x + 18.0 + check_pad, 26.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let (base, hi, lo, fg) = match style {
+            PixelBtnStyle::Green => (JUNIMO_GREEN, JUNIMO_HI, JUNIMO_LO, Color32::WHITE),
+            PixelBtnStyle::Gold => (GOLD_COIN, GOLD_HI, GOLD_LO, INK_PRIMARY),
+            PixelBtnStyle::Wood => (WOOD_MID, WOOD_LIGHT, WOOD_SHADOW, PARCHMENT_HI),
+            PixelBtnStyle::Red => (BERRY_WARN, BERRY_HI, BERRY_LO, Color32::WHITE),
+            PixelBtnStyle::Parchment => (PARCHMENT_INPUT, PARCHMENT_HI, PARCHMENT_SHADOW, INK_PRIMARY),
+        };
+        let pressed = response.is_pointer_button_down_on();
+        let hovered = response.hovered();
+        let fill = if pressed { lo } else if hovered { hi } else { base };
+        let body = if pressed { rect.translate(Vec2::new(0.0, 1.0)) } else { rect };
+        let mut sh = PixelShapes::new();
+        pixel_box(&mut sh, body, fill, WOOD_OUTLINE, 1.5, 2.0);
+        let p = ui.painter();
+        sh.paint(p);
+        if selected {
+            paint_pixel_check(p, Pos2::new(body.left() + 11.0, body.center().y), 9.5, fg);
+            p.text(Pos2::new(body.left() + 20.0, body.center().y), Align2::LEFT_CENTER, clean, font, fg);
+        } else {
+            p.text(body.center(), Align2::CENTER_CENTER, clean, font, fg);
+        }
+    }
+    response
+}
+
+/// Custom-painted pixel-art flag for each supported UI language (24x16 aspect).
+pub fn paint_pixel_flag(painter: &egui::Painter, rect: Rect, lang: crate::i18n::AppLang) {
+    use crate::i18n::AppLang;
+    let r = rect;
+    let w = r.width();
+    let h = r.height();
+    let x = r.left();
+    let y = r.top();
+    let fill = |rx: f32, ry: f32, rw: f32, rh: f32, c: Color32| {
+        painter.rect_filled(Rect::from_min_size(Pos2::new(x + rx, y + ry), Vec2::new(rw, rh)), 0.0, c);
+    };
+    let red = Color32::from_rgb(212, 42, 42);
+    let blue = Color32::from_rgb(36, 86, 178);
+    let navy = Color32::from_rgb(24, 52, 128);
+    let yellow = Color32::from_rgb(245, 206, 48);
+    let green = Color32::from_rgb(34, 148, 66);
+    let black = Color32::from_rgb(32, 32, 36);
+    let white = Color32::from_rgb(248, 248, 248);
+
+    match lang {
+        AppLang::ZhHans => {
+            fill(0.0, 0.0, w, h, red);
+            fill(w * 0.12, h * 0.18, w * 0.18, h * 0.28, yellow);
+            fill(w * 0.35, h * 0.12, w * 0.08, h * 0.12, yellow);
+            fill(w * 0.40, h * 0.28, w * 0.08, h * 0.12, yellow);
+            fill(w * 0.36, h * 0.44, w * 0.08, h * 0.12, yellow);
+        }
+        AppLang::ZhHant => {
+            fill(0.0, 0.0, w, h, red);
+            fill(0.0, 0.0, w * 0.5, h * 0.55, navy);
+            fill(w * 0.17, h * 0.16, w * 0.16, h * 0.24, white);
+        }
+        AppLang::En => {
+            for i in 0..7 {
+                let sy = (i as f32) * (h / 7.0);
+                fill(0.0, sy, w, (h / 7.0).ceil(), if i % 2 == 0 { red } else { white });
+            }
+            fill(0.0, 0.0, w * 0.45, h * 0.55, navy);
+            fill(w * 0.08, h * 0.14, w * 0.08, h * 0.1, white);
+            fill(w * 0.26, h * 0.14, w * 0.08, h * 0.1, white);
+            fill(w * 0.17, h * 0.32, w * 0.08, h * 0.1, white);
+        }
+        AppLang::Fr => {
+            fill(0.0, 0.0, w / 3.0, h, blue);
+            fill(w / 3.0, 0.0, w / 3.0, h, white);
+            fill(2.0 * w / 3.0, 0.0, w / 3.0 + 0.5, h, red);
+        }
+        AppLang::Ru => {
+            fill(0.0, 0.0, w, h / 3.0, white);
+            fill(0.0, h / 3.0, w, h / 3.0, blue);
+            fill(0.0, 2.0 * h / 3.0, w, h / 3.0 + 0.5, red);
+        }
+        AppLang::Es => {
+            fill(0.0, 0.0, w, h * 0.26, red);
+            fill(0.0, h * 0.26, w, h * 0.48, yellow);
+            fill(0.0, h * 0.74, w, h * 0.26 + 0.5, red);
+            fill(w * 0.22, h * 0.36, w * 0.14, h * 0.26, red);
+        }
+        AppLang::Ja => {
+            fill(0.0, 0.0, w, h, white);
+            let d = h * 0.52;
+            fill((w - d) * 0.5, (h - d) * 0.5, d, d, red);
+        }
+        AppLang::Ko => {
+            fill(0.0, 0.0, w, h, white);
+            let d = h * 0.46;
+            fill((w - d) * 0.5, (h - d) * 0.5, d, d * 0.5, red);
+            fill((w - d) * 0.5, h * 0.5, d, d * 0.5, blue);
+            fill(w * 0.12, h * 0.18, w * 0.14, h * 0.12, black);
+            fill(w * 0.74, h * 0.18, w * 0.14, h * 0.12, black);
+            fill(w * 0.12, h * 0.70, w * 0.14, h * 0.12, black);
+            fill(w * 0.74, h * 0.70, w * 0.14, h * 0.12, black);
+        }
+        AppLang::De => {
+            fill(0.0, 0.0, w, h / 3.0, black);
+            fill(0.0, h / 3.0, w, h / 3.0, red);
+            fill(0.0, 2.0 * h / 3.0, w, h / 3.0 + 0.5, yellow);
+        }
+        AppLang::PtBr => {
+            fill(0.0, 0.0, w, h, green);
+            fill(w * 0.20, h * 0.22, w * 0.60, h * 0.56, yellow);
+            let d = h * 0.38;
+            fill((w - d) * 0.5, (h - d) * 0.5, d, d, navy);
+        }
+    }
+    painter.rect_stroke(r, 0.0, Stroke::new(1.0, WOOD_OUTLINE), egui::StrokeKind::Inside);
 }
 
 /// Independent square Stardew action button (for "查更新" and "添加").
