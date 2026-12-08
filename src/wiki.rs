@@ -1489,7 +1489,19 @@ impl WikiManager {
                 self.searching = false;
                 self.search_rx = None;
                 match res {
-                    Ok(hits) => self.search_hits = hits,
+                    Ok(hits) => {
+                        let q_low = self.query.trim().to_lowercase();
+                        let auto_title = hits
+                            .iter()
+                            .find(|h| h.title.to_lowercase() == q_low)
+                            .or_else(|| hits.first())
+                            .map(|h| h.title.clone());
+                        self.search_hits = hits;
+                        if let Some(title) = auto_title {
+                            let lang = self.lang;
+                            self.open_page(lang, title, false, true);
+                        }
+                    }
                     Err(e) => self.last_error = Some(e),
                 }
                 ctx.request_repaint();

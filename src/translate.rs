@@ -59,6 +59,31 @@ impl TranslateManager {
         }
     }
 
+    
+    /// Enqueues all provided strings (including collapsed/unexpanded GMCM or JSON entries)
+    /// for async background translation and returns (translated_count, total_count).
+    pub fn enqueue_batch<'a>(&mut self, texts: impl IntoIterator<Item = &'a str>) -> (usize, usize) {
+        let mut total = 0usize;
+        let mut done = 0usize;
+        for raw in texts {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+                continue;
+            }
+            total += 1;
+            if self.cache.contains_key(trimmed) {
+                done += 1;
+            } else if self.inflight.insert(trimmed.to_string()) {
+                let _ = self.tx.send(trimmed.to_string());
+            }
+        }
+        (done, total)
+    }
+
+    pub fn has_inflight(&self) -> bool {
+        !self.inflight.is_empty()
+    }
+
     fn cache_path() -> PathBuf {
         AppConfig::data_root_dir().join("translations_zh.json")
     }

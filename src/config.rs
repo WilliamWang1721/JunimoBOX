@@ -238,6 +238,14 @@ pub struct AppConfig {
     pub compat_sync_interval_hours: u32,
     #[serde(default)]
     pub last_compat_sync_epoch: u64,
+    #[serde(default = "default_wiki_font_preset")]
+    pub wiki_font_preset: String,
+    #[serde(default = "default_wiki_font_size")]
+    pub wiki_font_size: f32,
+    #[serde(default)]
+    pub wiki_letter_spacing: f32,
+    #[serde(default)]
+    pub seen_view_guides: Vec<String>,
     #[serde(default)]
     pub wiki_recent_searches: Vec<String>,
     #[serde(default)]
@@ -539,3 +547,6 @@ fn default_ui_lang() -> String {
 }
 
 fn default_compat_sync_hours() -> u32 { 24 }
+
+fn default_wiki_font_preset() -> String { "default".to_string() }
+fn default_wiki_font_size() -> f32 { 14.0 }

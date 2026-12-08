@@ -384,6 +384,8 @@ pub struct JunimoApp {
     last_mods_watch_at: Instant,
     sleep_inhibitor: Option<crate::process_ctrl::SleepInhibitor>,
     pending_nxm_queue: VecDeque<String>,
+    gmcm_show_translated: bool,
+    view_guide_step: usize,
     show_save_dir_modal: bool,
     pending_save_action: Option<PendingSaveAction>,
 
@@ -766,6 +768,8 @@ impl JunimoApp {
             last_mods_watch_at: Instant::now(),
             sleep_inhibitor: None,
             pending_nxm_queue: VecDeque::new(),
+            gmcm_show_translated: true,
+            view_guide_step: 0,
             show_save_dir_modal: false,
             pending_save_action: None,
             mod_org: ModOrgStore::load(),
@@ -2465,13 +2469,42 @@ impl JunimoApp {
         let mut pending_gmcm_sets: Vec<(String, String, Value)> = Vec::new();
         let mut reset_gmcm_id: Option<String> = None;
         let mut save_cfg_now = false;
-        let auto_tr = self.config.auto_translate_zh;
+        // Collect ALL strings across GMCM options & nested config.json (including collapsed sections)
+        let mut all_translatable: Vec<String> = vec![mod_entry.name.clone()];
+        if let Some(g_idx) = live_gmcm_idx {
+            for opt in &self.gmcm_mods[g_idx].options {
+                all_translatable.push(opt.name.clone());
+                if !opt.tooltip.is_empty() {
+                    all_translatable.push(opt.tooltip.clone());
+                }
+            }
+        }
+        if let Some(val) = &self.mod_settings_cfg_val {
+            fn collect_json_keys(v: &Value, out: &mut Vec<String>) {
+                if let Some(map) = v.as_object() {
+                    for (k, child) in map {
+                        out.push(k.clone());
+                        collect_json_keys(child, out);
+                    }
+                }
+            }
+            collect_json_keys(val, &mut all_translatable);
+        }
+        let (tr_done, tr_total) = if self.gmcm_show_translated {
+            self.translator.enqueue_batch(all_translatable.iter().map(String::as_str))
+        } else {
+            (0, all_translatable.len())
+        };
+        let auto_tr = self.gmcm_show_translated;
+        if auto_tr && tr_done < tr_total {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
 
         egui::Area::new(egui::Id::new("unified_mod_settings_modal"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_width(600.0);
+                ui.set_width(620.0);
                 stardew_panel(ui, |ui| {
                     let title_zh = self.translator.get_or_request(&mod_entry.name, auto_tr).to_string();
                     ui.horizontal(|ui| {
@@ -2485,6 +2518,21 @@ impl JunimoApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
                                 close_modal = true;
+                            }
+                            if tr_total > 0 {
+                                let (pill_lbl, pill_style, pill_tip) = if !self.gmcm_show_translated {
+                                    ("翻译设置".to_string(), PixelBtnStyle::Parchment, "点击异步全量翻译并本地缓存")
+                                } else if tr_done < tr_total {
+                                    (format!("翻译中 {tr_done}/{tr_total}"), PixelBtnStyle::Gold, "正在异步翻译全部设置项（含折叠项），点击可切回原文")
+                                } else {
+                                    ("翻译完成".to_string(), PixelBtnStyle::Green, "已全量翻译并持久化缓存，再次点击一键恢复原文")
+                                };
+                                if pixel_chip_button(ui, &pill_lbl, pill_style)
+                                    .on_hover_text(pill_tip)
+                                    .clicked()
+                                {
+                                    self.gmcm_show_translated = !self.gmcm_show_translated;
+                                }
                             }
                         });
                     });
@@ -2667,21 +2715,40 @@ impl JunimoApp {
         if self.show_onboarding || self.tour.is_some() {
             return;
         }
+        let mut wiki_back = false;
+        let mut wiki_forward = false;
         ctx.input(|i| {
+            if self.view == ActiveView::Wiki {
+                let ime_back = i.modifiers.command
+                    && i.events.iter().any(|ev| matches!(ev, egui::Event::Text(t) if t == "【" || t == "["));
+                let ime_fwd = i.modifiers.command
+                    && i.events.iter().any(|ev| matches!(ev, egui::Event::Text(t) if t == "】" || t == "]"));
+                if (i.modifiers.command && i.key_pressed(Key::OpenBracket))
+                    || (i.modifiers.alt && i.key_pressed(Key::ArrowLeft))
+                    || ime_back
+                {
+                    wiki_back = true;
+                }
+                if (i.modifiers.command && i.key_pressed(Key::CloseBracket))
+                    || (i.modifiers.alt && i.key_pressed(Key::ArrowRight))
+                    || ime_fwd
+                {
+                    wiki_forward = true;
+                }
+            }
             if i.modifiers.command {
                 if i.key_pressed(Key::Num1) {
                     self.view = ActiveView::Home;
                 } else if i.key_pressed(Key::Num2) {
                     self.view = ActiveView::Mods;
                 } else if i.key_pressed(Key::Num3) {
-                    self.view = ActiveView::Mods;
-                    self.mods_sub_tab = 1;
+                    self.view = ActiveView::Dashboard;
                 } else if i.key_pressed(Key::Num4) {
                     self.view = ActiveView::P2p;
                 } else if i.key_pressed(Key::Num5) {
-                    self.view = ActiveView::Home;
-                } else if i.key_pressed(Key::Num6) {
                     self.view = ActiveView::Backup;
+                } else if i.key_pressed(Key::Num6) {
+                    self.view = ActiveView::Editor;
                 } else if i.key_pressed(Key::Num7) {
                     self.view = ActiveView::Editor;
                 }
@@ -3027,7 +3094,12 @@ impl eframe::App for JunimoApp {
                 }
                 match self.view {
                     ActiveView::Home => self.render_home_bento_view(ui),
-                    ActiveView::Dashboard | ActiveView::Checkup => self.render_farm_board(ui, ctx),
+                    ActiveView::Dashboard | ActiveView::Checkup => {
+                        let key = if self.view == ActiveView::Checkup { "checkup" } else { "farm" };
+                        let has_data = self.companion.connected || self.checkup_report.is_some();
+                        self.render_view_first_time_guide(ui, key, has_data);
+                        self.render_farm_board(ui, ctx);
+                    }
                     ActiveView::Mods => self.render_mods_view(ui),
                     ActiveView::Presets => { self.mods_sub_tab = 1; self.render_mods_view(ui); }
                     ActiveView::P2p => self.render_p2p_view(ui),
@@ -3595,6 +3667,8 @@ impl JunimoApp {
             self.render_i18n_audit_subview(ui);
             return;
         }
+
+        self.render_view_first_time_guide(ui, "mods", !self.mods.is_empty());
 
         // Highlighted Missing Dependencies Alert Bar (covers both enabled & disabled mods, with 1-click install!)
         let mut missing_map: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -5237,6 +5311,7 @@ impl JunimoApp {
     }
 
     fn render_p2p_view(&mut self, ui: &mut egui::Ui) {
+        self.render_view_first_time_guide(ui, "p2p", self.p2p_connected_hint.is_some());
         page_header_banner(
             ui,
             PixelIcon::Coop,
@@ -7707,6 +7782,122 @@ impl JunimoApp {
         }
     }
 
+    /// Per-view first-time onboarding banner modeled after the left-tab spotlight tour.
+    /// Automatically injects non-interactive demo data when the view has no real data yet,
+    /// and clears the demo data permanently once the user completes or skips that view's guide.
+    fn render_view_first_time_guide(&mut self, ui: &mut egui::Ui, view_key: &str, has_real_data: bool) {
+        if self.show_onboarding
+            || self.tour.is_some()
+            || self.config.seen_view_guides.iter().any(|k| k == view_key)
+        {
+            return;
+        }
+        let (title, steps): (&str, &[(&str, &str)]) = match view_key {
+            "wiki" => (
+                "星露谷百科 · 首次进入引导",
+                &[
+                    ("快速检索", "输入物品、村民或任务名直接按回车，自动直达词条并缓存到本地。"),
+                    ("排版与快捷键", "可调节字体/字号/字距，支持 Cmd+[ / Cmd+]（含中文【/】）与 Alt+←/→ 前进后退。"),
+                ],
+            ),
+            "farm" => (
+                "农场看板 · 首次进入引导",
+                &[
+                    ("实时与离线同步", "运行游戏时通过伴生 MOD 实时更新今日运势、天气、出货箱与待办。"),
+                    ("存档未变离线可读", "关闭游戏后仍可随时回看上次快照，无需启动游戏。"),
+                ],
+            ),
+            "checkup" => (
+                "进度中心 · 首次进入引导",
+                &[
+                    ("100% 完美度追踪", "自动扫描本地存档，拆解社区中心、博物馆、金核桃、星之果实与爷爷蜡烛。"),
+                    ("收益精算器", "内置酿酒与加工收益计算器，一键规划最高利润路线。"),
+                ],
+            ),
+            "mods" => (
+                "MOD 库 · 首次进入引导",
+                &[
+                    ("拖拽即安装", "将压缩包或文件夹拖进窗口即可入库，顶部自动预警缺失前置模组。"),
+                    ("依赖、标签与后台任务", "卡片右上角可打标签，点击「依赖」打开居中依赖看板，右上角可随时查看后台任务。"),
+                ],
+            ),
+            _ => (
+                "多人联机 · 首次进入引导",
+                &[
+                    ("零服务器加密直连", "支持局域网自动发现、STUN P2P 打洞与 Tailscale 异地组网。"),
+                    ("Mod 一致性校验", "联机前自动比对双方 Mod 清单，缺失 Mod 可点对点加密直传。"),
+                ],
+            ),
+        };
+        let step_idx = self.view_guide_step.min(steps.len().saturating_sub(1));
+        let (step_title, step_body) = steps[step_idx];
+        let mut finish_guide = false;
+
+        stardew_card(ui, HONEY_SOFT, JUNIMO_GREEN, |ui| {
+            ui.horizontal(|ui| {
+                draw_pixel_icon(ui, PixelIcon::Junimo, 2.0);
+                pixel_bold_label(ui, title, 14.5, INK_PRIMARY);
+                pixel_badge(ui, &format!("{}/{}", step_idx + 1, steps.len()), JUNIMO_SOFT, JUNIMO_GREEN);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pixel_chip_button(ui, "跳过", PixelBtnStyle::Parchment).clicked() {
+                        finish_guide = true;
+                    }
+                    if step_idx + 1 < steps.len() {
+                        if pixel_chip_button(ui, "下一步 →", PixelBtnStyle::Green).clicked() {
+                            self.view_guide_step = step_idx + 1;
+                        }
+                    } else if pixel_chip_button(ui, "完成本页引导", PixelBtnStyle::Green).clicked() {
+                        finish_guide = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                pixel_badge(ui, step_title, CREAM_CARD, WOOD_DARK);
+                ui.label(RichText::new(step_body).size(12.5).color(INK_PRIMARY));
+            });
+
+            // Non-interactive demo preview data when the page has no real data yet
+            if !has_real_data {
+                ui.add_space(6.0);
+                ui.add_enabled_ui(false, |ui| {
+                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                        ui.horizontal(|ui| {
+                            pixel_badge(ui, "演示数据 · 完成引导后自动清除", HONEY_SOFT, WOOD_DARK);
+                        });
+                        ui.add_space(4.0);
+                        match view_key {
+                            "farm" => {
+                                ui.label(RichText::new("示例农场：星露农场 · 春季第 14 天 · 运势：精灵们今天非常开心 · 出货箱预估 18,450g · 32 块作物待收获").size(12.0).color(INK_MUTED));
+                            }
+                            "checkup" => {
+                                ui.label(RichText::new("示例完美度：78% · 爷爷的蜡烛 4/4 · 黄金时钟：未建造 · 齐钻：65 · 博物馆：88/95").size(12.0).color(INK_MUTED));
+                            }
+                            "mods" => {
+                                ui.label(RichText::new("示例模组：Content Patcher v2.5.0 [核心框架 · 已启用]  |  Stardew Valley Expanded v1.15 [大型扩展 · 已启用]").size(12.0).color(INK_MUTED));
+                            }
+                            "p2p" => {
+                                ui.label(RichText::new("示例房间：鹈鹕镇好友联机 · 通道：Tailscale Mesh (28ms) · 双方 Mod 完全一致 (42 个)").size(12.0).color(INK_MUTED));
+                            }
+                            _ => {
+                                ui.label(RichText::new("示例词条：铱锭 (Iridium Bar) — 售价 1,000g · 熔炼 5 个铱矿石 + 1 个煤炭").size(12.0).color(INK_MUTED));
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        ui.add_space(8.0);
+
+        if finish_guide {
+            self.view_guide_step = 0;
+            if !self.config.seen_view_guides.iter().any(|k| k == view_key) {
+                self.config.seen_view_guides.push(view_key.to_string());
+                self.config.save();
+            }
+        }
+    }
+
     fn render_lang_modal(&mut self, ctx: &egui::Context) {
         if !self.show_lang_modal {
             return;
@@ -9065,6 +9256,17 @@ impl JunimoApp {
             }
         }
 
+        self.render_view_first_time_guide(ui, "wiki", self.wiki.current_page.is_some());
+        {
+            let family = if self.config.wiki_font_preset == "mono" {
+                egui::FontFamily::Monospace
+            } else {
+                egui::FontFamily::Proportional
+            };
+            let sz = self.config.wiki_font_size.clamp(11.0, 22.0);
+            ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::new(sz, family));
+        }
+
         // Row 1: Search bar + Quick Topics
         stardew_panel(ui, |ui| {
             let mut run_search = false;
@@ -9090,12 +9292,52 @@ impl JunimoApp {
                 let q = self.wiki.query.trim().to_string();
                 if !q.is_empty() {
                     self.config.wiki_recent_searches.retain(|x| x != &q);
-                    self.config.wiki_recent_searches.insert(0, q);
+                    self.config.wiki_recent_searches.insert(0, q.clone());
                     self.config.wiki_recent_searches.truncate(10);
                     self.config.save();
+                    let lang = self.wiki.lang;
+                    if self.wiki.has_cached_page(lang, &q) {
+                        self.wiki.search_hits.clear();
+                        self.wiki.open_page(lang, q, false, true);
+                    } else {
+                        self.wiki.trigger_search();
+                    }
+                    ui.ctx().request_repaint();
                 }
-                self.wiki.trigger_search();
             }
+
+            // Curated typography settings strip (preset font, font size, letter spacing)
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("阅读排版：").size(11.5).color(INK_MUTED));
+                for (preset, lbl) in [("default", "像素默认"), ("sans", "清晰阅读"), ("mono", "等宽字体")] {
+                    let active = self.config.wiki_font_preset == preset;
+                    if pixel_chip_button(ui, lbl, if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment }).clicked() {
+                        self.config.wiki_font_preset = preset.to_string();
+                        self.config.save();
+                    }
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("字号 {:.0}", self.config.wiki_font_size)).size(11.5).color(INK_MUTED));
+                if pixel_chip_button(ui, "A-", PixelBtnStyle::Parchment).clicked() {
+                    self.config.wiki_font_size = (self.config.wiki_font_size - 1.0).clamp(11.0, 22.0);
+                    self.config.save();
+                }
+                if pixel_chip_button(ui, "A+", PixelBtnStyle::Parchment).clicked() {
+                    self.config.wiki_font_size = (self.config.wiki_font_size + 1.0).clamp(11.0, 22.0);
+                    self.config.save();
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("字距 {:.1}", self.config.wiki_letter_spacing)).size(11.5).color(INK_MUTED));
+                if pixel_chip_button(ui, "-", PixelBtnStyle::Parchment).clicked() {
+                    self.config.wiki_letter_spacing = (self.config.wiki_letter_spacing - 0.5).clamp(0.0, 3.0);
+                    self.config.save();
+                }
+                if pixel_chip_button(ui, "+", PixelBtnStyle::Parchment).clicked() {
+                    self.config.wiki_letter_spacing = (self.config.wiki_letter_spacing + 0.5).clamp(0.0, 3.0);
+                    self.config.save();
+                }
+            });
 
             ui.add_space(6.0);
             let mut quick_pick: Option<String> = None;
