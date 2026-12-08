@@ -689,8 +689,8 @@ impl JunimoApp {
         } else {
             String::new()
         };
-        let inner = group_card(ui.painter(), r, PixelIcon::Calendar, "挂机与省电", &right);
-        let cols = split_cols(inner, 2, 6.0);
+        let inner = group_card(ui.painter(), r, PixelIcon::Calendar, "挂机与快捷控制", &right);
+        let cols = split_cols(inner, 3, 6.0);
 
         // Timed AFK
         let body = cell_bg(ui.painter(), cols[0], Color32::from_rgb(226, 238, 248), false);
@@ -709,7 +709,8 @@ impl JunimoApp {
                 self.afk_active = false;
             }
         } else {
-            c.label(RichText::new(i18n::localize_str("隐藏窗口，游戏照常走，到点自动冻结")).size(11.5).color(INK_MUTED));
+            // Three columns share half a row: keep each hint on one line (full text on hover).
+            c.add(egui::Label::new(RichText::new(i18n::localize_str("隐藏窗口，游戏照常走，到点自动冻结")).size(11.5).color(INK_MUTED)).truncate());
             c.horizontal(|ui| {
                 ui.add(egui::DragValue::new(&mut self.afk_target_minutes).range(1..=600).suffix(" 分"));
                 if pixel_chip_button(ui, "开始", PixelBtnStyle::Green).clicked() && !self.game_frozen {
@@ -734,9 +735,53 @@ impl JunimoApp {
                 self.toggle_freeze();
             }
         } else {
-            c.label(RichText::new(i18n::localize_str("暂停游戏并隐藏窗口，CPU 归零")).size(11.5).color(INK_MUTED));
+            c.add(egui::Label::new(RichText::new(i18n::localize_str("暂停游戏并隐藏窗口，CPU 归零")).size(11.5).color(INK_MUTED)).truncate());
             if pixel_chip_button(&mut c, "立即冻结", PixelBtnStyle::Gold).clicked() {
                 self.toggle_freeze();
+            }
+        }
+
+        // Instant Warp-to-Bed -> Sleep -> Save -> Exit
+        let body = cell_bg(ui.painter(), cols[2], JUNIMO_SOFT, false);
+        let mut c = ui.new_child(UiBuilder::new().max_rect(body.shrink2(Vec2::new(8.0, 5.0))).layout(Layout::top_down(Align::Min)));
+        c.set_clip_rect(body.shrink(2.0));
+        c.spacing_mut().item_spacing.y = 3.0;
+        pixel_bold_label(&mut c, "回床保存退出", 13.5, INK_PRIMARY);
+        // It ends the in-game day and closes the game, so a stray click must not fire it:
+        // the first click arms it, a second click within a few seconds sends it.
+        let armed = self
+            .quick_exit_armed_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));
+        if !armed {
+            self.quick_exit_armed_at = None;
+        }
+        if armed {
+            c.add(egui::Label::new(RichText::new(i18n::localize_str("会结束今天并关闭游戏，再点一次确认")).size(11.5).color(INK_MUTED)).truncate());
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        } else {
+            c.add(egui::Label::new(RichText::new(i18n::localize_str("传送回床立刻睡眠，存档完成自动退出")).size(11.5).color(INK_MUTED)).truncate());
+        }
+        let (label, style) = if armed {
+            ("再点一次确认", PixelBtnStyle::Red)
+        } else {
+            ("立即回床保存", PixelBtnStyle::Green)
+        };
+        if pixel_chip_button(&mut c, label, style).clicked() {
+            if armed {
+                self.quick_exit_armed_at = None;
+                // The game is about to close; a timed AFK left running would freeze the next launch.
+                if self.afk_active {
+                    set_game_window_visible(true);
+                    self.afk_active = false;
+                    self.afk_started_at = None;
+                }
+                if self.game_frozen {
+                    self.toggle_freeze();
+                }
+                self.companion.send_command("quick_sleep_exit", None);
+                self.set_status("已发送「回床保存退出」：角色将传送回床睡眠，存档后自动退出游戏", false);
+            } else {
+                self.quick_exit_armed_at = Some(Instant::now());
             }
         }
     }
