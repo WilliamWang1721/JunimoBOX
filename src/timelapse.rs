@@ -311,17 +311,31 @@ pub fn render_farm_snapshot_png(data: &FarmSnapshotData, out_path: &Path) -> Res
 
 /// Applies the JunimoBox branded wooden frame + Junimo icon directly onto a raw in-game screenshot PNG!
 pub fn frame_existing_screenshot(raw_path: &Path, caption: &str) -> Result<PathBuf, String> {
+    frame_existing_screenshot_to(raw_path, caption, None)
+}
+
+pub fn frame_existing_screenshot_to(
+    raw_path: &Path,
+    caption: &str,
+    out_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
     let img = image::open(raw_path)
         .map_err(|e| format!("读取截图失败: {e}"))?
         .to_rgb8();
     let framed = apply_junimobox_frame_to_image(&img, caption);
-    let out = raw_path.with_file_name(format!(
+    let fname = format!(
         "junimobox_framed_{}",
         raw_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("shot.png")
-    ));
+    );
+    let out = if let Some(dir) = out_dir {
+        let _ = fs::create_dir_all(dir);
+        dir.join(&fname)
+    } else {
+        raw_path.with_file_name(&fname)
+    };
     framed.save(&out).map_err(|e| format!("保存带边框截图失败: {e}"))?;
     Ok(out)
 }
@@ -340,6 +354,10 @@ pub fn list_timelapse_frames(save_folder: &str) -> Vec<PathBuf> {
 
 /// Exports captured framed farm snapshots as GIF, MP4, or MOV using ffmpeg (auto-detected).
 pub fn export_timelapse_media(save_folder: &str, format_ext: &str) -> Result<PathBuf, String> {
+    export_timelapse_media_to(save_folder, format_ext, None)
+}
+
+pub fn export_timelapse_media_to(save_folder: &str, format_ext: &str, custom_out_dir: Option<&Path>) -> Result<PathBuf, String> {
     let frames = list_timelapse_frames(save_folder);
     if frames.is_empty() {
         return Err("尚无农场快照，请先点击「立即拍摄当前农场」或等待每周/换季自动记录".into());
@@ -360,10 +378,15 @@ pub fn export_timelapse_media(save_folder: &str, format_ext: &str) -> Result<Pat
         "mov" => "mov",
         _ => "gif",
     };
-    let out_dir = crate::config::user_home_dir()
-        .map(|h| h.join("Desktop"))
-        .filter(|d| d.is_dir())
-        .unwrap_or(dir);
+    let out_dir = if let Some(cd) = custom_out_dir {
+        let _ = fs::create_dir_all(cd);
+        cd.to_path_buf()
+    } else {
+        crate::config::user_home_dir()
+            .map(|h| h.join("Desktop"))
+            .filter(|d| d.is_dir())
+            .unwrap_or(dir)
+    };
     let out_file = out_dir.join(format!(
         "JunimoBox-Timelapse-{}.{}",
         crate::companion::sanitize_cache_filename(save_folder),

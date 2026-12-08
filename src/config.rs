@@ -195,6 +195,15 @@ pub struct AppConfig {
     /// `None` = not decided yet (the conflict dialog asks when one is detected).
     #[serde(default)]
     pub config_bridge_mode: Option<ConfigBridgeMode>,
+    /// Last app version whose changelog modal the user has acknowledged.
+    #[serde(default)]
+    pub last_seen_changelog_version: String,
+    /// User-configured default output directory for screenshots and exported files.
+    #[serde(default)]
+    pub default_save_dir: Option<PathBuf>,
+    /// When installing a new version of an existing Mod, archive and keep the previous version.
+    #[serde(default = "default_true")]
+    pub keep_old_mod_version: bool,
 }
 
 

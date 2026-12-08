@@ -2,18 +2,30 @@ name: Release JunimoBox (macOS + Windows)
 
 on:
   workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag name (e.g. v4.1.1; leave empty to use Cargo.toml version)"
+        required: false
+        default: ""
   push:
     tags:
       - "v*"
+
+permissions:
+  contents: write
 
 jobs:
   build-macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
+      - name: Generate bundled changelog from git commits
+        run: python3 scripts/generate_changelog.py
       - name: Build macOS Apple Silicon DMG
         run: |
           chmod +x scripts/package_macos.sh
@@ -21,15 +33,22 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: JunimoBox-macOS-arm64-DMG
-          path: dist/*.dmg
+          path: |
+            dist/*.dmg
+            dist/RELEASE_NOTES.md
 
   build-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+      - name: Generate bundled changelog from git commits
+        shell: pwsh
+        run: python scripts/generate_changelog.py
       - name: Build Windows x64 Max-Performance Release
         shell: pwsh
         run: ./scripts/package_windows.ps1
@@ -37,3 +56,36 @@ jobs:
         with:
           name: JunimoBox-Windows-x64
           path: dist/JunimoBox-Windows-x64.zip
+
+  publish-release:
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${{ github.event.inputs.tag_name }}" ]]; then
+            TAG="${{ github.event.inputs.tag_name }}"
+          else
+            VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Publish dual-platform GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: JunimoBox ${{ steps.meta.outputs.tag }}
+          body_path: release-artifacts/RELEASE_NOTES.md
+          files: |
+            release-artifacts/*.dmg
+            release-artifacts/*.zip

@@ -94,6 +94,11 @@ if command -v dotnet >/dev/null && [ -f "embedded_mods/DebugMode/DebugMode.cspro
 fi
 
 
+if command -v go >/dev/null && [ -f "tsnet_helper/main.go" ]; then
+  echo "Building optional embedded Tailscale tsnet sidecar..."
+  (cd tsnet_helper && go build -ldflags="-s -w" -o "$APP_BUNDLE/Contents/MacOS/junimobox-tsnet" .) || true
+fi
+
 if [ -d "themes/minimal-shadcn/dist" ]; then
   mkdir -p "$APP_BUNDLE/Contents/Resources/themes/minimal-shadcn"
   cp -R themes/minimal-shadcn/dist "$APP_BUNDLE/Contents/Resources/themes/minimal-shadcn/"

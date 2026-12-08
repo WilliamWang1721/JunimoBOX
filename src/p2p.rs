@@ -1,27 +1,98 @@
+use crate::coop_crypto::{
+    hex_encode, sha256, CoopKeypair, CoopSessionCipher, CIPHER_SUITE_NAME,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Cursor, Read, Write};
-use std::path::{Path, PathBuf};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub const COOP_PROTO_VERSION: u16 = 2;
+pub const LAN_DISCOVERY_PORT: u16 = 24648;
+
 const MAGIC_COOKIE: u32 = 0x2112_A442;
 const PKT_PUNCH: &[u8; 4] = b"JBPN";
 const PKT_ACK: &[u8; 4] = b"JBAK";
-const PKT_DATA: &[u8; 4] = b"JBDT";
-const PKT_MODS: &[u8; 4] = b"JBMD";
+const PKT_HELLO: &[u8; 4] = b"JBHS";
+const PKT_HELLO_ACK: &[u8; 4] = b"JBHA";
+const PKT_MODS_CHUNK: &[u8; 4] = b"JBMC";
 const PKT_MODS_ACK: &[u8; 4] = b"JBMA";
+const PKT_ADMIT: &[u8; 4] = b"JBOK";
+const PKT_BYE: &[u8; 4] = b"JBBY";
+const PKT_DATA: &[u8; 4] = b"JBDT";
 const PKT_SYNC_REQ: &[u8; 4] = b"JBMR";
 const PKT_SYNC_REJ: &[u8; 4] = b"JBMN";
 const PKT_FILE_CHUNK: &[u8; 4] = b"JBFT";
 const PKT_FILE_ACK: &[u8; 4] = b"JBFA";
+const PKT_LAN_BEACON: &[u8; 4] = b"JBLN";
 const CHUNK_SIZE: usize = 1024;
+/// Largest Mod ZIP accepted over a direct transfer, in chunks (64 MiB).
+const MAX_RECV_FILE_CHUNKS: u32 = 65_536;
+/// Incomplete Mod ZIPs one peer may have in flight at once.
+const MAX_CONCURRENT_RECV_FILES: usize = 2;
+/// Most Mods one sync request may pull in.
+const MAX_PULL_FILES: u32 = 64;
+/// How long a sync request stays open before the first chunk arrives.
+const PULL_REQUEST_TTL: Duration = Duration::from_secs(600);
+/// How long an accepted transfer may stall before it is dropped.
+const PULL_IDLE_TTL: Duration = Duration::from_secs(120);
+const MOD_LIST_CHUNK_SIZE: usize = 960;
+/// Largest Mod manifest accepted from a peer, in chunks (about 3.75 MiB).
+const MAX_MOD_LIST_CHUNKS: u16 = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoopTransportMode {
+    Lan,
+    StunP2p,
+    Tailscale,
+}
+
+impl CoopTransportMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lan => "局域网直连",
+            Self::StunP2p => "P2P 打洞直连",
+            Self::Tailscale => "Tailscale 异地组网",
+        }
+    }
+
+    pub fn code_prefix(self) -> &'static str {
+        match self {
+            Self::Lan => "JBOXLAN:",
+            Self::StunP2p => "JBOXCOOP:",
+            Self::Tailscale => "JBOXTS:",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoopSessionMode {
+    Duo,
+    Multiplayer { max_players: u8 },
+}
+
+impl CoopSessionMode {
+    pub fn max_guests(self) -> usize {
+        match self {
+            Self::Duo => 1,
+            Self::Multiplayer { max_players } => max_players.saturating_sub(1).clamp(1, 7) as usize,
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Duo => "双人联机 (1v1)".into(),
+            Self::Multiplayer { max_players } => format!("多人联机 (最多 {max_players} 人)"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum P2pRole {
@@ -33,42 +104,119 @@ pub enum P2pRole {
 pub enum NatType {
     ConeFriendly,
     SymmetricHard,
+    LocalLan,
+    TailscaleMesh,
     Unknown,
 }
 
 impl NatType {
     pub fn label(self) -> &'static str {
         match self {
-            Self::ConeFriendly => "圆锥型 NAT（适合 JunimoBox 零服务器直连）",
-            Self::SymmetricHard => "对称型 NAT（无中转服务器时通常无法直连）",
+            Self::ConeFriendly => "圆锥型 NAT（适合零服务器直连）",
+            Self::SymmetricHard => "对称型 NAT（建议切换 Tailscale 异地组网）",
+            Self::LocalLan => "局域网直连（超低延迟）",
+            Self::TailscaleMesh => "Tailscale WireGuard 组网（穿透对称 NAT）",
             Self::Unknown => "未知 NAT 类型（可尝试直连打洞）",
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckStatus {
+    Pending,
+    Pass,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Clone)]
+pub struct HandshakeCheckItem {
+    pub status: CheckStatus,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PeerHandshakeSnapshot {
+    pub peer_addr: SocketAddr,
+    pub display_name: String,
+    pub platform: String,
+    pub app_version: String,
+    pub smapi_version: String,
+    pub rtt_ms: u64,
+    pub version_check: HandshakeCheckItem,
+    pub crypto_check: HandshakeCheckItem,
+    pub mods_check: HandshakeCheckItem,
+    pub safety_fingerprint: String,
+    pub encrypted: bool,
+    pub admitted: bool,
+    pub rejected_reason: Option<String>,
+    pub remote_mods: Option<Vec<PeerModSummary>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanRoomBeacon {
+    pub room_name: String,
+    pub host_name: String,
+    pub host_addr: SocketAddr,
+    pub app_version: String,
+    pub proto_version: u16,
+    pub session_mode: CoopSessionMode,
+    pub player_count: usize,
+    pub max_players: usize,
+    pub mod_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct CoopStartConfig {
+    pub role: P2pRole,
+    pub transport: CoopTransportMode,
+    pub session_mode: CoopSessionMode,
+    pub display_name: String,
+    pub room_name: String,
+    pub smapi_version: String,
+    pub game_version: String,
+    pub tailscale_ip: Option<Ipv4Addr>,
+    pub encrypt_traffic: bool,
+    pub local_mods: Vec<PeerModSummary>,
+}
+
 #[derive(Debug, Clone)]
 pub enum P2pEvent {
-    StunReady {
-        public_addr: SocketAddr,
+    EndpointReady {
+        bind_addr: SocketAddr,
         share_code: String,
         nat_type: NatType,
         local_game_port: u16,
+        transport: CoopTransportMode,
     },
     Status(String),
+    PeerUpdated(PeerHandshakeSnapshot),
+    PeerDisconnected {
+        peer: SocketAddr,
+        reason: String,
+    },
     Connected {
         peer: SocketAddr,
         rtt_ms: u64,
         local_join_hint: String,
     },
-    PeerModsReceived(Vec<PeerModSummary>),
-    SyncRequestedByPeer(Vec<String>),
-    SyncRejectedByPeer,
+    PeerModsReceived {
+        peer: SocketAddr,
+        mods: Vec<PeerModSummary>,
+    },
+    SyncRequestedByPeer {
+        peer: SocketAddr,
+        unique_ids: Vec<String>,
+    },
+    SyncRejectedByPeer(SocketAddr),
     ModTransferProgress {
+        peer: SocketAddr,
         mod_name: String,
         ratio: f32,
         sending: bool,
     },
     ModTransferReceived {
+        peer: SocketAddr,
         mod_name: String,
         zip_bytes: Vec<u8>,
     },
@@ -76,9 +224,12 @@ pub enum P2pEvent {
 }
 
 pub enum P2pCommand {
-    RequestModSync(Vec<String>),
-    ApproveModSync(Vec<(String, PathBuf)>),
-    RejectModSync,
+    AddPeer(SocketAddr),
+    ApprovePeer(SocketAddr),
+    KickPeer(SocketAddr, String),
+    RequestModSync(SocketAddr, Vec<String>),
+    ApproveModSync(SocketAddr, Vec<(String, PathBuf)>),
+    RejectModSync(SocketAddr),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +238,8 @@ pub struct PeerModSummary {
     pub name: String,
     pub version: String,
     pub nexus_id: Option<u64>,
+    #[serde(default)]
+    pub content_hash: String,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -94,6 +247,7 @@ pub struct ModSyncDiff {
     pub missing_locally: Vec<PeerModSummary>,
     pub extra_locally: Vec<PeerModSummary>,
     pub version_mismatch: Vec<(PeerModSummary, String)>,
+    pub content_mismatch: Vec<(PeerModSummary, String)>,
 }
 
 impl ModSyncDiff {
@@ -101,10 +255,29 @@ impl ModSyncDiff {
         self.missing_locally.is_empty()
             && self.extra_locally.is_empty()
             && self.version_mismatch.is_empty()
+            && self.content_mismatch.is_empty()
     }
 }
 
-/// Clean-room Mod list diff computed directly from JunimoBox-to-JunimoBox exchanged snapshots.
+pub fn compute_mods_digest(mods: &[PeerModSummary]) -> String {
+    let mut items: Vec<String> = mods
+        .iter()
+        .map(|m| {
+            format!(
+                "{}|{}|{}",
+                m.unique_id.to_lowercase(),
+                m.version.trim(),
+                m.content_hash
+            )
+        })
+        .collect();
+    items.sort();
+    let joined = items.join("\n");
+    let digest = sha256(joined.as_bytes());
+    hex_encode(&digest[..8])
+}
+
+/// Clean-room Mod list & content-hash diff computed directly from JunimoBox snapshots.
 pub fn compute_mod_diff(local: &[PeerModSummary], remote: &[PeerModSummary]) -> ModSyncDiff {
     let mut local_map: HashMap<String, &PeerModSummary> = HashMap::new();
     for m in local {
@@ -125,6 +298,11 @@ pub fn compute_mod_diff(local: &[PeerModSummary], remote: &[PeerModSummary]) -> 
                     && lm.version != rm.version
                 {
                     diff.version_mismatch.push(((*rm).clone(), lm.version.clone()));
+                } else if !lm.content_hash.is_empty()
+                    && !rm.content_hash.is_empty()
+                    && lm.content_hash != rm.content_hash
+                {
+                    diff.content_mismatch.push(((*rm).clone(), lm.content_hash.clone()));
                 }
             }
         }
@@ -137,31 +315,71 @@ pub fn compute_mod_diff(local: &[PeerModSummary], remote: &[PeerModSummary]) -> 
     diff.missing_locally.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     diff.extra_locally.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     diff.version_mismatch.sort_by(|a, b| a.0.name.to_lowercase().cmp(&b.0.name.to_lowercase()));
+    diff.content_mismatch.sort_by(|a, b| a.0.name.to_lowercase().cmp(&b.0.name.to_lowercase()));
     diff
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HandshakeHello {
+    proto_version: u16,
+    app_version: String,
+    smapi_version: String,
+    game_version: String,
+    display_name: String,
+    platform: String,
+    transport: CoopTransportMode,
+    session_mode: CoopSessionMode,
+    x25519_pub: [u8; 32],
+    cipher_suite: String,
+    encrypt_traffic: bool,
+    mod_count: usize,
+    mods_digest: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HandshakeAck {
+    hello: HandshakeHello,
+    verify_tag: [u8; 16],
+    version_ok: bool,
+    version_note: String,
+    crypto_ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HandshakeAdmit {
+    admitted: bool,
+    reason: String,
 }
 
 pub struct P2pTunnelHandle {
     stop_flag: Arc<AtomicBool>,
     pub rx: Receiver<P2pEvent>,
-    peer_tx: mpsc::Sender<SocketAddr>,
     cmd_tx: mpsc::Sender<P2pCommand>,
 }
 
 impl P2pTunnelHandle {
-    pub fn set_peer(&self, peer: SocketAddr) {
-        let _ = self.peer_tx.send(peer);
+    pub fn add_peer(&self, peer: SocketAddr) {
+        let _ = self.cmd_tx.send(P2pCommand::AddPeer(peer));
     }
 
-    pub fn request_mod_sync(&self, unique_ids: Vec<String>) {
-        let _ = self.cmd_tx.send(P2pCommand::RequestModSync(unique_ids));
+    pub fn approve_peer(&self, peer: SocketAddr) {
+        let _ = self.cmd_tx.send(P2pCommand::ApprovePeer(peer));
     }
 
-    pub fn approve_mod_sync(&self, mods: Vec<(String, PathBuf)>) {
-        let _ = self.cmd_tx.send(P2pCommand::ApproveModSync(mods));
+    pub fn kick_peer(&self, peer: SocketAddr, reason: impl Into<String>) {
+        let _ = self.cmd_tx.send(P2pCommand::KickPeer(peer, reason.into()));
     }
 
-    pub fn reject_mod_sync(&self) {
-        let _ = self.cmd_tx.send(P2pCommand::RejectModSync);
+    pub fn request_mod_sync(&self, peer: SocketAddr, unique_ids: Vec<String>) {
+        let _ = self.cmd_tx.send(P2pCommand::RequestModSync(peer, unique_ids));
+    }
+
+    pub fn approve_mod_sync(&self, peer: SocketAddr, mods: Vec<(String, PathBuf)>) {
+        let _ = self.cmd_tx.send(P2pCommand::ApproveModSync(peer, mods));
+    }
+
+    pub fn reject_mod_sync(&self, peer: SocketAddr) {
+        let _ = self.cmd_tx.send(P2pCommand::RejectModSync(peer));
     }
 
     pub fn stop(&self) {
@@ -175,9 +393,9 @@ impl Drop for P2pTunnelHandle {
     }
 }
 
-pub fn encode_peer_code(addr: SocketAddr) -> String {
+pub fn encode_peer_code_for(mode: CoopTransportMode, addr: SocketAddr) -> String {
     let encoded = URL_SAFE_NO_PAD.encode(addr.to_string().as_bytes());
-    format!("JBOXCOOP:{encoded}")
+    format!("{}{encoded}", mode.code_prefix())
 }
 
 pub fn decode_peer_code(input: &str) -> Option<SocketAddr> {
@@ -185,26 +403,79 @@ pub fn decode_peer_code(input: &str) -> Option<SocketAddr> {
     if let Ok(direct) = trimmed.parse::<SocketAddr>() {
         return Some(direct);
     }
-    let b64 = trimmed.strip_prefix("JBOXCOOP:").or_else(|| trimmed.strip_prefix("JBOXP2P:"))?;
+    let b64 = trimmed
+        .strip_prefix("JBOXCOOP:")
+        .or_else(|| trimmed.strip_prefix("JBOXP2P:"))
+        .or_else(|| trimmed.strip_prefix("JBOXLAN:"))
+        .or_else(|| trimmed.strip_prefix("JBOXTS:"))?;
     let bytes = URL_SAFE_NO_PAD.decode(b64).ok()?;
     let s = String::from_utf8(bytes).ok()?;
     s.parse::<SocketAddr>().ok()
 }
 
-/// Starts a zero-cost Tailscale-style STUN + UDP Hole Punching tunnel for Stardew Valley (UDP 24642).
-pub fn start_p2p_session(role: P2pRole, initial_peer: Option<SocketAddr>, local_mods: Vec<PeerModSummary>) -> P2pTunnelHandle {
+/// Detects the primary local LAN IPv4 address using the OS routing table (zero packets transmitted).
+pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    for probe in ["223.5.5.5:80", "8.8.8.8:80", "1.1.1.1:80"] {
+        if sock.connect(probe).is_ok() {
+            if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
+                if !v4.ip().is_loopback() && !v4.ip().is_unspecified() {
+                    return Some(*v4.ip());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Non-blocking LAN room listener for discovering nearby JunimoBox LAN hosts.
+pub struct LanRoomScanner {
+    sock: Option<UdpSocket>,
+    pub rooms: HashMap<SocketAddr, (LanRoomBeacon, Instant)>,
+}
+
+impl LanRoomScanner {
+    pub fn new() -> Self {
+        let sock = UdpSocket::bind(("0.0.0.0", LAN_DISCOVERY_PORT)).ok();
+        if let Some(s) = &sock {
+            let _ = s.set_nonblocking(true);
+            let _ = s.set_broadcast(true);
+        }
+        Self {
+            sock,
+            rooms: HashMap::new(),
+        }
+    }
+
+    pub fn poll(&mut self) {
+        if let Some(s) = &self.sock {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, _from)) = s.recv_from(&mut buf) {
+                if n > 4 && &buf[..4] == PKT_LAN_BEACON {
+                    if let Ok(beacon) = serde_json::from_slice::<LanRoomBeacon>(&buf[4..n]) {
+                        self.rooms.insert(beacon.host_addr, (beacon, Instant::now()));
+                    }
+                }
+            }
+        }
+        self.rooms.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(6));
+    }
+
+    pub fn active_rooms(&self) -> Vec<LanRoomBeacon> {
+        let mut list: Vec<LanRoomBeacon> = self.rooms.values().map(|(b, _)| b.clone()).collect();
+        list.sort_by(|a, b| a.room_name.cmp(&b.room_name));
+        list
+    }
+}
+
+pub fn start_coop_session(cfg: CoopStartConfig) -> P2pTunnelHandle {
     let (ev_tx, ev_rx) = mpsc::channel();
-    let (peer_tx, peer_rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop_flag);
 
-    if let Some(p) = initial_peer {
-        let _ = peer_tx.send(p);
-    }
-
     thread::spawn(move || {
-        if let Err(err) = run_p2p_worker(role, ev_tx.clone(), peer_rx, cmd_rx, stop_clone, local_mods) {
+        if let Err(err) = run_coop_worker(cfg, ev_tx.clone(), cmd_rx, stop_clone) {
             let _ = ev_tx.send(P2pEvent::Failed(err));
         }
     });
@@ -212,115 +483,521 @@ pub fn start_p2p_session(role: P2pRole, initial_peer: Option<SocketAddr>, local_
     P2pTunnelHandle {
         stop_flag,
         rx: ev_rx,
-        peer_tx,
         cmd_tx,
     }
 }
 
-fn run_p2p_worker(
-    role: P2pRole,
+struct PeerSession {
+    addr: SocketAddr,
+    started_at: Instant,
+    last_punch: Instant,
+    last_seen: Instant,
+    transport_up: bool,
+    rtt_ms: u64,
+
+    // Handshake state
+    hello_sent_at: Instant,
+    remote_hello: Option<HandshakeHello>,
+    cipher: Option<CoopSessionCipher>,
+    crypto_confirmed: bool,
+    encrypt_active: bool,
+    version_check: HandshakeCheckItem,
+    crypto_check: HandshakeCheckItem,
+    mods_check: HandshakeCheckItem,
+    admitted: bool,
+    rejected_reason: Option<String>,
+
+    // Reliable chunked Mod manifest exchange
+    mods_sent_chunks: Vec<Vec<u8>>,
+    mods_acked: bool,
+    last_mods_send: Instant,
+    recv_mod_chunks: HashMap<u16, Vec<u8>>,
+    recv_mod_total: Option<u16>,
+    remote_mods: Option<Vec<PeerModSummary>>,
+
+    // Per-peer dedicated loopback UDP socket on Host side (critical for Stardew 2~8P multiplayer!)
+    host_loopback_sock: Option<UdpSocket>,
+
+    // Reliable chunked Mod ZIP transfer
+    send_queue: VecDeque<(u16, String, Vec<u8>)>,
+    next_file_id: u16,
+    active_send: Option<(u16, String, Vec<u8>, u32, u32, Instant)>,
+    recv_files: HashMap<u16, (String, u32, Vec<Option<Vec<u8>>>)>,
+    /// Mod ZIPs this side asked for and still accepts (set only by our own RequestModSync).
+    pull_files_left: u32,
+    /// When the pull permission lapses; None means no transfer was requested.
+    pull_deadline: Option<Instant>,
+}
+
+impl PeerSession {
+    fn new(addr: SocketAddr, is_host: bool, mods_chunks: Vec<Vec<u8>>) -> Self {
+        let host_loopback_sock = if is_host {
+            UdpSocket::bind("127.0.0.1:0").ok().inspect(|s| {
+                let _ = s.set_nonblocking(true);
+            })
+        } else {
+            None
+        };
+        let now = Instant::now();
+        Self {
+            addr,
+            started_at: now,
+            last_punch: now - Duration::from_secs(5),
+            last_seen: now,
+            transport_up: false,
+            rtt_ms: 0,
+            hello_sent_at: now - Duration::from_secs(5),
+            remote_hello: None,
+            cipher: None,
+            crypto_confirmed: false,
+            encrypt_active: false,
+            version_check: HandshakeCheckItem {
+                status: CheckStatus::Pending,
+                summary: "等待版本确认…".into(),
+            },
+            crypto_check: HandshakeCheckItem {
+                status: CheckStatus::Pending,
+                summary: "等待 X25519 密钥协商…".into(),
+            },
+            mods_check: HandshakeCheckItem {
+                status: CheckStatus::Pending,
+                summary: "等待交换 Mod 清单…".into(),
+            },
+            admitted: false,
+            rejected_reason: None,
+            mods_sent_chunks: mods_chunks,
+            mods_acked: false,
+            last_mods_send: now - Duration::from_secs(5),
+            recv_mod_chunks: HashMap::new(),
+            recv_mod_total: None,
+            remote_mods: None,
+            host_loopback_sock,
+            send_queue: VecDeque::new(),
+            next_file_id: 1,
+            active_send: None,
+            recv_files: HashMap::new(),
+            pull_files_left: 0,
+            pull_deadline: None,
+        }
+    }
+
+    fn clear_pull(&mut self) {
+        self.pull_files_left = 0;
+        self.pull_deadline = None;
+        self.recv_files.clear();
+    }
+
+    fn snapshot(&self) -> PeerHandshakeSnapshot {
+        let (display_name, platform, app_version, smapi_version) = match &self.remote_hello {
+            Some(h) => (
+                h.display_name.clone(),
+                h.platform.clone(),
+                h.app_version.clone(),
+                h.smapi_version.clone(),
+            ),
+            None => (
+                self.addr.to_string(),
+                "未知".into(),
+                "-".into(),
+                "-".into(),
+            ),
+        };
+        let safety_fingerprint = self
+            .cipher
+            .as_ref()
+            .map(|c| c.safety_fingerprint.clone())
+            .unwrap_or_default();
+        PeerHandshakeSnapshot {
+            peer_addr: self.addr,
+            display_name,
+            platform,
+            app_version,
+            smapi_version,
+            rtt_ms: self.rtt_ms,
+            version_check: self.version_check.clone(),
+            crypto_check: self.crypto_check.clone(),
+            mods_check: self.mods_check.clone(),
+            safety_fingerprint,
+            encrypted: self.encrypt_active,
+            admitted: self.admitted,
+            rejected_reason: self.rejected_reason.clone(),
+            remote_mods: self.remote_mods.clone(),
+        }
+    }
+
+    fn seal_or_plain(&mut self, tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let body = if self.encrypt_active {
+            if let Some(c) = &mut self.cipher {
+                c.seal_packet(tag, payload)
+            } else {
+                payload.to_vec()
+            }
+        } else {
+            payload.to_vec()
+        };
+        let mut pkt = Vec::with_capacity(4 + body.len());
+        pkt.extend_from_slice(tag);
+        pkt.extend_from_slice(&body);
+        pkt
+    }
+
+    fn open_or_plain(&mut self, tag: &[u8; 4], body: &[u8]) -> Option<Vec<u8>> {
+        if self.encrypt_active {
+            self.cipher.as_mut()?.open_packet(tag, body)
+        } else {
+            Some(body.to_vec())
+        }
+    }
+}
+
+fn current_platform_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "windows") {
+        "Windows"
+    } else {
+        "Linux"
+    }
+}
+
+fn evaluate_version_check(local: &HandshakeHello, remote: &HandshakeHello) -> (HandshakeCheckItem, bool) {
+    if remote.proto_version != local.proto_version {
+        return (
+            HandshakeCheckItem {
+                status: CheckStatus::Fail,
+                summary: format!(
+                    "协议不兼容 (本地 v{} / 对方 v{})，请升级 JunimoBox",
+                    local.proto_version, remote.proto_version
+                ),
+            },
+            false,
+        );
+    }
+    let mut notes = Vec::new();
+    let mut warn = false;
+    if remote.app_version != local.app_version {
+        warn = true;
+        notes.push(format!("客户端 v{}", remote.app_version));
+    }
+    if !local.smapi_version.is_empty()
+        && !remote.smapi_version.is_empty()
+        && local.smapi_version != remote.smapi_version
+    {
+        warn = true;
+        notes.push(format!("SMAPI {}", remote.smapi_version));
+    }
+    if warn {
+        (
+            HandshakeCheckItem {
+                status: CheckStatus::Warn,
+                summary: format!("协议 v{} 兼容（{}）", remote.proto_version, notes.join(" · ")),
+            },
+            true,
+        )
+    } else {
+        (
+            HandshakeCheckItem {
+                status: CheckStatus::Pass,
+                summary: format!(
+                    "版本一致 · JunimoBox v{} · 协议 v{}",
+                    remote.app_version, remote.proto_version
+                ),
+            },
+            true,
+        )
+    }
+}
+
+fn evaluate_mods_check(local: &[PeerModSummary], remote: &[PeerModSummary], digest_match: bool) -> HandshakeCheckItem {
+    let diff = compute_mod_diff(local, remote);
+    if diff.is_identical() && digest_match {
+        HandshakeCheckItem {
+            status: CheckStatus::Pass,
+            summary: format!("完全一致 ({} 个 Mod · 哈希匹配)", local.len()),
+        }
+    } else if diff.is_identical() {
+        HandshakeCheckItem {
+            status: CheckStatus::Warn,
+            summary: format!("清单一致 ({} 个 Mod)，但内容摘要有细微差异", local.len()),
+        }
+    } else {
+        let mut parts = Vec::new();
+        if !diff.missing_locally.is_empty() {
+            parts.push(format!("缺 {}", diff.missing_locally.len()));
+        }
+        if !diff.extra_locally.is_empty() {
+            parts.push(format!("多 {}", diff.extra_locally.len()));
+        }
+        if !diff.version_mismatch.is_empty() {
+            parts.push(format!("版本差 {}", diff.version_mismatch.len()));
+        }
+        if !diff.content_mismatch.is_empty() {
+            parts.push(format!("内容差 {}", diff.content_mismatch.len()));
+        }
+        HandshakeCheckItem {
+            status: CheckStatus::Warn,
+            summary: parts.join(" · "),
+        }
+    }
+}
+
+fn run_coop_worker(
+    cfg: CoopStartConfig,
     tx: mpsc::Sender<P2pEvent>,
-    peer_rx: Receiver<SocketAddr>,
     cmd_rx: Receiver<P2pCommand>,
     stop: Arc<AtomicBool>,
-    local_mods: Vec<PeerModSummary>,
 ) -> Result<(), String> {
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("绑定本地 UDP 端口失败: {e}"))?;
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(80)));
+    let bound_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
 
-    let _ = tx.send(P2pEvent::Status("正在通过免费公共 STUN 探测公网地址与 NAT 类型…".into()));
-
-    let stun1 = stun_binding_query(&sock, "stun.l.google.com:19302")
-        .or_else(|_| stun_binding_query(&sock, "stun1.l.google.com:19302"));
-    let stun2 = stun_binding_query(&sock, "stun.cloudflare.com:3478")
-        .or_else(|_| stun_binding_query(&sock, "stun2.l.google.com:19302"));
-
-    let (public_addr, nat_type) = match (stun1, stun2) {
-        (Ok(a1), Ok(a2)) => {
-            let nat = if a1.port() == a2.port() && a1.ip() == a2.ip() {
-                NatType::ConeFriendly
-            } else {
-                NatType::SymmetricHard
+    let (share_addr, nat_type) = match cfg.transport {
+        CoopTransportMode::Lan => {
+            let _ = tx.send(P2pEvent::Status("正在初始化局域网直连端点…".into()));
+            let lan_ip = detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
+            (SocketAddr::new(IpAddr::V4(lan_ip), bound_port), NatType::LocalLan)
+        }
+        CoopTransportMode::Tailscale => {
+            let Some(ts_ip) = cfg.tailscale_ip else {
+                return Err("尚未获取到 Tailscale 组网 IP（100.x.y.z），请先完成 Tailscale Sign In 登录".into());
             };
-            (a1, nat)
+            let _ = tx.send(P2pEvent::Status(format!(
+                "已绑定 Tailscale 异地组网地址 {ts_ip}:{bound_port}…"
+            )));
+            (SocketAddr::new(IpAddr::V4(ts_ip), bound_port), NatType::TailscaleMesh)
         }
-        (Ok(a1), Err(_)) => (a1, NatType::Unknown),
-        (Err(_), Ok(a2)) => (a2, NatType::Unknown),
-        (Err(e), Err(_)) => return Err(format!("STUN 探测失败（请检查网络/UDP 是否被拦截）: {e}")),
+        CoopTransportMode::StunP2p => {
+            let _ = tx.send(P2pEvent::Status("正在通过免费公共 STUN 探测公网地址与 NAT 类型…".into()));
+            let stun1 = stun_binding_query(&sock, "stun.l.google.com:19302")
+                .or_else(|_| stun_binding_query(&sock, "stun1.l.google.com:19302"));
+            let stun2 = stun_binding_query(&sock, "stun.cloudflare.com:3478")
+                .or_else(|_| stun_binding_query(&sock, "stun2.l.google.com:19302"));
+
+            match (stun1, stun2) {
+                (Ok(a1), Ok(a2)) => {
+                    let nat = if a1.port() == a2.port() && a1.ip() == a2.ip() {
+                        NatType::ConeFriendly
+                    } else {
+                        NatType::SymmetricHard
+                    };
+                    (a1, nat)
+                }
+                (Ok(a1), Err(_)) => (a1, NatType::Unknown),
+                (Err(_), Ok(a2)) => (a2, NatType::Unknown),
+                (Err(e), Err(_)) => {
+                    return Err(format!("STUN 探测失败（可尝试切换 Tailscale 或局域网模式）: {e}"))
+                }
+            }
+        }
     };
 
-    // For Guest role, bind a local UDP proxy port so Stardew Valley joins 127.0.0.1:<local_port>
-    let local_game_sock = match role {
-        P2pRole::Guest => {
-            let s = UdpSocket::bind("127.0.0.1:24643")
-                .or_else(|_| UdpSocket::bind("127.0.0.1:0"))
-                .map_err(|e| format!("绑定本地游戏转发端口失败: {e}"))?;
-            let _ = s.set_nonblocking(true);
-            s
-        }
-        P2pRole::Host => {
-            let s = UdpSocket::bind("127.0.0.1:0")
-                .map_err(|e| format!("创建房主转发套接字失败: {e}"))?;
-            let _ = s.set_nonblocking(true);
-            s
-        }
+    // Guest binds local Stardew proxy port 127.0.0.1:24643; Host uses per-peer loopback sockets
+    let guest_local_sock = if cfg.role == P2pRole::Guest {
+        let s = UdpSocket::bind("127.0.0.1:24643")
+            .or_else(|_| UdpSocket::bind("127.0.0.1:0"))
+            .map_err(|e| format!("绑定本地游戏转发端口失败: {e}"))?;
+        let _ = s.set_nonblocking(true);
+        Some(s)
+    } else {
+        None
     };
-    let local_port = local_game_sock.local_addr().map(|a| a.port()).unwrap_or(24643);
+    let local_port = guest_local_sock
+        .as_ref()
+        .and_then(|s| s.local_addr().ok())
+        .map(|a| a.port())
+        .unwrap_or(24642);
 
-    let _ = tx.send(P2pEvent::StunReady {
-        public_addr,
-        share_code: encode_peer_code(public_addr),
+    let keypair = CoopKeypair::generate()?;
+    let local_mods_digest = compute_mods_digest(&cfg.local_mods);
+    let local_hello = HandshakeHello {
+        proto_version: COOP_PROTO_VERSION,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        smapi_version: cfg.smapi_version.clone(),
+        game_version: cfg.game_version.clone(),
+        display_name: if cfg.display_name.trim().is_empty() {
+            "JunimoBox 玩家".into()
+        } else {
+            cfg.display_name.clone()
+        },
+        platform: current_platform_label().into(),
+        transport: cfg.transport,
+        session_mode: cfg.session_mode,
+        x25519_pub: keypair.public,
+        cipher_suite: CIPHER_SUITE_NAME.into(),
+        encrypt_traffic: cfg.encrypt_traffic,
+        mod_count: cfg.local_mods.len(),
+        mods_digest: local_mods_digest.clone(),
+    };
+    let local_hello_bytes = serde_json::to_vec(&local_hello).unwrap_or_default();
+
+    let mods_json = serde_json::to_vec(&cfg.local_mods).unwrap_or_default();
+    let mods_chunks: Vec<Vec<u8>> = if mods_json.is_empty() {
+        vec![b"[]".to_vec()]
+    } else {
+        mods_json
+            .chunks(MOD_LIST_CHUNK_SIZE)
+            .map(|c| c.to_vec())
+            .collect()
+    };
+
+    let share_code = encode_peer_code_for(cfg.transport, share_addr);
+    let _ = tx.send(P2pEvent::EndpointReady {
+        bind_addr: share_addr,
+        share_code,
         nat_type,
         local_game_port: local_port,
+        transport: cfg.transport,
     });
 
-    // Wait for peer address
-    let mut peer_addr: Option<SocketAddr> = None;
-    let mut punch_started_at: Option<Instant> = None;
-    let mut last_punch = Instant::now() - Duration::from_secs(5);
-    let mut connected = false;
-    let mut mods_acked = false;
-    let mut last_mods_send = Instant::now() - Duration::from_secs(10);
-    let mods_payload = serde_json::to_vec(&local_mods).unwrap_or_default();
-    let mut guest_game_client: Option<SocketAddr> = None;
+    // Optional LAN room broadcast socket (Host only)
+    let lan_bcast_sock = if cfg.role == P2pRole::Host && cfg.transport == CoopTransportMode::Lan {
+        UdpSocket::bind("0.0.0.0:0").ok().inspect(|s| {
+            let _ = s.set_broadcast(true);
+        })
+    } else {
+        None
+    };
+    let mut last_beacon = Instant::now() - Duration::from_secs(5);
+
     let host_stardew_addr: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24642);
+    let mut guest_game_client: Option<SocketAddr> = None;
+    let mut peers: HashMap<SocketAddr, PeerSession> = HashMap::new();
 
     let mut buf = [0u8; 65535];
     let mut local_buf = [0u8; 65535];
-
-    // Reliable chunked UDP Mod transfer queues (mutual consent)
-    let mut send_queue: VecDeque<(u16, String, Vec<u8>)> = VecDeque::new();
-    let mut next_file_id: u16 = 1;
-    let mut active_send: Option<(u16, String, Vec<u8>, u32, u32, Instant)> = None;
-    let mut recv_files: HashMap<u16, (String, u32, Vec<Option<Vec<u8>>>)> = HashMap::new();
+    let is_host = cfg.role == P2pRole::Host;
+    let max_guests = cfg.session_mode.max_guests();
 
     while !stop.load(Ordering::Relaxed) {
-        // Process outgoing Mod Sync commands from UI
+        // 1. Broadcast LAN room discovery beacon every 1.5s when hosting on LAN
+        if let Some(bs) = &lan_bcast_sock {
+            if last_beacon.elapsed() >= Duration::from_millis(1500) {
+                let beacon = LanRoomBeacon {
+                    room_name: if cfg.room_name.trim().is_empty() {
+                        format!("{} 的农场", local_hello.display_name)
+                    } else {
+                        cfg.room_name.clone()
+                    },
+                    host_name: local_hello.display_name.clone(),
+                    host_addr: share_addr,
+                    app_version: local_hello.app_version.clone(),
+                    proto_version: COOP_PROTO_VERSION,
+                    session_mode: cfg.session_mode,
+                    player_count: 1 + peers.values().filter(|p| p.admitted).count(),
+                    max_players: 1 + max_guests,
+                    mod_count: cfg.local_mods.len(),
+                };
+                if let Ok(payload) = serde_json::to_vec(&beacon) {
+                    let mut pkt = Vec::with_capacity(4 + payload.len());
+                    pkt.extend_from_slice(PKT_LAN_BEACON);
+                    pkt.extend_from_slice(&payload);
+                    let _ = bs.send_to(&pkt, ("255.255.255.255", LAN_DISCOVERY_PORT));
+                }
+                last_beacon = Instant::now();
+            }
+        }
+
+        // 2. Process UI commands
         while let Ok(cmd) = cmd_rx.try_recv() {
-            if let Some(peer) = peer_addr {
-                if connected {
-                    match cmd {
-                        P2pCommand::RequestModSync(ids) => {
+            match cmd {
+                P2pCommand::AddPeer(addr) => {
+                    if !is_host {
+                        peers.clear();
+                    } else if !peers.contains_key(&addr) && peers.len() >= max_guests {
+                        let _ = tx.send(P2pEvent::Status(format!(
+                            "房间人数已达上限（最多 {} 人）",
+                            1 + max_guests
+                        )));
+                        continue;
+                    }
+                    let session = PeerSession::new(addr, is_host, mods_chunks.clone());
+                    let snap = session.snapshot();
+                    peers.insert(addr, session);
+                    let _ = tx.send(P2pEvent::PeerUpdated(snap));
+                    let _ = tx.send(P2pEvent::Status(format!(
+                        "正在向 {addr} 建立连接并发起 JunimoBox 握手…"
+                    )));
+                }
+                P2pCommand::ApprovePeer(addr) => {
+                    if is_host {
+                        if let Some(p) = peers.get_mut(&addr) {
+                            p.admitted = true;
+                            p.rejected_reason = None;
+                            let admit = HandshakeAdmit {
+                                admitted: true,
+                                reason: "房主已放行加入".into(),
+                            };
+                            if let Ok(payload) = serde_json::to_vec(&admit) {
+                                let pkt = p.seal_or_plain(PKT_ADMIT, &payload);
+                                let _ = sock.send_to(&pkt, addr);
+                            }
+                            let _ = tx.send(P2pEvent::PeerUpdated(p.snapshot()));
+                            let _ = tx.send(P2pEvent::Connected {
+                                peer: addr,
+                                rtt_ms: p.rtt_ms,
+                                local_join_hint: "请在星露谷内正常开启「合作 → 主持游戏」（默认 UDP 24642）".into(),
+                            });
+                        }
+                    }
+                }
+                P2pCommand::KickPeer(addr, reason) => {
+                    if let Some(mut p) = peers.remove(&addr) {
+                        let admit = HandshakeAdmit {
+                            admitted: false,
+                            reason: reason.clone(),
+                        };
+                        if let Ok(payload) = serde_json::to_vec(&admit) {
+                            let pkt = p.seal_or_plain(PKT_BYE, &payload);
+                            let _ = sock.send_to(&pkt, addr);
+                        }
+                        let _ = tx.send(P2pEvent::PeerDisconnected { peer: addr, reason });
+                    }
+                }
+                P2pCommand::RequestModSync(addr, mut ids) => {
+                    // Ask for no more Mods than one request may receive; the rest can follow in a later sync.
+                    ids.truncate(MAX_PULL_FILES as usize);
+                    if let Some(p) = peers.get_mut(&addr) {
+                        if p.crypto_confirmed {
                             if let Ok(payload) = serde_json::to_vec(&ids) {
-                                let mut pkt = Vec::with_capacity(4 + payload.len());
-                                pkt.extend_from_slice(PKT_SYNC_REQ);
-                                pkt.extend_from_slice(&payload);
-                                let _ = sock.send_to(&pkt, peer);
-                                let _ = tx.send(P2pEvent::Status(format!("已向对方发起 {} 个缺失 Mod 的 P2P 直连同步请求，等待对方同意…", ids.len())));
+                                let pkt = p.seal_or_plain(PKT_SYNC_REQ, &payload);
+                                let _ = sock.send_to(&pkt, addr);
+                                // Only now may this peer send us Mod files, and only as many as we asked for.
+                                p.recv_files.clear();
+                                p.pull_files_left = ids.len() as u32;
+                                p.pull_deadline = Some(Instant::now() + PULL_REQUEST_TTL);
+                                let _ = tx.send(P2pEvent::Status(format!(
+                                    "已向对方发起 {} 个缺失 Mod 的加密直连同步请求…",
+                                    ids.len()
+                                )));
                             }
                         }
-                        P2pCommand::RejectModSync => {
-                            let _ = sock.send_to(PKT_SYNC_REJ, peer);
-                            let _ = tx.send(P2pEvent::Status("已拒绝本次 Mod 传输请求".into()));
-                        }
-                        P2pCommand::ApproveModSync(mods) => {
-                            let _ = tx.send(P2pEvent::Status(format!("已同意同步，正在打包并直连发送 {} 个 Mod…", mods.len())));
-                            for (name, path) in mods {
-                                if let Ok(zip_bytes) = zip_mod_folder_to_bytes(&path) {
-                                    let fid = next_file_id;
-                                    next_file_id = next_file_id.wrapping_add(1).max(1);
-                                    send_queue.push_back((fid, name, zip_bytes));
+                    }
+                }
+                P2pCommand::RejectModSync(addr) => {
+                    if let Some(p) = peers.get_mut(&addr) {
+                        let pkt = p.seal_or_plain(PKT_SYNC_REJ, b"rej");
+                        let _ = sock.send_to(&pkt, addr);
+                        let _ = tx.send(P2pEvent::Status("已拒绝本次 Mod 传输请求".into()));
+                    }
+                }
+                P2pCommand::ApproveModSync(addr, mods) => {
+                    if let Some(p) = peers.get_mut(&addr) {
+                        let _ = tx.send(P2pEvent::Status(format!(
+                            "已同意同步，正在打包并加密发送 {} 个 Mod…",
+                            mods.len()
+                        )));
+                        for (name, path) in mods {
+                            if let Ok(zip_bytes) = zip_mod_folder_to_bytes(&path) {
+                                // The receiver refuses anything above its size cap, so don't send it.
+                                if zip_bytes.len() > MAX_RECV_FILE_CHUNKS as usize * CHUNK_SIZE {
+                                    let _ = tx.send(P2pEvent::Status(format!(
+                                        "{name} 打包后超过 64 MB，无法通过直连发送，已跳过"
+                                    )));
+                                    continue;
                                 }
+                                let fid = p.next_file_id;
+                                p.next_file_id = p.next_file_id.wrapping_add(1).max(1);
+                                p.send_queue.push_back((fid, name, zip_bytes));
                             }
                         }
                     }
@@ -328,202 +1005,463 @@ fn run_p2p_worker(
             }
         }
 
-        // Drive outgoing reliable UDP chunk transfer
-        if connected {
-            if let Some(peer) = peer_addr {
-                if active_send.is_none() {
-                    if let Some((fid, name, bytes)) = send_queue.pop_front() {
+        // 3. Periodic punch, handshake hello, mod-manifest chunks, and file transfers per peer
+        let mut timed_out = Vec::new();
+        for (&addr, p) in peers.iter_mut() {
+            let interval = if p.transport_up {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(300)
+            };
+            if p.last_punch.elapsed() >= interval {
+                let _ = sock.send_to(PKT_PUNCH, addr);
+                p.last_punch = Instant::now();
+            }
+
+            if p.transport_up && !p.crypto_confirmed && p.hello_sent_at.elapsed() >= Duration::from_millis(700) {
+                let mut pkt = Vec::with_capacity(4 + local_hello_bytes.len());
+                pkt.extend_from_slice(PKT_HELLO);
+                pkt.extend_from_slice(&local_hello_bytes);
+                let _ = sock.send_to(&pkt, addr);
+                p.hello_sent_at = Instant::now();
+            }
+
+            // Send chunked Mod list once encryption is negotiated
+            if p.crypto_confirmed && !p.mods_acked && p.last_mods_send.elapsed() >= Duration::from_millis(700) {
+                let total = p.mods_sent_chunks.len().max(1) as u16;
+                for idx in 0..p.mods_sent_chunks.len() {
+                    let chunk = p.mods_sent_chunks[idx].clone();
+                    let mut raw = Vec::with_capacity(4 + chunk.len());
+                    raw.extend_from_slice(&(idx as u16).to_be_bytes());
+                    raw.extend_from_slice(&total.to_be_bytes());
+                    raw.extend_from_slice(&chunk);
+                    let pkt = p.seal_or_plain(PKT_MODS_CHUNK, &raw);
+                    let _ = sock.send_to(&pkt, addr);
+                }
+                p.last_mods_send = Instant::now();
+            }
+
+            // Drop a requested transfer that never started or stalled
+            if p.pull_deadline.is_some_and(|d| Instant::now() >= d) {
+                if !p.recv_files.is_empty() {
+                    let _ = tx.send(P2pEvent::Status("Mod 传输超时，已丢弃未完成的文件".into()));
+                }
+                p.clear_pull();
+            }
+
+            // Drive reliable chunked Mod ZIP transfer
+            if p.crypto_confirmed {
+                if p.active_send.is_none() {
+                    if let Some((fid, name, bytes)) = p.send_queue.pop_front() {
                         let total = ((bytes.len() + CHUNK_SIZE - 1) / CHUNK_SIZE).max(1) as u32;
-                        active_send = Some((fid, name, bytes, 0, total, Instant::now() - Duration::from_secs(1)));
+                        p.active_send = Some((fid, name, bytes, 0, total, Instant::now() - Duration::from_secs(1)));
                     }
                 }
-                if let Some((fid, ref name, ref bytes, idx, total, ref mut last_sent)) = active_send {
-                    if last_sent.elapsed() >= Duration::from_millis(80) {
+                let send_payload = if let Some((fid, ref name, ref bytes, idx, total, ref mut last_sent)) = p.active_send {
+                    if last_sent.elapsed() >= Duration::from_millis(70) {
                         let start = (idx as usize) * CHUNK_SIZE;
                         let end = (start + CHUNK_SIZE).min(bytes.len());
                         let slice = &bytes[start..end];
                         let name_b = name.as_bytes();
                         let name_len = name_b.len().min(200) as u16;
-                        let mut pkt = Vec::with_capacity(16 + name_len as usize + slice.len());
-                        pkt.extend_from_slice(PKT_FILE_CHUNK);
-                        pkt.extend_from_slice(&fid.to_be_bytes());
-                        pkt.extend_from_slice(&idx.to_be_bytes());
-                        pkt.extend_from_slice(&total.to_be_bytes());
-                        pkt.extend_from_slice(&name_len.to_be_bytes());
-                        pkt.extend_from_slice(&name_b[..name_len as usize]);
-                        pkt.extend_from_slice(slice);
-                        let _ = sock.send_to(&pkt, peer);
+                        let mut raw = Vec::with_capacity(12 + name_len as usize + slice.len());
+                        raw.extend_from_slice(&fid.to_be_bytes());
+                        raw.extend_from_slice(&idx.to_be_bytes());
+                        raw.extend_from_slice(&total.to_be_bytes());
+                        raw.extend_from_slice(&name_len.to_be_bytes());
+                        raw.extend_from_slice(&name_b[..name_len as usize]);
+                        raw.extend_from_slice(slice);
                         *last_sent = Instant::now();
+                        Some(raw)
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some(raw) = send_payload {
+                    let pkt = p.seal_or_plain(PKT_FILE_CHUNK, &raw);
+                    let _ = sock.send_to(&pkt, addr);
                 }
             }
-        }
 
-        if let Ok(new_peer) = peer_rx.try_recv() {
-            peer_addr = Some(new_peer);
-            punch_started_at = Some(Instant::now());
-            connected = false;
-            let _ = tx.send(P2pEvent::Status(format!(
-                "已填入对方地址 {new_peer}，开始双向 UDP 打洞（最多等待 25 秒）…"
-            )));
+            // Timeout check for STUN P2P punch
+            if !p.transport_up && p.started_at.elapsed() > Duration::from_secs(25) {
+                timed_out.push(addr);
+            }
         }
-
-        // Send periodic UDP hole-punch / keepalive packets
-        if let Some(peer) = peer_addr {
-            let interval = if connected {
-                Duration::from_secs(5)
-            } else {
-                Duration::from_millis(300)
+        for addr in timed_out {
+            peers.remove(&addr);
+            let msg = match cfg.transport {
+                CoopTransportMode::StunP2p => {
+                    "P2P 打洞超时（存在对称 NAT 或防火墙），建议切换「Tailscale 异地组网」".to_string()
+                }
+                CoopTransportMode::Lan => "局域网连接超时，请确认双方在同一局域网且防火墙放行".to_string(),
+                CoopTransportMode::Tailscale => "Tailscale 连接超时，请确认双方已登录同一 Tailnet 或共享节点".to_string(),
             };
-            if last_punch.elapsed() >= interval {
-                let _ = sock.send_to(PKT_PUNCH, peer);
-                last_punch = Instant::now();
-            }
-            if connected && !mods_acked && mods_payload.len() < 58_000 && last_mods_send.elapsed() >= Duration::from_millis(800) {
-                let mut pkt = Vec::with_capacity(4 + mods_payload.len());
-                pkt.extend_from_slice(PKT_MODS);
-                pkt.extend_from_slice(&mods_payload);
-                let _ = sock.send_to(&pkt, peer);
-                last_mods_send = Instant::now();
-            }
-
-            if !connected {
-                if let Some(started) = punch_started_at {
-                    if started.elapsed() > Duration::from_secs(25) {
-                        return Err(
-                            "P2P 打洞超时：当前双方网络存在对称 NAT 或严格防火墙，在无中转服务器下无法直连联机。".into(),
-                        );
-                    }
-                }
-            }
+            let _ = tx.send(P2pEvent::PeerDisconnected { peer: addr, reason: msg });
         }
 
-        // Receive packets from remote P2P peer
+        // 4. Receive UDP packets from remote peers
         if let Ok((n, from)) = sock.recv_from(&mut buf) {
-            if n >= 4 && peer_addr == Some(from) {
-                if &buf[..4] == PKT_PUNCH {
-                    let _ = sock.send_to(PKT_ACK, from);
-                    if !connected {
-                        connected = true;
-                        let rtt = punch_started_at
-                            .map(|t| t.elapsed().as_millis().min(999) as u64)
-                            .unwrap_or(1);
-                        let hint = match role {
-                            P2pRole::Host => "请在星露谷内正常开启「合作 → 主持游戏」（默认 UDP 24642）".into(),
-                            P2pRole::Guest => format!(
-                                "请在星露谷内选择「合作 → 加入局域网游戏」，输入 127.0.0.1:{local_port}"
-                            ),
+            if n >= 4 {
+                // On Host side (LAN or Tailscale), auto-accept incoming connections without needing manual peer code entry!
+                if is_host
+                    && !peers.contains_key(&from)
+                    && (&buf[..4] == PKT_PUNCH || &buf[..4] == PKT_HELLO)
+                {
+                    if peers.len() < max_guests {
+                        let mut session = PeerSession::new(from, true, mods_chunks.clone());
+                        session.transport_up = true;
+                        let snap = session.snapshot();
+                        peers.insert(from, session);
+                        let _ = tx.send(P2pEvent::PeerUpdated(snap));
+                    } else {
+                        let reject = HandshakeAdmit {
+                            admitted: false,
+                            reason: format!("房间已满（最多 {} 人）", 1 + max_guests),
                         };
-                        let _ = tx.send(P2pEvent::Connected {
-                            peer: from,
-                            rtt_ms: rtt,
-                            local_join_hint: hint,
-                        });
-                    }
-                } else if &buf[..4] == PKT_ACK {
-                    if !connected {
-                        connected = true;
-                        let rtt = last_punch.elapsed().as_millis().min(999) as u64;
-                        let hint = match role {
-                            P2pRole::Host => "请在星露谷内正常开启「合作 → 主持游戏」（默认 UDP 24642）".into(),
-                            P2pRole::Guest => format!(
-                                "请在星露谷内选择「合作 → 加入局域网游戏」，输入 127.0.0.1:{local_port}"
-                            ),
-                        };
-                        let _ = tx.send(P2pEvent::Connected {
-                            peer: from,
-                            rtt_ms: rtt,
-                            local_join_hint: hint,
-                        });
-                    }
-                } else if &buf[..4] == PKT_MODS && connected {
-                    let _ = sock.send_to(PKT_MODS_ACK, from);
-                    if let Ok(remote_mods) = serde_json::from_slice::<Vec<PeerModSummary>>(&buf[4..n]) {
-                        let _ = tx.send(P2pEvent::PeerModsReceived(remote_mods));
-                    }
-                } else if &buf[..4] == PKT_MODS_ACK && connected {
-                    mods_acked = true;
-                } else if &buf[..4] == PKT_SYNC_REQ && connected {
-                    if let Ok(ids) = serde_json::from_slice::<Vec<String>>(&buf[4..n]) {
-                        let _ = tx.send(P2pEvent::SyncRequestedByPeer(ids));
-                    }
-                } else if &buf[..4] == PKT_SYNC_REJ && connected {
-                    let _ = tx.send(P2pEvent::SyncRejectedByPeer);
-                } else if &buf[..4] == PKT_FILE_ACK && connected && n >= 10 {
-                    let fid = u16::from_be_bytes([buf[4], buf[5]]);
-                    let ack_idx = u32::from_be_bytes([buf[6], buf[7], buf[8], buf[9]]);
-                    let mut done_name = None;
-                    if let Some((sfid, ref name, _, ref mut cur_idx, total, ref mut last_sent)) = active_send {
-                        if sfid == fid && ack_idx == *cur_idx {
-                            *cur_idx += 1;
-                            *last_sent = Instant::now() - Duration::from_secs(1);
-                            let ratio = (*cur_idx as f32 / total.max(1) as f32).clamp(0.0, 1.0);
-                            if *cur_idx % 8 == 0 || *cur_idx >= total {
-                                let _ = tx.send(P2pEvent::ModTransferProgress {
-                                    mod_name: name.clone(),
-                                    ratio,
-                                    sending: true,
-                                });
-                            }
-                            if *cur_idx >= total {
-                                done_name = Some(name.clone());
-                            }
+                        if let Ok(payload) = serde_json::to_vec(&reject) {
+                            let mut pkt = Vec::with_capacity(4 + payload.len());
+                            pkt.extend_from_slice(PKT_BYE);
+                            pkt.extend_from_slice(&payload);
+                            let _ = sock.send_to(&pkt, from);
                         }
+                        continue;
                     }
-                    if let Some(dn) = done_name {
-                        active_send = None;
-                        let _ = tx.send(P2pEvent::Status(format!("已通过 P2P 直连发送完成：{dn}")));
-                    }
-                } else if &buf[..4] == PKT_FILE_CHUNK && connected && n >= 16 {
-                    let fid = u16::from_be_bytes([buf[4], buf[5]]);
-                    let idx = u32::from_be_bytes([buf[6], buf[7], buf[8], buf[9]]);
-                    let total = u32::from_be_bytes([buf[10], buf[11], buf[12], buf[13]]).max(1);
-                    let name_len = u16::from_be_bytes([buf[14], buf[15]]) as usize;
-                    if 16 + name_len <= n && total <= 65536 {
-                        let name = String::from_utf8_lossy(&buf[16..16 + name_len]).into_owned();
-                        let data = buf[16 + name_len..n].to_vec();
-                        // Send immediate ACK
-                        let mut ack = [0u8; 10];
-                        ack[..4].copy_from_slice(PKT_FILE_ACK);
-                        ack[4..6].copy_from_slice(&fid.to_be_bytes());
-                        ack[6..10].copy_from_slice(&idx.to_be_bytes());
-                        let _ = sock.send_to(&ack, from);
+                }
 
-                        let entry = recv_files.entry(fid).or_insert_with(|| (name.clone(), total, vec![None; total as usize]));
-                        if (idx as usize) < entry.2.len() && entry.2[idx as usize].is_none() {
-                            entry.2[idx as usize] = Some(data);
+                if let Some(p) = peers.get_mut(&from) {
+                    p.last_seen = Instant::now();
+                    let tag = &buf[..4];
+
+                    if tag == PKT_PUNCH {
+                        let _ = sock.send_to(PKT_ACK, from);
+                        if !p.transport_up {
+                            p.transport_up = true;
+                            p.rtt_ms = p.started_at.elapsed().as_millis().min(999) as u64;
+                            let _ = tx.send(P2pEvent::PeerUpdated(p.snapshot()));
                         }
-                        let got = entry.2.iter().filter(|c| c.is_some()).count();
-                        let ratio = (got as f32 / entry.1 as f32).clamp(0.0, 1.0);
-                        if got % 8 == 0 || got == entry.1 as usize {
-                            let _ = tx.send(P2pEvent::ModTransferProgress {
-                                mod_name: entry.0.clone(),
-                                ratio,
-                                sending: false,
-                            });
+                    } else if tag == PKT_ACK {
+                        if !p.transport_up {
+                            p.transport_up = true;
+                            p.rtt_ms = p.last_punch.elapsed().as_millis().min(999) as u64;
+                            let _ = tx.send(P2pEvent::PeerUpdated(p.snapshot()));
                         }
-                        if got == entry.1 as usize {
-                            if let Some((done_name, _, chunks)) = recv_files.remove(&fid) {
-                                let mut full = Vec::new();
-                                for c in chunks.into_iter().flatten() {
-                                    full.extend_from_slice(&c);
+                    } else if tag == PKT_HELLO {
+                        if let Ok(remote_hello) = serde_json::from_slice::<HandshakeHello>(&buf[4..n]) {
+                            p.transport_up = true;
+                            let (ver_item, ver_ok) = evaluate_version_check(&local_hello, &remote_hello);
+                            p.version_check = ver_item.clone();
+                            p.remote_hello = Some(remote_hello.clone());
+
+                            let encrypt_active = local_hello.encrypt_traffic && remote_hello.encrypt_traffic;
+                            p.encrypt_active = encrypt_active;
+
+                            match CoopSessionCipher::derive(&keypair, &remote_hello.x25519_pub, is_host) {
+                                Ok(cipher) => {
+                                    let vtag = cipher.verify_tag;
+                                    let fp = cipher.safety_fingerprint.clone();
+                                    p.cipher = Some(cipher);
+                                    p.crypto_check = HandshakeCheckItem {
+                                        status: CheckStatus::Pass,
+                                        summary: if encrypt_active {
+                                            format!("{CIPHER_SUITE_NAME} · 指纹 {fp}")
+                                        } else {
+                                            format!("已握手（传输层保护）· 指纹 {fp}")
+                                        },
+                                    };
+                                    let ack = HandshakeAck {
+                                        hello: local_hello.clone(),
+                                        verify_tag: vtag,
+                                        version_ok: ver_ok,
+                                        version_note: ver_item.summary.clone(),
+                                        crypto_ok: true,
+                                    };
+                                    if let Ok(payload) = serde_json::to_vec(&ack) {
+                                        let mut pkt = Vec::with_capacity(4 + payload.len());
+                                        pkt.extend_from_slice(PKT_HELLO_ACK);
+                                        pkt.extend_from_slice(&payload);
+                                        let _ = sock.send_to(&pkt, from);
+                                    }
                                 }
-                                let _ = tx.send(P2pEvent::ModTransferReceived {
-                                    mod_name: done_name,
-                                    zip_bytes: full,
+                                Err(e) => {
+                                    p.crypto_check = HandshakeCheckItem {
+                                        status: CheckStatus::Fail,
+                                        summary: e,
+                                    };
+                                }
+                            }
+                            let _ = tx.send(P2pEvent::PeerUpdated(p.snapshot()));
+                        }
+                    } else if tag == PKT_HELLO_ACK {
+                        if let Ok(ack) = serde_json::from_slice::<HandshakeAck>(&buf[4..n]) {
+                            p.transport_up = true;
+                            let (ver_item, ver_ok) = evaluate_version_check(&local_hello, &ack.hello);
+                            p.version_check = ver_item;
+                            p.remote_hello = Some(ack.hello.clone());
+                            let encrypt_active = local_hello.encrypt_traffic && ack.hello.encrypt_traffic;
+                            p.encrypt_active = encrypt_active;
+
+                            if p.cipher.is_none() {
+                                if let Ok(c) = CoopSessionCipher::derive(&keypair, &ack.hello.x25519_pub, is_host) {
+                                    p.cipher = Some(c);
+                                }
+                            }
+                            if let Some(c) = &p.cipher {
+                                if c.verify_tag == ack.verify_tag && ack.crypto_ok {
+                                    p.crypto_confirmed = true;
+                                    p.crypto_check = HandshakeCheckItem {
+                                        status: CheckStatus::Pass,
+                                        summary: if encrypt_active {
+                                            format!("已确认 {CIPHER_SUITE_NAME} · 指纹 {}", c.safety_fingerprint)
+                                        } else {
+                                            format!("已确认 · 指纹 {}", c.safety_fingerprint)
+                                        },
+                                    };
+                                    // Reply with our own HELLO_ACK if we haven't confirmed peer yet
+                                    let reply_ack = HandshakeAck {
+                                        hello: local_hello.clone(),
+                                        verify_tag: c.verify_tag,
+                                        version_ok: ver_ok,
+                                        version_note: p.version_check.summary.clone(),
+                                        crypto_ok: true,
+                                    };
+                                    if let Ok(payload) = serde_json::to_vec(&reply_ack) {
+                                        let mut pkt = Vec::with_capacity(4 + payload.len());
+                                        pkt.extend_from_slice(PKT_HELLO_ACK);
+                                        pkt.extend_from_slice(&payload);
+                                        let _ = sock.send_to(&pkt, from);
+                                    }
+                                } else {
+                                    p.crypto_check = HandshakeCheckItem {
+                                        status: CheckStatus::Fail,
+                                        summary: "加密指纹校验失败，已拒绝建立隧道".into(),
+                                    };
+                                }
+                            }
+                            let _ = tx.send(P2pEvent::PeerUpdated(p.snapshot()));
+                        }
+                    } else if tag == PKT_MODS_CHUNK && p.crypto_confirmed {
+                        if let Some(raw) = p.open_or_plain(PKT_MODS_CHUNK, &buf[4..n]) {
+                            if raw.len() >= 4 {
+                                let idx = u16::from_be_bytes([raw[0], raw[1]]);
+                                let total = u16::from_be_bytes([raw[2], raw[3]]).max(1);
+                                let admissible = mod_list_chunk_admissible(idx, total, raw.len() - 4);
+                                if admissible {
+                                    if p.recv_mod_total.is_some_and(|t| t != total) {
+                                        p.recv_mod_chunks.clear();
+                                    }
+                                    p.recv_mod_total = Some(total);
+                                    p.recv_mod_chunks.insert(idx, raw[4..].to_vec());
+                                }
+
+                                if admissible && p.recv_mod_chunks.len() == total as usize {
+                                    let ack_pkt = p.seal_or_plain(PKT_MODS_ACK, b"ok");
+                                    let _ = sock.send_to(&ack_pkt, from);
+
+                                    let mut assembled = Vec::new();
+                                    for i in 0..total {
+                                        if let Some(c) = p.recv_mod_chunks.get(&i) {
+                                            assembled.extend_from_slice(c);
+                                        }
+                                    }
+                                    if let Ok(remote_mods) = serde_json::from_slice::<Vec<PeerModSummary>>(&assembled) {
+                                        let digest_match = p
+                                            .remote_hello
+                                            .as_ref()
+                                            .map(|h| h.mods_digest == local_mods_digest)
+                                            .unwrap_or(false);
+                                        p.mods_check = evaluate_mods_check(&cfg.local_mods, &remote_mods, digest_match);
+                                        p.remote_mods = Some(remote_mods.clone());
+                                        let _ = tx.send(P2pEvent::PeerModsReceived {
+                                            peer: from,
+                                            mods: remote_mods,
+                                        });
+
+                                        // Host auto-admits when version != Fail, crypto == Pass, and mods == Pass
+                                        if is_host
+                                            && !p.admitted
+                                            && p.version_check.status != CheckStatus::Fail
+                                            && p.crypto_check.status == CheckStatus::Pass
+                                            && p.mods_check.status == CheckStatus::Pass
+                                        {
+                                            p.admitted = true;
+                                            let admit = HandshakeAdmit {
+                                                admitted: true,
+                                                reason: "握手与 Mod 校验全部通过".into(),
+                                            };
+                                            if let Ok(payload) = serde_json::to_vec(&admit) {
+                                                let pkt = p.seal_or_plain(PKT_ADMIT, &payload);
+                                                let _ = sock.send_to(&pkt, from);
+                                            }
+                                            let _ = tx.send(P2pEvent::Connected {
+                                                peer: from,
+                                                rtt_ms: p.rtt_ms,
+                                                local_join_hint: "请在星露谷内正常开启「合作 → 主持游戏」（默认 UDP 24642）".into(),
+                                            });
+                                        }
+                                        let _ = tx.send(P2pEvent::PeerUpdated(p.snapshot()));
+                                    }
+                                }
+                            }
+                        }
+                    } else if tag == PKT_MODS_ACK && p.crypto_confirmed {
+                        if p.open_or_plain(PKT_MODS_ACK, &buf[4..n]).is_some() {
+                            p.mods_acked = true;
+                        }
+                    } else if tag == PKT_ADMIT && p.crypto_confirmed {
+                        if let Some(raw) = p.open_or_plain(PKT_ADMIT, &buf[4..n]) {
+                            if let Ok(admit) = serde_json::from_slice::<HandshakeAdmit>(&raw) {
+                                p.admitted = admit.admitted;
+                                if admit.admitted {
+                                    p.rejected_reason = None;
+                                    let hint = if is_host {
+                                        "请在星露谷内正常开启「合作 → 主持游戏」（默认 UDP 24642）".into()
+                                    } else {
+                                        format!("请在星露谷内选择「合作 → 加入局域网游戏」，输入 127.0.0.1:{local_port}")
+                                    };
+                                    let _ = tx.send(P2pEvent::Connected {
+                                        peer: from,
+                                        rtt_ms: p.rtt_ms,
+                                        local_join_hint: hint,
+                                    });
+                                } else {
+                                    p.rejected_reason = Some(admit.reason);
+                                }
+                                let _ = tx.send(P2pEvent::PeerUpdated(p.snapshot()));
+                            }
+                        }
+                    } else if tag == PKT_BYE {
+                        let reason = p
+                            .open_or_plain(PKT_BYE, &buf[4..n])
+                            .and_then(|r| serde_json::from_slice::<HandshakeAdmit>(&r).ok())
+                            .or_else(|| serde_json::from_slice::<HandshakeAdmit>(&buf[4..n]).ok())
+                            .map(|a| a.reason)
+                            .unwrap_or_else(|| "对方已断开连接".into());
+                        peers.remove(&from);
+                        let _ = tx.send(P2pEvent::PeerDisconnected { peer: from, reason });
+                    } else if tag == PKT_SYNC_REQ && p.crypto_confirmed {
+                        if let Some(raw) = p.open_or_plain(PKT_SYNC_REQ, &buf[4..n]) {
+                            if let Ok(ids) = serde_json::from_slice::<Vec<String>>(&raw) {
+                                let _ = tx.send(P2pEvent::SyncRequestedByPeer {
+                                    peer: from,
+                                    unique_ids: ids,
                                 });
                             }
                         }
-                    }
-                } else if &buf[..4] == PKT_DATA && connected {
-                    let payload = &buf[4..n];
-                    match role {
-                        P2pRole::Host => {
-                            let _ = local_game_sock.send_to(payload, host_stardew_addr);
+                    } else if tag == PKT_SYNC_REJ && p.crypto_confirmed {
+                        if p.open_or_plain(PKT_SYNC_REJ, &buf[4..n]).is_some() {
+                            p.clear_pull();
+                            let _ = tx.send(P2pEvent::SyncRejectedByPeer(from));
                         }
-                        P2pRole::Guest => {
-                            if let Some(client) = guest_game_client {
-                                let _ = local_game_sock.send_to(payload, client);
+                    } else if tag == PKT_FILE_ACK && p.crypto_confirmed {
+                        if let Some(raw) = p.open_or_plain(PKT_FILE_ACK, &buf[4..n]) {
+                            if raw.len() >= 6 {
+                                let fid = u16::from_be_bytes([raw[0], raw[1]]);
+                                let ack_idx = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]);
+                                let mut done_name = None;
+                                if let Some((sfid, ref name, _, ref mut cur_idx, total, ref mut last_sent)) = p.active_send {
+                                    if sfid == fid && ack_idx == *cur_idx {
+                                        *cur_idx += 1;
+                                        *last_sent = Instant::now() - Duration::from_secs(1);
+                                        let ratio = (*cur_idx as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                                        if *cur_idx % 8 == 0 || *cur_idx >= total {
+                                            let _ = tx.send(P2pEvent::ModTransferProgress {
+                                                peer: from,
+                                                mod_name: name.clone(),
+                                                ratio,
+                                                sending: true,
+                                            });
+                                        }
+                                        if *cur_idx >= total {
+                                            done_name = Some(name.clone());
+                                        }
+                                    }
+                                }
+                                if let Some(dn) = done_name {
+                                    p.active_send = None;
+                                    let _ = tx.send(P2pEvent::Status(format!("已加密发送完成：{dn}")));
+                                }
+                            }
+                        }
+                    } else if tag == PKT_FILE_CHUNK && p.crypto_confirmed {
+                        if let Some(raw) = p.open_or_plain(PKT_FILE_CHUNK, &buf[4..n]) {
+                            if raw.len() >= 12 {
+                                let fid = u16::from_be_bytes([raw[0], raw[1]]);
+                                let idx = u32::from_be_bytes([raw[2], raw[3], raw[4], raw[5]]);
+                                let total = u32::from_be_bytes([raw[6], raw[7], raw[8], raw[9]]).max(1);
+                                let name_len = u16::from_be_bytes([raw[10], raw[11]]) as usize;
+                                let known = p.recv_files.get(&fid).map(|e| e.1);
+                                let admissible = 12 + name_len <= raw.len()
+                                    && file_chunk_admissible(
+                                        p.pull_files_left,
+                                        p.pull_deadline,
+                                        Instant::now(),
+                                        p.recv_files.len(),
+                                        known,
+                                        idx,
+                                        total,
+                                        raw.len() - 12 - name_len,
+                                    );
+                                if admissible {
+                                    p.pull_deadline = Some(
+                                        p.pull_deadline
+                                            .unwrap_or_else(Instant::now)
+                                            .max(Instant::now() + PULL_IDLE_TTL),
+                                    );
+                                    let name = String::from_utf8_lossy(&raw[12..12 + name_len]).into_owned();
+                                    let data = raw[12 + name_len..].to_vec();
+                                    let mut ack_raw = [0u8; 6];
+                                    ack_raw[0..2].copy_from_slice(&fid.to_be_bytes());
+                                    ack_raw[2..6].copy_from_slice(&idx.to_be_bytes());
+                                    let ack_pkt = p.seal_or_plain(PKT_FILE_ACK, &ack_raw);
+                                    let _ = sock.send_to(&ack_pkt, from);
+
+                                    let entry = p.recv_files.entry(fid).or_insert_with(|| {
+                                        (name.clone(), total, vec![None; total as usize])
+                                    });
+                                    if (idx as usize) < entry.2.len() && entry.2[idx as usize].is_none() {
+                                        entry.2[idx as usize] = Some(data);
+                                    }
+                                    let got = entry.2.iter().filter(|c| c.is_some()).count();
+                                    let ratio = (got as f32 / entry.1 as f32).clamp(0.0, 1.0);
+                                    if got % 8 == 0 || got == entry.1 as usize {
+                                        let _ = tx.send(P2pEvent::ModTransferProgress {
+                                            peer: from,
+                                            mod_name: entry.0.clone(),
+                                            ratio,
+                                            sending: false,
+                                        });
+                                    }
+                                    if got == entry.1 as usize {
+                                        if let Some((done_name, _, chunks)) = p.recv_files.remove(&fid) {
+                                            p.pull_files_left = p.pull_files_left.saturating_sub(1);
+                                            if p.pull_files_left == 0 {
+                                                p.clear_pull();
+                                            }
+                                            let mut full = Vec::new();
+                                            for c in chunks.into_iter().flatten() {
+                                                full.extend_from_slice(&c);
+                                            }
+                                            let _ = tx.send(P2pEvent::ModTransferReceived {
+                                                peer: from,
+                                                mod_name: done_name,
+                                                zip_bytes: full,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if tag == PKT_DATA && p.admitted {
+                        if let Some(payload) = p.open_or_plain(PKT_DATA, &buf[4..n]) {
+                            if is_host {
+                                if let Some(ls) = &p.host_loopback_sock {
+                                    let _ = ls.send_to(&payload, host_stardew_addr);
+                                }
+                            } else if let (Some(gs), Some(client)) = (&guest_local_sock, guest_game_client) {
+                                let _ = gs.send_to(&payload, client);
                             }
                         }
                     }
@@ -531,17 +1469,31 @@ fn run_p2p_worker(
             }
         }
 
-        // Forward local Stardew Valley UDP traffic into the P2P tunnel
-        if connected {
-            if let Some(peer) = peer_addr {
-                while let Ok((n, from_local)) = local_game_sock.recv_from(&mut local_buf) {
-                    if role == P2pRole::Guest {
-                        guest_game_client = Some(from_local);
+        // 5. Forward local Stardew Valley UDP traffic into encrypted peer tunnels
+        if is_host {
+            for (&addr, p) in peers.iter_mut() {
+                if !p.admitted {
+                    continue;
+                }
+                let mut outgoing = Vec::new();
+                if let Some(ls) = &p.host_loopback_sock {
+                    while let Ok((n, _)) = ls.recv_from(&mut local_buf) {
+                        outgoing.push(local_buf[..n].to_vec());
                     }
-                    let mut pkt = Vec::with_capacity(4 + n);
-                    pkt.extend_from_slice(PKT_DATA);
-                    pkt.extend_from_slice(&local_buf[..n]);
-                    let _ = sock.send_to(&pkt, peer);
+                }
+                for payload in outgoing {
+                    let pkt = p.seal_or_plain(PKT_DATA, &payload);
+                    let _ = sock.send_to(&pkt, addr);
+                }
+            }
+        } else if let Some(gs) = &guest_local_sock {
+            if let Some((&host_addr, p)) = peers.iter_mut().next() {
+                if p.admitted {
+                    while let Ok((n, from_local)) = gs.recv_from(&mut local_buf) {
+                        guest_game_client = Some(from_local);
+                        let pkt = p.seal_or_plain(PKT_DATA, &local_buf[..n]);
+                        let _ = sock.send_to(&pkt, host_addr);
+                    }
                 }
             }
         }
@@ -559,8 +1511,8 @@ fn stun_binding_query(sock: &UdpSocket, server: &str) -> Result<SocketAddr, Stri
         .ok_or_else(|| "未解析到 IPv4 STUN 地址".to_string())?;
 
     let mut req = [0u8; 20];
-    req[0..2].copy_from_slice(&0x0001u16.to_be_bytes()); // Binding Request
-    req[2..4].copy_from_slice(&0u16.to_be_bytes()); // Message Length
+    req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
+    req[2..4].copy_from_slice(&0u16.to_be_bytes());
     req[4..8].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
     let tx_id: [u8; 12] = [0x4A, 0x42, 0x4F, 0x58, 1, 2, 3, 4, 5, 6, 7, 8];
     req[8..20].copy_from_slice(&tx_id);
@@ -613,8 +1565,7 @@ fn parse_stun_response(buf: &[u8]) -> Option<SocketAddr> {
     None
 }
 
-
-/// Packs a Mod directory into an in-memory ZIP archive for direct P2P UDP transfer.
+/// Packs a Mod directory into an in-memory ZIP archive for direct encrypted P2P UDP transfer.
 pub fn zip_mod_folder_to_bytes(mod_dir: &Path) -> Result<Vec<u8>, String> {
     let mut buf = Cursor::new(Vec::new());
     {
@@ -658,17 +1609,91 @@ fn zip_dir_recursive<W: Write + std::io::Seek>(
     Ok(())
 }
 
+/// Whether a received Mod-manifest chunk may be stored: index inside the
+/// declared total, total and chunk size within limits.
+fn mod_list_chunk_admissible(idx: u16, total: u16, data_len: usize) -> bool {
+    total <= MAX_MOD_LIST_CHUNKS && idx < total && data_len <= MOD_LIST_CHUNK_SIZE
+}
+
+/// Whether a received Mod file chunk may be stored. A chunk is accepted only while
+/// a sync request we sent is still open, for at most as many files as we asked for,
+/// within the size limit, and with a bounded number of files in flight.
+#[allow(clippy::too_many_arguments)]
+fn file_chunk_admissible(
+    pull_files_left: u32,
+    pull_deadline: Option<Instant>,
+    now: Instant,
+    in_flight: usize,
+    known_total: Option<u32>,
+    idx: u32,
+    total: u32,
+    data_len: usize,
+) -> bool {
+    let open = pull_files_left > 0 && pull_deadline.is_some_and(|d| now < d);
+    if !open || total == 0 || total > MAX_RECV_FILE_CHUNKS || idx >= total || data_len > CHUNK_SIZE {
+        return false;
+    }
+    match known_total {
+        Some(t) => t == total,
+        None => in_flight < MAX_CONCURRENT_RECV_FILES && in_flight < pull_files_left as usize,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn file_chunks_need_an_open_request() {
+        let now = Instant::now();
+        let open = Some(now + Duration::from_secs(60));
+        let expired = Some(now - Duration::from_secs(1));
+        // Nothing requested: refuse, even a well-formed chunk.
+        assert!(!super::file_chunk_admissible(0, None, now, 0, None, 0, 4, 1024));
+        assert!(!super::file_chunk_admissible(0, open, now, 0, None, 0, 4, 1024));
+        // Request lapsed.
+        assert!(!super::file_chunk_admissible(2, expired, now, 0, None, 0, 4, 1024));
+        // Open request accepts.
+        assert!(super::file_chunk_admissible(2, open, now, 0, None, 0, 4, 1024));
+    }
+
+    #[test]
+    fn mod_list_chunks_are_bounded() {
+        assert!(super::mod_list_chunk_admissible(0, 3, super::MOD_LIST_CHUNK_SIZE));
+        assert!(!super::mod_list_chunk_admissible(3, 3, 10));
+        assert!(!super::mod_list_chunk_admissible(0, super::MAX_MOD_LIST_CHUNKS + 1, 10));
+        assert!(!super::mod_list_chunk_admissible(0, 3, super::MOD_LIST_CHUNK_SIZE + 1));
+    }
+
+    #[test]
+    fn file_chunks_are_bounded() {
+        let now = Instant::now();
+        let open = Some(now + Duration::from_secs(60));
+        // Oversized file, bad index, oversized chunk.
+        assert!(!super::file_chunk_admissible(2, open, now, 0, None, 0, super::MAX_RECV_FILE_CHUNKS + 1, 10));
+        assert!(!super::file_chunk_admissible(2, open, now, 0, None, 4, 4, 10));
+        assert!(!super::file_chunk_admissible(2, open, now, 0, None, 0, 4, super::CHUNK_SIZE + 1));
+        // No more new files than asked for, nor than the in-flight cap.
+        assert!(!super::file_chunk_admissible(1, open, now, 1, None, 0, 4, 10));
+        assert!(!super::file_chunk_admissible(9, open, now, super::MAX_CONCURRENT_RECV_FILES, None, 0, 4, 10));
+        // A file already in flight keeps going, but its size can't change.
+        assert!(super::file_chunk_admissible(1, open, now, 1, Some(4), 3, 4, 10));
+        assert!(!super::file_chunk_admissible(1, open, now, 1, Some(4), 3, 5, 10));
+    }
+
     use super::*;
 
     #[test]
-    fn encodes_and_decodes_p2p_share_code() {
-        let addr: SocketAddr = "203.0.113.42:54321".parse().unwrap();
-        let code = encode_peer_code(addr);
-        assert!(code.starts_with("JBOXCOOP:"));
-        assert_eq!(decode_peer_code(&code), Some(addr));
-        assert_eq!(decode_peer_code("203.0.113.42:54321"), Some(addr));
+    fn encodes_and_decodes_all_transport_codes() {
+        let addr: SocketAddr = "100.64.12.34:54321".parse().unwrap();
+        for mode in [
+            CoopTransportMode::Lan,
+            CoopTransportMode::StunP2p,
+            CoopTransportMode::Tailscale,
+        ] {
+            let code = encode_peer_code_for(mode, addr);
+            assert!(code.starts_with(mode.code_prefix()));
+            assert_eq!(decode_peer_code(&code), Some(addr));
+        }
+        assert_eq!(decode_peer_code("192.168.1.5:24642"), Some("192.168.1.5:24642".parse().unwrap()));
     }
 
     #[test]
@@ -686,5 +1711,26 @@ mod tests {
 
         let parsed = parse_stun_response(&pkt).expect("should decode XOR-MAPPED-ADDRESS");
         assert_eq!(parsed, "198.51.100.7:45678".parse::<SocketAddr>().unwrap());
+    }
+
+    #[test]
+    fn mod_diff_detects_content_hash_mismatch() {
+        let a = vec![PeerModSummary {
+            unique_id: "Pathoschild.LookupAnything".into(),
+            name: "Lookup Anything".into(),
+            version: "1.44.0".into(),
+            nexus_id: Some(541),
+            content_hash: "aaaa11112222".into(),
+        }];
+        let b = vec![PeerModSummary {
+            unique_id: "Pathoschild.LookupAnything".into(),
+            name: "Lookup Anything".into(),
+            version: "1.44.0".into(),
+            nexus_id: Some(541),
+            content_hash: "bbbb33334444".into(),
+        }];
+        let diff = compute_mod_diff(&a, &b);
+        assert!(!diff.is_identical());
+        assert_eq!(diff.content_mismatch.len(), 1);
     }
 }
