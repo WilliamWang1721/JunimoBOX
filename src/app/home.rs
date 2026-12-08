@@ -210,23 +210,56 @@ impl JunimoApp {
             1
         };
 
-        // Fixed layout: launch button top-left, "常用功能" always right under it.
-        let mut tiles: Vec<(Tile, usize, usize)> = vec![(Tile::Hero, 2, 2)];
-        if is_running {
-            tiles.push((Tile::Monitor, 2, 2));
-            tiles.push((Tile::Features, 4, 1));
-            tiles.extend([(Tile::Rest, 2, 1), (Tile::Digest, 2, 1)]);
-            if self.config.show_mod_profiler {
-                tiles.extend([(Tile::Loaded, 2, 1), (Tile::Profiler, 2, 1)]);
-            } else {
-                tiles.push((Tile::Loaded, 4, 1));
-            }
-            tiles.push((Tile::Gmcm, 4, 1));
-            tiles.extend([(Tile::Wiki, 2, 1), (Tile::Terminal, 2, 1)]);
+        // Configurable home layout (persisted in AppConfig.home_layout):
+        // AFK / Freeze / Quick Sleep & Exit (Tile::Rest) is prioritized above Dual-Instance / Monitor.
+        let mut tiles: Vec<(Tile, usize, usize)> = Vec::new();
+        let cfg_layout = if self.config.home_layout.is_empty() {
+            crate::config::default_home_layout()
         } else {
-            tiles.extend([(Tile::Digest, 2, 1), (Tile::Wiki, 2, 1)]);
-            tiles.push((Tile::Features, 4, 1));
-            tiles.extend([(Tile::Smapi, 2, 1), (Tile::Terminal, 2, 1)]);
+            self.config.home_layout.clone()
+        };
+        for item in &cfg_layout {
+            if !item.enabled {
+                continue;
+            }
+            let tile = match item.id.as_str() {
+                "hero" => Tile::Hero,
+                "rest" => {
+                    if !is_running { continue; }
+                    Tile::Rest
+                }
+                "features" => Tile::Features,
+                "digest" => Tile::Digest,
+                "wiki" => Tile::Wiki,
+                "monitor" => {
+                    if !is_running { continue; }
+                    Tile::Monitor
+                }
+                "smapi" => {
+                    if is_running { continue; }
+                    Tile::Smapi
+                }
+                "terminal" => Tile::Terminal,
+                "loaded" => {
+                    if !is_running { continue; }
+                    Tile::Loaded
+                }
+                "profiler" => {
+                    if !is_running || !self.config.show_mod_profiler { continue; }
+                    Tile::Profiler
+                }
+                "gmcm" => {
+                    if !is_running { continue; }
+                    Tile::Gmcm
+                }
+                _ => continue,
+            };
+            let sw = if item.span_w == 4 { 4 } else { 2 };
+            let sh = if item.span_h == 2 { 2 } else { 1 };
+            tiles.push((tile, sw, sh));
+        }
+        if tiles.is_empty() {
+            tiles.push((Tile::Hero, 2, 2));
         }
         let spans: Vec<(usize, usize)> = tiles.iter().map(|t| (t.1, t.2)).collect();
         let (pos, rows) = pack(COLS, &spans);
@@ -246,7 +279,7 @@ impl JunimoApp {
                 let u = ((w - GAP * (COLS as f32 - 1.0)) / COLS as f32).floor();
                 // Stretch rows so the board fills one screen when it can.
                 let rh = ((view_h - used - FLOW_H - GAP - GAP * (rows as f32 - 1.0) - 4.0) / rows as f32)
-                    .clamp(98.0, 140.0)
+                    .clamp(112.0, 148.0)
                     .floor();
                 let grid_h = rows as f32 * rh + GAP * (rows as f32 - 1.0);
                 let (area, _) = ui.allocate_exact_size(Vec2::new(w, grid_h), Sense::hover());
@@ -263,7 +296,6 @@ impl JunimoApp {
 
                 ui.add_space(GAP);
                 stardew_stage_flowchart(ui, w, stage, is_running, active_cnt, skipped_cnt, err_cnt);
-                self.home_terminal_drawer(ui, w);
             });
 
         self.apply_home_actions(actions);
@@ -383,7 +415,7 @@ impl JunimoApp {
     /// One slim bar: the most important alert, collapsed by default; expand to see all,
     /// dismiss any you don't care about.
     fn home_alert_bar(&mut self, ui: &mut egui::Ui, w: f32, act: &mut HomeActions) {
-        let mut idx: Vec<usize> = (0..self.smart_alerts.len()).filter(|&i| !self.smart_alerts[i].resolved).collect();
+        let mut idx: Vec<usize> = (0..self.smart_alerts.len()).filter(|&i| !self.smart_alerts[i].resolved && self.smart_alerts[i].severity != AlertSeverity::Info).collect();
         if idx.is_empty() {
             return;
         }
@@ -434,8 +466,13 @@ impl JunimoApp {
                             } else {
                                 a.title.clone()
                             };
-                            ui.add(egui::Label::new(RichText::new(head).size(13.5).strong().color(INK_PRIMARY)).truncate())
-                                .on_hover_text(&a.suggestion);
+                            let head_resp = ui
+                                .add(egui::Label::new(RichText::new(head).size(13.5).strong().color(INK_PRIMARY)).truncate().sense(Sense::click()))
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(i18n::localize_str("点击查看错误详情与一键修复方案"));
+                            if head_resp.clicked() {
+                                self.selected_alert_modal = Some(idx[0]);
+                            }
                         });
                     });
                 });
@@ -455,10 +492,21 @@ impl JunimoApp {
                                     }
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                         badge(ui, a);
-                                        ui.label(RichText::new(&a.title).size(13.0).strong().color(INK_PRIMARY));
+                                        let r_title = ui
+                                            .add(egui::Label::new(RichText::new(&a.title).size(13.0).strong().color(INK_PRIMARY)).sense(Sense::click()))
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text(i18n::localize_str("点击查看白话原因与分步修复方案"));
+                                        if r_title.clicked() {
+                                            self.selected_alert_modal = Some(i);
+                                        }
                                         if !a.suggestion.is_empty() {
-                                            ui.add(egui::Label::new(RichText::new(&a.suggestion).size(12.0).color(INK_MUTED)).truncate())
+                                            let r_sug = ui
+                                                .add(egui::Label::new(RichText::new(&a.suggestion).size(12.0).color(INK_MUTED)).truncate().sense(Sense::click()))
+                                                .on_hover_cursor(CursorIcon::PointingHand)
                                                 .on_hover_text(&a.suggestion);
+                                            if r_sug.clicked() {
+                                                self.selected_alert_modal = Some(i);
+                                            }
                                         }
                                     });
                                 });
@@ -684,71 +732,33 @@ impl JunimoApp {
     fn tile_rest(&mut self, ui: &mut egui::Ui, r: Rect) {
         let frozen_now = self.freeze_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
         let total_frozen = self.total_frozen_secs + if self.game_frozen { frozen_now } else { 0 };
-        let right = if total_frozen > 0 {
-            format!("{} {}", i18n::localize_str("累计冻结"), format_duration_hms(total_frozen))
-        } else {
-            String::new()
-        };
-        let inner = group_card(ui.painter(), r, PixelIcon::Calendar, "挂机与快捷控制", &right);
-        let cols = split_cols(inner, 3, 6.0);
+        let body = tile_bg(ui.painter(), r, PARCHMENT_CARD, false, false);
+        let pad = 8.0;
+        let inner = Rect::from_min_max(
+            Pos2::new(body.left() + pad, body.top() + 6.0),
+            Pos2::new(body.right() - pad, body.bottom() - 6.0),
+        );
+        let mut root = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
+        root.set_clip_rect(body.shrink(2.0));
+        root.spacing_mut().item_spacing.y = 5.0;
 
-        // Timed AFK
-        let body = cell_bg(ui.painter(), cols[0], Color32::from_rgb(226, 238, 248), false);
-        let mut c = ui.new_child(UiBuilder::new().max_rect(body.shrink2(Vec2::new(8.0, 5.0))).layout(Layout::top_down(Align::Min)));
-        c.set_clip_rect(body.shrink(2.0));
-        c.spacing_mut().item_spacing.y = 3.0;
-        pixel_bold_label(&mut c, "定时挂机", 13.5, INK_PRIMARY);
-        if self.afk_active {
-            let el = self.afk_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-            c.horizontal(|ui| {
-                pixel_bold_label(ui, &format_duration_hms(el), 16.0, COOP_BLUE);
-                ui.label(RichText::new(format!("/ {} {}", self.afk_target_minutes, i18n::localize_str("分"))).size(11.5).color(INK_MUTED));
-            });
-            if pixel_chip_button(&mut c, "停止挂机", PixelBtnStyle::Red).clicked() {
-                set_game_window_visible(true);
-                self.afk_active = false;
+        // Compact live header bar (no nested card-in-card!)
+        root.horizontal(|ui| {
+            draw_pixel_icon(ui, PixelIcon::Calendar, 1.8);
+            pixel_bold_label(ui, "挂机与快捷控制", 14.0, INK_PRIMARY);
+            if self.afk_active {
+                let el = self.afk_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                pixel_badge(ui, &format!("挂机 {}", format_duration_hms(el)), Color32::from_rgb(218, 236, 250), COOP_BLUE);
+            } else if self.game_frozen {
+                pixel_badge(ui, &format!("冻结 {}", format_duration_hms(frozen_now)), Color32::from_rgb(214, 232, 248), COOP_BLUE);
+            } else if total_frozen > 0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{} {}", i18n::localize_str("累计冻结"), format_duration_hms(total_frozen))).size(11.0).color(INK_MUTED));
+                });
             }
-        } else {
-            // Three columns share half a row: keep each hint on one line (full text on hover).
-            c.add(egui::Label::new(RichText::new(i18n::localize_str("隐藏窗口，游戏照常走，到点自动冻结")).size(11.5).color(INK_MUTED)).truncate());
-            c.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut self.afk_target_minutes).range(1..=600).suffix(" 分"));
-                if pixel_chip_button(ui, "开始", PixelBtnStyle::Green).clicked() && !self.game_frozen {
-                    set_game_window_visible(false);
-                    self.afk_active = true;
-                    self.afk_started_at = Some(Instant::now());
-                    self.set_status(format!("已开启后台挂机（{} 分钟后自动冻结提醒）", self.afk_target_minutes), false);
-                }
-            });
-        }
+        });
 
-        // Freeze
-        let fill = if self.game_frozen { Color32::from_rgb(214, 232, 248) } else { PARCHMENT_CARD };
-        let body = cell_bg(ui.painter(), cols[1], fill, false);
-        let mut c = ui.new_child(UiBuilder::new().max_rect(body.shrink2(Vec2::new(8.0, 5.0))).layout(Layout::top_down(Align::Min)));
-        c.set_clip_rect(body.shrink(2.0));
-        c.spacing_mut().item_spacing.y = 3.0;
-        pixel_bold_label(&mut c, "冻结省电", 13.5, INK_PRIMARY);
-        if self.game_frozen {
-            c.label(RichText::new(format!("{} {}", i18n::localize_str("已冻结"), format_duration_hms(frozen_now))).size(11.5).color(COOP_BLUE));
-            if pixel_chip_button(&mut c, "恢复运行", PixelBtnStyle::Green).clicked() {
-                self.toggle_freeze();
-            }
-        } else {
-            c.add(egui::Label::new(RichText::new(i18n::localize_str("暂停游戏并隐藏窗口，CPU 归零")).size(11.5).color(INK_MUTED)).truncate());
-            if pixel_chip_button(&mut c, "立即冻结", PixelBtnStyle::Gold).clicked() {
-                self.toggle_freeze();
-            }
-        }
-
-        // Instant Warp-to-Bed -> Sleep -> Save -> Exit
-        let body = cell_bg(ui.painter(), cols[2], JUNIMO_SOFT, false);
-        let mut c = ui.new_child(UiBuilder::new().max_rect(body.shrink2(Vec2::new(8.0, 5.0))).layout(Layout::top_down(Align::Min)));
-        c.set_clip_rect(body.shrink(2.0));
-        c.spacing_mut().item_spacing.y = 3.0;
-        pixel_bold_label(&mut c, "回床保存退出", 13.5, INK_PRIMARY);
-        // It ends the in-game day and closes the game, so a stray click must not fire it:
-        // the first click arms it, a second click within a few seconds sends it.
+        let tall = inner.height() >= 150.0;
         let armed = self
             .quick_exit_armed_at
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));
@@ -756,38 +766,101 @@ impl JunimoApp {
             self.quick_exit_armed_at = None;
         }
         if armed {
-            c.add(egui::Label::new(RichText::new(i18n::localize_str("会结束今天并关闭游戏，再点一次确认")).size(11.5).color(INK_MUTED)).truncate());
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-        } else {
-            c.add(egui::Label::new(RichText::new(i18n::localize_str("传送回床立刻睡眠，存档完成自动退出")).size(11.5).color(INK_MUTED)).truncate());
         }
-        let (label, style) = if armed {
-            ("再点一次确认", PixelBtnStyle::Red)
+
+        if tall {
+            // Spacious 2x2 or 4x2 layout: 3 clean horizontal live-status strips (no clipping, no card nesting)
+            let strip_h = ((inner.height() - 36.0) / 3.0).max(38.0);
+            // 1. Timed AFK
+            root.horizontal(|ui| {
+                ui.set_min_height(strip_h);
+                draw_pixel_icon(ui, PixelIcon::Calendar, 1.6);
+                pixel_bold_label(ui, "定时挂机", 13.5, INK_PRIMARY);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.afk_active {
+                        if pixel_chip_button(ui, "停止挂机", PixelBtnStyle::Red).clicked() {
+                            self.stop_afk_mode();
+                        }
+                        let el = self.afk_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                        ui.label(RichText::new(format!("{} / {} {}", format_duration_hms(el), self.afk_target_minutes, i18n::localize_str("分"))).size(12.0).color(COOP_BLUE));
+                    } else {
+                        if pixel_chip_button(ui, "开始", PixelBtnStyle::Green).clicked() && !self.game_frozen {
+                            self.start_afk_mode();
+                        }
+                        ui.add(egui::DragValue::new(&mut self.afk_target_minutes).range(1..=600).suffix(" 分"));
+                    }
+                });
+            });
+            // 2. Freeze / Power Save
+            root.horizontal(|ui| {
+                ui.set_min_height(strip_h);
+                draw_pixel_icon(ui, PixelIcon::Sparkle, 1.6);
+                pixel_bold_label(ui, "冻结省电", 13.5, INK_PRIMARY);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.game_frozen {
+                        if pixel_chip_button(ui, "恢复运行", PixelBtnStyle::Green).clicked() {
+                            self.toggle_freeze();
+                        }
+                        ui.label(RichText::new(format_duration_hms(frozen_now)).size(12.0).color(COOP_BLUE));
+                    } else {
+                        if pixel_chip_button(ui, "立即冻结", PixelBtnStyle::Gold).clicked() {
+                            self.toggle_freeze();
+                        }
+                        ui.label(RichText::new(i18n::localize_str("CPU 归零")).size(11.5).color(INK_MUTED));
+                    }
+                });
+            });
+            // 3. Quick Sleep, Save & Exit
+            root.horizontal(|ui| {
+                ui.set_min_height(strip_h);
+                draw_pixel_icon(ui, PixelIcon::SaveBox, 1.6);
+                pixel_bold_label(ui, "回床保存退出", 13.5, INK_PRIMARY);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (label, style) = if armed {
+                        ("再点一次确认", PixelBtnStyle::Red)
+                    } else {
+                        ("立即回床保存", PixelBtnStyle::Green)
+                    };
+                    if pixel_chip_button(ui, label, style).clicked() {
+                        self.trigger_quick_sleep_exit(armed);
+                    }
+                });
+            });
         } else {
-            ("立即回床保存", PixelBtnStyle::Green)
-        };
-        if pixel_chip_button(&mut c, label, style).clicked() {
-            if armed {
-                self.quick_exit_armed_at = None;
-                // The game is about to close; a timed AFK left running would freeze the next launch.
+            // Compact 1-row tile (2x1 or 4x1): keep all 3 primary controls fully visible with zero clipping!
+            root.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if self.afk_active {
-                    set_game_window_visible(true);
-                    self.afk_active = false;
-                    self.afk_started_at = None;
+                    if pixel_chip_button(ui, "停止挂机", PixelBtnStyle::Red).clicked() {
+                        self.stop_afk_mode();
+                    }
+                } else {
+                    ui.add(egui::DragValue::new(&mut self.afk_target_minutes).range(1..=600).suffix(" 分"));
+                    if pixel_chip_button(ui, "开始", PixelBtnStyle::Green).clicked() && !self.game_frozen {
+                        self.start_afk_mode();
+                    }
                 }
                 if self.game_frozen {
+                    if pixel_chip_button(ui, "恢复运行", PixelBtnStyle::Green).clicked() {
+                        self.toggle_freeze();
+                    }
+                } else if pixel_chip_button(ui, "立即冻结", PixelBtnStyle::Gold).clicked() {
                     self.toggle_freeze();
                 }
-                crate::sfx::play_sfx(crate::sfx::Sfx::SleepSave);
-                self.companion.send_command("quick_sleep_exit", None);
-                self.set_status("已发送「回床保存退出」：角色将传送回床睡眠，存档后自动退出游戏", false);
-            } else {
-                self.quick_exit_armed_at = Some(Instant::now());
-            }
+                let (label, style) = if armed {
+                    ("再点一次确认", PixelBtnStyle::Red)
+                } else {
+                    ("立即回床保存", PixelBtnStyle::Green)
+                };
+                if pixel_chip_button(ui, label, style).clicked() {
+                    self.trigger_quick_sleep_exit(armed);
+                }
+            });
         }
     }
 
-    fn toggle_freeze(&mut self) {
+    pub(super) fn toggle_freeze(&mut self) {
         let Some(pid) = self.smapi_proc.as_ref().map(|p| p.pid()) else {
             return;
         };
@@ -1237,10 +1310,11 @@ impl JunimoApp {
             sh.xywh(body.left() + 12.0, body.bottom() - 18.0, 7.0, 10.0, TERM_GREEN);
             sh.paint(p);
         }
-        let st = if self.show_terminal_drawer { "已展开 ▼" } else { "点击展开" };
-        text(p, Pos2::new(body.left() + 26.0, body.bottom() - 13.0), Align2::LEFT_CENTER, &i18n::localize_str(st), 11.5, TERM_DIM, false, None);
+        let st = i18n::tr("点击进入专属终端 →", "點擊進入專屬終端 →", "Open Full Terminal →");
+        text(p, Pos2::new(body.left() + 26.0, body.bottom() - 13.0), Align2::LEFT_CENTER, st, 11.5, TERM_GREEN, false, None);
         if resp.clicked() {
-            self.show_terminal_drawer = !self.show_terminal_drawer;
+            self.view = ActiveView::SmapiTerminal;
+            self.view_switched_at = Instant::now();
         }
     }
 
@@ -1261,17 +1335,21 @@ impl JunimoApp {
                 pixel_badge(ui, &format!("跳过 {}", self.runtime_status.skipped_mods.len()), BERRY_SOFT, BERRY_WARN);
             }
         });
+        let wrap_w = (inner.width() - 14.0).max(120.0);
         egui::ScrollArea::vertical()
             .id_salt("home_loaded_list")
-            .max_height((inner.height() - 26.0).max(20.0))
+            .max_height((inner.height() - 28.0).max(24.0))
+            .auto_shrink([false, false])
             .show(&mut c, |ui| {
+                ui.set_max_width(wrap_w);
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                    ui.set_max_width(wrap_w);
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                     for s in &self.runtime_status.skipped_mods {
-                        pixel_badge(ui, &crate::theme::truncate_ellipsis(&s.name, 18), BERRY_SOFT, BERRY_WARN);
+                        pixel_badge(ui, &s.name, BERRY_SOFT, BERRY_WARN);
                     }
                     for m in &self.runtime_status.active_mods {
-                        pixel_badge(ui, &crate::theme::truncate_ellipsis(&m.name, 18), JUNIMO_SOFT, JUNIMO_LO);
+                        pixel_badge(ui, &m.name, JUNIMO_SOFT, JUNIMO_LO);
                     }
                     if n == 0 && self.runtime_status.skipped_mods.is_empty() {
                         crate::loading_anim::junimo_spinner(ui, 18.0);

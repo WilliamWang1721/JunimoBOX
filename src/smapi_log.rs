@@ -54,6 +54,183 @@ pub struct SmartAlert {
     pub resolved: bool,
     pub raw: String,
 }
+impl SmartAlert {
+    /// Returns (category_badge, plain_explanation, step_by_step_fix) for the interactive error modal.
+    pub fn plain_diagnosis(&self) -> (&'static str, String, Vec<String>) {
+        let en = !crate::i18n::active_lang().is_chinese();
+        match &self.fix {
+            AutoFix::InstallDependency { dep_name, .. } => {
+                if en {
+                    (
+                        "Missing Dependency",
+                        format!("{} cannot load because its required framework '{}' is missing or disabled.", self.mod_name, dep_name),
+                        vec![
+                            format!("Click 'Auto-Fix Now' below to download & install {} directly.", dep_name),
+                            "If you already have it in your Mod Library, make sure it is toggled ON.".into(),
+                            "Restart Stardew Valley through SMAPI to verify.".into(),
+                        ],
+                    )
+                } else {
+                    (
+                        "缺失前置模组",
+                        format!("模组「{}」依赖前置框架「{}」，但当前未安装或未启用，所以 SMAPI 跳过了它。", self.mod_name, dep_name),
+                        vec![
+                            format!("点击下方「一键自动修复」直接前往或安装「{}」。", dep_name),
+                            "如果 MOD 库中已存在该前置模组，请确认它的开关已打开。".into(),
+                            "重新通过 SMAPI 启动游戏即可生效。".into(),
+                        ],
+                    )
+                }
+            }
+            AutoFix::UpdateSmapi => {
+                if en {
+                    (
+                        "Outdated SMAPI",
+                        "One or more mods require a newer SMAPI version than the one currently installed.".into(),
+                        vec![
+                            "Close Stardew Valley first if it is running.".into(),
+                            "Click 'Auto-Fix Now' to install the latest SMAPI automatically.".into(),
+                        ],
+                    )
+                } else {
+                    (
+                        "SMAPI 版本过旧",
+                        "部分模组需要更新版本的 SMAPI 才能加载，当前 SMAPI 版本偏低。".into(),
+                        vec![
+                            "先关闭正在运行的星露谷物语窗口。".into(),
+                            "点击下方「一键自动修复」自动下载并升级到最新版 SMAPI。".into(),
+                        ],
+                    )
+                }
+            }
+            AutoFix::UpdateMod { mod_name, .. } => {
+                if en {
+                    (
+                        "Mod Needs Update",
+                        format!("'{}' is incompatible with the current Stardew Valley / SMAPI version.", mod_name),
+                        vec![
+                            "Click 'Auto-Fix Now' to open or fetch the latest compatible release.".into(),
+                            "Keep old version backup enabled in case you need to roll back.".into(),
+                        ],
+                    )
+                } else {
+                    (
+                        "模组需要更新",
+                        format!("模组「{}」与当前星露谷或 SMAPI 版本不兼容，需要更新到新版。", mod_name),
+                        vec![
+                            "点击下方「一键自动修复」前往 Nexus 获取最新版本。".into(),
+                            "如暂无更新，可在 MOD 库中暂时关闭该模组以避免启动报错。".into(),
+                        ],
+                    )
+                }
+            }
+            AutoFix::DeduplicateMod(name) => {
+                if en {
+                    (
+                        "Duplicate Mod",
+                        format!("Multiple copies of '{}' were found in Mods/, causing SMAPI to skip both.", name),
+                        vec![
+                            "Click 'Auto-Fix Now' to automatically keep the newest copy and remove duplicates.".into(),
+                        ],
+                    )
+                } else {
+                    (
+                        "重复安装冲突",
+                        format!("Mods 目录中存在多份「{}」，SMAPI 为防冲突已全部跳过。", name),
+                        vec![
+                            "点击下方「一键自动修复」自动保留最新版本并清理重复文件夹。".into(),
+                        ],
+                    )
+                }
+            }
+            AutoFix::FixPermissions => {
+                if en {
+                    (
+                        "Permission / Quarantine",
+                        "macOS Gatekeeper quarantine or file permissions blocked a mod DLL from loading.".into(),
+                        vec![
+                            "Click 'Auto-Fix Now' to clear macOS quarantine attributes automatically.".into(),
+                            "Relaunch the game through SMAPI.".into(),
+                        ],
+                    )
+                } else {
+                    (
+                        "系统权限拦截",
+                        "系统隔离属性或文件权限阻止了模组 DLL 的正常加载。".into(),
+                        vec![
+                            "点击下方「一键自动修复」自动解除隔离属性并修复权限。".into(),
+                            "完成后重新启动游戏即可。".into(),
+                        ],
+                    )
+                }
+            }
+            AutoFix::RepairCompanion => {
+                if en {
+                    (
+                        "Companion Gateway",
+                        "JunimoBox.Companion failed to start or connect on localhost:24649.".into(),
+                        vec![
+                            "Click 'Auto-Fix Now' to reinstall JunimoBox.Companion cleanly.".into(),
+                            "Restart the game so SMAPI loads the refreshed Companion DLL.".into(),
+                        ],
+                    )
+                } else {
+                    (
+                        "伴生模组异常",
+                        "伴生模组（JunimoBox.Companion）未正常加载或本地网关 24649 端口未就绪。".into(),
+                        vec![
+                            "点击下方「一键自动修复」重新安装伴生模组文件。".into(),
+                            "重新启动游戏，待主界面加载完成后即可自动连接。".into(),
+                        ],
+                    )
+                }
+            }
+            AutoFix::DisableMod(name) => {
+                if en {
+                    (
+                        "Broken Mod",
+                        format!("'{}' threw a runtime error or failed to load cleanly.", name),
+                        vec![
+                            "Click 'Auto-Fix Now' to safely disable this mod so the rest of your pack runs smoothly.".into(),
+                            "Check Nexus Mods for a 1.6-compatible update later.".into(),
+                        ],
+                    )
+                } else {
+                    (
+                        "模组运行报错",
+                        format!("模组「{}」在加载或运行期间抛出异常。", name),
+                        vec![
+                            "点击下方「一键自动修复」先安全停用该模组，保障游戏稳定运行。".into(),
+                            "随后可在 MOD 库检查更新或查看依赖关系。".into(),
+                        ],
+                    )
+                }
+            }
+            AutoFix::None => {
+                let expl = if !self.suggestion.trim().is_empty() {
+                    self.suggestion.clone()
+                } else if en {
+                    format!("SMAPI reported an issue from {}: {}", self.mod_name, self.title)
+                } else {
+                    format!("SMAPI 检测到来自「{}」的异常：{}", self.mod_name, self.title)
+                };
+                let steps = if en {
+                    vec![
+                        "Open the SMAPI Terminal to inspect surrounding log lines.".into(),
+                        "Check Mod Library for missing dependencies or outdated mods.".into(),
+                    ]
+                } else {
+                    vec![
+                        "点击首页「SMAPI 终端」查看上下文完整日志。".into(),
+                        "在 MOD 库中检查该模组是否有缺失前置或可更新版本。".into(),
+                    ]
+                };
+                (if en { "SMAPI Alert" } else { "运行诊断" }, expl, steps)
+            }
+        }
+    }
+}
+
 
 #[derive(Debug, Clone)]
 pub struct ActiveModItem {

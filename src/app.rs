@@ -165,6 +165,7 @@ enum ActiveView {
     Tools,
     Wiki,
     Guide,
+    SmapiTerminal,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -340,6 +341,10 @@ pub struct JunimoApp {
     app_icon_texture: Option<egui::TextureHandle>,
     settings_category: usize,
     show_lang_modal: bool,
+    terminal_search: String,
+    terminal_level_filter: u8,
+    selected_alert_modal: Option<usize>,
+    home_layout_drag_idx: Option<usize>,
     show_save_dir_modal: bool,
     pending_save_action: Option<PendingSaveAction>,
 
@@ -710,6 +715,10 @@ impl JunimoApp {
             app_icon_texture: None,
             settings_category: 0,
             show_lang_modal: false,
+            terminal_search: String::new(),
+            terminal_level_filter: 0,
+            selected_alert_modal: None,
+            home_layout_drag_idx: None,
             show_save_dir_modal: false,
             pending_save_action: None,
             mod_org: ModOrgStore::load(),
@@ -2914,11 +2923,13 @@ impl eframe::App for JunimoApp {
                     ActiveView::Studio | ActiveView::Keybinds | ActiveView::Tools => self.render_tool_shed(ui),
                     ActiveView::Wiki => self.render_wiki_view(ui),
                     ActiveView::Guide => self.render_guide_view(ui),
+                    ActiveView::SmapiTerminal => self.render_smapi_terminal_view(ui),
                 }
             });
 
         self.render_auto_update_modal(ctx);
         self.render_lang_modal(ctx);
+        self.render_alert_detail_modal(ctx);
         self.render_changelog_modal(ctx);
         self.render_save_dir_modal(ctx);
         self.render_mod_org_modals(ctx);
@@ -6531,6 +6542,11 @@ impl JunimoApp {
                     2 => {
                         ui.allocate_ui_with_layout(Vec2::new(full_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
                             ui.set_min_width(full_w);
+                            self.render_home_layout_settings_panel(ui);
+                        });
+                        ui.add_space(gap);
+                        ui.allocate_ui_with_layout(Vec2::new(full_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                            ui.set_min_width(full_w);
                             self.render_theme_settings_panel(ui);
                         });
                         ui.add_space(gap);
@@ -6785,6 +6801,395 @@ impl JunimoApp {
                     }
                 }
             });
+    }
+
+    pub(super) fn start_afk_mode(&mut self) {
+        set_game_window_visible(false);
+        self.afk_active = true;
+        self.afk_started_at = Some(Instant::now());
+        self.set_status(
+            format!("已开启后台挂机（{} 分钟后自动冻结提醒）", self.afk_target_minutes),
+            false,
+        );
+    }
+
+    pub(super) fn stop_afk_mode(&mut self) {
+        set_game_window_visible(true);
+        self.afk_active = false;
+        self.afk_started_at = None;
+    }
+
+    pub(super) fn trigger_quick_sleep_exit(&mut self, armed: bool) {
+        if armed {
+            self.quick_exit_armed_at = None;
+            if self.afk_active {
+                self.stop_afk_mode();
+            }
+            if self.game_frozen {
+                self.toggle_freeze();
+            }
+            crate::sfx::play_sfx(crate::sfx::Sfx::SleepSave);
+            self.companion.send_command("quick_sleep_exit", None);
+            self.set_status("已发送「回床保存退出」：角色将传送回床睡眠，存档后自动退出游戏", false);
+        } else {
+            self.quick_exit_armed_at = Some(Instant::now());
+        }
+    }
+
+    fn render_smapi_terminal_view(&mut self, ui: &mut egui::Ui) {
+        let w = ui.available_width().max(520.0);
+        // Header toolbar
+        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+            ui.set_min_width((w - 20.0).max(480.0));
+            ui.horizontal(|ui| {
+                if pixel_chip_button(ui, "← 返回首页", PixelBtnStyle::Parchment).clicked() {
+                    self.view = ActiveView::Home;
+                    self.view_switched_at = Instant::now();
+                }
+                ui.add_space(4.0);
+                draw_pixel_icon(ui, PixelIcon::Keyboard, 2.0);
+                pixel_bold_label(ui, "SMAPI 终端", 16.5, INK_PRIMARY);
+                pixel_badge(ui, &format!("{} 行", self.console_logs.len()), HONEY_SOFT, WOOD_DARK);
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pixel_chip_button(ui, "清空", PixelBtnStyle::Parchment).clicked() {
+                        self.console_logs.clear();
+                    }
+                    let uploading = self.shortlink_rx.is_some();
+                    if pixel_chip_button(
+                        ui,
+                        if uploading { "上传中…" } else { "生成日志短链" },
+                        PixelBtnStyle::Gold,
+                    )
+                    .clicked()
+                        && !uploading
+                    {
+                        let fallback_txt = self.console_logs.iter().map(|l| l.raw.as_str()).collect::<Vec<_>>().join("\n");
+                        self.shortlink_rx = Some(spawn_generate_smapi_shortlink(fallback_txt));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                crate::theme::pixel_search_box(ui, &mut self.terminal_search, "搜索日志…", 260.0);
+                ui.add_space(6.0);
+                for (code, lbl) in [(0u8, "全部日志"), (1u8, "仅报错"), (2u8, "仅警告")] {
+                    if pixel_chip_button(
+                        ui,
+                        lbl,
+                        if self.terminal_level_filter == code { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                    )
+                    .clicked()
+                    {
+                        self.terminal_level_filter = code;
+                    }
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        // Full-height dark terminal body
+        let avail_h = (ui.available_height() - 48.0).max(220.0);
+        let q = self.terminal_search.trim().to_lowercase();
+        Frame::new()
+            .fill(TERM_BG)
+            .stroke(Stroke::new(2.0, crate::theme::WOOD_OUTLINE))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_min_width((w - 24.0).max(480.0));
+                ui.set_min_height(avail_h);
+                egui::ScrollArea::vertical()
+                    .id_salt("dedicated_smapi_terminal_scroll")
+                    .max_height(avail_h)
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut shown = 0usize;
+                        for line in &self.console_logs {
+                            if self.terminal_level_filter == 1 && line.level != LogLevel::Error {
+                                continue;
+                            }
+                            if self.terminal_level_filter == 2 && !matches!(line.level, LogLevel::Warn | LogLevel::Error) {
+                                continue;
+                            }
+                            if !q.is_empty() && !line.raw.to_lowercase().contains(&q) {
+                                continue;
+                            }
+                            let col = match line.level {
+                                LogLevel::Error => TERM_RED,
+                                LogLevel::Warn => TERM_GOLD,
+                                LogLevel::Alert => TERM_GREEN,
+                                LogLevel::Trace | LogLevel::Debug => TERM_DIM,
+                                LogLevel::Info => TERM_TEXT,
+                            };
+                            ui.label(RichText::new(&line.raw).monospace().size(12.0).color(col));
+                            shown += 1;
+                        }
+                        if shown == 0 {
+                            ui.label(
+                                RichText::new(crate::i18n::tr(
+                                    "暂无匹配日志，启动游戏后 SMAPI 实时输出会显示在这里。",
+                                    "暫無匹配日誌，啟動遊戲後 SMAPI 即時輸出會顯示在這裡。",
+                                    "No matching logs yet. Live SMAPI output will stream here once the game starts.",
+                                ))
+                                .monospace()
+                                .size(12.0)
+                                .color(TERM_DIM),
+                            );
+                        }
+                    });
+            });
+
+        ui.add_space(6.0);
+
+        // Command input bar
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(">").monospace().size(14.0).strong().color(JUNIMO_GREEN));
+            let resp = ui.add_sized(
+                Vec2::new((w - 110.0).max(200.0), 28.0),
+                egui::TextEdit::singleline(&mut self.cmd_input)
+                    .hint_text(crate::i18n::tr(
+                        "输入 SMAPI 控制台指令（如 help / list_items / debug）按回车发送…",
+                        "輸入 SMAPI 控制台指令（如 help / list_items / debug）按 Enter 發送…",
+                        "Enter SMAPI command (e.g. help, list_items, debug) and press Enter…",
+                    )),
+            );
+            let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                || pixel_chip_button(ui, "发送", PixelBtnStyle::Green).clicked();
+            if submit {
+                let cmd = self.cmd_input.trim().to_string();
+                if !cmd.is_empty() {
+                    self.push_console_line(&format!("> {cmd}"));
+                    if let Some(p) = &mut self.smapi_proc {
+                        let _ = p.send_command(&cmd);
+                    }
+                    self.cmd_input.clear();
+                }
+            }
+        });
+    }
+
+    fn render_alert_detail_modal(&mut self, ctx: &egui::Context) {
+        let Some(idx) = self.selected_alert_modal else {
+            return;
+        };
+        if idx >= self.smart_alerts.len() {
+            self.selected_alert_modal = None;
+            return;
+        }
+        let alert = self.smart_alerts[idx].clone();
+        let (cat_badge, explanation, steps) = alert.plain_diagnosis();
+
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("alert_diag_dim")))
+            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+
+        let mut close_now = false;
+        let mut run_fix = false;
+        let mut dismiss_now = false;
+
+        egui::Area::new(egui::Id::new("alert_diag_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(580.0);
+                stardew_panel(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_pixel_icon(ui, PixelIcon::Alert, 2.2);
+                        pixel_bold_label(ui, "错误详情与智能诊断", 17.0, INK_PRIMARY);
+                        pixel_badge(
+                            ui,
+                            cat_badge,
+                            if alert.severity == AlertSeverity::Error { BERRY_SOFT } else { HONEY_SOFT },
+                            if alert.severity == AlertSeverity::Error { BERRY_WARN } else { WOOD_DARK },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
+                                close_now = true;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    pixel_bold_label(ui, &alert.title, 14.5, INK_PRIMARY);
+                    if !alert.mod_name.is_empty() {
+                        ui.label(RichText::new(format!("Mod: {}", alert.mod_name)).size(12.0).color(INK_MUTED));
+                    }
+                    ui.add_space(8.0);
+                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                        ui.label(RichText::new(&explanation).size(13.0).color(INK_PRIMARY));
+                    });
+                    ui.add_space(8.0);
+                    pixel_bold_label(ui, "解决步骤", 13.5, INK_PRIMARY);
+                    ui.add_space(4.0);
+                    for (si, step) in steps.iter().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
+                            pixel_badge(ui, &format!("{}", si + 1), JUNIMO_SOFT, JUNIMO_GREEN);
+                            ui.label(RichText::new(step).size(12.5).color(INK_PRIMARY));
+                        });
+                        ui.add_space(2.0);
+                    }
+                    if !alert.raw.trim().is_empty() {
+                        ui.add_space(6.0);
+                        Frame::new()
+                            .fill(TERM_BG)
+                            .stroke(Stroke::new(1.5, crate::theme::WOOD_OUTLINE))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical().id_salt("alert_raw_scroll").max_height(72.0).show(ui, |ui| {
+                                    ui.label(RichText::new(&alert.raw).monospace().size(11.0).color(TERM_TEXT));
+                                });
+                            });
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if alert.fix != AutoFix::None
+                            && pixel_button(ui, "一键自动修复", PixelBtnStyle::Green).clicked()
+                        {
+                            run_fix = true;
+                            close_now = true;
+                        }
+                        if pixel_button(ui, "忽略", PixelBtnStyle::Parchment).clicked() {
+                            dismiss_now = true;
+                            close_now = true;
+                        }
+                        if pixel_button(ui, "SMAPI 终端", PixelBtnStyle::Gold).clicked() {
+                            self.view = ActiveView::SmapiTerminal;
+                            self.view_switched_at = Instant::now();
+                            close_now = true;
+                        }
+                    });
+                });
+            });
+
+        if run_fix {
+            self.apply_autofix(idx);
+        } else if dismiss_now {
+            if let Some(a) = self.smart_alerts.get_mut(idx) {
+                a.resolved = true;
+            }
+        }
+        if close_now {
+            self.selected_alert_modal = None;
+        }
+    }
+
+    fn render_home_layout_settings_panel(&mut self, ui: &mut egui::Ui) {
+        if self.config.home_layout.is_empty() {
+            self.config.home_layout = crate::config::default_home_layout();
+        }
+        stardew_panel(ui, |ui| {
+            ui.horizontal(|ui| {
+                draw_pixel_icon(ui, PixelIcon::Home, 2.0);
+                pixel_bold_label(ui, "自定义首页布局", 15.5, INK_PRIMARY);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pixel_chip_button(ui, "重置默认布局", PixelBtnStyle::Parchment).clicked() {
+                        self.config.home_layout = crate::config::default_home_layout();
+                        self.config.save();
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(crate::i18n::tr(
+                    "自由开关首页板块、拖拽或上下调整顺序，并在 2×1 / 2×2 / 4×1 / 4×2 固定尺寸档位间切换。",
+                    "自由開關首頁板塊、拖曳或上下調整順序，並在 2×1 / 2×2 / 4×1 / 4×2 固定尺寸檔位間切換。",
+                    "Toggle Home tiles, drag to reorder, and switch between 2x1 / 2x2 / 4x1 / 4x2 fixed grid sizes.",
+                ))
+                .size(12.0)
+                .color(INK_MUTED),
+            );
+            ui.add_space(8.0);
+
+            let tile_name = |id: &str| -> &'static str {
+                match id {
+                    "hero" => "启动星露谷主卡片",
+                    "rest" => "挂机与快捷控制（定时/冻结/回床）",
+                    "features" => "常用功能快捷入口",
+                    "digest" => "今日谷内速报",
+                    "wiki" => "星露谷百科速查",
+                    "monitor" => "运行监控与双开",
+                    "smapi" => "SMAPI 健康度",
+                    "terminal" => "SMAPI 终端入口",
+                    "loaded" => "本次加载的 Mod",
+                    "profiler" => "Mod 性能分析图表",
+                    "gmcm" => "快捷模组设置",
+                    _ => "首页板块",
+                }
+            };
+
+            let len = self.config.home_layout.len();
+            let mut swap_pair: Option<(usize, usize)> = None;
+            let mut changed = false;
+
+            for i in 0..len {
+                let id = self.config.home_layout[i].id.clone();
+                let mut enabled = self.config.home_layout[i].enabled;
+                let mut sw = self.config.home_layout[i].span_w;
+                let mut sh = self.config.home_layout[i].span_h;
+
+                let row_min = ui.cursor().min;
+                stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                    ui.horizontal(|ui| {
+                        let drag_r = ui
+                            .add(egui::Label::new(RichText::new("::").monospace().strong().size(14.0).color(INK_MUTED)).sense(egui::Sense::drag()))
+                            .on_hover_cursor(CursorIcon::Grab);
+                        if drag_r.drag_started() {
+                            self.home_layout_drag_idx = Some(i);
+                        }
+                        if pixel_checkbox(ui, &mut enabled, tile_name(&id)).changed() {
+                            changed = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if i + 1 < len && pixel_chip_button(ui, "↓", PixelBtnStyle::Parchment).clicked() {
+                                swap_pair = Some((i, i + 1));
+                            }
+                            if i > 0 && pixel_chip_button(ui, "↑", PixelBtnStyle::Parchment).clicked() {
+                                swap_pair = Some((i, i - 1));
+                            }
+                            for (pw, ph, lbl) in [(4, 2, "4×2"), (4, 1, "4×1"), (2, 2, "2×2"), (2, 1, "2×1")] {
+                                let active = sw == pw && sh == ph;
+                                if pixel_chip_button(
+                                    ui,
+                                    lbl,
+                                    if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                )
+                                .clicked()
+                                {
+                                    sw = pw;
+                                    sh = ph;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    });
+                });
+                let row_rect = egui::Rect::from_min_max(row_min, egui::Pos2::new(ui.max_rect().right(), ui.cursor().top()));
+                if let Some(drag_i) = self.home_layout_drag_idx {
+                    if drag_i != i && ui.rect_contains_pointer(row_rect) && ui.input(|inp| inp.pointer.any_released()) {
+                        swap_pair = Some((drag_i, i));
+                        self.home_layout_drag_idx = None;
+                    }
+                }
+                self.config.home_layout[i].enabled = enabled;
+                self.config.home_layout[i].span_w = sw;
+                self.config.home_layout[i].span_h = sh;
+                ui.add_space(4.0);
+            }
+            if ui.input(|inp| inp.pointer.any_released()) {
+                self.home_layout_drag_idx = None;
+            }
+            if let Some((a, b)) = swap_pair {
+                if a < self.config.home_layout.len() && b < self.config.home_layout.len() {
+                    let item = self.config.home_layout.remove(a);
+                    self.config.home_layout.insert(b, item);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.config.save();
+            }
+        });
     }
 
     fn render_lang_modal(&mut self, ctx: &egui::Context) {

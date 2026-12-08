@@ -153,6 +153,36 @@ impl UpdateChannel {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HomeTileConfig {
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_span_w")]
+    pub span_w: usize,
+    #[serde(default = "default_span_h")]
+    pub span_h: usize,
+}
+
+fn default_span_w() -> usize { 2 }
+fn default_span_h() -> usize { 1 }
+
+pub fn default_home_layout() -> Vec<HomeTileConfig> {
+    vec![
+        HomeTileConfig { id: "hero".into(), enabled: true, span_w: 2, span_h: 2 },
+        HomeTileConfig { id: "rest".into(), enabled: true, span_w: 2, span_h: 2 },
+        HomeTileConfig { id: "features".into(), enabled: true, span_w: 4, span_h: 1 },
+        HomeTileConfig { id: "digest".into(), enabled: true, span_w: 2, span_h: 1 },
+        HomeTileConfig { id: "wiki".into(), enabled: true, span_w: 2, span_h: 1 },
+        HomeTileConfig { id: "monitor".into(), enabled: true, span_w: 2, span_h: 1 },
+        HomeTileConfig { id: "smapi".into(), enabled: true, span_w: 2, span_h: 1 },
+        HomeTileConfig { id: "terminal".into(), enabled: true, span_w: 2, span_h: 1 },
+        HomeTileConfig { id: "loaded".into(), enabled: true, span_w: 2, span_h: 1 },
+        HomeTileConfig { id: "profiler".into(), enabled: true, span_w: 2, span_h: 1 },
+        HomeTileConfig { id: "gmcm".into(), enabled: true, span_w: 4, span_h: 1 },
+    ]
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     pub game_dir: Option<PathBuf>,
@@ -202,6 +232,8 @@ pub struct AppConfig {
     pub god_mode_enabled: bool,
     #[serde(default = "default_ui_lang")]
     pub ui_lang: String,
+    #[serde(default = "default_home_layout")]
+    pub home_layout: Vec<HomeTileConfig>,
     #[serde(default)]
     pub wiki_recent_searches: Vec<String>,
     #[serde(default)]
