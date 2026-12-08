@@ -105,7 +105,9 @@ namespace JunimoBox.Companion
             helper.Events.GameLoop.Saved += (_, _) =>
             {
                 MarkDirty(immediate: true);
-                if (_exitAfterSave)
+                // Only the save that ends the night we started counts; another mod saving while
+                // we're still warping home must not close the game.
+                if (_exitAfterSave && _sleepStarted)
                 {
                     _exitAfterSave = false;
                     _sleepStarted = false;
@@ -326,9 +328,10 @@ namespace JunimoBox.Companion
                 return; // already running
 
             // Never cut into a cutscene, festival or a night that is already ending.
-            if (Game1.eventUp || Game1.CurrentEvent is not null || Game1.isFestival() || Game1.newDay || Game1.fadeToBlack)
+            if (Game1.eventUp || Game1.CurrentEvent is not null || Game1.isFestival() || Game1.newDay || Game1.fadeToBlack
+                || Game1.activeClickableMenu is LevelUpMenu)
             {
-                Game1.addHUDMessage(new HUDMessage("JunimoBox: 现在不能回床（过场、节日或已经在睡）", HUDMessage.error_type));
+                Game1.addHUDMessage(new HUDMessage("JunimoBox: 现在不能回床（过场、节日、选职业或已经在睡）", HUDMessage.error_type));
                 return;
             }
 
