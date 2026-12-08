@@ -60,6 +60,11 @@ APPLESCRIPT
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string Nexus Mods Link" "$HELPER_APP/Contents/Info.plist" 2>/dev/null || true
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$HELPER_APP/Contents/Info.plist" 2>/dev/null || true
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string nxm" "$HELPER_APP/Contents/Info.plist" 2>/dev/null || true
+  if [ -f "$APP_BUNDLE/Contents/Resources/AppIcon.icns" ]; then
+    mkdir -p "$HELPER_APP/Contents/Resources"
+    cp "$APP_BUNDLE/Contents/Resources/AppIcon.icns" "$HELPER_APP/Contents/Resources/AppIcon.icns"
+    /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string AppIcon.icns" "$HELPER_APP/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Set :CFBundleIconFile AppIcon.icns" "$HELPER_APP/Contents/Info.plist"
+  fi
   codesign --force --deep --sign - "$HELPER_APP"
 fi
 
@@ -105,6 +110,7 @@ if [ -d "themes/minimal-shadcn/dist" ]; then
   cp themes/minimal-shadcn/theme.json "$APP_BUNDLE/Contents/Resources/themes/minimal-shadcn/"
 fi
 
+touch "$APP_BUNDLE"
 codesign --force --deep --sign - "$APP_BUNDLE"
 
 # Unregister any stale main-app nxm claim and register the dedicated AppleEvent helper
