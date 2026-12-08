@@ -828,9 +828,9 @@ impl JunimoApp {
                 });
             });
         } else {
-            // Compact 1-row tile (2x1 or 4x1): keep all 3 primary controls fully visible with zero clipping!
-            root.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+            // Compact 1-row tile (2x1 or 4x1): wrap cleanly so all 3 primary controls stay 100% visible!
+            root.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                 if self.afk_active {
                     if pixel_chip_button(ui, "停止挂机", PixelBtnStyle::Red).clicked() {
                         self.stop_afk_mode();
@@ -1463,6 +1463,7 @@ impl JunimoApp {
     // ------------------------------------------------------------------------
     // Terminal drawer (full width under the board)
     // ------------------------------------------------------------------------
+    #[allow(dead_code)]
     fn home_terminal_drawer(&mut self, ui: &mut egui::Ui, w: f32) {
         let term_h = ui.ctx().animate_value_with_time(
             Id::new("home_term_drawer_h"),

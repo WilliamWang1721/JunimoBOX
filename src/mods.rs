@@ -1193,6 +1193,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_case_insensitive_manifest_aliases_and_checks_disabled_deps() {
+        let json = r#"{
+            "name": "My Cool Pack",
+            "uniqueID": "author.MyPack",
+            "version": "1.0.0",
+            "contentPackFor": { "uniqueId": "Pathoschild.ContentPatcher" },
+            "dependencies": [
+                { "unique_id": "spacechase0.SpaceCore", "isRequired": true },
+                { "UniqueID": "optional.Mod", "isRequired": false }
+            ]
+        }"#;
+        let raw: RawManifest = json5::from_str(json).expect("case-insensitive manifest should parse");
+        assert_eq!(raw.unique_id.as_deref(), Some("author.MyPack"));
+        assert_eq!(raw.content_pack_for.as_ref().unwrap().unique_id, "Pathoschild.ContentPatcher");
+        assert_eq!(raw.dependencies.len(), 2);
+        assert_eq!(raw.dependencies[0].is_required, Some(true));
+
+        let mut mods = vec![ModEntry {
+            dir_name: ".MyCoolPack".into(),
+            path: PathBuf::from("/tmp/.MyCoolPack"),
+            enabled: false,
+            name: "My Cool Pack".into(),
+            author: String::new(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            unique_ids: vec!["author.MyPack".into()],
+            required_deps: vec!["Pathoschild.ContentPatcher".into()],
+            missing_deps: Vec::new(),
+            nexus_id: None,
+            category: ModCategory::Other,
+            translations: Vec::new(),
+            attached_translations: Vec::new(),
+            is_unmatched_translation: false,
+        }];
+        recompute_missing_deps(&mut mods);
+        assert_eq!(mods[0].missing_deps, vec!["Pathoschild.ContentPatcher"]);
+    }
+
+
+    #[test]
     fn parses_json5_manifest_and_nexus_update_key() {
         let tmp = std::env::temp_dir().join(format!("junimobox_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
@@ -1297,4 +1337,5 @@ pub fn is_smapi_builtin_mod(entry: &ModEntry) -> bool {
             || ul == "pathoschild.consolecommands"
             || ul == "junimobox.companion" || ul == "junimobox.gmcmbridge" || ul == "sinz.profiler" || ul == "pathoschild.debugmode"
     })
+
 }

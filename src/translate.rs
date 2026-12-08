@@ -59,7 +59,7 @@ impl TranslateManager {
         }
     }
 
-    
+
     /// Enqueues all provided strings (including collapsed/unexpanded GMCM or JSON entries)
     /// for async background translation and returns (translated_count, total_count).
     pub fn enqueue_batch<'a>(&mut self, texts: impl IntoIterator<Item = &'a str>) -> (usize, usize) {

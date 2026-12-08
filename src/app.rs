@@ -91,7 +91,7 @@ use crate::env_check::{spawn_silent_env_check, EnvCheckReport, IssueSeverity};
 use crate::vfs::{sync_vfs_overwrite_on_exit, VfsSummary};
 use crate::theme::{
     draw_pixel_junimo, metro_tile, page_header_banner, paint_desk_pattern, paint_sidebar_wood_grain,
-    paint_pixel_check, paint_pixel_flag, pixel_badge, pixel_bold_label, pixel_button, pixel_button_sized, pixel_checkbox, pixel_chip_button, pixel_select_chip,
+    paint_pixel_check, paint_pixel_flag, pixel_badge, pixel_bold_label, pixel_button, pixel_button_sized, pixel_checkbox, pixel_chip_button,
     pixel_kpi_card, pixel_perf_bars, pixel_pie_chart, pixel_progress_bar, format_gold_compact, pixel_search_box, truncate_ellipsis,
     show_pixel_toast, sidebar_calendar_hud, sidebar_garden_strip, sidebar_pixel_tab_with_icon, stardew_card, stardew_gold_coin_bar,
     stardew_hero_button, stardew_mod_card, stardew_panel, stardew_stage_flowchart, toggle_switch, PixelBtnStyle, BERRY_SOFT, BERRY_WARN,
@@ -1282,14 +1282,29 @@ impl JunimoApp {
             self.set_status("无效的 nxm:// 链接", true);
             return;
         };
-        if self.config.nexus_api_key.trim().is_empty() {
+        if self.config.nexus_api_key.trim().is_empty() && self.config.nexus_session_cookie.trim().is_empty() {
             self.pending_nxm_after_key = Some(url.to_string());
             self.open_nxm_import_modal(url);
+            return;
+        }
+        if self.nexus_rx.is_some() {
+            self.pending_nxm_queue.push_back(url.to_string());
+            self.register_bg_task(
+                "nexus_dl",
+                format!("排队下载 Nexus Mod #{}", link.mod_id),
+                "当前已有下载任务进行中，已自动加入后台队列等待执行".into(),
+            );
+            self.set_status(format!("已将 Nexus Mod #{} 加入后台下载队列", link.mod_id), false);
             return;
         }
         self.maybe_backup_on_action("安装Mod前");
         self.nexus_stage = format!("从 Nexus 下载 Mod #{}…", link.mod_id);
         self.nexus_progress = 0.05;
+        self.register_bg_task(
+            "nexus_dl",
+            format!("下载 Nexus Mod #{}", link.mod_id),
+            self.nexus_stage.clone(),
+        );
         self.nexus_rx = Some(spawn_nxm_download_with_cookie(
             link,
             self.config.nexus_api_key.clone(),
@@ -1890,6 +1905,13 @@ impl JunimoApp {
         }
         if let Some(code) = exited_code {
             self.smapi_proc = None;
+            if self.afk_active || self.sleep_inhibitor.is_some() {
+                if let Some(mut inh) = self.sleep_inhibitor.take() {
+                    inh.release();
+                }
+                self.afk_active = false;
+                self.afk_started_at = None;
+            }
             if self.config.enable_vfs_beta {
                 let prof_id = self.profiles.active().id.clone();
                 let mods_dir = ProfileStore::profile_mods_dir(&prof_id);
@@ -9506,13 +9528,34 @@ impl JunimoApp {
                                                 for inl in inlines {
                                                     match inl {
                                                         WikiInline::Text { text } => {
-                                                            ui.label(RichText::new(text).size(13.5).color(INK_PRIMARY));
+                                                            let mut rt = RichText::new(text)
+                                                                .size(self.config.wiki_font_size.clamp(11.0, 22.0))
+                                                                .extra_letter_spacing(self.config.wiki_letter_spacing.clamp(0.0, 3.0))
+                                                                .color(INK_PRIMARY);
+                                                            if self.config.wiki_font_preset == "mono" {
+                                                                rt = rt.monospace();
+                                                            }
+                                                            ui.label(rt);
                                                         }
                                                         WikiInline::Bold { text } => {
-                                                            ui.label(RichText::new(text).strong().size(13.5).color(INK_PRIMARY));
+                                                            let mut rt = RichText::new(text)
+                                                                .strong()
+                                                                .size(self.config.wiki_font_size.clamp(11.0, 22.0))
+                                                                .extra_letter_spacing(self.config.wiki_letter_spacing.clamp(0.0, 3.0))
+                                                                .color(INK_PRIMARY);
+                                                            if self.config.wiki_font_preset == "mono" {
+                                                                rt = rt.monospace();
+                                                            }
+                                                            ui.label(rt);
                                                         }
                                                         WikiInline::Italic { text } => {
-                                                            ui.label(RichText::new(text).italics().size(13.5).color(INK_MUTED));
+                                                            ui.label(
+                                                                RichText::new(text)
+                                                                    .italics()
+                                                                    .size(self.config.wiki_font_size.clamp(11.0, 22.0))
+                                                                    .extra_letter_spacing(self.config.wiki_letter_spacing.clamp(0.0, 3.0))
+                                                                    .color(INK_MUTED),
+                                                            );
                                                         }
                                                         WikiInline::Code { text } => {
                                                             ui.label(RichText::new(text).monospace().size(13.0).color(WOOD_DARK));
@@ -9522,7 +9565,8 @@ impl JunimoApp {
                                                                 .add(
                                                                     egui::Label::new(
                                                                         RichText::new(text)
-                                                                            .size(13.5)
+                                                                            .size(self.config.wiki_font_size.clamp(11.0, 22.0))
+                                                                            .extra_letter_spacing(self.config.wiki_letter_spacing.clamp(0.0, 3.0))
                                                                             .color(JUNIMO_GREEN)
                                                                             .underline(),
                                                                     )

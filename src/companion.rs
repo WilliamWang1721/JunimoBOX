@@ -1338,6 +1338,7 @@ impl CompanionGatewayClient {
                 .build();
 
             let mut subscribed = false;
+            let mut last_health_sync = Instant::now() - Duration::from_secs(10);
 
             while let Ok(req) = req_rx.recv() {
                 match req {
@@ -1421,6 +1422,22 @@ impl CompanionGatewayClient {
                             }
                             Err(ureq::Error::Status(304, _)) => {
                                 let latency_ms = t0.elapsed().as_millis().min(9999) as u32;
+                                if last_health_sync.elapsed() >= Duration::from_secs(2) {
+                                    last_health_sync = Instant::now();
+                                    if let Ok(hr) = agent.get(&format!("{COMPANION_GATEWAY_BASE}/v1/health")).call() {
+                                        if let Ok(hv) = hr.into_json::<Value>() {
+                                            if let (Some(hud), Some(tf)) = (
+                                                hv.get("hudEnabled").and_then(|x| x.as_bool()),
+                                                hv.get("timeFrozen").and_then(|x| x.as_bool()),
+                                            ) {
+                                                let _ = evt_tx.send(CompanionEvent::StatusSynced {
+                                                    hud_enabled: hud,
+                                                    time_frozen: tf,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
                                 let _ = evt_tx.send(CompanionEvent::PollUnchanged { latency_ms });
                             }
                             Err(_) => {

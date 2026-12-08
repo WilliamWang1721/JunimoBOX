@@ -398,7 +398,16 @@ impl AppConfig {
                     .and_then(|p| fs::read_to_string(p).ok())
                     .and_then(|s| serde_json::from_str(&s).ok())
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| serde_json::from_str("{}").unwrap_or_default());
+        if cfg.wiki_font_size < 1.0 {
+            cfg.wiki_font_size = default_wiki_font_size();
+        }
+        if cfg.wiki_font_preset.trim().is_empty() {
+            cfg.wiki_font_preset = default_wiki_font_preset();
+        }
+        if cfg.home_layout.is_empty() {
+            cfg.home_layout = default_home_layout();
+        }
 
         if cfg.libraries.is_empty() {
             let default_lib = Self::data_root_dir().join("library");
@@ -550,3 +559,18 @@ fn default_compat_sync_hours() -> u32 { 24 }
 
 fn default_wiki_font_preset() -> String { "default".to_string() }
 fn default_wiki_font_size() -> f32 { 14.0 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_config_has_expected_defaults() {
+        let cfg: AppConfig = serde_json::from_str("{}").expect("empty json deserializes");
+        assert_eq!(cfg.wiki_font_preset, "default");
+        assert_eq!(cfg.wiki_font_size, 14.0);
+        assert_eq!(cfg.compat_sync_interval_hours, 24);
+        assert!(!cfg.home_layout.is_empty());
+        assert_eq!(cfg.home_layout[1].id, "rest");
+    }
+}

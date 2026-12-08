@@ -859,4 +859,24 @@ mod tests {
         assert_eq!(parsed.status.skipped_mods.len(), 1);
         assert!(parsed.summary.health_score < 100);
     }
+
+    #[test]
+    fn generates_plain_diagnosis_for_autofix_alerts() {
+        let alert = SmartAlert {
+            severity: AlertSeverity::Error,
+            mod_name: "SVE".into(),
+            title: "缺少前置 Content Patcher".into(),
+            suggestion: String::new(),
+            fix: AutoFix::InstallDependency {
+                dep_name: "Content Patcher".into(),
+                nexus_id: Some(1915),
+            },
+            resolved: false,
+            raw: "[SMAPI] Skipped SVE".into(),
+        };
+        let (badge, expl, steps) = alert.plain_diagnosis();
+        assert!(!badge.is_empty());
+        assert!(expl.contains("Content Patcher"));
+        assert!(!steps.is_empty());
+    }
 }
