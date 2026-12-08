@@ -21,8 +21,10 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUN
 cp "target/release/$BIN_NAME" "$APP_BUNDLE/Contents/MacOS/$BIN_NAME"
 cp "assets/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 APP_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APP_BUNDLE/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$APP_BUNDLE/Contents/Info.plist"
+# macOS bundle versions must be plain dotted numbers, so drop a -preview.N style suffix here
+PLIST_VERSION="${APP_VERSION%%-*}"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $PLIST_VERSION" "$APP_BUNDLE/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $PLIST_VERSION" "$APP_BUNDLE/Contents/Info.plist"
 
 if [ -f "assets/AppIcon.png" ] && command -v sips >/dev/null && command -v iconutil >/dev/null; then
   ICONSET="$DIST_DIR/AppIcon.iconset"
