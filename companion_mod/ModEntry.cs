@@ -75,6 +75,8 @@ namespace JunimoBox.Companion
         private int _sleepWarpTimeoutTicks;
         private bool _exitAfterSave;
         private int _exitCountdownTicks;
+        private bool _sleepStarted;
+        private int _freeTicksAfterSleep;
         private int _frozenTimeOfDay = 600;
         private string? _pushUrl;
 
@@ -97,7 +99,7 @@ namespace JunimoBox.Companion
         {
             helper.Events.GameLoop.UpdateTicked += OnUpdateTicked;
             helper.Events.GameLoop.OneSecondUpdateTicked += OnOneSecondUpdateTicked;
-            helper.Events.GameLoop.SaveLoaded += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _exitCountdownTicks = 0; MarkDirty(immediate: true); };
+            helper.Events.GameLoop.SaveLoaded += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _sleepStarted = false; _exitCountdownTicks = 0; MarkDirty(immediate: true); };
             helper.Events.GameLoop.DayStarted += (_, _) => MarkDirty(immediate: true);
             helper.Events.GameLoop.TimeChanged += (_, _) => MarkDirty(immediate: true);
             helper.Events.GameLoop.Saved += (_, _) =>
@@ -106,11 +108,12 @@ namespace JunimoBox.Companion
                 if (_exitAfterSave)
                 {
                     _exitAfterSave = false;
+                    _sleepStarted = false;
                     _exitCountdownTicks = 20;
                     Monitor.Log("JunimoBox: Save completed, exiting Stardew Valley cleanly.", LogLevel.Info);
                 }
             };
-            helper.Events.GameLoop.ReturnedToTitle += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _exitCountdownTicks = 0; MarkDirty(immediate: true); };
+            helper.Events.GameLoop.ReturnedToTitle += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _sleepStarted = false; _exitCountdownTicks = 0; MarkDirty(immediate: true); };
             helper.Events.Player.InventoryChanged += (_, _) => MarkDirty(immediate: false);
             helper.Events.Input.ButtonPressed += OnButtonPressed;
             helper.Events.Display.RenderedHud += OnRenderedHud;
@@ -319,9 +322,29 @@ namespace JunimoBox.Companion
         {
             if (!Context.IsWorldReady)
                 return;
+            if (_exitAfterSave || _pendingSleepAfterWarp)
+                return; // already running
+
+            // Never cut into a cutscene, festival or a night that is already ending.
+            if (Game1.eventUp || Game1.CurrentEvent is not null || Game1.isFestival() || Game1.newDay || Game1.fadeToBlack)
+            {
+                Game1.addHUDMessage(new HUDMessage("JunimoBox: 现在不能回床（过场、节日或已经在睡）", HUDMessage.error_type));
+                return;
+            }
+
+            // Co-op: a farmhand can't start a day itself, and the host quitting would drop everyone
+            // still playing. Only allow it when the host is alone.
+            if (Context.IsMultiplayer && (!Context.IsMainPlayer || Game1.getOnlineFarmers().Count > 1))
+            {
+                Game1.addHUDMessage(new HUDMessage("JunimoBox: 联机时请正常上床睡觉，回床保存退出只在单人时可用", HUDMessage.error_type));
+                return;
+            }
+
             _timeFrozen = false;
             _exitAfterSave = true;
             _exitCountdownTicks = 0;
+            _sleepStarted = false;
+            _freeTicksAfterSleep = 0;
             if (Game1.activeClickableMenu is not null)
                 Game1.exitActiveMenu();
 
@@ -349,7 +372,29 @@ namespace JunimoBox.Companion
                 Game1.exitActiveMenu();
             Game1.player.isInBed.Value = true;
             Game1.player.sleptInBed.Value = true;
-            Game1.NewDay(0f);
+            _sleepStarted = true;
+
+            // Prefer the game's own "go to bed" path: it records bedtime (which sets tomorrow's
+            // energy), the wake-up spot and the co-op ready check, the same as answering
+            // "Go to sleep? Yes" by the bed. Fall back to starting the day directly.
+            var startSleep = Helper.Reflection.GetMethod(Game1.currentLocation, "startSleep", required: false);
+            if (startSleep is not null)
+            {
+                startSleep.Invoke();
+                return;
+            }
+            Game1.player.timeWentToBed.Value = Game1.timeOfDay;
+            if (Game1.IsMasterGame)
+                Game1.NewDay(0f);
+        }
+
+        private void CancelQuickSleepExit(string reason)
+        {
+            _pendingSleepAfterWarp = false;
+            _exitAfterSave = false;
+            _sleepStarted = false;
+            _freeTicksAfterSleep = 0;
+            Game1.addHUDMessage(new HUDMessage($"JunimoBox: 回床保存退出已取消（{reason}）", HUDMessage.error_type));
         }
 
         private void TickQuickSleepExit(UpdateTickedEventArgs e)
@@ -357,11 +402,26 @@ namespace JunimoBox.Companion
             if (_pendingSleepAfterWarp)
             {
                 _sleepWarpTimeoutTicks--;
-                if ((Context.IsWorldReady && !Game1.isWarping && Game1.currentLocation is FarmHouse) || _sleepWarpTimeoutTicks <= 0)
+                if (Context.IsWorldReady && !Game1.isWarping && Game1.currentLocation is FarmHouse)
                 {
                     _pendingSleepAfterWarp = false;
                     TriggerImmediateSleep();
                 }
+                else if (_sleepWarpTimeoutTicks <= 0)
+                {
+                    // Sleeping wherever the warp left us would wake the player up there tomorrow.
+                    CancelQuickSleepExit("没能传送回家");
+                }
+            }
+
+            if (_exitAfterSave && _sleepStarted)
+            {
+                // If the night never starts (ready check cancelled, a mod blocked it), the player gets
+                // control back. Disarm then, or the next ordinary save would close the game.
+                bool free = Context.IsPlayerFree && !Game1.newDay && !Game1.fadeToBlack && !Game1.globalFade;
+                _freeTicksAfterSleep = free ? _freeTicksAfterSleep + 1 : 0;
+                if (_freeTicksAfterSleep >= 300)
+                    CancelQuickSleepExit("没有进入睡眠");
             }
 
             if (_exitAfterSave && e.IsMultipleOf(15))
@@ -370,7 +430,8 @@ namespace JunimoBox.Companion
                 {
                     sm.receiveLeftClick(sm.okButton.bounds.Center.X, sm.okButton.bounds.Center.Y, true);
                 }
-                else if (Game1.activeClickableMenu is LevelUpMenu lm && lm.okButton is not null)
+                // A profession choice is left to the player; only plain level-up cards are closed.
+                else if (Game1.activeClickableMenu is LevelUpMenu lm && !lm.isProfessionChooser && lm.okButton is not null)
                 {
                     lm.receiveLeftClick(lm.okButton.bounds.Center.X, lm.okButton.bounds.Center.Y, true);
                 }

@@ -438,6 +438,8 @@ pub struct JunimoApp {
     /// The automatic companion check already ran for this launch.
     companion_watchdog_done: bool,
     freeze_started_at: Option<Instant>,
+    /// First click on 回床保存退出 arms it; a second click within a few seconds sends it.
+    quick_exit_armed_at: Option<Instant>,
     total_frozen_secs: u64,
     afk_active: bool,
     afk_started_at: Option<Instant>,
@@ -719,6 +721,7 @@ impl JunimoApp {
             companion_wait_since: None,
             companion_watchdog_done: false,
             freeze_started_at: None,
+            quick_exit_armed_at: None,
             total_frozen_secs: 0,
             afk_active: false,
             afk_started_at: None,

@@ -746,13 +746,36 @@ impl JunimoApp {
         c.set_clip_rect(body.shrink(2.0));
         c.spacing_mut().item_spacing.y = 3.0;
         pixel_bold_label(&mut c, "回床保存退出", 13.5, INK_PRIMARY);
-        c.label(RichText::new(i18n::localize_str("传送回床立刻睡眠，存档完成自动退出")).size(11.5).color(INK_MUTED));
-        if pixel_chip_button(&mut c, "立即回床保存", PixelBtnStyle::Green).clicked() {
-            if self.game_frozen {
-                self.toggle_freeze();
+        // It ends the in-game day and closes the game, so a stray click must not fire it:
+        // the first click arms it, a second click within a few seconds sends it.
+        let armed = self
+            .quick_exit_armed_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));
+        if !armed {
+            self.quick_exit_armed_at = None;
+        }
+        if armed {
+            c.label(RichText::new(i18n::localize_str("会结束今天并关闭游戏，再点一次确认")).size(11.5).color(INK_MUTED));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+        } else {
+            c.label(RichText::new(i18n::localize_str("传送回床立刻睡眠，存档完成自动退出")).size(11.5).color(INK_MUTED));
+        }
+        let (label, style) = if armed {
+            ("再点一次确认", PixelBtnStyle::Red)
+        } else {
+            ("立即回床保存", PixelBtnStyle::Green)
+        };
+        if pixel_chip_button(&mut c, label, style).clicked() {
+            if armed {
+                self.quick_exit_armed_at = None;
+                if self.game_frozen {
+                    self.toggle_freeze();
+                }
+                self.companion.send_command("quick_sleep_exit", None);
+                self.set_status("已发送「回床保存退出」：角色将传送回床睡眠，存档后自动退出游戏", false);
+            } else {
+                self.quick_exit_armed_at = Some(Instant::now());
             }
-            self.companion.send_command("quick_sleep_exit", None);
-            self.set_status("已发送「回床保存退出」：角色将传送回床睡眠，存档后自动退出游戏", false);
         }
     }
 
