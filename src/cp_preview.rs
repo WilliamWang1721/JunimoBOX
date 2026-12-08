@@ -106,9 +106,6 @@ pub fn load_cp_skin_previews(mod_dir: &Path) -> Vec<SkinPreviewItem> {
 }
 
 pub fn mod_has_previewable_skins(mod_dir: &Path) -> bool {
-    if mod_dir.join("content.json").is_file() {
-        return true;
-    }
     let mut found = Vec::new();
     collect_preview_assets(mod_dir, mod_dir, 0, &mut found);
     !found.is_empty()

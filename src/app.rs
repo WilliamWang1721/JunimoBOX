@@ -150,6 +150,37 @@ enum PendingSaveAction {
     ExportPreset(ModPreset),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BgTaskStatus {
+    Running,
+    Completed,
+    Error,
+    Paused,
+    Terminated,
+}
+
+impl BgTaskStatus {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Running => "运行中",
+            Self::Completed => "已完成",
+            Self::Error => "错误",
+            Self::Paused => "已暂停",
+            Self::Terminated => "已终止",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BgTaskRecord {
+    id: u64,
+    title: String,
+    kind: String,
+    status: BgTaskStatus,
+    progress: f32,
+    detail: String,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum ActiveView {
     Home,
@@ -345,6 +376,12 @@ pub struct JunimoApp {
     terminal_level_filter: u8,
     selected_alert_modal: Option<usize>,
     home_layout_drag_idx: Option<usize>,
+    dep_board_mod_dir: Option<String>,
+    show_bg_tasks_modal: bool,
+    bg_tasks: Vec<BgTaskRecord>,
+    next_bg_task_id: u64,
+    mods_dir_fingerprint: u64,
+    last_mods_watch_at: Instant,
     show_save_dir_modal: bool,
     pending_save_action: Option<PendingSaveAction>,
 
@@ -719,6 +756,12 @@ impl JunimoApp {
             terminal_level_filter: 0,
             selected_alert_modal: None,
             home_layout_drag_idx: None,
+            dep_board_mod_dir: None,
+            show_bg_tasks_modal: false,
+            bg_tasks: Vec::new(),
+            next_bg_task_id: 1,
+            mods_dir_fingerprint: 0,
+            last_mods_watch_at: Instant::now(),
             show_save_dir_modal: false,
             pending_save_action: None,
             mod_org: ModOrgStore::load(),
@@ -1508,6 +1551,37 @@ impl JunimoApp {
     }
 
     fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        // Periodic auto-refresh of Mods directory (every 3s) to sync external manual add/remove
+        if self.last_mods_watch_at.elapsed() >= Duration::from_secs(3) {
+            self.last_mods_watch_at = Instant::now();
+            let watch_dir = if self.library_dir.is_dir() {
+                self.library_dir.clone()
+            } else if let Some(md) = self.paths.mods_dir.clone() {
+                md
+            } else {
+                PathBuf::new()
+            };
+            if watch_dir.is_dir() {
+                let fp = crate::mods::compute_mods_dir_fingerprint(&watch_dir);
+                if self.mods_dir_fingerprint != 0 && fp != self.mods_dir_fingerprint {
+                    self.mods_dir_fingerprint = fp;
+                    self.reload_mods();
+                } else if self.mods_dir_fingerprint == 0 {
+                    self.mods_dir_fingerprint = fp;
+                }
+            }
+        }
+        // Periodic SMAPI compatibility DB auto-sync based on user-configured interval
+        if self.compat_sync_rx.is_none() && self.config.compat_sync_interval_hours > 0 {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let interval = (self.config.compat_sync_interval_hours as u64) * 3600;
+            if now_secs.saturating_sub(self.config.last_compat_sync_epoch) >= interval {
+                self.start_compat_db_sync();
+            }
+        }
         for act in drain_menu_actions() {
             match act {
                 MenuAction::ImportArchive => self.pick_and_install_archive(),
@@ -1578,6 +1652,12 @@ impl JunimoApp {
                     Ok(db) => {
                         let cnt = db.fetched_count;
                         self.compat_db = db;
+                        self.config.last_compat_sync_epoch = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        self.config.save();
+                        self.finish_bg_task_by_kind("compat_sync", BgTaskStatus::Completed, "SMAPI 兼容性数据库同步完成".into());
                         self.set_status(format!("已同步 SMAPI 官方兼容性数据库（收录 {cnt} 条预警）"), false);
                     }
                     Err(e) => self.set_status(e, true),
@@ -2930,6 +3010,8 @@ impl eframe::App for JunimoApp {
         self.render_auto_update_modal(ctx);
         self.render_lang_modal(ctx);
         self.render_alert_detail_modal(ctx);
+        self.render_dep_board_modal(ctx);
+        self.render_bg_tasks_modal(ctx);
         self.render_changelog_modal(ctx);
         self.render_save_dir_modal(ctx);
         self.render_mod_org_modals(ctx);
@@ -3403,7 +3485,9 @@ impl JunimoApp {
         );
         if do_check_upd {
             self.start_silent_batch_update_check();
-            self.set_status("正在后台静默查更新…", false);
+            self.start_compat_db_sync();
+            self.register_bg_task("update_check", "后台批量检查 Mod 更新".into(), "正在并发查询 Nexus 最新版本…".into());
+            self.set_status("正在后台静默查更新并同步兼容性库…", false);
         }
         if do_open_add {
             self.open_add_mod_entry();
@@ -3445,16 +3529,27 @@ impl JunimoApp {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let syncing = self.compat_sync_rx.is_some();
+                let running_cnt = self.bg_tasks.iter().filter(|t| t.status == BgTaskStatus::Running).count();
+                let task_lbl = if running_cnt > 0 {
+                    format!("后台任务 ({running_cnt})")
+                } else {
+                    "后台任务".to_string()
+                };
                 if pixel_chip_button(
                     ui,
-                    if syncing { "同步兼容性库…" } else { "同步 SMAPI 兼容性库" },
-                    PixelBtnStyle::Gold,
+                    &task_lbl,
+                    if running_cnt > 0 { PixelBtnStyle::Green } else { PixelBtnStyle::Gold },
                 )
                 .clicked()
-                    && !syncing
                 {
-                    self.compat_sync_rx = Some(spawn_sync_compat_db());
+                    self.show_bg_tasks_modal = true;
+                }
+                if pixel_chip_button(ui, "刷新目录", PixelBtnStyle::Parchment).clicked() {
+                    self.reload_mods();
+                    if self.library_dir.is_dir() {
+                        self.mods_dir_fingerprint = crate::mods::compute_mods_dir_fingerprint(&self.library_dir);
+                    }
+                    self.set_status("已手动刷新 MOD 目录并重新校验前置依赖", false);
                 }
             });
         });
@@ -3466,6 +3561,37 @@ impl JunimoApp {
         if self.mods_sub_tab == 2 {
             self.render_i18n_audit_subview(ui);
             return;
+        }
+
+        // Highlighted Missing Dependencies Alert Bar (covers both enabled & disabled mods, with 1-click install!)
+        let mut missing_map: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for m in &self.mods {
+            for dep in &m.missing_deps {
+                *missing_map.entry(dep.clone()).or_insert(0) += 1;
+            }
+        }
+        if !missing_map.is_empty() {
+            let mut dep_to_install: Option<String> = None;
+            stardew_card(ui, BERRY_SOFT, BERRY_WARN, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    pixel_badge(ui, "缺失前置模组", BERRY_WARN, Color32::WHITE);
+                    for (dep_id, cnt) in missing_map.iter().take(6) {
+                        ui.label(
+                            RichText::new(format!("{dep_id} (影响 {cnt} 个)"))
+                                .size(12.0)
+                                .strong()
+                                .color(INK_PRIMARY),
+                        );
+                        if pixel_chip_button(ui, "一键安装", PixelBtnStyle::Green).clicked() {
+                            dep_to_install = Some(dep_id.clone());
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            if let Some(dep_id) = dep_to_install {
+                self.install_or_open_missing_dep(&dep_id);
+            }
         }
 
         // SMAPI Compatibility List Alert Banner
@@ -3708,16 +3834,9 @@ impl JunimoApp {
                     }
                 }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if pixel_chip_button(ui, "管理标签与分类", PixelBtnStyle::Gold).clicked() {
-                    self.show_tag_manager_modal = true;
-                }
-                if pixel_checkbox(ui, &mut self.config.keep_old_mod_version, "安装新版保留旧版")
-                    .changed()
-                {
-                    self.config.save();
-                }
-            });
+            if pixel_chip_button(ui, "管理标签与分类", PixelBtnStyle::Gold).clicked() {
+                self.show_tag_manager_modal = true;
+            }
         });
         ui.add_space(6.0);
 
@@ -3851,7 +3970,12 @@ impl JunimoApp {
                                         ui.add_space(4.0);
                                     }
 
-                                    // Zone 1: Toggle + Category + Status Badges
+                                    let mkey_top = m
+                                        .unique_ids
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| m.dir_name.clone());
+                                    // Zone 1: Toggle + Category + Status Badges + top-right compact Tag button
                                     ui.horizontal(|ui| {
                                         if toggle_switch(ui, m.enabled).clicked() {
                                             action_toggle = Some(idx);
@@ -3877,6 +4001,14 @@ impl JunimoApp {
                                                 .on_hover_text(format!("{}
 {}", ce.name, ce.summary));
                                         }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if pixel_chip_button(ui, "标签", PixelBtnStyle::Gold)
+                                                .on_hover_text(crate::i18n::localize_str("打标签 / 分类 / 图标"))
+                                                .clicked()
+                                            {
+                                                action_edit_org = Some((mkey_top.clone(), m.name.clone()));
+                                            }
+                                        });
                                     });
 
                                     ui.add_space(4.0);
@@ -3938,46 +4070,36 @@ impl JunimoApp {
 
                                     // Zone 3: Action Chips pinned cleanly at bottom (explicit spacer keeps the
                                     // 28px chip row fully inside the tile's clip rect).
-                                    let chip_row_h = 28.0;
-                                    let spare = ui.available_height() - chip_row_h;
-                                    if spare > 0.0 {
-                                        ui.add_space(spare);
-                                    }
-                                    {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 4.0;
-                                            if pixel_chip_button(ui, "设置", PixelBtnStyle::Wood).clicked() {
-                                                action_mod_settings = Some(m.dir_name.clone());
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                        if pixel_chip_button(ui, "设置", PixelBtnStyle::Wood).clicked() {
+                                            action_mod_settings = Some(m.dir_name.clone());
+                                        }
+                                        if pixel_chip_button(ui, "版本", PixelBtnStyle::Parchment).clicked() {
+                                            action_open_versions = Some((mkey.clone(), m.name.clone(), m.version.clone(), m.path.clone()));
+                                        }
+                                        if pixel_chip_button(ui, "依赖", PixelBtnStyle::Parchment).clicked() {
+                                            self.dep_board_mod_dir = Some(m.dir_name.clone());
+                                        }
+                                        if mod_has_previewable_skins(&m.path)
+                                            && pixel_chip_button(ui, "皮肤", PixelBtnStyle::Gold).clicked()
+                                        {
+                                            action_skin = Some((m.name.clone(), m.path.clone()));
+                                        }
+                                        if let Some(nid) = m.nexus_id {
+                                            if pixel_chip_button(ui, "更新", PixelBtnStyle::Green).clicked() {
+                                                action_update = Some((m.name.clone(), Some(nid)));
                                             }
-                                            if pixel_chip_button(ui, "标签", PixelBtnStyle::Gold).clicked() {
-                                                action_edit_org = Some((mkey.clone(), m.name.clone()));
+                                        }
+                                        if self.confirm_delete.as_deref() == Some(m.dir_name.as_str()) {
+                                            if pixel_chip_button(ui, "确认", PixelBtnStyle::Red).clicked() {
+                                                action_delete = Some(idx);
                                             }
-                                            if pixel_chip_button(ui, "版本", PixelBtnStyle::Parchment).clicked() {
-                                                action_open_versions = Some((mkey.clone(), m.name.clone(), m.version.clone(), m.path.clone()));
-                                            }
-                                            let chain_open = self.expanded_chain_dir.as_deref() == Some(m.dir_name.as_str());
-                                            if pixel_chip_button(ui, if chain_open { "收起" } else { "链条" }, PixelBtnStyle::Parchment).clicked() {
-                                                self.expanded_chain_dir = if chain_open { None } else { Some(m.dir_name.clone()) };
-                                            }
-                                            if mod_has_previewable_skins(&m.path)
-                                                && pixel_chip_button(ui, "皮肤", PixelBtnStyle::Gold).clicked()
-                                            {
-                                                action_skin = Some((m.name.clone(), m.path.clone()));
-                                            }
-                                            if let Some(nid) = m.nexus_id {
-                                                if pixel_chip_button(ui, "更新", PixelBtnStyle::Green).clicked() {
-                                                    action_update = Some((m.name.clone(), Some(nid)));
-                                                }
-                                            }
-                                            if self.confirm_delete.as_deref() == Some(m.dir_name.as_str()) {
-                                                if pixel_chip_button(ui, "确认", PixelBtnStyle::Red).clicked() {
-                                                    action_delete = Some(idx);
-                                                }
-                                            } else if pixel_chip_button(ui, "删", PixelBtnStyle::Red).clicked() {
-                                                self.confirm_delete = Some(m.dir_name.clone());
-                                            }
-                                        });
-                                    }
+                                        } else if pixel_chip_button(ui, "删", PixelBtnStyle::Red).clicked() {
+                                            self.confirm_delete = Some(m.dir_name.clone());
+                                        }
+                                    });
                                 });
                             }
                         });
@@ -4078,9 +4200,8 @@ impl JunimoApp {
                                         let mkey = m.unique_ids.first().cloned().unwrap_or_else(|| m.dir_name.clone());
                                         action_open_versions = Some((mkey, m.name.clone(), m.version.clone(), m.path.clone()));
                                     }
-                                    let chain_open = self.expanded_chain_dir.as_deref() == Some(m.dir_name.as_str());
-                                    if pixel_chip_button(ui, if chain_open { "收起链条" } else { "链条" }, PixelBtnStyle::Parchment).clicked() {
-                                        self.expanded_chain_dir = if chain_open { None } else { Some(m.dir_name.clone()) };
+                                    if pixel_chip_button(ui, "依赖", PixelBtnStyle::Parchment).clicked() {
+                                        self.dep_board_mod_dir = Some(m.dir_name.clone());
                                     }
                                     if mod_has_previewable_skins(&m.path)
                                         && pixel_chip_button(ui, "皮肤", PixelBtnStyle::Gold).clicked()
@@ -6613,6 +6734,49 @@ impl JunimoApp {
                     // Category 4: Nexus & Updates
                     4 => {
                         uniform_card(ui, &mut |ui| {
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "SMAPI 兼容性数据库", 15.5, INK_PRIMARY);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let syncing = self.compat_sync_rx.is_some();
+                                    if pixel_chip_button(
+                                        ui,
+                                        if syncing { "同步中…" } else { "手动重置同步" },
+                                        PixelBtnStyle::Gold,
+                                    )
+                                    .clicked()
+                                        && !syncing
+                                    {
+                                        self.config.last_compat_sync_epoch = 0;
+                                        self.config.save();
+                                        self.start_compat_db_sync();
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("自动同步官方 SMAPI 兼容性状态，同时在「后台查更新」时隐式触发更新。")
+                                    .size(12.0)
+                                    .color(INK_MUTED),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("同步频率：").size(12.5).color(INK_PRIMARY));
+                                for (hrs, lbl) in [(1u32, "每小时"), (12, "每 12 小时"), (24, "每 24 小时"), (168, "每 7 天"), (0, "仅手动")] {
+                                    if pixel_chip_button(
+                                        ui,
+                                        lbl,
+                                        if self.config.compat_sync_interval_hours == hrs { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                    )
+                                    .clicked()
+                                    {
+                                        self.config.compat_sync_interval_hours = hrs;
+                                        self.config.save();
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(gap);
+                        uniform_card(ui, &mut |ui| {
                             pixel_bold_label(ui, "Nexus 与 NXM 协议", 15.5, INK_PRIMARY);
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
@@ -7192,6 +7356,315 @@ impl JunimoApp {
         });
     }
 
+    fn register_bg_task(&mut self, kind: &str, title: String, detail: String) -> u64 {
+        let id = self.next_bg_task_id;
+        self.next_bg_task_id += 1;
+        self.bg_tasks.insert(
+            0,
+            BgTaskRecord {
+                id,
+                title,
+                kind: kind.to_string(),
+                status: BgTaskStatus::Running,
+                progress: 0.15,
+                detail,
+            },
+        );
+        if self.bg_tasks.len() > 40 {
+            self.bg_tasks.truncate(40);
+        }
+        id
+    }
+
+    fn finish_bg_task_by_kind(&mut self, kind: &str, status: BgTaskStatus, detail: String) {
+        if let Some(t) = self.bg_tasks.iter_mut().find(|t| t.kind == kind && t.status == BgTaskStatus::Running) {
+            t.status = status;
+            t.progress = if status == BgTaskStatus::Completed { 1.0 } else { t.progress };
+            t.detail = detail;
+        }
+    }
+
+    fn start_compat_db_sync(&mut self) {
+        if self.compat_sync_rx.is_some() {
+            return;
+        }
+        self.compat_sync_rx = Some(spawn_sync_compat_db());
+        self.register_bg_task(
+            "compat_sync",
+            "同步 SMAPI 兼容性数据库".into(),
+            "正在拉取最新 SMAPI Mod 兼容性状态…".into(),
+        );
+    }
+
+    fn install_or_open_missing_dep(&mut self, dep_id: &str) {
+        if let Some(nid) = crate::nexus::lookup_known_prereq_nexus_id(dep_id) {
+            self.trigger_mod_update(dep_id.to_string(), Some(nid));
+        } else {
+            let url = format!(
+                "https://www.nexusmods.com/stardewvalley/search/?gsearch={}&gsearchtype=mods",
+                dep_id
+            );
+            open_url_in_browser(&url);
+            self.set_status(format!("已在浏览器打开 Nexus 搜索前置模组：{dep_id}"), false);
+        }
+    }
+
+    fn render_dep_board_modal(&mut self, ctx: &egui::Context) {
+        let Some(target_dir) = self.dep_board_mod_dir.clone() else {
+            return;
+        };
+        let Some(target_mod) = self.mods.iter().find(|m| m.dir_name == target_dir).cloned() else {
+            self.dep_board_mod_dir = None;
+            return;
+        };
+        let chain = build_dependency_chain(&self.mods, &target_dir);
+
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("dep_board_dim")))
+            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+
+        let mut close_now = false;
+        let mut jump_to_name: Option<String> = None;
+        let mut install_dep_id: Option<String> = None;
+        let mut enable_dir: Option<String> = None;
+
+        egui::Area::new(egui::Id::new("dep_board_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(640.0);
+                stardew_panel(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_pixel_icon(ui, PixelIcon::Chest, 2.2);
+                        pixel_bold_label(ui, "依赖关系看板", 17.0, INK_PRIMARY);
+                        pixel_badge(ui, &target_mod.name, HONEY_SOFT, WOOD_DARK);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
+                                close_now = true;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    egui::ScrollArea::vertical().id_salt("dep_board_scroll").max_height(420.0).show(ui, |ui| {
+                        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                            pixel_bold_label(ui, &format!("前置依赖 ({})", chain.upstream.len()), 14.5, INK_PRIMARY);
+                            ui.add_space(6.0);
+                            if chain.upstream.is_empty() {
+                                ui.label(RichText::new("该模组不依赖其他前置模组。").size(12.5).color(INK_MUTED));
+                            } else {
+                                for node in &chain.upstream {
+                                    ui.horizontal(|ui| {
+                                        match node.state {
+                                            DepNodeState::Enabled | DepNodeState::DisabledInLibrary => {
+                                                let is_en = node.state == DepNodeState::Enabled;
+                                                pixel_badge(
+                                                    ui,
+                                                    if is_en { "已启用" } else { "已停用" },
+                                                    if is_en { JUNIMO_SOFT } else { HONEY_SOFT },
+                                                    if is_en { JUNIMO_GREEN } else { WOOD_DARK },
+                                                );
+                                                let r = ui
+                                                    .add(egui::Label::new(RichText::new(&node.id_or_name).size(13.0).strong().color(INK_PRIMARY)).sense(egui::Sense::click()))
+                                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                                if r.clicked() {
+                                                    jump_to_name = Some(node.id_or_name.clone());
+                                                    close_now = true;
+                                                }
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    if pixel_chip_button(ui, "立即定位", PixelBtnStyle::Parchment).clicked() {
+                                                        jump_to_name = Some(node.id_or_name.clone());
+                                                        close_now = true;
+                                                    }
+                                                    if !is_en {
+                                                        if let Some(dn) = &node.dir_name {
+                                                            if pixel_chip_button(ui, "启用", PixelBtnStyle::Green).clicked() {
+                                                                enable_dir = Some(dn.clone());
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                            DepNodeState::Missing => {
+                                                pixel_badge(ui, "未安装", BERRY_SOFT, BERRY_WARN);
+                                                ui.label(RichText::new(&node.id_or_name).size(13.0).strong().color(BERRY_WARN));
+                                                if let Some(ce) = self.compat_db.lookup_any(&[node.id_or_name.clone()]) {
+                                                    pixel_badge(ui, ce.status.label_cn(), HONEY_SOFT, WOOD_DARK);
+                                                }
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    if pixel_chip_button(ui, "一键安装", PixelBtnStyle::Green).clicked() {
+                                                        install_dep_id = Some(node.id_or_name.clone());
+                                                        close_now = true;
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(3.0);
+                                }
+                            }
+                        });
+
+                        ui.add_space(8.0);
+
+                        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                            pixel_bold_label(ui, &format!("被以下模组依赖 ({})", chain.downstream.len()), 14.5, INK_PRIMARY);
+                            ui.add_space(6.0);
+                            if chain.downstream.is_empty() {
+                                ui.label(RichText::new("当前没有其他已安装模组依赖它。").size(12.5).color(INK_MUTED));
+                            } else {
+                                for dname in &chain.downstream {
+                                    let found = self.mods.iter().find(|m| &m.name == dname);
+                                    let is_en = found.map(|m| m.enabled).unwrap_or(false);
+                                    ui.horizontal(|ui| {
+                                        pixel_badge(
+                                            ui,
+                                            if is_en { "已启用" } else { "已停用" },
+                                            if is_en { JUNIMO_SOFT } else { HONEY_SOFT },
+                                            if is_en { JUNIMO_GREEN } else { WOOD_DARK },
+                                        );
+                                        let r = ui
+                                            .add(egui::Label::new(RichText::new(dname).size(13.0).strong().color(INK_PRIMARY)).sense(egui::Sense::click()))
+                                            .on_hover_cursor(CursorIcon::PointingHand);
+                                        if r.clicked() {
+                                            jump_to_name = Some(dname.clone());
+                                            close_now = true;
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if pixel_chip_button(ui, "立即定位", PixelBtnStyle::Parchment).clicked() {
+                                                jump_to_name = Some(dname.clone());
+                                                close_now = true;
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(3.0);
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+
+        if let Some(dn) = enable_dir {
+            if let Some(m) = self.mods.iter().find(|x| x.dir_name == dn).cloned() {
+                if !m.enabled {
+                    let _ = crate::mods::toggle_mod(&m);
+                    self.reload_mods();
+                }
+            }
+        }
+        if let Some(name) = jump_to_name {
+            self.filter = FilterTab::All;
+            self.search = name;
+        }
+        if let Some(dep_id) = install_dep_id {
+            self.install_or_open_missing_dep(&dep_id);
+        }
+        if close_now {
+            self.dep_board_mod_dir = None;
+        }
+    }
+
+    fn render_bg_tasks_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_bg_tasks_modal {
+            return;
+        }
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("bg_tasks_dim")))
+            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+
+        let mut close_now = false;
+        let mut clear_done = false;
+        let mut toggle_pause_id: Option<u64> = None;
+        let mut terminate_id: Option<u64> = None;
+
+        egui::Area::new(egui::Id::new("bg_tasks_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(600.0);
+                stardew_panel(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_pixel_icon(ui, PixelIcon::Gear, 2.2);
+                        pixel_bold_label(ui, "后台任务", 17.0, INK_PRIMARY);
+                        pixel_badge(ui, &format!("{} 项", self.bg_tasks.len()), HONEY_SOFT, WOOD_DARK);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
+                                close_now = true;
+                            }
+                            if pixel_chip_button(ui, "清理已结束", PixelBtnStyle::Parchment).clicked() {
+                                clear_done = true;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical().id_salt("bg_tasks_scroll").max_height(380.0).show(ui, |ui| {
+                        if self.bg_tasks.is_empty() {
+                            ui.label(RichText::new("当前没有后台任务记录。下载 Mod、检查更新或同步兼容性库时会自动出现在这里。").size(12.5).color(INK_MUTED));
+                        } else {
+                            for task in &self.bg_tasks {
+                                stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let (bg, fg) = match task.status {
+                                            BgTaskStatus::Running => (Color32::from_rgb(218, 236, 250), Color32::from_rgb(28, 72, 148)),
+                                            BgTaskStatus::Completed => (JUNIMO_SOFT, JUNIMO_GREEN),
+                                            BgTaskStatus::Error => (BERRY_SOFT, BERRY_WARN),
+                                            BgTaskStatus::Paused => (HONEY_SOFT, WOOD_DARK),
+                                            BgTaskStatus::Terminated => (PARCHMENT_DIM, INK_MUTED),
+                                        };
+                                        pixel_badge(ui, task.status.label(), bg, fg);
+                                        pixel_bold_label(ui, &task.title, 13.5, INK_PRIMARY);
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if matches!(task.status, BgTaskStatus::Running | BgTaskStatus::Paused) {
+                                                if pixel_chip_button(ui, "终止", PixelBtnStyle::Red).clicked() {
+                                                    terminate_id = Some(task.id);
+                                                }
+                                                if pixel_chip_button(
+                                                    ui,
+                                                    if task.status == BgTaskStatus::Paused { "继续" } else { "暂停" },
+                                                    PixelBtnStyle::Parchment,
+                                                )
+                                                .clicked()
+                                                {
+                                                    toggle_pause_id = Some(task.id);
+                                                }
+                                            }
+                                        });
+                                    });
+                                    if !task.detail.is_empty() {
+                                        ui.label(RichText::new(&task.detail).size(11.5).color(INK_MUTED));
+                                    }
+                                    if task.status == BgTaskStatus::Running {
+                                        ui.add_space(3.0);
+                                        pixel_progress_bar(ui, task.progress.clamp(0.0, 1.0), &format!("{:.0}%", task.progress * 100.0), JUNIMO_GREEN);
+                                    }
+                                });
+                                ui.add_space(5.0);
+                            }
+                        }
+                    });
+                });
+            });
+
+        if clear_done {
+            self.bg_tasks.retain(|t| matches!(t.status, BgTaskStatus::Running | BgTaskStatus::Paused));
+        }
+        if let Some(tid) = toggle_pause_id {
+            if let Some(t) = self.bg_tasks.iter_mut().find(|x| x.id == tid) {
+                t.status = if t.status == BgTaskStatus::Paused { BgTaskStatus::Running } else { BgTaskStatus::Paused };
+            }
+        }
+        if let Some(tid) = terminate_id {
+            if let Some(t) = self.bg_tasks.iter_mut().find(|x| x.id == tid) {
+                t.status = BgTaskStatus::Terminated;
+                t.detail = "已由用户手动终止".into();
+            }
+        }
+        if close_now {
+            self.show_bg_tasks_modal = false;
+        }
+    }
+
     fn render_lang_modal(&mut self, ctx: &egui::Context) {
         if !self.show_lang_modal {
             return;
@@ -7498,6 +7971,18 @@ impl JunimoApp {
                                     self.show_tag_manager_modal = false;
                                 }
                             });
+                        });
+                        ui.add_space(6.0);
+                        stardew_card(ui, HONEY_SOFT, WOOD_BORDER, |ui| {
+                            if pixel_checkbox(
+                                ui,
+                                &mut self.config.keep_old_mod_version,
+                                "安装新版保留旧版（更新同名 Mod 前自动归档旧版本）",
+                            )
+                            .changed()
+                            {
+                                self.config.save();
+                            }
                         });
                         ui.add_space(8.0);
                         stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {

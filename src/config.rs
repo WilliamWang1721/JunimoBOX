@@ -234,6 +234,10 @@ pub struct AppConfig {
     pub ui_lang: String,
     #[serde(default = "default_home_layout")]
     pub home_layout: Vec<HomeTileConfig>,
+    #[serde(default = "default_compat_sync_hours")]
+    pub compat_sync_interval_hours: u32,
+    #[serde(default)]
+    pub last_compat_sync_epoch: u64,
     #[serde(default)]
     pub wiki_recent_searches: Vec<String>,
     #[serde(default)]
@@ -533,3 +537,5 @@ fn default_wiki_lang() -> String {
 fn default_ui_lang() -> String {
     crate::i18n::detect_system_lang().code().to_string()
 }
+
+fn default_compat_sync_hours() -> u32 { 24 }

@@ -9,31 +9,37 @@ use zip::ZipArchive;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct RawManifest {
+    #[serde(alias = "name", alias = "NAME")]
     pub name: Option<String>,
+    #[serde(alias = "author", alias = "AUTHOR")]
     pub author: Option<String>,
+    #[serde(alias = "version", alias = "VERSION")]
     pub version: Option<serde_json::Value>,
+    #[serde(alias = "description", alias = "DESCRIPTION")]
     pub description: Option<String>,
-    #[serde(rename = "UniqueID")]
+    #[serde(rename = "UniqueID", alias = "uniqueID", alias = "uniqueId", alias = "UniqueId", alias = "unique_id", alias = "UNIQUEID")]
     pub unique_id: Option<String>,
+    #[serde(alias = "contentPackFor", alias = "contentpackfor", alias = "content_pack_for", alias = "ContentPackfor")]
     pub content_pack_for: Option<ManifestRef>,
-    #[serde(default)]
+    #[serde(default, alias = "dependencies", alias = "DEPENDENCIES")]
     pub dependencies: Vec<ManifestDep>,
-    #[serde(default)]
+    #[serde(default, alias = "updateKeys", alias = "update_keys", alias = "updatekeys")]
     pub update_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct ManifestRef {
-    #[serde(rename = "UniqueID")]
+    #[serde(rename = "UniqueID", alias = "uniqueID", alias = "uniqueId", alias = "UniqueId", alias = "unique_id", alias = "UNIQUEID")]
     pub unique_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct ManifestDep {
-    #[serde(rename = "UniqueID")]
+    #[serde(rename = "UniqueID", alias = "uniqueID", alias = "uniqueId", alias = "UniqueId", alias = "unique_id", alias = "UNIQUEID")]
     pub unique_id: String,
+    #[serde(alias = "isRequired", alias = "is_required", alias = "isrequired")]
     pub is_required: Option<bool>,
 }
 
@@ -390,19 +396,46 @@ pub fn recompute_missing_deps(mods: &mut [ModEntry]) {
         .filter(|m| m.enabled)
         .flat_map(|m| m.unique_ids.iter().map(|s| s.to_lowercase()))
         .collect();
+    let all_installed_ids: HashSet<String> = mods
+        .iter()
+        .flat_map(|m| m.unique_ids.iter().map(|s| s.to_lowercase()))
+        .collect();
 
     for m in mods.iter_mut() {
-        if !m.enabled {
-            m.missing_deps.clear();
-            continue;
-        }
+        // Enabled mods must have dependencies enabled; disabled mods still report uninstalled prerequisites
+        // so missing frameworks (e.g. Content Patcher) are caught even before toggling them on.
+        let pool = if m.enabled { &enabled_ids } else { &all_installed_ids };
         m.missing_deps = m
             .required_deps
             .iter()
-            .filter(|dep| !enabled_ids.contains(&dep.to_lowercase()))
+            .filter(|dep| !pool.contains(&dep.to_lowercase()))
             .cloned()
             .collect();
     }
+}
+
+/// Fast directory fingerprint (entry names + mtimes) for periodic auto-refresh of external Mod changes.
+pub fn compute_mods_dir_fingerprint(dir: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut entries: Vec<(String, u64)> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let mtime = e
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        entries.push((name, mtime));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.hash(&mut hasher);
+    hasher.finish()
 }
 
 pub fn toggle_mod(entry: &ModEntry) -> io::Result<PathBuf> {
