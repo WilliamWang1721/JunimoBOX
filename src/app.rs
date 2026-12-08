@@ -6220,7 +6220,7 @@ impl JunimoApp {
                                 pixel_bold_label(ui, "界面语言 (Language)", 15.5, INK_PRIMARY);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let cur_lang = i18n::active_lang();
-                                    for lang in [AppLang::En, AppLang::ZhHant, AppLang::ZhHans] {
+                                    for lang in AppLang::all().into_iter().rev() {
                                         if pixel_chip_button(
                                             ui,
                                             lang.label(),
@@ -6230,12 +6230,12 @@ impl JunimoApp {
                                         {
                                             i18n::set_active_lang(lang);
                                             self.config.ui_lang = lang.code().to_string();
-                                            if lang == AppLang::En {
-                                                self.wiki.lang = WikiLang::En;
-                                                self.config.wiki_lang = "en".to_string();
-                                            } else {
+                                            if lang.is_chinese() {
                                                 self.wiki.lang = WikiLang::Zh;
                                                 self.config.wiki_lang = "zh".to_string();
+                                            } else {
+                                                self.wiki.lang = WikiLang::En;
+                                                self.config.wiki_lang = "en".to_string();
                                             }
                                             self.config.save();
                                         }

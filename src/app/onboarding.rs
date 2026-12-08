@@ -45,6 +45,10 @@ fn t(zh: &'static str, en: &'static str) -> String {
         AppLang::ZhHans => zh.to_string(),
         AppLang::ZhHant => i18n::to_zh_hant(zh),
         AppLang::En => en.to_string(),
+        _ => {
+            let loc = i18n::localize_str(zh);
+            if loc.as_ref() != zh { loc.into_owned() } else { en.to_string() }
+        }
     }
 }
 

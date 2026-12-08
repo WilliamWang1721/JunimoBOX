@@ -6,6 +6,13 @@ pub enum AppLang {
     ZhHans = 0,
     ZhHant = 1,
     En = 2,
+    Fr = 3,
+    Ru = 4,
+    Es = 5,
+    Ja = 6,
+    Ko = 7,
+    De = 8,
+    PtBr = 9,
 }
 
 impl AppLang {
@@ -13,6 +20,20 @@ impl AppLang {
         let low = code.trim().to_lowercase();
         if low.starts_with("en") {
             Self::En
+        } else if low.starts_with("fr") {
+            Self::Fr
+        } else if low.starts_with("ru") {
+            Self::Ru
+        } else if low.starts_with("es") {
+            Self::Es
+        } else if low.starts_with("ja") || low.starts_with("jp") {
+            Self::Ja
+        } else if low.starts_with("ko") || low.starts_with("kr") {
+            Self::Ko
+        } else if low.starts_with("de") {
+            Self::De
+        } else if low.starts_with("pt") {
+            Self::PtBr
         } else if low.contains("hant") || low.contains("tw") || low.contains("hk") || low.contains("mo") {
             Self::ZhHant
         } else {
@@ -25,6 +46,13 @@ impl AppLang {
             Self::ZhHans => "zh-CN",
             Self::ZhHant => "zh-TW",
             Self::En => "en",
+            Self::Fr => "fr",
+            Self::Ru => "ru",
+            Self::Es => "es",
+            Self::Ja => "ja",
+            Self::Ko => "ko",
+            Self::De => "de",
+            Self::PtBr => "pt-BR",
         }
     }
 
@@ -33,11 +61,33 @@ impl AppLang {
             Self::ZhHans => "简体中文",
             Self::ZhHant => "繁體中文",
             Self::En => "English",
+            Self::Fr => "Français",
+            Self::Ru => "Русский",
+            Self::Es => "Español",
+            Self::Ja => "日本語",
+            Self::Ko => "한국어",
+            Self::De => "Deutsch",
+            Self::PtBr => "Português (BR)",
         }
     }
 
-    pub fn all() -> [Self; 3] {
-        [Self::ZhHans, Self::ZhHant, Self::En]
+    pub fn is_chinese(self) -> bool {
+        matches!(self, Self::ZhHans | Self::ZhHant)
+    }
+
+    pub fn all() -> [Self; 10] {
+        [
+            Self::ZhHans,
+            Self::ZhHant,
+            Self::En,
+            Self::Fr,
+            Self::Ru,
+            Self::Es,
+            Self::Ja,
+            Self::Ko,
+            Self::De,
+            Self::PtBr,
+        ]
     }
 }
 
@@ -51,6 +101,13 @@ pub fn active_lang() -> AppLang {
     match ACTIVE_LANG.load(Ordering::Relaxed) {
         1 => AppLang::ZhHant,
         2 => AppLang::En,
+        3 => AppLang::Fr,
+        4 => AppLang::Ru,
+        5 => AppLang::Es,
+        6 => AppLang::Ja,
+        7 => AppLang::Ko,
+        8 => AppLang::De,
+        9 => AppLang::PtBr,
         _ => AppLang::ZhHans,
     }
 }
@@ -66,6 +123,27 @@ pub fn detect_system_lang() -> AppLang {
                 if low.contains("zh") {
                     return AppLang::ZhHans;
                 }
+                if low.starts_with("fr") {
+                    return AppLang::Fr;
+                }
+                if low.starts_with("ru") {
+                    return AppLang::Ru;
+                }
+                if low.starts_with("es") {
+                    return AppLang::Es;
+                }
+                if low.starts_with("ja") {
+                    return AppLang::Ja;
+                }
+                if low.starts_with("ko") {
+                    return AppLang::Ko;
+                }
+                if low.starts_with("de") {
+                    return AppLang::De;
+                }
+                if low.starts_with("pt") {
+                    return AppLang::PtBr;
+                }
                 if low.starts_with("en") {
                     return AppLang::En;
                 }
@@ -80,19 +158,31 @@ pub fn tr(zh_hans: &'static str, zh_hant: &'static str, en: &'static str) -> &'s
     match active_lang() {
         AppLang::ZhHans => zh_hans,
         AppLang::ZhHant => zh_hant,
-        AppLang::En => en,
+        lang => lookup_regional_exact(lang, zh_hans).unwrap_or(en),
     }
 }
 
-/// Fast UI string localizer used across navigation tabs, page banners, buttons, badges, and headings.
+/// Fast UI string localizer across 10 major Stardew Valley player languages.
 /// - `ZhHans`: zero-copy passthrough
-/// - `ZhHant`: exact Traditional Chinese phrase map + lightweight Simplified->Traditional character conversion
-/// - `En`: comprehensive idiomatic English phrase & prefix map
+/// - `ZhHant`: exact Traditional Chinese conversion
+/// - `Fr`/`Ru`/`Es`/`Ja`/`Ko`/`De`/`PtBr`: regional exact map with graceful English fallback
 pub fn localize_str<'a>(text: &'a str) -> Cow<'a, str> {
     match active_lang() {
         AppLang::ZhHans => Cow::Borrowed(text),
         AppLang::ZhHant => Cow::Owned(to_zh_hant(text)),
         AppLang::En => {
+            if let Some(en) = lookup_en_exact(text) {
+                return Cow::Borrowed(en);
+            }
+            if let Some(en) = translate_en_dynamic(text) {
+                return Cow::Owned(en);
+            }
+            Cow::Borrowed(text)
+        }
+        lang => {
+            if let Some(loc) = lookup_regional_exact(lang, text) {
+                return Cow::Borrowed(loc);
+            }
             if let Some(en) = lookup_en_exact(text) {
                 return Cow::Borrowed(en);
             }
@@ -571,4 +661,361 @@ mod tests {
         set_active_lang(AppLang::ZhHans);
         assert_eq!(localize_str("系统设置"), "系统设置");
     }
+}
+
+fn lookup_regional_exact(lang: AppLang, s: &str) -> Option<&'static str> {
+    match lang {
+        AppLang::Fr => lookup_fr_exact(s),
+        AppLang::Ru => lookup_ru_exact(s),
+        AppLang::Es => lookup_es_exact(s),
+        AppLang::Ja => lookup_ja_exact(s),
+        AppLang::Ko => lookup_ko_exact(s),
+        AppLang::De => lookup_de_exact(s),
+        AppLang::PtBr => lookup_pt_br_exact(s),
+        _ => None,
+    }
+}
+
+fn lookup_fr_exact(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "首页" => "Accueil",
+        "农场看板" => "Tableau de ferme",
+        "游戏实时看板" => "Tableau en direct",
+        "MOD 库" => "Mods",
+        "联机" => "Coop",
+        "存档备份" => "Sauvegardes",
+        "上帝编辑" => "Éditeur",
+        "工具棚" => "Outils",
+        "百科" => "Wiki",
+        "系统设置" => "Paramètres",
+        "启动游戏" => "Lancer le jeu",
+        "停止游戏" => "Arrêter le jeu",
+        "运行监控" => "Moniteur",
+        "挂机与快捷控制" => "AFK et raccourcis",
+        "定时挂机" => "AFK minuté",
+        "冻结省电" => "Veille CPU",
+        "立即冻结" => "Mettre en pause",
+        "恢复运行" => "Reprendre",
+        "回床保存退出" => "Dormir & Quitter",
+        "立即回床保存" => "Dormir, sauver & quitter",
+        "传送回床立刻睡眠，存档完成自动退出" => "Téléporte au lit, dort, sauvegarde et quitte",
+        "局域网直连" => "Réseau local (LAN)",
+        "P2P 打洞直连" => "P2P direct (STUN)",
+        "Tailscale 异地组网" => "Réseau Tailscale",
+        "双人联机 (1v1)" => "Duo (1v1)",
+        "我要建房（房主）" => "Héberger (Hôte)",
+        "我要加入（好友）" => "Rejoindre (Invité)",
+        "复制联机码" => "Copier le code",
+        "管理标签与分类" => "Gérer tags & catégories",
+        "安装新版保留旧版" => "Conserver l'ancienne version",
+        "标签" => "Tags",
+        "版本" => "Versions",
+        "设置" => "Réglages",
+        "常规与语言" => "Général & Langue",
+        "文件与路径" => "Fichiers & Chemins",
+        "外观与主题" => "Apparence & Thèmes",
+        "伴侣与工具" => "Compagnon & Outils",
+        "Nexus 与更新" => "Nexus & Mises à jour",
+        "日志与诊断" => "Journaux & Diagnostic",
+        "界面语言 (Language)" => "Langue de l'interface",
+        "界面音效（星露谷像素风提示音）" => "Effets sonores UI (style Stardew)",
+        "查看更新日志" => "Notes de version",
+        "立即检查更新" => "Vérifier les mises à jour",
+        "正式版 (Stable)" => "Stable",
+        "预览版 (Preview)" => "Aperçu (Preview)",
+        "启动时自动检测更新" => "Vérifier au démarrage",
+        "今日运势" => "Chance du jour",
+        "天气" => "Météo",
+        "出货箱" => "Boîte d'expédition",
+        "资金" => "Or",
+        "今日待办" => "Tâches du jour",
+        "全部" => "Tous",
+        "搜索" => "Rechercher",
+        "刷新" => "Actualiser",
+        "关闭" => "Fermer",
+        "取消" => "Annuler",
+        "完成" => "Terminé",
+        "知道了" => "Compris",
+        _ => return None,
+    })
+}
+
+fn lookup_ru_exact(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "首页" => "Главная",
+        "农场看板" => "Ферма",
+        "游戏实时看板" => "Монитор фермы",
+        "MOD 库" => "Моды",
+        "联机" => "Кооп",
+        "存档备份" => "Бэкапы",
+        "上帝编辑" => "Редактор",
+        "工具棚" => "Инструменты",
+        "百科" => "Вики",
+        "系统设置" => "Настройки",
+        "启动游戏" => "Запустить игру",
+        "停止游戏" => "Остановить",
+        "运行监控" => "Мониторинг",
+        "挂机与快捷控制" => "AFK и управление",
+        "定时挂机" => "Таймер AFK",
+        "冻结省电" => "Заморозка CPU",
+        "立即冻结" => "Заморозить",
+        "恢复运行" => "Возобновить",
+        "回床保存退出" => "Сон и выход",
+        "立即回床保存" => "В кровать, сохр. и выйти",
+        "传送回床立刻睡眠，存档完成自动退出" => "Телепорт в кровать, сон, сохранение и выход",
+        "局域网直连" => "Локальная сеть (LAN)",
+        "P2P 打洞直连" => "P2P напрямую (STUN)",
+        "Tailscale 异地组网" => "Сеть Tailscale",
+        "双人联机 (1v1)" => "Вдвоём (1v1)",
+        "我要建房（房主）" => "Создать (Хост)",
+        "我要加入（好友）" => "Присоединиться",
+        "复制联机码" => "Копировать код",
+        "管理标签与分类" => "Теги и категории",
+        "安装新版保留旧版" => "Сохранять старую версию",
+        "标签" => "Теги",
+        "版本" => "Версии",
+        "设置" => "Настр.",
+        "常规与语言" => "Общие и язык",
+        "文件与路径" => "Файлы и пути",
+        "外观与主题" => "Темы и вид",
+        "伴侣与工具" => "Компаньон и утилиты",
+        "Nexus 与更新" => "Nexus и обновления",
+        "日志与诊断" => "Логи и диагностика",
+        "界面语言 (Language)" => "Язык интерфейса",
+        "界面音效（星露谷像素风提示音）" => "Звуки интерфейса (Stardew)",
+        "查看更新日志" => "Список изменений",
+        "立即检查更新" => "Проверить обновления",
+        "正式版 (Stable)" => "Стабильная (Stable)",
+        "预览版 (Preview)" => "Превью (Preview)",
+        "启动时自动检测更新" => "Проверять при запуске",
+        "今日运势" => "Удача сегодня",
+        "天气" => "Погода",
+        "出货箱" => "Ящик отгрузки",
+        "资金" => "Золото",
+        "今日待办" => "Дела на сегодня",
+        "全部" => "Все",
+        "搜索" => "Поиск",
+        "刷新" => "Обновить",
+        "关闭" => "Закрыть",
+        "取消" => "Отмена",
+        "完成" => "Готово",
+        "知道了" => "Понятно",
+        _ => return None,
+    })
+}
+
+fn lookup_es_exact(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "首页" => "Inicio",
+        "农场看板" => "Panel granja",
+        "游戏实时看板" => "Panel en vivo",
+        "MOD 库" => "Mods",
+        "联机" => "Cooperativo",
+        "存档备份" => "Respaldos",
+        "上帝编辑" => "Editor",
+        "工具棚" => "Herramientas",
+        "百科" => "Wiki",
+        "系统设置" => "Ajustes",
+        "启动游戏" => "Iniciar juego",
+        "停止游戏" => "Detener juego",
+        "运行监控" => "Monitor",
+        "挂机与快捷控制" => "AFK y control rápido",
+        "定时挂机" => "AFK programado",
+        "冻结省电" => "Congelar CPU",
+        "立即冻结" => "Congelar ahora",
+        "恢复运行" => "Reanudar",
+        "回床保存退出" => "Dormir y salir",
+        "立即回床保存" => "Ir a la cama y salir",
+        "传送回床立刻睡眠，存档完成自动退出" => "Teletransporta a la cama, guarda y sale",
+        "局域网直连" => "Red local (LAN)",
+        "P2P 打洞直连" => "P2P directo (STUN)",
+        "Tailscale 异地组网" => "Red Tailscale",
+        "双人联机 (1v1)" => "Dúo (1v1)",
+        "我要建房（房主）" => "Crear sala (Anfitrión)",
+        "我要加入（好友）" => "Unirse (Invitado)",
+        "复制联机码" => "Copiar código",
+        "管理标签与分类" => "Etiquetas y categorías",
+        "安装新版保留旧版" => "Conservar versión anterior",
+        "标签" => "Etiquetas",
+        "版本" => "Versiones",
+        "设置" => "Ajustes",
+        "常规与语言" => "General e Idioma",
+        "文件与路径" => "Archivos y Rutas",
+        "外观与主题" => "Apariencia y Temas",
+        "伴侣与工具" => "Compañero y Utilidades",
+        "Nexus 与更新" => "Nexus y Actualizaciones",
+        "日志与诊断" => "Registros y Diagnóstico",
+        "界面语言 (Language)" => "Idioma de la interfaz",
+        "界面音效（星露谷像素风提示音）" => "Efectos de sonido UI",
+        "查看更新日志" => "Registro de cambios",
+        "立即检查更新" => "Buscar actualizaciones",
+        "正式版 (Stable)" => "Estable (Stable)",
+        "预览版 (Preview)" => "Vista previa (Preview)",
+        "启动时自动检测更新" => "Comprobar al iniciar",
+        "今日运势" => "Suerte de hoy",
+        "天气" => "Clima",
+        "出货箱" => "Caja de envíos",
+        "资金" => "Oro",
+        "今日待办" => "Tareas de hoy",
+        "全部" => "Todos",
+        "搜索" => "Buscar",
+        "刷新" => "Actualizar",
+        "关闭" => "Cerrar",
+        "取消" => "Cancelar",
+        "完成" => "Listo",
+        "知道了" => "Entendido",
+        _ => return None,
+    })
+}
+
+fn lookup_ja_exact(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "首页" => "ホーム",
+        "农场看板" => "牧場ボード",
+        "MOD 库" => "MOD管理",
+        "联机" => "マルチプレイ",
+        "存档备份" => "バックアップ",
+        "上帝编辑" => "セーブ編集",
+        "工具棚" => "ツール",
+        "百科" => "Wiki",
+        "系统设置" => "設定",
+        "启动游戏" => "ゲーム起動",
+        "停止游戏" => "終了",
+        "回床保存退出" => "就寝して終了",
+        "立即回床保存" => "ベッドへ移動し保存終了",
+        "局域网直连" => "LAN接続",
+        "P2P 打洞直连" => "P2P直接接続",
+        "Tailscale 异地组网" => "Tailscale接続",
+        "常规与语言" => "一般と言語",
+        "文件与路径" => "ファイルと保存先",
+        "外观与主题" => "外観とテーマ",
+        "伴侣与工具" => "コンパニオン",
+        "Nexus 与更新" => "Nexusと更新",
+        "日志与诊断" => "ログと診断",
+        "界面语言 (Language)" => "表示言語",
+        "查看更新日志" => "更新履歴",
+        "立即检查更新" => "更新を確認",
+        "正式版 (Stable)" => "安定版 (Stable)",
+        "预览版 (Preview)" => "プレビュー (Preview)",
+        "管理标签与分类" => "タグとカテゴリ管理",
+        "标签" => "タグ",
+        "版本" => "バージョン",
+        "关闭" => "閉じる",
+        "完成" => "完了",
+        _ => return None,
+    })
+}
+
+fn lookup_ko_exact(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "首页" => "홈",
+        "农场看板" => "농장 보드",
+        "MOD 库" => "모드 라이브러리",
+        "联机" => "멀티플레이",
+        "存档备份" => "세이브 백업",
+        "上帝编辑" => "에디터",
+        "工具棚" => "도구함",
+        "百科" => "위키",
+        "系统设置" => "설정",
+        "启动游戏" => "게임 시작",
+        "停止游戏" => "종료",
+        "回床保存退出" => "취침 저장 후 종료",
+        "立即回床保存" => "침대로 이동 후 저장 종료",
+        "局域网直连" => "LAN 직결",
+        "P2P 打洞直连" => "P2P 직접 연결",
+        "Tailscale 异地组网" => "Tailscale 연결",
+        "常规与语言" => "일반 및 언어",
+        "文件与路径" => "파일 및 경로",
+        "外观与主题" => "테마 및 외관",
+        "伴侣与工具" => "컴패니언 도구",
+        "Nexus 与更新" => "Nexus 및 업데이트",
+        "日志与诊断" => "로그 및 진단",
+        "界面语言 (Language)" => "인터페이스 언어",
+        "查看更新日志" => "업데이트 내역",
+        "立即检查更新" => "업데이트 확인",
+        "正式版 (Stable)" => "안정판 (Stable)",
+        "预览版 (Preview)" => "프리뷰 (Preview)",
+        "管理标签与分类" => "태그 및 분류 관리",
+        "标签" => "태그",
+        "版本" => "버전",
+        "关闭" => "닫기",
+        "完成" => "완료",
+        _ => return None,
+    })
+}
+
+fn lookup_de_exact(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "首页" => "Startseite",
+        "农场看板" => "Hof-Übersicht",
+        "MOD 库" => "Mods",
+        "联机" => "Koop",
+        "存档备份" => "Backups",
+        "上帝编辑" => "Editor",
+        "工具棚" => "Werkzeuge",
+        "百科" => "Wiki",
+        "系统设置" => "Einstellungen",
+        "启动游戏" => "Spiel starten",
+        "停止游戏" => "Beenden",
+        "回床保存退出" => "Schlafen & Beenden",
+        "立即回床保存" => "Ins Bett, speichern & raus",
+        "局域网直连" => "LAN-Verbindung",
+        "P2P 打洞直连" => "P2P-Direkt (STUN)",
+        "Tailscale 异地组网" => "Tailscale-Netz",
+        "常规与语言" => "Allgemein & Sprache",
+        "文件与路径" => "Dateien & Pfade",
+        "外观与主题" => "Design & Themes",
+        "伴侣与工具" => "Begleiter & Tools",
+        "Nexus 与更新" => "Nexus & Updates",
+        "日志与诊断" => "Protokolle & Diagnose",
+        "界面语言 (Language)" => "Sprache",
+        "查看更新日志" => "Änderungsprotokoll",
+        "立即检查更新" => "Nach Updates suchen",
+        "正式版 (Stable)" => "Stabil (Stable)",
+        "预览版 (Preview)" => "Vorschau (Preview)",
+        "管理标签与分类" => "Tags & Kategorien",
+        "标签" => "Tags",
+        "版本" => "Versionen",
+        "关闭" => "Schließen",
+        "完成" => "Fertig",
+        _ => return None,
+    })
+}
+
+fn lookup_pt_br_exact(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "首页" => "Início",
+        "农场看板" => "Painel da Fazenda",
+        "MOD 库" => "Mods",
+        "联机" => "Cooperativo",
+        "存档备份" => "Backups",
+        "上帝编辑" => "Editor",
+        "工具棚" => "Ferramentas",
+        "百科" => "Wiki",
+        "系统设置" => "Configurações",
+        "启动游戏" => "Iniciar Jogo",
+        "停止游戏" => "Parar",
+        "回床保存退出" => "Dormir e Sair",
+        "立即回床保存" => "Ir pra cama, salvar e sair",
+        "局域网直连" => "Rede Local (LAN)",
+        "P2P 打洞直连" => "P2P Direto (STUN)",
+        "Tailscale 异地组网" => "Rede Tailscale",
+        "常规与语言" => "Geral e Idioma",
+        "文件与路径" => "Arquivos e Pastas",
+        "外观与主题" => "Aparência e Temas",
+        "伴侣与工具" => "Companion e Ferramentas",
+        "Nexus 与更新" => "Nexus e Atualizações",
+        "日志与诊断" => "Logs e Diagnóstico",
+        "界面语言 (Language)" => "Idioma da Interface",
+        "查看更新日志" => "Notas da Versão",
+        "立即检查更新" => "Verificar Atualizações",
+        "正式版 (Stable)" => "Estável (Stable)",
+        "预览版 (Preview)" => "Prévia (Preview)",
+        "管理标签与分类" => "Tags e Categorias",
+        "标签" => "Tags",
+        "版本" => "Versões",
+        "关闭" => "Fechar",
+        "完成" => "Concluir",
+        _ => return None,
+    })
 }
