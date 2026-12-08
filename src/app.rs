@@ -2810,8 +2810,8 @@ impl eframe::App for JunimoApp {
                             draw_pixel_junimo(ui, 3.0);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
-                                pixel_bold_label(ui, "JunimoBox", 16.5, PARCHMENT_HI);
-                                ui.label(RichText::new("星露谷助手").size(11.5).color(WARM_SURFACE));
+                                pixel_bold_label(ui, crate::i18n::tr("主题盒子", "主題盒子", "JunimoBOX"), 16.5, PARCHMENT_HI);
+                                ui.label(RichText::new(crate::i18n::tr("星露谷物语助手", "星露谷物語助手", "Stardew Companion")).size(11.5).color(WARM_SURFACE));
                             });
                         });
 
@@ -6083,50 +6083,87 @@ impl JunimoApp {
                                     draw_pixel_icon(ui, PixelIcon::Junimo, 6.0);
                                 }
                                 ui.add_space(10.0);
-                                pixel_bold_label(ui, "JunimoBox · 祝尼魔 BOX", 22.0, INK_PRIMARY);
-                                ui.add_space(4.0);
+                                pixel_bold_label(ui, crate::i18n::tr("主题盒子", "主題盒子", "JunimoBOX"), 22.0, INK_PRIMARY);
+                                ui.add_space(6.0);
+                                let ver_badge = format!("{} v{}", crate::i18n::tr("版本", "版本", "Version"), env!("CARGO_PKG_VERSION"));
+                                let b2 = crate::i18n::tr("Rust 原生", "Rust 原生", "Rust Native");
+                                let b3 = crate::i18n::tr("零 GPL 开源", "零 GPL 開源", "Zero-GPL OSS");
+                                let spacing_x = ui.spacing().item_spacing.x;
+                                let measure_badge = |ui: &egui::Ui, txt: &str| -> f32 {
+                                    let g = ui.painter().layout_no_wrap(
+                                        crate::i18n::localize_str(txt).into_owned(),
+                                        egui::FontId::proportional(12.5),
+                                        INK_PRIMARY,
+                                    );
+                                    g.size().x + 16.0
+                                };
+                                let badge_row_w = measure_badge(ui, &ver_badge)
+                                    + measure_badge(ui, b2)
+                                    + measure_badge(ui, b3)
+                                    + spacing_x * 2.0;
                                 ui.horizontal(|ui| {
-                                    let badge_row_w = 240.0;
                                     let pad = ((ui.available_width() - badge_row_w) * 0.5).max(0.0);
                                     ui.add_space(pad);
-                                    pixel_badge(ui, concat!("版本 v", env!("CARGO_PKG_VERSION")), JUNIMO_SOFT, JUNIMO_GREEN);
-                                    pixel_badge(ui, "Rust / egui 原生", HONEY_SOFT, WOOD_DARK);
-                                    pixel_badge(ui, "零 GPL 开源", CREAM_CARD, INK_PRIMARY);
+                                    pixel_badge(ui, &ver_badge, JUNIMO_SOFT, JUNIMO_GREEN);
+                                    pixel_badge(ui, b2, HONEY_SOFT, WOOD_DARK);
+                                    pixel_badge(ui, b3, CREAM_CARD, INK_PRIMARY);
                                 });
                                 ui.add_space(10.0);
                                 ui.label(
-                                    RichText::new("星露谷物语跨平台像素风 Mod 管理器 · 实时农场看板 · 局域网/Tailscale 联机助手")
+                                    RichText::new(crate::i18n::tr(
+                                        "星露谷物语跨平台像素风模组管理器 · 实时农场看板与进度追踪 · 存档编辑器 · 联机助手",
+                                        "星露谷物語跨平台像素風模組管理器 · 即時農場看板與進度追蹤 · 存檔編輯器 · 聯機助手",
+                                        "Cross-platform Stardew Valley Mod Manager · Perfection Tracker & Live Companion · Save Editor · P2P Co-op",
+                                    ))
                                         .size(13.0)
                                         .color(INK_MUTED),
                                 );
                                 ui.add_space(12.0);
 
-                                // Author & Project Information directly underneath JunimoBox info
+                                // Author & Project Information directly underneath brand hero
                                 stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
                                     ui.set_min_width((full_w - 64.0).max(420.0));
                                     ui.vertical_centered(|ui| {
-                                        pixel_bold_label(ui, "作者：William Wang (@WilliamWang1721)", 14.0, INK_PRIMARY);
-                                        ui.add_space(3.0);
-                                        ui.label(
-                                            RichText::new("支持 Apple Silicon macOS 与 Windows x64 · 由 GitHub Actions 双平台自动构建发布")
-                                                .size(12.0)
-                                                .color(INK_MUTED),
+                                        pixel_bold_label(
+                                            ui,
+                                            crate::i18n::tr(
+                                                "作者：William Wang (@WilliamWang1721)",
+                                                "作者：William Wang (@WilliamWang1721)",
+                                                "Author: William Wang (@WilliamWang1721)",
+                                            ),
+                                            14.0,
+                                            INK_PRIMARY,
                                         );
                                         ui.add_space(8.0);
+                                        let btn_labels = [
+                                            "查看更新日志",
+                                            "GitHub 仓库 ↗",
+                                            "Nexus 主页 (#56529) ↗",
+                                            "开源协议与致谢",
+                                        ];
+                                        let measure_chip = |ui: &egui::Ui, txt: &str| -> f32 {
+                                            let g = ui.painter().layout_no_wrap(
+                                                crate::i18n::localize_str(txt).into_owned(),
+                                                egui::FontId::new(13.5, egui::FontFamily::Proportional),
+                                                Color32::WHITE,
+                                            );
+                                            g.size().x + 18.0
+                                        };
+                                        let row_w: f32 = btn_labels.iter().map(|t| measure_chip(ui, t)).sum::<f32>()
+                                            + spacing_x * (btn_labels.len() as f32 - 1.0);
                                         ui.horizontal(|ui| {
-                                            let row_w = 450.0;
                                             let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
                                             ui.add_space(pad);
-                                            if pixel_chip_button(ui, "查看更新日志", PixelBtnStyle::Green).clicked() {
+                                            if pixel_chip_button(ui, btn_labels[0], PixelBtnStyle::Green).clicked() {
                                                 self.show_changelog_modal = true;
                                             }
-                                            if pixel_chip_button(ui, "GitHub 仓库 ↗", PixelBtnStyle::Parchment).clicked() {
+                                            if pixel_chip_button(ui, btn_labels[1], PixelBtnStyle::Parchment).clicked() {
                                                 open_url_in_browser("https://github.com/WilliamWang1721/JunimoBox");
                                             }
-                                            if pixel_chip_button(ui, "Nexus 主页 (#56529) ↗", PixelBtnStyle::Gold).clicked() {
+                                            if pixel_chip_button(ui, btn_labels[2], PixelBtnStyle::Gold).clicked() {
                                                 open_url_in_browser(JUNIMOBOX_NEXUS_MOD_URL);
                                             }
-                                            if pixel_chip_button(ui, "开源协议与致谢", PixelBtnStyle::Parchment).clicked() {
+                                            if pixel_chip_button(ui, btn_labels[3], PixelBtnStyle::Parchment).clicked() {
                                                 self.show_licenses_modal = true;
                                             }
                                         });
@@ -8127,7 +8164,7 @@ impl JunimoApp {
 
         if self.wiki.loading_page {
             stardew_panel(ui, |ui| {
-                junimo_loader(ui, Some("朱尼莫正在翻百科"));
+                junimo_loader(ui, Some("祝尼魔正在翻百科"));
             });
             return;
         }

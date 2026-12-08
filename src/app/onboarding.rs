@@ -117,7 +117,7 @@ const TOUR_STOPS: [TourStop; 12] = [
         title: ("农场看板", "Farm board"),
         body: (
             "游戏开着时看运势、天气和收益；不开游戏也能给存档体检，看完美度和爷爷的评价。",
-            "Live luck, weather and earnings while you play, plus a save checkup with perfection and Grandpa's evaluation.",
+            "Perfection Tracker & Live Companion: live luck, weather and earnings while you play, plus Grandpa's evaluation.",
         ),
     },
     TourStop {
@@ -150,7 +150,7 @@ const TOUR_STOPS: [TourStop; 12] = [
     TourStop {
         anchor: TourAnchor::Nav(ActiveView::Editor),
         icon: PixelIcon::Coin,
-        title: ("上帝编辑", "God mode"),
+        title: ("上帝编辑", "Save Editor"),
         body: (
             "修改金钱、体力、好感等数值。默认关闭，第一次打开会先提醒你。",
             "Edit money, energy, friendship and more. Off by default, with a warning the first time.",
@@ -246,7 +246,7 @@ impl JunimoApp {
 
     fn ob_import_backup(&mut self) {
         let Some(file) = rfd::FileDialog::new()
-            .set_title("选择 JunimoBox 备份配置 (config.json)")
+            .set_title("选择 JunimoBOX 备份配置 (config.json)")
             .add_filter("配置文件", &["json"])
             .pick_file()
         else {
@@ -261,7 +261,7 @@ impl JunimoApp {
                 self.reload_mods();
                 self.refresh_backups();
                 self.show_onboarding = false;
-                self.set_status("已成功恢复 JunimoBox 备份配置", false);
+                self.set_status("已成功恢复 JunimoBOX 备份配置", false);
             }
             Err(e) => self.set_status(e, true),
         }
@@ -270,7 +270,7 @@ impl JunimoApp {
     fn ob_texts(&self, step: usize) -> (String, String) {
         match step {
             0 => (
-                t("嗨，欢迎来到 JunimoBox！", "Hi, welcome to JunimoBox!"),
+                t("嗨，欢迎来到主题盒子！", "Hi, welcome to JunimoBOX!"),
                 t(
                     "我是祝尼魔，以后由我来帮你打理星露谷的 Mod。跟着我走几步就好～",
                     "I'm a Junimo, and I'll look after your Stardew mods from now on. Just follow me for a few steps~",
@@ -613,7 +613,7 @@ impl JunimoApp {
         ui.add_space(8.0);
         if pixel_chip_button(
             ui,
-            &t("用过 JunimoBox？导入备份配置", "Used JunimoBox before? Import a backup"),
+            &t("用过 JunimoBOX？导入备份配置", "Used JunimoBOX before? Import a backup"),
             PixelBtnStyle::Parchment,
         )
         .on_hover_text(t(
@@ -1044,8 +1044,8 @@ impl JunimoApp {
                 ui.add_space(6.0);
                 if pixel_chip_button(ui, &t("重新注册", "Register again"), PixelBtnStyle::Parchment)
                     .on_hover_text(t(
-                        "如果网页点击后没有跳回 JunimoBox，可以再注册一次",
-                        "If clicking on the website doesn't open JunimoBox, register again",
+                        "如果网页点击后没有跳回 JunimoBOX，可以再注册一次",
+                        "If clicking on the website doesn't open JunimoBOX, register again",
                     ))
                     .clicked()
                 {
@@ -1054,8 +1054,8 @@ impl JunimoApp {
             });
         } else if pixel_button_sized(ui, &t("开启网页一键下载", "Enable one-click downloads"), PixelBtnStyle::Green, Vec2::new(210.0, 36.0))
             .on_hover_text(t(
-                "注册 nxm:// 链接，让浏览器把 Nexus 的下载交给 JunimoBox",
-                "Registers nxm:// links so your browser hands Nexus downloads to JunimoBox",
+                "注册 nxm:// 链接，让浏览器把 Nexus 的下载交给 JunimoBOX",
+                "Registers nxm:// links so your browser hands Nexus downloads to JunimoBOX",
             ))
             .clicked()
         {

@@ -1,4 +1,4 @@
-name: Release JunimoBox (macOS + Windows)
+name: Release JunimoBOX (macOS + Windows)
 
 on:
   workflow_dispatch:
@@ -37,7 +37,7 @@ jobs:
           ./scripts/package_macos.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: JunimoBox-macOS-arm64-DMG
+          name: JunimoBOX-macOS-arm64-DMG
           path: |
             dist/*.dmg
             dist/RELEASE_NOTES.md
@@ -59,7 +59,7 @@ jobs:
         run: ./scripts/package_windows.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: JunimoBox-Windows-x64
+          name: JunimoBOX-Windows-x64
           path: dist/JunimoBox-Windows-x64.zip
 
   publish-release:
@@ -99,7 +99,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
-          name: JunimoBox ${{ steps.meta.outputs.tag }}
+          name: JunimoBOX ${{ steps.meta.outputs.tag }}
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           body_path: release-artifacts/RELEASE_NOTES.md
           files: |

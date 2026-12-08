@@ -2,7 +2,7 @@
 name = "junimobox"
 version = "4.2.0-preview.1"
 edition = "2021"
-description = "Stardew Valley Pixel Helper, Mod Library, Co-op & SMAPI Manager for macOS & Windows"
+description = "JunimoBOX — Stardew Valley Mod Manager, Perfection Tracker & Live Companion, Save Editor & P2P Co-op"
 
 [dependencies]
 base64 = "0.22"

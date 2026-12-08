@@ -4,18 +4,19 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-APP_NAME="JunimoBox"
+APP_NAME="JunimoBOX"
 BIN_NAME="junimobox"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 HELPER_APP="$APP_BUNDLE/Contents/Helpers/JunimoBoxNxmHandler.app"
 DMG_STAGING="$DIST_DIR/dmg_staging"
 ARCH="$(uname -m)"
+DMG_RW="$DIST_DIR/${APP_NAME}-${ARCH}-rw.dmg"
 DMG_PATH="$DIST_DIR/${APP_NAME}-${ARCH}.dmg"
 
 cargo build --release
 
-rm -rf "$APP_BUNDLE" "$DMG_STAGING" "$DMG_PATH"
+rm -rf "$APP_BUNDLE" "$DMG_STAGING" "$DMG_RW" "$DMG_PATH"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/Helpers"
 
 cp "target/release/$BIN_NAME" "$APP_BUNDLE/Contents/MacOS/$BIN_NAME"
@@ -25,6 +26,8 @@ APP_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
 PLIST_VERSION="${APP_VERSION%%-*}"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $PLIST_VERSION" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $PLIST_VERSION" "$APP_BUNDLE/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $APP_NAME" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleName $APP_NAME" "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || true
 
 if [ -f "assets/AppIcon.png" ] && command -v sips >/dev/null && command -v iconutil >/dev/null; then
   ICONSET="$DIST_DIR/AppIcon.iconset"
@@ -47,7 +50,7 @@ if command -v osacompile >/dev/null; then
 on open location this_URL
     do shell script "printf '%s\n' " & quoted form of this_URL & " >> \"$HOME/.junimobox_nxm_queue.txt\""
     try
-        do shell script "open -a JunimoBox"
+        do shell script "open -a JunimoBOX"
     end try
 end open location
 APPLESCRIPT
@@ -55,7 +58,7 @@ APPLESCRIPT
   rm -f "$TMP_SCPT"
 
   /usr/libexec/PlistBuddy -c "Add :LSBackgroundOnly bool true" "$HELPER_APP/Contents/Info.plist" 2>/dev/null || true
-  /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string JunimoBox" "$HELPER_APP/Contents/Info.plist" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string JunimoBOX" "$HELPER_APP/Contents/Info.plist" 2>/dev/null || true
   /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string com.junimobox.nxmhandler" "$HELPER_APP/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.junimobox.nxmhandler" "$HELPER_APP/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$HELPER_APP/Contents/Info.plist" 2>/dev/null || true
   /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$HELPER_APP/Contents/Info.plist" 2>/dev/null || true
@@ -69,7 +72,6 @@ APPLESCRIPT
   fi
   codesign --force --deep --sign - "$HELPER_APP"
 fi
-
 
 # Build & bundle unified JunimoBox.Companion SMAPI mod if dotnet SDK is available
 if command -v dotnet >/dev/null && [ -f "companion_mod/JunimoBox.Companion.csproj" ]; then
@@ -100,7 +102,6 @@ if command -v dotnet >/dev/null && [ -f "embedded_mods/DebugMode/DebugMode.cspro
   fi
 fi
 
-
 if command -v go >/dev/null && [ -f "tsnet_helper/main.go" ]; then
   echo "Building optional embedded Tailscale tsnet sidecar..."
   (cd tsnet_helper && go build -ldflags="-s -w" -o "$APP_BUNDLE/Contents/MacOS/junimobox-tsnet" .) || true
@@ -124,12 +125,94 @@ if [ -x "$LSREG" ]; then
   fi
 fi
 
-mkdir -p "$DMG_STAGING"
+# ==============================================================================
+# Beautified macOS DMG packaging:
+#   - /Applications alias
+#   - Stardew pixel-art guide background (.background/dmg_background.png)
+#   - Custom volume icon (.VolumeIcon.icns + custom icon attribute)
+#   - Auto-positioned Finder icon layout (works locally & on GitHub Actions)
+# ==============================================================================
+mkdir -p "$DMG_STAGING/.background"
 cp -R "$APP_BUNDLE" "$DMG_STAGING/"
 ln -s /Applications "$DMG_STAGING/Applications"
 
-hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_STAGING" -ov -format UDZO "$DMG_PATH" >/dev/null
-rm -rf "$DMG_STAGING"
+if command -v python3 >/dev/null && [ -f "scripts/generate_dmg_bg.py" ]; then
+  python3 scripts/generate_dmg_bg.py "$DMG_STAGING/.background/dmg_background.png"
+fi
+
+if [ -f "$APP_BUNDLE/Contents/Resources/AppIcon.icns" ]; then
+  cp "$APP_BUNDLE/Contents/Resources/AppIcon.icns" "$DMG_STAGING/.VolumeIcon.icns"
+fi
+
+# Compute generous writable image size (app size + 40 MB headroom)
+STAGING_KB="$(du -sk "$DMG_STAGING" | awk '{print $1}')"
+DMG_SIZE_MB="$(( (STAGING_KB / 1024) + 40 ))"
+
+hdiutil create \
+  -volname "$APP_NAME" \
+  -srcfolder "$DMG_STAGING" \
+  -fs HFS+ \
+  -fsargs "-c c=64,a=16,e=16" \
+  -format UDRW \
+  -size "${DMG_SIZE_MB}m" \
+  "$DMG_RW" >/dev/null
+
+ATTACH_OUT="$(hdiutil attach -readwrite -noverify -noautoopen "$DMG_RW")"
+MOUNT_DEV="$(echo "$ATTACH_OUT" | awk '/Apple_HFS/ {print $1; exit}')"
+MOUNT_DIR="$(echo "$ATTACH_OUT" | awk -F'\t' '/\/Volumes\// {print $NF; exit}')"
+
+if [ -n "$MOUNT_DIR" ] && [ -d "$MOUNT_DIR" ]; then
+  # Enable custom volume icon bit when SetFile (Xcode CLT) is present
+  if [ -f "$MOUNT_DIR/.VolumeIcon.icns" ]; then
+    if command -v SetFile >/dev/null; then
+      SetFile -a C "$MOUNT_DIR" || true
+      SetFile -a V "$MOUNT_DIR/.VolumeIcon.icns" || true
+    elif [ -x "/usr/bin/SetFile" ]; then
+      /usr/bin/SetFile -a C "$MOUNT_DIR" || true
+      /usr/bin/SetFile -a V "$MOUNT_DIR/.VolumeIcon.icns" || true
+    fi
+  fi
+
+  # Configure Finder window geometry, pixel-art background, and icon positions
+  if command -v osascript >/dev/null; then
+    osascript <<APPLESCRIPT || true
+tell application "Finder"
+  tell disk "$APP_NAME"
+    open
+    set current view of container window to icon view
+    set toolbar visible of container window to false
+    set statusbar visible of container window to false
+    set the bounds of container window to {200, 120, 840, 520}
+    set viewOptions to the icon view options of container window
+    set arrangement of viewOptions to not arranged
+    set icon size of viewOptions to 112
+    set text size of viewOptions to 13
+    try
+      set background picture of viewOptions to file ".background:dmg_background.png"
+    end try
+    set position of item "${APP_NAME}.app" of container window to {170, 195}
+    set position of item "Applications" of container window to {470, 195}
+    close
+    open
+    update without registering applications
+    delay 2
+    close
+  end tell
+end tell
+APPLESCRIPT
+  fi
+
+  sync
+  sleep 1
+  if [ -n "$MOUNT_DEV" ]; then
+    hdiutil detach "$MOUNT_DEV" -quiet || hdiutil detach "$MOUNT_DEV" -force -quiet || true
+  else
+    hdiutil detach "$MOUNT_DIR" -quiet || hdiutil detach "$MOUNT_DIR" -force -quiet || true
+  fi
+fi
+
+hdiutil convert "$DMG_RW" -format UDZO -imagekey zlib-level=9 -ov -o "$DMG_PATH" >/dev/null
+rm -rf "$DMG_STAGING" "$DMG_RW"
 
 echo "Built: $APP_BUNDLE"
 echo "Built: $DMG_PATH"

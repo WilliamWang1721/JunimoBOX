@@ -621,12 +621,25 @@ pub fn pixel_button_sized(
         let p = ui.painter();
         sh.paint(p);
 
-        let font = FontId::new(14.0, FontFamily::Proportional);
+        let max_text_w = (body.width() - 8.0).max(12.0);
+        let mut font_size = 14.0_f32;
+        let mut display_text = text.to_string();
+        let measured = p.layout_no_wrap(display_text.clone(), FontId::new(font_size, FontFamily::Proportional), fg);
+        if measured.size().x > max_text_w {
+            font_size = (font_size * (max_text_w / measured.size().x)).clamp(10.5, 14.0);
+            let measured2 = p.layout_no_wrap(display_text.clone(), FontId::new(font_size, FontFamily::Proportional), fg);
+            if measured2.size().x > max_text_w {
+                let ratio = max_text_w / measured2.size().x;
+                let keep = ((display_text.chars().count() as f32 * ratio).floor() as usize).saturating_sub(1).max(2);
+                display_text = truncate_ellipsis(&display_text, keep);
+            }
+        }
+        let font = FontId::new(font_size, FontFamily::Proportional);
         let pos = Pos2::new(body.center().x, body.center().y);
         if fg == Color32::WHITE || fg == PARCHMENT_HI {
-            shadow_text(p, pos, Align2::CENTER_CENTER, text, font, fg, mix(lo, WOOD_OUTLINE, 0.5));
+            shadow_text(p, pos, Align2::CENTER_CENTER, &display_text, font, fg, mix(lo, WOOD_OUTLINE, 0.5));
         } else {
-            p.text(pos, Align2::CENTER_CENTER, text, font, fg);
+            p.text(pos, Align2::CENTER_CENTER, &display_text, font, fg);
         }
     }
     response

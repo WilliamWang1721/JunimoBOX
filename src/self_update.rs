@@ -387,7 +387,7 @@ pub fn current_app_bundle_path() -> Option<PathBuf> {
             return Some(app.to_path_buf());
         }
     }
-    let default_app = PathBuf::from("/Applications/JunimoBox.app");
+    let default_app = if PathBuf::from("/Applications/JunimoBOX.app").exists() { PathBuf::from("/Applications/JunimoBOX.app") } else { PathBuf::from("/Applications/JunimoBox.app") };
     default_app.is_dir().then_some(default_app)
 }
 
