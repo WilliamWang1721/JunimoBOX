@@ -35,6 +35,7 @@ use crate::timelapse::{
     parse_farm_layout_from_xml, render_farm_snapshot_png, timelapse_dir_for_save,
 };
 use crate::perf::{spawn_perf_sample, PerfHistory, PerfSample};
+use crate::sfx::{play_sfx, set_sfx_enabled, Sfx};
 use crate::self_update::{apply_overwrite_update, spawn_check_github_release, spawn_download_release_asset, ReleaseInfo, UpdateCheckEvent};
 use crate::translate::TranslateManager;
 use crate::editor::{
@@ -573,6 +574,7 @@ impl JunimoApp {
             crate::theme::apply_native_theme_tokens(&cc.egui_ctx, active_theme_meta.manifest.native_tokens.as_ref());
         }
 
+        set_sfx_enabled(config.enable_ui_sfx);
         let startup_update_rx = if config.auto_check_updates {
             Some(spawn_check_github_release(config.update_channel))
         } else {
@@ -1956,6 +1958,7 @@ impl JunimoApp {
                         rtt_ms,
                         local_join_hint,
                     } => {
+                        play_sfx(Sfx::CoopConnect);
                         self.p2p_status = format!("✓ 握手通过，加密隧道已放行 · {peer} ({rtt_ms} ms)");
                         self.p2p_connected_hint = Some(local_join_hint);
                     }
@@ -2178,6 +2181,7 @@ impl JunimoApp {
         }
         if !installed.is_empty() {
             self.reload_mods();
+            play_sfx(Sfx::SuccessChime);
             self.set_status(format!("已入库并开启: {}", installed.join(", ")), false);
         }
     }
@@ -6235,6 +6239,26 @@ impl JunimoApp {
                                             }
                                             self.config.save();
                                         }
+                                    }
+                                });
+                            });
+                        });
+                        ui.add_space(gap);
+
+                        uniform_card(ui, &mut |ui| {
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "界面音效（星露谷像素风提示音）", 15.5, INK_PRIMARY);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if toggle_switch(ui, self.config.enable_ui_sfx).clicked() {
+                                        self.config.enable_ui_sfx = !self.config.enable_ui_sfx;
+                                        set_sfx_enabled(self.config.enable_ui_sfx);
+                                        self.config.save();
+                                        if self.config.enable_ui_sfx {
+                                            play_sfx(Sfx::JunimoChirp);
+                                        }
+                                    }
+                                    if pixel_chip_button(ui, "试听祝尼魔音效", PixelBtnStyle::Gold).clicked() {
+                                        play_sfx(Sfx::JunimoChirp);
                                     }
                                 });
                             });

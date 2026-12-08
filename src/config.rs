@@ -225,6 +225,8 @@ pub struct AppConfig {
     pub update_channel: UpdateChannel,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default = "default_true")]
+    pub enable_ui_sfx: bool,
 }
 
 
