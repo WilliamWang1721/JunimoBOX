@@ -11,7 +11,7 @@ use crate::compat_db::{spawn_sync_compat_db, CompatDatabase, CompatStatus};
 use crate::farm_planner::{FarmPlannerGrid, PlannerTool, PLANNER_H, PLANNER_W};
 use crate::i18n_audit::{scan_all_mods_i18n, ModI18nAuditReport};
 use crate::predictor::{predict_from_save_xml, SeedPredictionReport};
-use crate::config::{AppConfig, BackupTier, ConfigBridgeMode, GameKind};
+use crate::config::{AppConfig, BackupTier, ConfigBridgeMode, GameKind, UpdateChannel};
 use crate::cp_preview::{load_cp_skin_previews, mod_has_previewable_skins};
 use crate::diagnostics::{all_preset_bug_solutions, export_full_error_report, match_bug_solution, BugFixAction, BugSolution};
 use crate::macos_menu::{drain_menu_actions, install_native_macos_menu, switch_to_english_ime, MenuAction};
@@ -35,7 +35,7 @@ use crate::timelapse::{
     parse_farm_layout_from_xml, render_farm_snapshot_png, timelapse_dir_for_save,
 };
 use crate::perf::{spawn_perf_sample, PerfHistory, PerfSample};
-use crate::self_update::apply_overwrite_update;
+use crate::self_update::{apply_overwrite_update, spawn_check_github_release, spawn_download_release_asset, ReleaseInfo, UpdateCheckEvent};
 use crate::translate::TranslateManager;
 use crate::editor::{
     list_editable_code_files, load_mod_config_json, load_save_god_fields, save_god_fields,
@@ -353,6 +353,14 @@ pub struct JunimoApp {
     version_mgr_mod: Option<(String, String, String, PathBuf)>,
     version_mgr_list: Vec<StoredModVersion>,
 
+    // GitHub Release Auto-Updater (Stable / Preview channel + startup check)
+    self_update_rx: Option<Receiver<UpdateCheckEvent>>,
+    self_update_status: String,
+    self_update_available: Option<ReleaseInfo>,
+    self_update_downloading: bool,
+    self_update_progress: Option<(u64, u64)>,
+    show_auto_update_modal: bool,
+
     // Live Embedded GMCM Controller
     gmcm_mods: Vec<GmcmModSchema>,
     gmcm_selected_mod_id: Option<String>,
@@ -565,6 +573,16 @@ impl JunimoApp {
             crate::theme::apply_native_theme_tokens(&cc.egui_ctx, active_theme_meta.manifest.native_tokens.as_ref());
         }
 
+        let startup_update_rx = if config.auto_check_updates {
+            Some(spawn_check_github_release(config.update_channel))
+        } else {
+            None
+        };
+        let startup_update_status = if config.auto_check_updates {
+            format!("启动时正在检查 {} 更新…", config.update_channel.label())
+        } else {
+            String::new()
+        };
         let show_changelog_on_start = config.onboarding_dismissed
             && config.last_seen_changelog_version != env!("CARGO_PKG_VERSION");
         let mut app = Self {
@@ -698,6 +716,12 @@ impl JunimoApp {
             editing_mod_org: None,
             version_mgr_mod: None,
             version_mgr_list: Vec::new(),
+            self_update_rx: startup_update_rx,
+            self_update_status: startup_update_status,
+            self_update_available: None,
+            self_update_downloading: false,
+            self_update_progress: None,
+            show_auto_update_modal: false,
             gmcm_mods: Vec::new(),
             gmcm_selected_mod_id: None,
             gmcm_rx: None,
@@ -1810,6 +1834,56 @@ impl JunimoApp {
             self.push_console_line(&note);
         }
 
+        if let Some(rx) = &self.self_update_rx {
+            let evs: Vec<UpdateCheckEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            let mut done = false;
+            for ev in evs {
+                match ev {
+                    UpdateCheckEvent::UpToDate { current, channel } => {
+                        self.self_update_status = format!("✓ 已是最新 v{current}（{}）", channel.label());
+                        self.self_update_available = None;
+                        done = true;
+                    }
+                    UpdateCheckEvent::UpdateAvailable(rel) => {
+                        let ch = if rel.prerelease { "Preview" } else { "Stable" };
+                        self.self_update_status = format!("发现新版本 v{} [{ch}]", rel.version);
+                        self.self_update_available = Some(rel);
+                        self.show_auto_update_modal = true;
+                        done = true;
+                    }
+                    UpdateCheckEvent::CheckFailed(err) => {
+                        self.self_update_status = err;
+                        done = true;
+                    }
+                    UpdateCheckEvent::DownloadProgress { downloaded, total } => {
+                        self.self_update_progress = Some((downloaded, total));
+                    }
+                    UpdateCheckEvent::DownloadReady { path, release } => {
+                        self.self_update_downloading = false;
+                        self.self_update_progress = None;
+                        self.config.save();
+                        self.self_update_status = format!("已下载 v{}，正在保留数据并替换重启…", release.version);
+                        done = true;
+                        if let Err(e) = apply_overwrite_update(&path) {
+                            self.show_important_notice("自动替换更新失败", e, true);
+                        }
+                    }
+                    UpdateCheckEvent::DownloadFailed(err) => {
+                        self.self_update_downloading = false;
+                        self.self_update_progress = None;
+                        self.self_update_status = err.clone();
+                        self.show_important_notice("下载更新失败", err, true);
+                        done = true;
+                    }
+                }
+            }
+            if done {
+                self.self_update_rx = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+
         if self.view == ActiveView::P2p {
             self.coop_lan_scanner.poll();
             if self.tailscale.poll() {
@@ -2834,6 +2908,7 @@ impl eframe::App for JunimoApp {
                 }
             });
 
+        self.render_auto_update_modal(ctx);
         self.render_changelog_modal(ctx);
         self.render_save_dir_modal(ctx);
         self.render_mod_org_modals(ctx);
@@ -6490,22 +6565,84 @@ impl JunimoApp {
                         ui.add_space(gap);
 
                         uniform_card(ui, &mut |ui| {
-                            ui.horizontal(|ui| {
-                                pixel_bold_label(ui, "应用更新与更新日志", 15.5, INK_PRIMARY);
+                            ui.horizontal_wrapped(|ui| {
+                                pixel_bold_label(ui, "GitHub Release 自动更新与渠道", 15.5, INK_PRIMARY);
                                 pixel_badge(ui, concat!("当前 v", env!("CARGO_PKG_VERSION")), HONEY_SOFT, WOOD_DARK);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if pixel_chip_button(ui, "查看更新日志", PixelBtnStyle::Gold).clicked() {
                                         self.show_changelog_modal = true;
                                     }
+                                    if pixel_chip_button(ui, "立即检查更新", PixelBtnStyle::Green).clicked()
+                                        && !self.self_update_downloading
+                                    {
+                                        self.self_update_status = format!("正在检查 {} 更新…", self.config.update_channel.label());
+                                        self.self_update_rx = Some(spawn_check_github_release(self.config.update_channel));
+                                    }
                                 });
                             });
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("更新渠道：").size(12.5).color(INK_MUTED));
+                                for ch in [UpdateChannel::Stable, UpdateChannel::Preview] {
+                                    let active = self.config.update_channel == ch;
+                                    if pixel_chip_button(
+                                        ui,
+                                        ch.label(),
+                                        if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                    )
+                                    .clicked()
+                                        && !active
+                                    {
+                                        self.config.update_channel = ch;
+                                        self.config.save();
+                                        self.self_update_status = format!("已切换至 {}，正在检查更新…", ch.label());
+                                        self.self_update_rx = Some(spawn_check_github_release(ch));
+                                    }
+                                }
+                                ui.add_space(8.0);
+                                if ui.checkbox(&mut self.config.auto_check_updates, "启动时自动检测更新").changed() {
+                                    self.config.save();
+                                }
+                            });
+                            if !self.self_update_status.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(&self.self_update_status).size(12.5).color(INK_PRIMARY));
+                            }
+                            if let Some((dl, tot)) = self.self_update_progress {
+                                ui.add_space(4.0);
+                                let ratio = if tot > 0 { (dl as f32 / tot as f32).clamp(0.0, 1.0) } else { 0.0 };
+                                pixel_progress_bar(
+                                    ui,
+                                    ratio,
+                                    &format!("下载更新包：{:.1} MB / {:.1} MB ({:.0}%)", dl as f64 / 1_048_576.0, tot as f64 / 1_048_576.0, ratio * 100.0),
+                                    JUNIMO_GREEN,
+                                );
+                            }
+                            if let Some(rel) = self.self_update_available.clone() {
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if pixel_button(
+                                        ui,
+                                        &format!("一键下载并更新至 v{}", rel.version),
+                                        PixelBtnStyle::Green,
+                                    )
+                                    .clicked()
+                                        && !self.self_update_downloading
+                                    {
+                                        self.self_update_downloading = true;
+                                        self.self_update_progress = Some((0, rel.asset_size));
+                                        self.self_update_status = format!("正在从 GitHub Release 下载 {}…", rel.asset_name);
+                                        self.self_update_rx = Some(spawn_download_release_asset(rel));
+                                    }
+                                });
+                            }
+                            ui.add_space(8.0);
                             ui.label(
-                                RichText::new("导入 GitHub Release 产出的新版安装包自动覆盖更新并保留全部 Mod 与配置。")
-                                    .size(12.5)
+                                RichText::new("本地手动覆盖更新（自动保留配置、Mod 与便携模式数据）：")
+                                    .size(12.0)
                                     .color(INK_MUTED),
                             );
-                            ui.add_space(8.0);
+                            ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 #[cfg(target_os = "windows")]
                                 {
@@ -6568,6 +6705,98 @@ impl JunimoApp {
                         });
                     }
                 }
+            });
+    }
+
+    fn render_auto_update_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_auto_update_modal {
+            return;
+        }
+        let Some(rel) = self.self_update_available.clone() else {
+            self.show_auto_update_modal = false;
+            return;
+        };
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("auto_upd_dim")))
+            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+
+        egui::Area::new(egui::Id::new("auto_upd_modal_card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(560.0);
+                stardew_panel(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_pixel_icon(ui, PixelIcon::Sparkle, 2.4);
+                        pixel_bold_label(ui, &format!("发现 JunimoBox 新版本 v{}", rel.version), 18.0, INK_PRIMARY);
+                        if rel.prerelease {
+                            pixel_badge(ui, "Preview 预览版", HONEY_SOFT, WOOD_DARK);
+                        } else {
+                            pixel_badge(ui, "Stable 正式版", JUNIMO_SOFT, JUNIMO_GREEN);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if !self.self_update_downloading
+                                && pixel_chip_button(ui, "稍后", PixelBtnStyle::Parchment).clicked()
+                            {
+                                self.show_auto_update_modal = false;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("将从 GitHub Release 拉取适配当前系统的安装包，自动保留全部配置、Mod 与便携模式数据并完成替换重启。")
+                            .size(12.5)
+                            .color(INK_MUTED),
+                    );
+                    if !rel.body.trim().is_empty() {
+                        ui.add_space(8.0);
+                        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("auto_upd_notes_scroll")
+                                .max_height(210.0)
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(&rel.body).size(12.5).color(INK_PRIMARY));
+                                });
+                        });
+                    }
+                    if let Some((dl, tot)) = self.self_update_progress {
+                        ui.add_space(8.0);
+                        let ratio = if tot > 0 { (dl as f32 / tot as f32).clamp(0.0, 1.0) } else { 0.0 };
+                        pixel_progress_bar(
+                            ui,
+                            ratio,
+                            &format!("正在下载 {} ({:.0}%)", rel.asset_name, ratio * 100.0),
+                            JUNIMO_GREEN,
+                        );
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if self.self_update_downloading {
+                            ui.label(RichText::new("正在后台下载，完成后将自动替换并重启…").size(12.5).color(JUNIMO_GREEN));
+                        } else {
+                            if !rel.asset_url.is_empty() {
+                                let mb = rel.asset_size as f64 / 1_048_576.0;
+                                if pixel_button(
+                                    ui,
+                                    &format!("立即下载并自动更新 ({:.1} MB)", mb),
+                                    PixelBtnStyle::Green,
+                                )
+                                .clicked()
+                                {
+                                    self.self_update_downloading = true;
+                                    self.self_update_progress = Some((0, rel.asset_size));
+                                    self.self_update_status = format!("正在下载 {}…", rel.asset_name);
+                                    self.self_update_rx = Some(spawn_download_release_asset(rel.clone()));
+                                }
+                            }
+                            if !rel.html_url.is_empty()
+                                && pixel_chip_button(ui, "在 GitHub 查看 ↗", PixelBtnStyle::Gold).clicked()
+                            {
+                                open_url_in_browser(&rel.html_url);
+                            }
+                        }
+                    });
+                });
             });
     }
 

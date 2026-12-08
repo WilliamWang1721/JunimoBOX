@@ -4,9 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag name (e.g. v4.1.1; leave empty to use Cargo.toml version)"
+        description: "Release tag name (e.g. v4.1.1 or v4.2.0-preview.1; leave empty to use Cargo.toml version)"
         required: false
         default: ""
+      prerelease:
+        description: "Publish as Preview (prerelease) channel"
+        type: boolean
+        required: false
+        default: false
   push:
     tags:
       - "v*"
@@ -80,11 +85,17 @@ jobs:
             TAG="v${VER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          IS_PRE="false"
+          if [[ "${{ github.event.inputs.prerelease }}" == "true" ]] || [[ "$TAG" == *-preview* ]] || [[ "$TAG" == *-beta* ]] || [[ "$TAG" == *-rc* ]] || [[ "$TAG" == *-alpha* ]]; then
+            IS_PRE="true"
+          fi
+          echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
       - name: Publish dual-platform GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: JunimoBox ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           body_path: release-artifacts/RELEASE_NOTES.md
           files: |
             release-artifacts/*.dmg

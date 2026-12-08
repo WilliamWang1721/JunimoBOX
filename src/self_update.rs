@@ -1,8 +1,297 @@
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+//! GitHub Release auto-updater (Stable & Preview channels) + safe data-preserving overwrite installer.
+
+use crate::config::UpdateChannel;
+use serde::Deserialize;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+
+pub const GITHUB_REPO: &str = "WilliamWang1721/JunimoBox";
+
+#[derive(Debug, Clone)]
+pub struct ReleaseInfo {
+    pub tag_name: String,
+    pub version: String,
+    pub name: String,
+    pub body: String,
+    pub html_url: String,
+    pub prerelease: bool,
+    pub published_at: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub asset_size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateCheckEvent {
+    UpToDate {
+        current: String,
+        channel: UpdateChannel,
+    },
+    UpdateAvailable(ReleaseInfo),
+    CheckFailed(String),
+    DownloadProgress {
+        downloaded: u64,
+        total: u64,
+    },
+    DownloadReady {
+        path: PathBuf,
+        release: ReleaseInfo,
+    },
+    DownloadFailed(String),
+}
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+}
+
+#[derive(Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+fn parse_ver_tuple(raw: &str) -> ((u32, u32, u32), Option<String>) {
+    let cleaned = raw.trim().trim_start_matches(['v', 'V']);
+    let (core, pre) = match cleaned.split_once('-') {
+        Some((c, p)) => (c, Some(p.to_lowercase())),
+        None => (cleaned, None),
+    };
+    let mut parts = core.split('.').map(|s| s.parse::<u32>().unwrap_or(0));
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    ((major, minor, patch), pre)
+}
+
+/// Returns true if `remote_tag` is newer than `current_ver`.
+pub fn is_remote_release_newer(current_ver: &str, remote_tag: &str, remote_prerelease: bool) -> bool {
+    let (cur_nums, cur_pre) = parse_ver_tuple(current_ver);
+    let (rem_nums, rem_pre) = parse_ver_tuple(remote_tag);
+    if rem_nums != cur_nums {
+        return rem_nums > cur_nums;
+    }
+    match (cur_pre, rem_pre) {
+        (Some(_), None) => !remote_prerelease,
+        (None, Some(_)) => false,
+        (Some(cp), Some(rp)) => rp > cp,
+        (None, None) => false,
+    }
+}
+
+fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
+    #[cfg(target_os = "macos")]
+    {
+        let want_arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x86_64" };
+        assets
+            .iter()
+            .find(|a| {
+                let low = a.name.to_lowercase();
+                low.ends_with(".dmg") && low.contains(want_arch)
+            })
+            .or_else(|| assets.iter().find(|a| a.name.to_lowercase().ends_with(".dmg")))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        assets
+            .iter()
+            .find(|a| {
+                let low = a.name.to_lowercase();
+                low.ends_with(".zip") && low.contains("windows")
+            })
+            .or_else(|| assets.iter().find(|a| a.name.to_lowercase().ends_with(".exe")))
+            .or_else(|| assets.iter().find(|a| a.name.to_lowercase().ends_with(".zip")))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        assets.first()
+    }
+}
+
+/// Spawns a non-blocking GitHub Release check for the selected channel (Stable or Preview).
+pub fn spawn_check_github_release(channel: UpdateChannel) -> Receiver<UpdateCheckEvent> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=15");
+        let resp = ureq::get(&url)
+            .set("User-Agent", concat!("JunimoBox/", env!("CARGO_PKG_VERSION")))
+            .set("Accept", "application/vnd.github+json")
+            .timeout(std::time::Duration::from_secs(12))
+            .call();
+
+        let releases: Vec<GhRelease> = match resp {
+            Ok(r) => match r.into_json() {
+                Ok(list) => list,
+                Err(e) => {
+                    let _ = tx.send(UpdateCheckEvent::CheckFailed(format!("解析 GitHub Release 失败: {e}")));
+                    return;
+                }
+            },
+            Err(e) => {
+                let _ = tx.send(UpdateCheckEvent::CheckFailed(format!("无法连接 GitHub 检查更新: {e}")));
+                return;
+            }
+        };
+
+        let candidate = releases.into_iter().find(|r| {
+            if r.draft {
+                return false;
+            }
+            match channel {
+                UpdateChannel::Stable => !r.prerelease,
+                UpdateChannel::Preview => true,
+            }
+        });
+
+        let Some(rel) = candidate else {
+            let _ = tx.send(UpdateCheckEvent::UpToDate {
+                current: env!("CARGO_PKG_VERSION").to_string(),
+                channel,
+            });
+            return;
+        };
+
+        let current = env!("CARGO_PKG_VERSION");
+        let is_preview_tag = rel.prerelease
+            || rel.tag_name.to_lowercase().contains("preview")
+            || rel.tag_name.to_lowercase().contains("beta")
+            || rel.tag_name.to_lowercase().contains("rc");
+
+        // On Preview channel, also allow switching onto a prerelease tag if its tag differs from current
+        let newer = is_remote_release_newer(current, &rel.tag_name, is_preview_tag)
+            || (channel == UpdateChannel::Preview
+                && is_preview_tag
+                && rel.tag_name.trim_start_matches(['v', 'V']) != current);
+
+        if !newer {
+            let _ = tx.send(UpdateCheckEvent::UpToDate {
+                current: current.to_string(),
+                channel,
+            });
+            return;
+        }
+
+        let (asset_name, asset_url, asset_size) = match select_platform_asset(&rel.assets) {
+            Some(a) => (a.name.clone(), a.browser_download_url.clone(), a.size),
+            None => (String::new(), String::new(), 0),
+        };
+
+        let version = rel.tag_name.trim_start_matches(['v', 'V']).to_string();
+        let info = ReleaseInfo {
+            tag_name: rel.tag_name,
+            version,
+            name: rel.name.unwrap_or_default(),
+            body: rel.body.unwrap_or_default(),
+            html_url: rel.html_url,
+            prerelease: is_preview_tag,
+            published_at: rel.published_at.unwrap_or_default(),
+            asset_name,
+            asset_url,
+            asset_size,
+        };
+        let _ = tx.send(UpdateCheckEvent::UpdateAvailable(info));
+    });
+    rx
+}
+
+/// Downloads the GitHub Release installer asset to a temp directory with streaming progress.
+pub fn spawn_download_release_asset(release: ReleaseInfo) -> Receiver<UpdateCheckEvent> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        if release.asset_url.is_empty() {
+            let _ = tx.send(UpdateCheckEvent::DownloadFailed(
+                "该 Release 未包含适配当前系统的安装包资产，请前往 GitHub 页面查看".into(),
+            ));
+            return;
+        }
+
+        let resp = match ureq::get(&release.asset_url)
+            .set("User-Agent", concat!("JunimoBox/", env!("CARGO_PKG_VERSION")))
+            .timeout(std::time::Duration::from_secs(180))
+            .call()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("下载更新包失败: {e}")));
+                return;
+            }
+        };
+
+        let total = resp
+            .header("Content-Length")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(release.asset_size);
+
+        let dl_dir = std::env::temp_dir().join("junimobox_auto_update");
+        let _ = fs::create_dir_all(&dl_dir);
+        let target_path = dl_dir.join(&release.asset_name);
+
+        let mut file = match fs::File::create(&target_path) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("创建临时文件失败: {e}")));
+                return;
+            }
+        };
+
+        let mut reader = resp.into_reader();
+        let mut buf = [0u8; 32 * 1024];
+        let mut downloaded: u64 = 0;
+        let mut last_emit: u64 = 0;
+
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = file.write_all(&buf[..n]) {
+                        let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("写入更新包失败: {e}")));
+                        return;
+                    }
+                    downloaded += n as u64;
+                    if downloaded - last_emit >= 128 * 1024 || (total > 0 && downloaded >= total) {
+                        last_emit = downloaded;
+                        let _ = tx.send(UpdateCheckEvent::DownloadProgress { downloaded, total });
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("网络中断，下载失败: {e}")));
+                    return;
+                }
+            }
+        }
+
+        if downloaded == 0 {
+            let _ = tx.send(UpdateCheckEvent::DownloadFailed("下载到的更新包为空".into()));
+            return;
+        }
+        let _ = file.flush();
+        let _ = tx.send(UpdateCheckEvent::DownloadReady {
+            path: target_path,
+            release,
+        });
+    });
+    rx
+}
 
 /// Detects the currently running `.app` bundle path on macOS, falling back to `/Applications/JunimoBox.app`.
 pub fn current_app_bundle_path() -> Option<PathBuf> {
@@ -18,7 +307,7 @@ pub fn current_app_bundle_path() -> Option<PathBuf> {
     default_app.is_dir().then_some(default_app)
 }
 
-/// Applies an overwrite self-update:
+/// Applies an overwrite self-update while preserving all user data (including macOS Portable `JunimoBoxData`):
 /// - macOS: `.dmg` disk image or `.app` bundle
 /// - Windows: `.exe` executable or `.zip` portable package (handles Windows file locking via detached `.bat` swapper)
 pub fn apply_overwrite_update(source_path: &Path) -> Result<String, String> {
@@ -67,16 +356,19 @@ pub fn apply_overwrite_update(source_path: &Path) -> Result<String, String> {
 
         let pid = std::process::id();
         let script_path = std::env::temp_dir().join(format!("junimobox_self_update_{pid}.sh"));
+        let backup_data = std::env::temp_dir().join(format!("junimobox_portable_backup_{pid}"));
         let unmount_cmd = match &mount_point {
             Some(m) => format!("hdiutil detach -quiet {} || true\n", shell_quote(m)),
             None => String::new(),
         };
 
+        // Preserve internal macOS portable JunimoBoxData across .app replacement!
         let script = format!(
-            "#!/bin/sh\nset -e\nsleep 1\nwhile kill -0 {pid} 2>/dev/null; do sleep 0.2; done\nrm -rf {target}\ncp -R {src} {target}\nxattr -dr com.apple.quarantine {target} 2>/dev/null || true\nLSREG=\"/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister\"\nif [ -x \"$LSREG\" ] && [ -d {target}/Contents/Helpers/JunimoBoxNxmHandler.app ]; then \"$LSREG\" -f {target}/Contents/Helpers/JunimoBoxNxmHandler.app || true; fi\n{unmount_cmd}open -a {target}\nrm -f {script_self}\n",
+            "#!/bin/sh\nset -e\nsleep 1\nwhile kill -0 {pid} 2>/dev/null; do sleep 0.2; done\nPORTABLE_DATA={target}/Contents/MacOS/JunimoBoxData\nBACKUP_DATA={backup}\nif [ -d \"$PORTABLE_DATA\" ]; then rm -rf \"$BACKUP_DATA\" && mv \"$PORTABLE_DATA\" \"$BACKUP_DATA\"; fi\nrm -rf {target}\ncp -R {src} {target}\nif [ -d \"$BACKUP_DATA\" ]; then mkdir -p {target}/Contents/MacOS && mv \"$BACKUP_DATA\" {target}/Contents/MacOS/JunimoBoxData; fi\nxattr -dr com.apple.quarantine {target} 2>/dev/null || true\nLSREG=\"/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister\"\nif [ -x \"$LSREG\" ] && [ -d {target}/Contents/Helpers/JunimoBoxNxmHandler.app ]; then \"$LSREG\" -f {target}/Contents/Helpers/JunimoBoxNxmHandler.app || true; fi\n{unmount_cmd}open -a {target}\nrm -f {script_self}\n",
             pid = pid,
             target = shell_quote(&target_app),
             src = shell_quote(&src_app),
+            backup = shell_quote(&backup_data),
             unmount_cmd = unmount_cmd,
             script_self = shell_quote(&script_path),
         );
@@ -148,4 +440,19 @@ pub fn apply_overwrite_update(source_path: &Path) -> Result<String, String> {
 fn shell_quote(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\'', "'\\''");
     format!("'{s}'")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_stable_and_preview_versions() {
+        assert!(is_remote_release_newer("4.1.0", "v4.1.1", false));
+        assert!(is_remote_release_newer("4.1.0", "v4.2.0-preview.1", true));
+        assert!(is_remote_release_newer("4.2.0-preview.1", "v4.2.0-preview.2", true));
+        assert!(is_remote_release_newer("4.2.0-preview.2", "v4.2.0", false));
+        assert!(!is_remote_release_newer("4.1.0", "v4.1.0", false));
+        assert!(!is_remote_release_newer("4.2.0", "v4.1.9", false));
+    }
 }
