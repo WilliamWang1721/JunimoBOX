@@ -219,7 +219,7 @@ pub fn spawn_nxm_download_with_cookie(
     rx
 }
 
-/// Tier-2 Zero-Click Nexus Free-Account Direct CDN Resolver via optional browser session cookie.
+/// Tier-2 Zero-Click Nexus Direct CDN Resolver via saved browser session cookie (no manual browser click).
 fn resolve_free_cdn_url_via_cookie(file_id: u64, session_cookie: &str) -> Option<String> {
     let cookie = session_cookie.trim();
     if cookie.is_empty() {
@@ -243,6 +243,36 @@ fn resolve_free_cdn_url_via_cookie(file_id: u64, session_cookie: &str) -> Option
         .map(ToString::to_string)
 }
 
+/// Resolves the latest main file_id directly from the Nexus mod files page using saved login cookies.
+fn resolve_latest_file_id_via_cookie(mod_id: u64, session_cookie: &str) -> Option<u64> {
+    let cookie = session_cookie.trim();
+    if cookie.is_empty() {
+        return None;
+    }
+    let url = format!("https://www.nexusmods.com/stardewvalley/mods/{mod_id}?tab=files");
+    let html = nexus_agent(20)
+        .get(&url)
+        .set("Cookie", cookie)
+        .set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .call()
+        .ok()?
+        .into_string()
+        .ok()?;
+    for needle in [r#"data-id=""#, "file_id="] {
+        let mut rest = html.as_str();
+        while let Some(pos) = rest.find(needle) {
+            rest = &rest[pos + needle.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.len() >= 4 {
+                if let Ok(fid) = digits.parse::<u64>() {
+                    return Some(fid);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn spawn_mod_update_by_id(
     mod_id: u64,
     mod_name: String,
@@ -262,9 +292,28 @@ pub fn spawn_mod_update_by_id_with_cookie(
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         if api_key.trim().is_empty() {
+            if !session_cookie.trim().is_empty() {
+                let _ = tx.send(NexusEvent::Progress {
+                    label: format!("正在通过 Nexus 会话自动解析「{mod_name}」直链…"),
+                    ratio: 0.12,
+                });
+                if let Some(fid) = resolve_latest_file_id_via_cookie(mod_id, &session_cookie) {
+                    let link = NxmLink {
+                        game_domain: "stardewvalley".into(),
+                        mod_id,
+                        file_id: fid,
+                        key: None,
+                        expires: None,
+                    };
+                    if let Err(err) = download_nxm_inner(&link, "", &session_cookie, &mods_dir, &tx) {
+                        let _ = tx.send(NexusEvent::Failed(err));
+                    }
+                    return;
+                }
+            }
             let _ = tx.send(NexusEvent::OpenBrowserFallback {
                 url: nexus_mod_files_url(mod_id),
-                reason: "未配置 Nexus API Key，已为你打开下载页，点击「Mod Manager Download」即可自动回传安装。".into(),
+                reason: "未配置 Nexus API Key 或登录态 Cookie，已打开下载页。".into(),
             });
             return;
         }
@@ -376,12 +425,16 @@ fn download_nxm_inner(
         dl_api.push_str(&format!("?key={k}&expires={e}"));
     }
 
-    let cdn_url = match nexus_agent(20)
-        .get(&dl_api)
-        .set("apikey", api_key.trim())
-        .set("User-Agent", "JunimoBox/3.6")
-        .call()
-    {
+    let cdn_url = if api_key.trim().is_empty() {
+        resolve_free_cdn_url_via_cookie(link.file_id, session_cookie)
+            .ok_or_else(|| "未配置 Nexus API Key 且 Cookie 自动解析下载直链失败，请重新保存 Nexus 登录态 Cookie".to_string())?
+    } else {
+        match nexus_agent(20)
+            .get(&dl_api)
+            .set("apikey", api_key.trim())
+            .set("User-Agent", "JunimoBox/3.6")
+            .call()
+        {
         Ok(resp) => {
             let links: Vec<ApiDownloadLink> = resp
                 .into_json()
@@ -403,6 +456,7 @@ fn download_nxm_inner(
                 return Err(format!("获取 Nexus 下载链接失败: {api_err}"));
             }
         }
+    }
     };
 
     let _ = tx.send(NexusEvent::Progress {

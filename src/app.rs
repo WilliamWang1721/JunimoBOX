@@ -382,6 +382,8 @@ pub struct JunimoApp {
     next_bg_task_id: u64,
     mods_dir_fingerprint: u64,
     last_mods_watch_at: Instant,
+    sleep_inhibitor: Option<crate::process_ctrl::SleepInhibitor>,
+    pending_nxm_queue: VecDeque<String>,
     show_save_dir_modal: bool,
     pending_save_action: Option<PendingSaveAction>,
 
@@ -762,6 +764,8 @@ impl JunimoApp {
             next_bg_task_id: 1,
             mods_dir_fingerprint: 0,
             last_mods_watch_at: Instant::now(),
+            sleep_inhibitor: None,
+            pending_nxm_queue: VecDeque::new(),
             show_save_dir_modal: false,
             pending_save_action: None,
             mod_org: ModOrgStore::load(),
@@ -1820,25 +1824,34 @@ impl JunimoApp {
             for ev in events {
                 match ev {
                     NexusEvent::Progress { label, ratio } => {
-                        self.nexus_stage = label;
+                        self.nexus_stage = label.clone();
                         self.nexus_progress = ratio;
+                        if let Some(t) = self.bg_tasks.iter_mut().find(|t| t.kind == "nexus_dl" && t.status == BgTaskStatus::Running) {
+                            t.progress = ratio;
+                            t.detail = label;
+                        } else {
+                            self.register_bg_task("nexus_dl", "Nexus 模组自动下载".into(), label);
+                        }
                     }
                     NexusEvent::Installed { mod_name } => {
                         self.nexus_progress = 1.0;
                         self.nexus_stage.clear();
                         self.profiles.set_enabled_in_active(&mod_name, true);
                         self.available_updates.remove(&mod_name);
+                        self.finish_bg_task_by_kind("nexus_dl", BgTaskStatus::Completed, format!("已自动下载并启用「{mod_name}」"));
                         self.set_status(format!("已入库并启用「{mod_name}」"), false);
                         finished = true;
                     }
                     NexusEvent::OpenBrowserFallback { url, reason } => {
                         open_url_in_browser(&url);
                         self.nexus_stage.clear();
+                        self.finish_bg_task_by_kind("nexus_dl", BgTaskStatus::Paused, reason.clone());
                         self.set_status(reason, false);
                         finished = true;
                     }
                     NexusEvent::Failed(err) => {
                         self.nexus_stage.clear();
+                        self.finish_bg_task_by_kind("nexus_dl", BgTaskStatus::Error, err.clone());
                         self.set_status(err, true);
                         finished = true;
                     }
@@ -1847,7 +1860,11 @@ impl JunimoApp {
             if finished {
                 self.nexus_rx = None;
                 self.reload_mods();
-                self.pump_batch_update_queue();
+                if let Some(next_nxm) = self.pending_nxm_queue.pop_front() {
+                    self.handle_nxm_url(&next_nxm);
+                } else {
+                    self.pump_batch_update_queue();
+                }
             } else {
                 ctx.request_repaint_after(Duration::from_millis(60));
             }
@@ -2158,6 +2175,22 @@ impl JunimoApp {
                 CompanionEvent::CommandDone(res) => match res {
                     Ok(msg) => self.set_status(msg, false),
                     Err(err) => self.set_status(err, true),
+                },
+                CompanionEvent::StatusSynced { hud_enabled, time_frozen } => {
+                    if self.config.companion_ingame_hud != hud_enabled {
+                        self.config.companion_ingame_hud = hud_enabled;
+                    }
+                    self.live_god_freeze_time = time_frozen;
+                },
+                CompanionEvent::CommandNeedsRepair { command, detail } => {
+                    // Auto-recover by syncing the latest bundled JunimoBox.Companion DLL into Mods/
+                    self.apply_companion_install_toggle();
+                    self.set_status(
+                        format!(
+                            "指令「{command}」被游戏端返回 400（{detail}）：已自动更新本地伴生 MOD 文件，重启星露谷后即可生效。"
+                        ),
+                        true,
+                    );
                 },
                 CompanionEvent::ScreenshotDone(res) => match res {
                     Ok(path) => {
@@ -6968,16 +7001,25 @@ impl JunimoApp {
     }
 
     pub(super) fn start_afk_mode(&mut self) {
+        self.companion.send_command("set_pause_when_unfocused", Some(false));
+        self.sleep_inhibitor = Some(crate::process_ctrl::SleepInhibitor::acquire());
         set_game_window_visible(false);
         self.afk_active = true;
         self.afk_started_at = Some(Instant::now());
         self.set_status(
-            format!("已开启后台挂机（{} 分钟后自动冻结提醒）", self.afk_target_minutes),
+            format!(
+                "已开启后台挂机（已自动关闭游戏失焦暂停并防系统休眠，{} 分钟后冻结）",
+                self.afk_target_minutes
+            ),
             false,
         );
     }
 
     pub(super) fn stop_afk_mode(&mut self) {
+        self.companion.send_command("set_pause_when_unfocused", Some(true));
+        if let Some(mut inh) = self.sleep_inhibitor.take() {
+            inh.release();
+        }
         set_game_window_visible(true);
         self.afk_active = false;
         self.afk_started_at = None;
@@ -10147,16 +10189,17 @@ impl JunimoApp {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if let Some(ref u) = dlg.nxm_url {
+                            let has_auth = !self.config.nexus_api_key.trim().is_empty()
+                                || !self.config.nexus_session_cookie.trim().is_empty();
                             if !dlg.started {
-                                if pixel_button(ui, "立即下载并安装", PixelBtnStyle::Green).clicked()
-                                    && !self.config.nexus_api_key.trim().is_empty()
-                                {
+                                if pixel_button(ui, "立即下载并安装", PixelBtnStyle::Green).clicked() && has_auth {
                                     self.config.save();
                                     dlg.started = true;
                                     trigger_nxm = Some(u.clone());
                                 }
                             } else if pixel_button(ui, "转入后台运行", PixelBtnStyle::Gold).clicked() {
                                 close_modal = true;
+                                self.set_status("已转入后台任务队列继续下载安装，可在 MOD 库「后台任务」查看实时进度", false);
                             }
                         } else if !dlg.paths.is_empty() && !dlg.started {
                             if pixel_button(ui, "确认导入至 MOD 库", PixelBtnStyle::Green).clicked() {

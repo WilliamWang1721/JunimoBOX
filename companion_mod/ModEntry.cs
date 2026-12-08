@@ -71,6 +71,7 @@ namespace JunimoBox.Companion
         private volatile bool _snapshotDirty = true;
         private volatile bool _hudEnabled = true;
         private volatile bool _timeFrozen;
+        private bool? _savedPauseWhenUnfocused;
         private bool _pendingSleepAfterWarp;
         private int _sleepWarpTimeoutTicks;
         private bool _exitAfterSave;
@@ -328,6 +329,10 @@ namespace JunimoBox.Companion
                 return; // already running
 
             // Never cut into a cutscene, festival or a night that is already ending.
+            if (Game1.activeClickableMenu is not null && Game1.activeClickableMenu is not LevelUpMenu)
+            {
+                Game1.exitActiveMenu();
+            }
             if (Game1.eventUp || Game1.CurrentEvent is not null || Game1.isFestival() || Game1.newDay || Game1.fadeToBlack
                 || Game1.activeClickableMenu is LevelUpMenu)
             {
@@ -1026,7 +1031,8 @@ namespace JunimoBox.Companion
                         snapshotSeq = Volatile.Read(ref _snapshotSeq),
                         hudEnabled = _hudEnabled,
                         timeFrozen = _timeFrozen,
-                        gmcmCount = _gmcm.RegisteredCount
+                        gmcmCount = _gmcm.RegisteredCount,
+                        pauseWhenUnfocused = Game1.options?.pauseWhenUnfocused ?? true
                     });
                     return;
                 }
@@ -1205,11 +1211,29 @@ namespace JunimoBox.Companion
                         case "quick_sleep_exit":
                             _mainThreadQueue.Enqueue(StartQuickSleepAndExit);
                             break;
+                        case "set_pause_when_unfocused":
+                            _mainThreadQueue.Enqueue(() =>
+                            {
+                                if (Game1.options is null) return;
+                                bool target = req.BoolValue ?? true;
+                                if (!target)
+                                {
+                                    if (_savedPauseWhenUnfocused is null)
+                                        _savedPauseWhenUnfocused = Game1.options.pauseWhenUnfocused;
+                                    Game1.options.pauseWhenUnfocused = false;
+                                }
+                                else
+                                {
+                                    Game1.options.pauseWhenUnfocused = _savedPauseWhenUnfocused ?? true;
+                                    _savedPauseWhenUnfocused = null;
+                                }
+                            });
+                            break;
                         default:
                             WriteJson(ctx.Response, 400, new { ok = false, error = $"unknown command: {req.Command}" });
                             return;
                     }
-                    WriteJson(ctx.Response, 200, new { ok = true, hudEnabled = _hudEnabled, timeFrozen = _timeFrozen });
+                    WriteJson(ctx.Response, 200, new { ok = true, hudEnabled = _hudEnabled, timeFrozen = _timeFrozen, pauseWhenUnfocused = Game1.options?.pauseWhenUnfocused ?? true });
                     return;
                 }
 

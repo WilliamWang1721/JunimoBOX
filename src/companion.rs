@@ -1291,6 +1291,14 @@ pub enum CompanionEvent {
     GiveItemDone(Result<String, String>),
     GameItemsLoaded(Vec<GameItemEntry>),
     CommandDone(Result<String, String>),
+    StatusSynced {
+        hud_enabled: bool,
+        time_frozen: bool,
+    },
+    CommandNeedsRepair {
+        command: String,
+        detail: String,
+    },
     ScreenshotDone(Result<String, String>),
     GmcmMods(Result<Vec<GmcmModSchema>, String>),
 }
@@ -1345,6 +1353,15 @@ impl CompanionGatewayClient {
                                     "✓ 伴生网关连接正常（v{ver} · 延迟 {ms}ms · {}）",
                                     if loaded { "已进入存档" } else { "标题界面/未载入存档" }
                                 );
+                                if let (Some(hud), Some(tf)) = (
+                                    v.get("hudEnabled").and_then(|x| x.as_bool()),
+                                    v.get("timeFrozen").and_then(|x| x.as_bool()),
+                                ) {
+                                    let _ = evt_tx.send(CompanionEvent::StatusSynced {
+                                        hud_enabled: hud,
+                                        time_frozen: tf,
+                                    });
+                                }
                                 let _ = evt_tx.send(CompanionEvent::PollUnchanged { latency_ms: ms });
                                 let _ = evt_tx.send(CompanionEvent::TestResult(Ok(msg)));
                             }
@@ -1368,6 +1385,19 @@ impl CompanionGatewayClient {
                         match agent.get(&url).call() {
                             Ok(resp) => {
                                 let latency_ms = t0.elapsed().as_millis().min(9999) as u32;
+                                if let Ok(hr) = agent.get(&format!("{COMPANION_GATEWAY_BASE}/v1/health")).call() {
+                                    if let Ok(hv) = hr.into_json::<Value>() {
+                                        if let (Some(hud), Some(tf)) = (
+                                            hv.get("hudEnabled").and_then(|x| x.as_bool()),
+                                            hv.get("timeFrozen").and_then(|x| x.as_bool()),
+                                        ) {
+                                            let _ = evt_tx.send(CompanionEvent::StatusSynced {
+                                                hud_enabled: hud,
+                                                time_frozen: tf,
+                                            });
+                                        }
+                                    }
+                                }
                                 if resp.status() == 304 {
                                     let _ = evt_tx.send(CompanionEvent::PollUnchanged { latency_ms });
                                 } else if let Ok(state) = resp.into_json::<RawGameState>() {
@@ -1447,12 +1477,41 @@ impl CompanionGatewayClient {
                         let _ = evt_tx.send(CompanionEvent::GodEditDone(res));
                     }
                     GatewayRequest::SendCommand(payload) => {
-                        let res = agent
-                            .post(&format!("{COMPANION_GATEWAY_BASE}/v1/command"))
-                            .send_json(serde_json::to_value(&payload).unwrap_or(Value::Null))
-                            .map_err(|e| format!("指令下发失败: {e}"))
-                            .map(|_| "指令已执行".to_string());
-                        let _ = evt_tx.send(CompanionEvent::CommandDone(res));
+                        let mut body = serde_json::json!({ "command": payload.command });
+                        if let Some(bv) = payload.bool_value {
+                            body["boolValue"] = serde_json::json!(bv);
+                        }
+                        let url = format!("{COMPANION_GATEWAY_BASE}/v1/command");
+                        match agent.post(&url).send_json(body) {
+                            Ok(resp) => {
+                                if let Ok(v) = resp.into_json::<Value>() {
+                                    if let (Some(hud), Some(tf)) = (
+                                        v.get("hudEnabled").and_then(|x| x.as_bool()),
+                                        v.get("timeFrozen").and_then(|x| x.as_bool()),
+                                    ) {
+                                        let _ = evt_tx.send(CompanionEvent::StatusSynced {
+                                            hud_enabled: hud,
+                                            time_frozen: tf,
+                                        });
+                                    }
+                                }
+                                let _ = evt_tx.send(CompanionEvent::CommandDone(Ok("指令已执行".to_string())));
+                            }
+                            Err(ureq::Error::Status(400, resp)) => {
+                                let srv_err = resp
+                                    .into_json::<Value>()
+                                    .ok()
+                                    .and_then(|v| v.get("error").and_then(|x| x.as_str()).map(ToString::to_string))
+                                    .unwrap_or_else(|| "伴生 MOD 版本过旧或拒绝了该指令 (HTTP 400)".to_string());
+                                let _ = evt_tx.send(CompanionEvent::CommandNeedsRepair {
+                                    command: payload.command.clone(),
+                                    detail: srv_err,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = evt_tx.send(CompanionEvent::CommandDone(Err(format!("指令下发失败: {e}"))));
+                            }
+                        }
                     }
                     GatewayRequest::TakeScreenshot => {
                         let shot_agent = ureq::AgentBuilder::new()
