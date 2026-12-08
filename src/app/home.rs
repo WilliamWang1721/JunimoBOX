@@ -778,6 +778,7 @@ impl JunimoApp {
                 if self.game_frozen {
                     self.toggle_freeze();
                 }
+                crate::sfx::play_sfx(crate::sfx::Sfx::SleepSave);
                 self.companion.send_command("quick_sleep_exit", None);
                 self.set_status("已发送「回床保存退出」：角色将传送回床睡眠，存档后自动退出游戏", false);
             } else {
