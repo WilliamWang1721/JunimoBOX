@@ -2,7 +2,7 @@
 
 本文件专门记录 **主题盒子 (JunimoBOX)** 每次版本发布的新增功能（Added）、体验优化（Changed）与缺陷修复（Fixed）。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [Unreleased]
+## [4.2.0] - 2026-12-08
 
 ### Added（新增功能）
 - **macOS 美化 DMG 打包**：新增纯 Python 零依赖星露谷像素风安装引导背景生成器 `scripts/generate_dmg_bg.py`，在本地与 GitHub Actions 打包时自动生成 `/Applications` 替身、像素引导箭头背景、自定义卷标图标（`.VolumeIcon.icns` + `SetFile -a C`）与 Finder 窗口图标坐标排版。
