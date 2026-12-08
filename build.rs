@@ -16,7 +16,7 @@ fn main() {
 
     if let Some(rc) = find_windows_rc() {
         let status = Command::new(&rc)
-            .args(["/nologo", "/fo"])
+            .args(["/nologo", "/i", "assets", "/fo"])
             .arg(&res_path)
             .arg(&rc_input)
             .status();
@@ -30,6 +30,8 @@ fn main() {
     for tool in ["x86_64-w64-mingw32-windres", "llvm-windres", "windres"] {
         let obj_path = out_dir.join("junimobox_app.o");
         let status = Command::new(tool)
+            .arg("--include-dir")
+            .arg("assets")
             .arg(&rc_input)
             .arg("-O")
             .arg("coff")
