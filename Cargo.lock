@@ -1513,6 +1513,7 @@ dependencies = [
  "image",
  "json5",
  "rfd",
+ "ring",
  "serde",
  "serde_json",
  "ureq",

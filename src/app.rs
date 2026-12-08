@@ -6616,6 +6616,7 @@ impl JunimoApp {
                                     )
                                     .clicked()
                                         && !active
+                                        && !self.self_update_downloading
                                     {
                                         self.config.update_channel = ch;
                                         self.config.save();

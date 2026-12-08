@@ -24,6 +24,8 @@ pub struct ReleaseInfo {
     pub asset_name: String,
     pub asset_url: String,
     pub asset_size: u64,
+    /// Lower-case hex SHA-256 that GitHub reports for the asset (`digest` field), when present.
+    pub asset_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +52,9 @@ struct GhAsset {
     name: String,
     browser_download_url: String,
     size: u64,
+    /// GitHub's own checksum for the uploaded file, e.g. `sha256:<hex>`.
+    #[serde(default)]
+    digest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +89,32 @@ fn parse_ver_tuple(raw: &str) -> ((u32, u32, u32), Option<String>) {
     ((major, minor, patch), pre)
 }
 
+/// Compares two pre-release suffixes the SemVer way: dot-separated, numeric parts compared as numbers
+/// (so `preview.10` > `preview.9`), numeric parts sort before text parts, and a longer list wins a tie.
+fn cmp_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut ai = a.split('.');
+    let mut bi = b.split('.');
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
 /// Returns true if `remote_tag` is newer than `current_ver`.
 pub fn is_remote_release_newer(current_ver: &str, remote_tag: &str, remote_prerelease: bool) -> bool {
     let (cur_nums, cur_pre) = parse_ver_tuple(current_ver);
@@ -94,7 +125,7 @@ pub fn is_remote_release_newer(current_ver: &str, remote_tag: &str, remote_prere
     match (cur_pre, rem_pre) {
         (Some(_), None) => !remote_prerelease,
         (None, Some(_)) => false,
-        (Some(cp), Some(rp)) => rp > cp,
+        (Some(cp), Some(rp)) => cmp_prerelease(&rp, &cp) == std::cmp::Ordering::Greater,
         (None, None) => false,
     }
 }
@@ -102,14 +133,13 @@ pub fn is_remote_release_newer(current_ver: &str, remote_tag: &str, remote_prere
 fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     #[cfg(target_os = "macos")]
     {
+        // Only take a DMG built for this Mac's CPU (or a universal one): an Apple Silicon build
+        // cannot run on an Intel Mac, so falling back to "any .dmg" would install a broken app.
         let want_arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x86_64" };
-        assets
-            .iter()
-            .find(|a| {
-                let low = a.name.to_lowercase();
-                low.ends_with(".dmg") && low.contains(want_arch)
-            })
-            .or_else(|| assets.iter().find(|a| a.name.to_lowercase().ends_with(".dmg")))
+        assets.iter().find(|a| {
+            let low = a.name.to_lowercase();
+            low.ends_with(".dmg") && (low.contains(want_arch) || low.contains("universal"))
+        })
     }
     #[cfg(target_os = "windows")]
     {
@@ -172,16 +202,12 @@ pub fn spawn_check_github_release(channel: UpdateChannel) -> Receiver<UpdateChec
         };
 
         let current = env!("CARGO_PKG_VERSION");
-        let is_preview_tag = rel.prerelease
-            || rel.tag_name.to_lowercase().contains("preview")
-            || rel.tag_name.to_lowercase().contains("beta")
-            || rel.tag_name.to_lowercase().contains("rc");
+        let is_preview_tag = rel.prerelease || parse_ver_tuple(&rel.tag_name).1.is_some();
 
-        // On Preview channel, also allow switching onto a prerelease tag if its tag differs from current
-        let newer = is_remote_release_newer(current, &rel.tag_name, is_preview_tag)
-            || (channel == UpdateChannel::Preview
-                && is_preview_tag
-                && rel.tag_name.trim_start_matches(['v', 'V']) != current);
+        // Only offer a strictly newer version. (Offering any preview whose tag merely differs from the
+        // running version would downgrade a stable build to its own preview, and loop forever when a
+        // preview build's Cargo.toml version doesn't carry the `-preview.N` suffix.)
+        let newer = is_remote_release_newer(current, &rel.tag_name, is_preview_tag);
 
         if !newer {
             let _ = tx.send(UpdateCheckEvent::UpToDate {
@@ -191,9 +217,17 @@ pub fn spawn_check_github_release(channel: UpdateChannel) -> Receiver<UpdateChec
             return;
         }
 
-        let (asset_name, asset_url, asset_size) = match select_platform_asset(&rel.assets) {
-            Some(a) => (a.name.clone(), a.browser_download_url.clone(), a.size),
-            None => (String::new(), String::new(), 0),
+        let (asset_name, asset_url, asset_size, asset_sha256) = match select_platform_asset(&rel.assets) {
+            Some(a) => (
+                a.name.clone(),
+                a.browser_download_url.clone(),
+                a.size,
+                a.digest
+                    .as_deref()
+                    .and_then(|d| d.strip_prefix("sha256:"))
+                    .map(|h| h.trim().to_ascii_lowercase()),
+            ),
+            None => (String::new(), String::new(), 0, None),
         };
 
         let version = rel.tag_name.trim_start_matches(['v', 'V']).to_string();
@@ -208,6 +242,7 @@ pub fn spawn_check_github_release(channel: UpdateChannel) -> Receiver<UpdateChec
             asset_name,
             asset_url,
             asset_size,
+            asset_sha256,
         };
         let _ = tx.send(UpdateCheckEvent::UpdateAvailable(info));
     });
@@ -225,9 +260,21 @@ pub fn spawn_download_release_asset(release: ReleaseInfo) -> Receiver<UpdateChec
             return;
         }
 
-        let resp = match ureq::get(&release.asset_url)
+        // Only download from GitHub over HTTPS.
+        if !release.asset_url.starts_with("https://github.com/") {
+            let _ = tx.send(UpdateCheckEvent::DownloadFailed("更新包地址不是 GitHub 官方下载地址，已拒绝下载".into()));
+            return;
+        }
+
+        // Per-read timeout instead of a whole-request deadline: a large DMG on a slow connection to
+        // GitHub can legitimately take longer than a few minutes, but a stalled connection still fails.
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(20))
+            .timeout_read(std::time::Duration::from_secs(60))
+            .build();
+        let resp = match agent
+            .get(&release.asset_url)
             .set("User-Agent", concat!("JunimoBox/", env!("CARGO_PKG_VERSION")))
-            .timeout(std::time::Duration::from_secs(180))
             .call()
         {
             Ok(r) => r,
@@ -244,7 +291,11 @@ pub fn spawn_download_release_asset(release: ReleaseInfo) -> Receiver<UpdateChec
 
         let dl_dir = std::env::temp_dir().join("junimobox_auto_update");
         let _ = fs::create_dir_all(&dl_dir);
-        let target_path = dl_dir.join(&release.asset_name);
+        let safe_name = Path::new(&release.asset_name)
+            .file_name()
+            .map(|n| n.to_owned())
+            .unwrap_or_else(|| "junimobox_update.bin".into());
+        let target_path = dl_dir.join(safe_name);
 
         let mut file = match fs::File::create(&target_path) {
             Ok(f) => f,
@@ -255,6 +306,7 @@ pub fn spawn_download_release_asset(release: ReleaseInfo) -> Receiver<UpdateChec
         };
 
         let mut reader = resp.into_reader();
+        let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
         let mut buf = [0u8; 32 * 1024];
         let mut downloaded: u64 = 0;
         let mut last_emit: u64 = 0;
@@ -267,6 +319,7 @@ pub fn spawn_download_release_asset(release: ReleaseInfo) -> Receiver<UpdateChec
                         let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("写入更新包失败: {e}")));
                         return;
                     }
+                    hasher.update(&buf[..n]);
                     downloaded += n as u64;
                     if downloaded - last_emit >= 128 * 1024 || (total > 0 && downloaded >= total) {
                         last_emit = downloaded;
@@ -284,7 +337,38 @@ pub fn spawn_download_release_asset(release: ReleaseInfo) -> Receiver<UpdateChec
             let _ = tx.send(UpdateCheckEvent::DownloadFailed("下载到的更新包为空".into()));
             return;
         }
-        let _ = file.flush();
+        if let Err(e) = file.flush().and_then(|_| file.sync_all()) {
+            let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("写入更新包失败: {e}")));
+            return;
+        }
+        drop(file);
+
+        // Integrity: the file must be exactly the size GitHub reports, and match GitHub's SHA-256 when given.
+        // A connection that closes early without an error would otherwise leave a truncated installer
+        // (fatal for the Windows .exe path, which copies the file straight over the running program).
+        if release.asset_size > 0 && downloaded != release.asset_size {
+            let _ = fs::remove_file(&target_path);
+            let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!(
+                "更新包大小不对（收到 {downloaded} 字节，应为 {} 字节），可能下载不完整，已删除，请重试",
+                release.asset_size
+            )));
+            return;
+        }
+        if let Some(expected) = &release.asset_sha256 {
+            let actual: String = hasher
+                .finish()
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if &actual != expected {
+                let _ = fs::remove_file(&target_path);
+                let _ = tx.send(UpdateCheckEvent::DownloadFailed(
+                    "更新包校验失败（SHA-256 与 GitHub 记录不一致），已删除，请重试".into(),
+                ));
+                return;
+            }
+        }
         let _ = tx.send(UpdateCheckEvent::DownloadReady {
             path: target_path,
             release,
@@ -356,19 +440,50 @@ pub fn apply_overwrite_update(source_path: &Path) -> Result<String, String> {
 
         let pid = std::process::id();
         let script_path = std::env::temp_dir().join(format!("junimobox_self_update_{pid}.sh"));
-        let backup_data = std::env::temp_dir().join(format!("junimobox_portable_backup_{pid}"));
         let unmount_cmd = match &mount_point {
-            Some(m) => format!("hdiutil detach -quiet {} || true\n", shell_quote(m)),
-            None => String::new(),
+            Some(m) => format!("hdiutil detach -quiet {} || true", shell_quote(m)),
+            None => "true".to_string(),
         };
 
-        // Preserve internal macOS portable JunimoBoxData across .app replacement!
+        // Copy the new app next to the old one first, and only then swap. If the copy fails (no write
+        // permission, disk full) the old app and its portable JunimoBoxData stay untouched and are
+        // reopened. The portable data is moved with a same-volume rename, never through /tmp.
         let script = format!(
-            "#!/bin/sh\nset -e\nsleep 1\nwhile kill -0 {pid} 2>/dev/null; do sleep 0.2; done\nPORTABLE_DATA={target}/Contents/MacOS/JunimoBoxData\nBACKUP_DATA={backup}\nif [ -d \"$PORTABLE_DATA\" ]; then rm -rf \"$BACKUP_DATA\" && mv \"$PORTABLE_DATA\" \"$BACKUP_DATA\"; fi\nrm -rf {target}\ncp -R {src} {target}\nif [ -d \"$BACKUP_DATA\" ]; then mkdir -p {target}/Contents/MacOS && mv \"$BACKUP_DATA\" {target}/Contents/MacOS/JunimoBoxData; fi\nxattr -dr com.apple.quarantine {target} 2>/dev/null || true\nLSREG=\"/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister\"\nif [ -x \"$LSREG\" ] && [ -d {target}/Contents/Helpers/JunimoBoxNxmHandler.app ]; then \"$LSREG\" -f {target}/Contents/Helpers/JunimoBoxNxmHandler.app || true; fi\n{unmount_cmd}open -a {target}\nrm -f {script_self}\n",
+            r#"#!/bin/sh
+sleep 1
+while kill -0 {pid} 2>/dev/null; do sleep 0.2; done
+TARGET={target}
+SRC={src}
+STAGE="$TARGET.updating"
+fail() {{ rm -rf "$STAGE"; {unmount_cmd}; open -a "$TARGET"; rm -f {script_self}; exit 1; }}
+rm -rf "$STAGE"
+cp -R "$SRC" "$STAGE" || fail
+{unmount_cmd}
+if [ -d "$TARGET/Contents/MacOS/JunimoBoxData" ]; then
+  mkdir -p "$STAGE/Contents/MacOS" || fail
+  rm -rf "$STAGE/Contents/MacOS/JunimoBoxData"
+  mv "$TARGET/Contents/MacOS/JunimoBoxData" "$STAGE/Contents/MacOS/JunimoBoxData" || fail
+fi
+OLD="$TARGET.old"
+rm -rf "$OLD"
+if mv "$TARGET" "$OLD" && mv "$STAGE" "$TARGET"; then
+  rm -rf "$OLD"
+else
+  [ -d "$OLD" ] && [ ! -d "$TARGET" ] && mv "$OLD" "$TARGET"
+  if [ -d "$STAGE/Contents/MacOS/JunimoBoxData" ] && [ ! -d "$TARGET/Contents/MacOS/JunimoBoxData" ]; then
+    mv "$STAGE/Contents/MacOS/JunimoBoxData" "$TARGET/Contents/MacOS/JunimoBoxData"
+  fi
+  fail
+fi
+xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [ -x "$LSREG" ] && [ -d "$TARGET/Contents/Helpers/JunimoBoxNxmHandler.app" ]; then "$LSREG" -f "$TARGET/Contents/Helpers/JunimoBoxNxmHandler.app" || true; fi
+open -a "$TARGET"
+rm -f {script_self}
+"#,
             pid = pid,
             target = shell_quote(&target_app),
             src = shell_quote(&src_app),
-            backup = shell_quote(&backup_data),
             unmount_cmd = unmount_cmd,
             script_self = shell_quote(&script_path),
         );
@@ -407,14 +522,19 @@ pub fn apply_overwrite_update(source_path: &Path) -> Result<String, String> {
         let exe_s = current_exe.display().to_string();
         let dir_s = app_dir.display().to_string();
         let src_s = source_path.display().to_string();
+        // Paths go inside PowerShell single-quoted strings, where a `'` (e.g. a user folder like
+        // C:\Users\O'Brien) must be doubled or the command breaks.
+        let ps = |s: &str| s.replace('\'', "''");
+        let (exe_ps, dir_ps, src_ps) = (ps(&exe_s), ps(&dir_s), ps(&src_s));
+        let stage_ps = ps(&std::env::temp_dir().join(format!("junimobox_update_stage_{pid}")).display().to_string());
 
         let body = if ext == "exe" {
             format!(
-                "@echo off\r\n:wait\r\ntasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\nif not errorlevel 1 (\r\n  timeout /t 1 /nobreak >NUL\r\n  goto wait\r\n)\r\ncopy /Y \"{src_s}\" \"{exe_s}\" >NUL\r\npowershell -NoProfile -WindowStyle Hidden -Command \"Unblock-File -LiteralPath '{exe_s}' -ErrorAction SilentlyContinue\"\r\nstart \"\" \"{exe_s}\"\r\ndel \"%~f0\"\r\n"
+                "@echo off\r\n:wait\r\ntasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\nif not errorlevel 1 (\r\n  timeout /t 1 /nobreak >NUL\r\n  goto wait\r\n)\r\ncopy /Y \"{src_s}\" \"{exe_s}\" >NUL\r\npowershell -NoProfile -WindowStyle Hidden -Command \"Unblock-File -LiteralPath '{exe_ps}' -ErrorAction SilentlyContinue\"\r\nstart \"\" \"{exe_s}\"\r\ndel \"%~f0\"\r\n"
             )
         } else {
             format!(
-                "@echo off\r\n:wait\r\ntasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\nif not errorlevel 1 (\r\n  timeout /t 1 /nobreak >NUL\r\n  goto wait\r\n)\r\npowershell -NoProfile -WindowStyle Hidden -Command \"Expand-Archive -LiteralPath '{src_s}' -DestinationPath '{dir_s}' -Force; Get-ChildItem -LiteralPath '{dir_s}' -Recurse | Unblock-File -ErrorAction SilentlyContinue\"\r\nstart \"\" \"{exe_s}\"\r\ndel \"%~f0\"\r\n"
+                "@echo off\r\n:wait\r\ntasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\nif not errorlevel 1 (\r\n  timeout /t 1 /nobreak >NUL\r\n  goto wait\r\n)\r\npowershell -NoProfile -WindowStyle Hidden -Command \"$ErrorActionPreference='Stop'; $st='{stage_ps}'; if (Test-Path -LiteralPath $st) {{ Remove-Item -LiteralPath $st -Recurse -Force }}; Expand-Archive -LiteralPath '{src_ps}' -DestinationPath $st -Force; $new = Get-ChildItem -LiteralPath $st -Recurse -Filter 'JunimoBox.exe' | Select-Object -First 1; if ($new) {{ Copy-Item -LiteralPath $new.FullName -Destination '{exe_ps}' -Force; Remove-Item -LiteralPath $new.FullName -Force }}; Get-ChildItem -LiteralPath $st | Copy-Item -Destination '{dir_ps}' -Recurse -Force; Remove-Item -LiteralPath $st -Recurse -Force; Get-ChildItem -LiteralPath '{dir_ps}' -Recurse | Unblock-File -ErrorAction SilentlyContinue\"\r\nstart \"\" \"{exe_s}\"\r\ndel \"%~f0\"\r\n"
             )
         };
 
@@ -454,5 +574,8 @@ mod tests {
         assert!(is_remote_release_newer("4.2.0-preview.2", "v4.2.0", false));
         assert!(!is_remote_release_newer("4.1.0", "v4.1.0", false));
         assert!(!is_remote_release_newer("4.2.0", "v4.1.9", false));
+        assert!(is_remote_release_newer("4.2.0-preview.9", "v4.2.0-preview.10", true));
+        assert!(!is_remote_release_newer("4.2.0-preview.10", "v4.2.0-preview.9", true));
+        assert!(!is_remote_release_newer("4.2.0", "v4.2.0-preview.1", true));
     }
 }
