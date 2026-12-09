@@ -117,21 +117,6 @@ impl ProfileStore {
         self.save();
     }
 
-    pub fn delete_active_profile(&mut self) -> bool {
-        if self.profiles.len() <= 1 || self.active_profile_id == "default" {
-            return false;
-        }
-        let id = self.active_profile_id.clone();
-        let dir = Self::profile_mods_dir(&id);
-        let _ = crate::vfs::clean_dir_entries_safely(&dir);
-        if let Some(parent) = dir.parent() {
-            let _ = fs::remove_dir_all(parent);
-        }
-        self.profiles.retain(|p| p.id != id);
-        self.active_profile_id = self.profiles[0].id.clone();
-        self.save();
-        true
-    }
 
     pub fn set_enabled_in_active(&mut self, dir_name: &str, enabled: bool) {
         let list = &mut self.active_mut().enabled_mods;

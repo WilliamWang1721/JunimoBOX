@@ -333,7 +333,7 @@ impl JunimoApp {
             }
             ui.label(RichText::new(i18n::localize_str("只看未完成")).size(12.5).color(INK_PRIMARY));
             ui.add_space(10.0);
-            ui.label(RichText::new(format!("{} {} {}", i18n::localize_str("还缺"), d.missing_bundle_items.len(), i18n::localize_str("件物品"))).size(12.5).color(INK_MUTED));
+            ui.label(RichText::new(format!("{} {} {}", i18n::localize_str("还缺"), d.missing_bundle_count, i18n::localize_str("件物品"))).size(12.5).color(INK_MUTED));
             if raw.is_joja_member {
                 pixel_badge(ui, "Joja 会员路线", HONEY_SOFT, WOOD_DARK);
             }

@@ -135,6 +135,7 @@ pub struct HandshakeCheckItem {
     pub summary: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct PeerHandshakeSnapshot {
     pub peer_addr: SocketAddr,
@@ -181,6 +182,7 @@ pub struct CoopStartConfig {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum P2pEvent {
     EndpointReady {
         bind_addr: SocketAddr,

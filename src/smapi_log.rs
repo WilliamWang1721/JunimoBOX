@@ -232,6 +232,7 @@ impl SmartAlert {
 }
 
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ActiveModItem {
     pub name: String,
@@ -361,12 +362,6 @@ impl RuntimeModStatus {
         translate_alert(line)
     }
 
-    pub fn all_started_ok(&self) -> Option<bool> {
-        if self.active_mods.is_empty() && self.skipped_mods.is_empty() && !self.game_ready {
-            return None;
-        }
-        Some(self.skipped_mods.is_empty())
-    }
 }
 
 pub fn strip_ansi(input: &str) -> String {
@@ -698,6 +693,7 @@ pub fn summarize_smapi_health(
 }
 
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct WebLogParseResult {
     pub source_url: String,
@@ -815,7 +811,7 @@ mod tests {
 
         assert_eq!(status.active_mods.len(), 2);
         assert_eq!(status.skipped_mods.len(), 1);
-        assert_eq!(status.all_started_ok(), Some(false));
+        assert!(!status.skipped_mods.is_empty());
         assert_eq!(
             alert.fix,
             AutoFix::UpdateMod {

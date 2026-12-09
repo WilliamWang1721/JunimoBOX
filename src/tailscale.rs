@@ -47,6 +47,7 @@ pub enum TailscaleState {
     Error(String),
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct TailscalePeer {
     pub hostname: String,
@@ -56,6 +57,7 @@ pub struct TailscalePeer {
     pub online: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct TailscaleSnapshot {
     pub backend: TailscaleBackend,

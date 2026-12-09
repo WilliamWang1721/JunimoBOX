@@ -14,7 +14,6 @@ const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MB auto-rotate
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppLogLevel {
     Info,
-    Warn,
     Error,
     Recovery,
 }
@@ -23,7 +22,6 @@ impl AppLogLevel {
     pub fn tag(self) -> &'static str {
         match self {
             Self::Info => "INFO",
-            Self::Warn => "WARN",
             Self::Error => "ERROR",
             Self::Recovery => "RECOVERY",
         }
@@ -90,9 +88,6 @@ pub fn log_info(category: &str, message: impl Into<String>) {
     record(AppLogLevel::Info, category, message);
 }
 
-pub fn log_warn(category: &str, message: impl Into<String>) {
-    record(AppLogLevel::Warn, category, message);
-}
 
 pub fn log_error(category: &str, message: impl Into<String>) {
     record(AppLogLevel::Error, category, message);
@@ -115,7 +110,7 @@ pub fn error_count() -> usize {
     };
     guard
         .iter()
-        .filter(|e| matches!(e.level, AppLogLevel::Error | AppLogLevel::Warn))
+        .filter(|e| matches!(e.level, AppLogLevel::Error))
         .count()
 }
 

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ModUpdateInfo {
     pub latest_version: String,

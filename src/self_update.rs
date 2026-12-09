@@ -14,13 +14,10 @@ pub const GITHUB_REPO: &str = "WilliamWang1721/JunimoBox";
 
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
-    pub tag_name: String,
     pub version: String,
-    pub name: String,
     pub body: String,
     pub html_url: String,
     pub prerelease: bool,
-    pub published_at: String,
     pub asset_name: String,
     pub asset_url: String,
     pub asset_size: u64,
@@ -61,8 +58,6 @@ struct GhAsset {
 struct GhRelease {
     tag_name: String,
     #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
     body: Option<String>,
     #[serde(default)]
     html_url: String,
@@ -70,8 +65,6 @@ struct GhRelease {
     draft: bool,
     #[serde(default)]
     prerelease: bool,
-    #[serde(default)]
-    published_at: Option<String>,
     #[serde(default)]
     assets: Vec<GhAsset>,
 }
@@ -276,14 +269,11 @@ pub fn spawn_check_github_release(channel: UpdateChannel) -> Receiver<UpdateChec
 
         let version = rel.tag_name.trim_start_matches(['v', 'V']).to_string();
         let info = ReleaseInfo {
-            tag_name: rel.tag_name,
             version,
-            name: rel.name.unwrap_or_default(),
-            body: rel.body.unwrap_or_default(),
+                body: rel.body.unwrap_or_default(),
             html_url: rel.html_url,
             prerelease: is_preview_tag,
-            published_at: rel.published_at.unwrap_or_default(),
-            asset_name,
+                asset_name,
             asset_url,
             asset_size,
             asset_sha256,
@@ -422,6 +412,7 @@ pub fn spawn_download_release_asset(release: ReleaseInfo) -> Receiver<UpdateChec
 }
 
 /// Detects the currently running `.app` bundle path on macOS, falling back to `/Applications/JunimoBox.app`.
+#[cfg(target_os = "macos")]
 pub fn current_app_bundle_path() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(app) = exe

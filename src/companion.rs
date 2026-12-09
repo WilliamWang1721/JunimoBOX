@@ -392,21 +392,12 @@ pub fn builtin_stardew_items() -> Vec<GameItemEntry> {
 
 #[derive(Debug, Clone)]
 pub struct BundleRoomSummary {
-    pub room_key: String,
     pub room_label: String,
     pub completed: usize,
     pub total: usize,
     pub bundles: Vec<RawBundleInfo>,
 }
 
-#[derive(Debug, Clone)]
-pub struct MissingBundleItem {
-    pub room_label: String,
-    pub bundle_name: String,
-    pub item_name: String,
-    pub count: i32,
-    pub quality_label: &'static str,
-}
 
 #[derive(Debug, Clone)]
 pub struct DerivedDashboard {
@@ -423,7 +414,7 @@ pub struct DerivedDashboard {
     pub room_summaries: Vec<BundleRoomSummary>,
     pub total_bundles: usize,
     pub completed_bundles: usize,
-    pub missing_bundle_items: Vec<MissingBundleItem>,
+    pub missing_bundle_count: usize,
     pub npcs_sorted: Vec<RawNpcInfo>,
     pub npc_talked_today: usize,
     pub npc_gifted_today: usize,
@@ -637,24 +628,15 @@ pub fn compute_derived(raw: &RawGameState) -> DerivedDashboard {
 
     // Group bundles by room in Rust
     let mut room_map: BTreeMap<String, Vec<RawBundleInfo>> = BTreeMap::new();
-    let mut missing_bundle_items = Vec::new();
+    let mut missing_bundle_count = 0usize;
     let mut completed_bundles = 0usize;
     for b in &raw.bundles {
         if b.is_complete {
             completed_bundles += 1;
         } else {
-            let rl = room_key_to_cn(&b.room_key).to_string();
             for item in &b.items {
                 if !item.submitted {
-                    missing_bundle_items.push(MissingBundleItem {
-                        room_label: rl.clone(),
-                        bundle_name: b.name.clone(),
-                        item_name: orphan_mod_item(&item.item_id, &item.display_name)
-                            .map(|o| o.name)
-                            .unwrap_or_else(|| item.display_name.clone()),
-                        count: item.count,
-                        quality_label: quality_to_cn(item.quality),
-                    });
+                    missing_bundle_count += 1;
                 }
             }
         }
@@ -669,7 +651,6 @@ pub fn compute_derived(raw: &RawGameState) -> DerivedDashboard {
             let tot = bundles.len();
             BundleRoomSummary {
                 room_label: room_key_to_cn(&rk).to_string(),
-                room_key: rk,
                 completed: done,
                 total: tot,
                 bundles,
@@ -707,7 +688,7 @@ pub fn compute_derived(raw: &RawGameState) -> DerivedDashboard {
         room_summaries,
         total_bundles: raw.bundles.len(),
         completed_bundles,
-        missing_bundle_items,
+        missing_bundle_count,
         npcs_sorted,
         npc_talked_today,
         npc_gifted_today,
@@ -1382,7 +1363,6 @@ pub enum CompanionEvent {
 pub struct CompanionGatewayClient {
     req_tx: Sender<GatewayRequest>,
     evt_rx: Receiver<CompanionEvent>,
-    pub push_port: u16,
     pub connected: bool,
     pub latency_ms: u32,
     pub snapshot_seq: u64,
@@ -1658,7 +1638,6 @@ impl CompanionGatewayClient {
         Self {
             req_tx,
             evt_rx,
-            push_port,
             connected: false,
             latency_ms: 0,
             snapshot_seq: 0,
@@ -1914,8 +1893,7 @@ mod tests {
         assert_eq!(d.farm_todo_count, 20);
         assert_eq!(d.completed_bundles, 1);
         assert_eq!(d.total_bundles, 2);
-        assert_eq!(d.missing_bundle_items.len(), 1);
-        assert_eq!(d.missing_bundle_items[0].item_name, "黄水仙");
+        assert_eq!(d.missing_bundle_count, 1);
         // Birthday NPC sorted first
         assert_eq!(d.npcs_sorted[0].name, "Haley");
     }

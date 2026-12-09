@@ -3,8 +3,6 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Default)]
 pub struct SlimReport {
-    pub before_bytes: u64,
-    pub after_bytes: u64,
     pub removed_invalid_items: usize,
     pub removed_empty_moddata: usize,
     pub saved_bytes: u64,
@@ -76,8 +74,6 @@ pub fn slim_stardew_save(
     }
 
     Ok(SlimReport {
-        before_bytes,
-        after_bytes,
         removed_invalid_items,
         removed_empty_moddata,
         saved_bytes,

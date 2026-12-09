@@ -953,33 +953,6 @@ pub fn pixel_kpi_card(
     response
 }
 
-/// Stardew Mod row card with 5px semantic left status stripe for instant visual scanning.
-pub fn stardew_mod_card(
-    ui: &mut Ui,
-    fill: Color32,
-    border: Color32,
-    status_stripe: Color32,
-    add_contents: impl FnOnce(&mut Ui),
-) {
-    let bg_idx = ui.painter().add(egui::Shape::Noop);
-    let resp = Frame::new()
-        .inner_margin(Margin {
-            left: 16,
-            right: 12,
-            top: 9,
-            bottom: 9,
-        })
-        .show(ui, add_contents);
-
-    let r = resp.response.rect;
-    let mut sh = PixelShapes::new();
-    notched_fill(&mut sh, r.translate(Vec2::new(2.0, 2.0)), DROP_SHADOW, 2.0);
-    slot_frame(&mut sh, r, fill, border, 2.0);
-    let stripe = Rect::from_min_size(Pos2::new(r.left() + 3.0, r.top() + 3.0), Vec2::new(5.0, r.height() - 6.0));
-    sh.rect(stripe, status_stripe);
-    sh.rect(Rect::from_min_size(stripe.min, Vec2::new(5.0, 2.0)), mix(status_stripe, Color32::WHITE, 0.4));
-    ui.painter().set(bg_idx, sh.into_shape());
-}
 
 /// Authentic Stardew pixel progress bar with dark wood trough, bright fill & crisp centered text.
 pub fn pixel_progress_bar(ui: &mut Ui, ratio: f32, text: &str, fill: Color32) {
@@ -1027,10 +1000,6 @@ pub fn pixel_progress_bar(ui: &mut Ui, ratio: f32, text: &str, fill: Color32) {
     );
 }
 
-/// Floating auto-dismiss Stardew Toast notification banner.
-pub fn show_pixel_toast(ctx: &egui::Context, msg: &str, is_err: bool) -> bool {
-    show_pixel_toast_at(ctx, msg, is_err, 0.0)
-}
 
 pub fn show_pixel_toast_at(ctx: &egui::Context, msg: &str, is_err: bool, x_offset: f32) -> bool {
     let mut dismissed = false;
@@ -1198,41 +1167,6 @@ pub fn pixel_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response 
     resp
 }
 
-/// Selectable pixel chip button with custom-painted pixel checkmark when selected (zero tofu squares).
-pub fn pixel_select_chip(ui: &mut Ui, text: &str, selected: bool, style: PixelBtnStyle) -> Response {
-    let font = FontId::new(13.0, FontFamily::Proportional);
-    let loc = crate::i18n::localize_str(text);
-    let clean = loc.trim_start_matches("✓ ").trim_end_matches(" ✓");
-    let galley = ui.painter().layout_no_wrap(clean.to_string(), font.clone(), Color32::WHITE);
-    let check_pad = if selected { 14.0 } else { 0.0 };
-    let desired = Vec2::new(galley.size().x + 18.0 + check_pad, 26.0);
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if ui.is_rect_visible(rect) {
-        let (base, hi, lo, fg) = match style {
-            PixelBtnStyle::Green => (JUNIMO_GREEN, JUNIMO_HI, JUNIMO_LO, Color32::WHITE),
-            PixelBtnStyle::Gold => (GOLD_COIN, GOLD_HI, GOLD_LO, INK_PRIMARY),
-            PixelBtnStyle::Wood => (WOOD_MID, WOOD_LIGHT, WOOD_SHADOW, PARCHMENT_HI),
-            PixelBtnStyle::Red => (BERRY_WARN, BERRY_HI, BERRY_LO, Color32::WHITE),
-            PixelBtnStyle::Parchment => (PARCHMENT_INPUT, PARCHMENT_HI, PARCHMENT_SHADOW, INK_PRIMARY),
-        };
-        let pressed = response.is_pointer_button_down_on();
-        let hovered = response.hovered();
-        let fill = if pressed { lo } else if hovered { hi } else { base };
-        let body = if pressed { rect.translate(Vec2::new(0.0, 1.0)) } else { rect };
-        let mut sh = PixelShapes::new();
-        pixel_box(&mut sh, body, fill, WOOD_OUTLINE, 1.5, 2.0);
-        let p = ui.painter();
-        sh.paint(p);
-        if selected {
-            paint_pixel_check(p, Pos2::new(body.left() + 11.0, body.center().y), 9.5, fg);
-            p.text(Pos2::new(body.left() + 20.0, body.center().y), Align2::LEFT_CENTER, clean, font, fg);
-        } else {
-            p.text(body.center(), Align2::CENTER_CENTER, clean, font, fg);
-        }
-    }
-    response
-}
 
 /// Custom-painted pixel-art flag for each supported UI language (24x16 aspect).
 pub fn paint_pixel_flag(painter: &egui::Painter, rect: Rect, lang: crate::i18n::AppLang) {
@@ -1317,10 +1251,6 @@ pub fn paint_pixel_flag(painter: &egui::Painter, rect: Rect, lang: crate::i18n::
     painter.rect_stroke(r, 0.0, Stroke::new(1.0_f32, WOOD_OUTLINE), egui::StrokeKind::Inside);
 }
 
-/// Independent square Stardew action button (for "查更新" and "添加").
-pub fn pixel_square_button(ui: &mut Ui, label: &str, style: PixelBtnStyle, side: f32) -> Response {
-    pixel_button_sized(ui, label, style, Vec2::new(side, side))
-}
 
 /// Custom Stardew pixel-framed search box with exact 28px height matching pixel_chip_button!
 pub fn pixel_search_box(ui: &mut Ui, query: &mut String, hint: &str, width: f32) {
@@ -1793,27 +1723,6 @@ pub fn stardew_mod_card_interactive(
     card_resp.clicked()
 }
 
-/// Compact Stardew page banner that fits cleanly in Row 1 alongside square action buttons.
-pub fn compact_page_banner(
-    ui: &mut Ui,
-    width: f32,
-    height: f32,
-    icon: PixelIcon,
-    title: &str,
-    subtitle: &str,
-) {
-    metro_tile(ui, width, height, PARCHMENT_BG, Some(GOLD_COIN), |ui| {
-        ui.horizontal_centered(|ui| {
-            draw_pixel_icon(ui, icon, 2.7);
-            ui.add_space(6.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                pixel_bold_label(ui, title, 19.0, INK_PRIMARY);
-                ui.add(egui::Label::new(egui::RichText::new(subtitle).size(12.0).color(INK_MUTED)).truncate());
-            });
-        });
-    });
-}
 
 /// Big, chunky Stardew game-style Hero Action Button (for prominent Launch Game CTA).
 pub fn stardew_hero_button(

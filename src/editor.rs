@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct SaveGodFields {
-    pub save_folder: String,
     pub xml_path: PathBuf,
     pub player_name: String,
     pub farm_name: String,
@@ -63,7 +62,6 @@ pub fn load_save_god_fields(saves_dir: &Path, save_folder: &str) -> Result<SaveG
     };
 
     Ok(SaveGodFields {
-        save_folder: save_folder.to_string(),
         xml_path,
         player_name: read_xml_tag(player_slice, "name").unwrap_or_default(),
         farm_name: read_xml_tag(player_slice, "farmName").unwrap_or_default(),

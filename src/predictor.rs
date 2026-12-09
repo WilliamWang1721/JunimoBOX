@@ -84,6 +84,7 @@ impl CsRandom {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct DayPrediction {
     pub year: i32,
@@ -99,6 +100,7 @@ pub struct DayPrediction {
     pub special_note: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct SeedPredictionReport {
     pub save_folder: String,

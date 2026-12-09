@@ -3,6 +3,7 @@ use std::path::Path;
 
 /// Clean-room pure-Rust parser for the public Microsoft XNA `.xnb` binary container header,
 /// standard LZ4 compressed XNB streams (Stardew Valley 1.5/1.6), and `Texture2D` RGBA surfaces (zero GPL/LGPL code).
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct XnbInfo {
     pub platform: char,

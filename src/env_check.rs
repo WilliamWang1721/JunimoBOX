@@ -26,6 +26,7 @@ pub struct EnvBottleneck {
     pub suggestion: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct StorageReport {
     pub target_path: PathBuf,

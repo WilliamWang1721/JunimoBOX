@@ -145,9 +145,6 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../assets/AppIcon.png");
 #[derive(Clone)]
 enum PendingSaveAction {
     CompanionScreenshot,
-    FrameScreenshot(PathBuf),
-    ExportTimelapse(String, String),
-    ExportPreset(ModPreset),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,7 +200,6 @@ enum ActiveView {
 enum FilterTab {
     All,
     Enabled,
-    Disabled,
     Issues,
     Updatable,
 }
@@ -243,19 +239,12 @@ pub struct JunimoApp {
     show_lib_profile_drawer: bool,
     show_add_mod_popup: bool,
     show_vortex_guide_modal: bool,
-    show_terminal_drawer: bool,
     important_modal: Option<(String, String, bool)>,
     pending_nxm_after_key: Option<String>,
     expanded_chain_dir: Option<String>,
     confirm_delete: Option<String>,
     status_msg: Option<(String, bool)>,
     toast_expires_at: Option<Instant>,
-
-    // Home Bento visibility customization
-    home_show_smapi: bool,
-    home_show_mods: bool,
-    home_show_backup: bool,
-    home_show_p2p: bool,
 
     // Onboarding (mandatory unless importing backup)
     show_onboarding: bool,
@@ -299,11 +288,8 @@ pub struct JunimoApp {
     smapi_proc_second: Option<SmapiProcess>,
     pending_second_launch_at: Option<(Instant, PathBuf, PathBuf)>,
     runtime_status: RuntimeModStatus,
-    show_active_mod_list: bool,
     console_logs: Vec<LogLine>,
     smart_alerts: Vec<SmartAlert>,
-    only_problem_alerts: bool,
-    auto_scroll: bool,
     cmd_input: String,
 
     // Save backups & periodic timer
@@ -328,7 +314,6 @@ pub struct JunimoApp {
     nexus_rx: Option<Receiver<NexusEvent>>,
     nexus_progress: f32,
     nexus_stage: String,
-    show_link_import_bar: bool,
     link_import_input: String,
     last_nxm_poll: Instant,
     thumb_mgr: ThumbManager,
@@ -418,7 +403,6 @@ pub struct JunimoApp {
     // Live Embedded GMCM Controller
     gmcm_mods: Vec<GmcmModSchema>,
     gmcm_selected_mod_id: Option<String>,
-    gmcm_rx: Option<Receiver<Result<Vec<GmcmModSchema>, String>>>,
     gmcm_last_poll: Instant,
     gmcm_connected: bool,
 
@@ -493,7 +477,6 @@ pub struct JunimoApp {
     nxm_pending_queue: VecDeque<String>,
     external_import_modal: Option<ExternalImportDialog>,
     // Translation drawer
-    show_unmatched_tr_drawer: bool,
     // P2P UDP mutual-consent mod sync & transfer state
     p2p_incoming_sync_req: Option<(std::net::SocketAddr, Vec<String>)>,
     p2p_transfer_progress: Option<(std::net::SocketAddr, String, f32, bool)>,
@@ -663,17 +646,12 @@ impl JunimoApp {
             show_lib_profile_drawer: false,
             show_add_mod_popup: false,
             show_vortex_guide_modal: false,
-            show_terminal_drawer: false,
             important_modal: None,
             pending_nxm_after_key: None,
             expanded_chain_dir: None,
             confirm_delete: None,
             status_msg: None,
             toast_expires_at: None,
-            home_show_smapi: true,
-            home_show_mods: true,
-            home_show_backup: true,
-            home_show_p2p: true,
             show_onboarding,
             onboarding_step: 0,
             onboarding_step_at: Instant::now(),
@@ -704,11 +682,8 @@ impl JunimoApp {
             smapi_proc_second: None,
             pending_second_launch_at: None,
             runtime_status: RuntimeModStatus::default(),
-            show_active_mod_list: true,
             console_logs: Vec::new(),
             smart_alerts: Vec::new(),
-            only_problem_alerts: false,
-            auto_scroll: true,
             cmd_input: String::new(),
             backups,
             saves_size_bytes,
@@ -727,7 +702,6 @@ impl JunimoApp {
             nexus_rx: None,
             nexus_progress: 0.0,
             nexus_stage: String::new(),
-            show_link_import_bar: false,
             link_import_input: String::new(),
             last_nxm_poll: Instant::now() - Duration::from_secs(5),
             thumb_mgr: ThumbManager::new(),
@@ -805,7 +779,6 @@ impl JunimoApp {
             show_auto_update_modal: false,
             gmcm_mods: Vec::new(),
             gmcm_selected_mod_id: None,
-            gmcm_rx: None,
             gmcm_last_poll: Instant::now() - Duration::from_secs(5),
             gmcm_connected: false,
             mod_settings_dir: None,
@@ -858,7 +831,6 @@ impl JunimoApp {
             mods_sub_tab: 0,
             nxm_pending_queue: VecDeque::new(),
             external_import_modal: None,
-            show_unmatched_tr_drawer: false,
             p2p_incoming_sync_req: None,
             p2p_transfer_progress: None,
             checkup_report: None,
@@ -4181,7 +4153,6 @@ impl JunimoApp {
                 let tab_ok = match self.filter {
                     FilterTab::All => true,
                     FilterTab::Enabled => m.enabled,
-                    FilterTab::Disabled => !m.enabled,
                     FilterTab::Issues => !m.missing_deps.is_empty(),
                     FilterTab::Updatable => self.available_updates.contains_key(&m.dir_name),
                 };
@@ -6564,36 +6535,6 @@ impl JunimoApp {
         match action {
             PendingSaveAction::CompanionScreenshot => {
                 self.companion.request_screenshot();
-            }
-            PendingSaveAction::FrameScreenshot(file) => {
-                match frame_existing_screenshot_to(
-                    &file,
-                    "STARDEW SNAP",
-                    self.config.default_save_dir.as_deref(),
-                ) {
-                    Ok(out) => self.set_status(format!("✓ 截图已保存到 {}", out.display()), false),
-                    Err(e) => self.set_status(e, true),
-                }
-            }
-            PendingSaveAction::ExportTimelapse(folder, ext) => {
-                match export_timelapse_media_to(
-                    &folder,
-                    &ext,
-                    self.config.default_save_dir.as_deref(),
-                ) {
-                    Ok(out) => self.set_status(format!("✓ 延时摄影已导出至 {}", out.display()), false),
-                    Err(e) => self.set_status(e, true),
-                }
-            }
-            PendingSaveAction::ExportPreset(preset) => {
-                if let Some(dir) = self.config.default_save_dir.clone() {
-                    let _ = fs::create_dir_all(&dir);
-                    let out = dir.join(format!("{}.junimopreset.json", preset.name));
-                    match export_preset_to_file(&preset, &out) {
-                        Ok(_) => self.set_status(format!("✓ 预设已保存到 {}", out.display()), false),
-                        Err(e) => self.set_status(e, true),
-                    }
-                }
             }
         }
     }
@@ -10654,7 +10595,6 @@ impl JunimoApp {
 
     fn sync_god_fields_from_live(&mut self, st: &RawGameState) {
         self.god_fields = Some(SaveGodFields {
-            save_folder: st.save_folder.clone(),
             xml_path: PathBuf::new(),
             player_name: st.player_name.clone(),
             farm_name: st.farm_name.clone(),
@@ -11289,7 +11229,6 @@ impl JunimoApp {
                     for e in recent {
                         let col = match e.level {
                             app_log::AppLogLevel::Error => BERRY_WARN,
-                            app_log::AppLogLevel::Warn => WOOD_DARK,
                             app_log::AppLogLevel::Recovery => JUNIMO_GREEN,
                             app_log::AppLogLevel::Info => INK_MUTED,
                         };

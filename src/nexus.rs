@@ -28,13 +28,11 @@ pub enum NexusEvent {
 #[derive(Debug, Clone)]
 pub struct NexusUser {
     pub name: String,
-    pub is_premium: bool,
 }
 
 #[derive(Deserialize)]
 struct ApiUser {
     name: String,
-    is_premium: bool,
 }
 
 #[derive(Deserialize)]
@@ -159,7 +157,6 @@ pub fn validate_api_key(api_key: &str) -> Result<NexusUser, String> {
         .map_err(|e| format!("解析 Nexus 用户信息失败: {e}"))?;
     Ok(NexusUser {
         name: user.name,
-        is_premium: user.is_premium,
     })
 }
 
@@ -200,9 +197,6 @@ pub fn lookup_known_prereq_nexus_id(name_or_id: &str) -> Option<u64> {
         .map(|(_, id)| *id)
 }
 
-pub fn spawn_nxm_download(link: NxmLink, api_key: String, mods_dir: PathBuf) -> Receiver<NexusEvent> {
-    spawn_nxm_download_with_cookie(link, api_key, String::new(), mods_dir)
-}
 
 pub fn spawn_nxm_download_with_cookie(
     link: NxmLink,
@@ -273,14 +267,6 @@ fn resolve_latest_file_id_via_cookie(mod_id: u64, session_cookie: &str) -> Optio
     None
 }
 
-pub fn spawn_mod_update_by_id(
-    mod_id: u64,
-    mod_name: String,
-    api_key: String,
-    mods_dir: PathBuf,
-) -> Receiver<NexusEvent> {
-    spawn_mod_update_by_id_with_cookie(mod_id, mod_name, api_key, String::new(), mods_dir)
-}
 
 pub fn spawn_mod_update_by_id_with_cookie(
     mod_id: u64,

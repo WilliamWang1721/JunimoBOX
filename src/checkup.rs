@@ -30,6 +30,7 @@ pub struct GrandpaCriterion {
     pub note: String,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct CheckupReport {
     pub save_folder: String,

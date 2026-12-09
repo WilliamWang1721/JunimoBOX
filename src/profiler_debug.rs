@@ -127,9 +127,6 @@ impl ModProfilerData {
         rows
     }
 
-    pub fn total_ms(&self) -> f64 {
-        self.mod_ms.values().sum()
-    }
 }
 
 /// Injects or removes the bundled MIT `SinZ.Profiler` mod in the active isolated Mods directory.

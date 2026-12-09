@@ -87,8 +87,6 @@ pub struct ModEntry {
 pub struct AttachedTranslation {
     pub dir_name: String,
     pub name: String,
-    pub version: String,
-    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -727,6 +725,7 @@ pub enum DepNodeState {
     Missing,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct DepChainNode {
     pub id_or_name: String,
@@ -1234,8 +1233,6 @@ fn merge_translation_mods(mods: &mut Vec<ModEntry>) {
                 AttachedTranslation {
                     dir_name: m.dir_name.clone(),
                     name: m.name.clone(),
-                    version: m.version.clone(),
-                    enabled: m.enabled,
                 },
             ));
             to_remove.insert(idx);

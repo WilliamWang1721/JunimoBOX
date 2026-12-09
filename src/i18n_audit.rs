@@ -5,7 +5,6 @@ use std::path::Path;
 #[derive(Debug, Clone)]
 pub struct ModI18nAuditReport {
     pub mod_name: String,
-    pub mod_dir_name: String,
     pub target_file: String,
     pub total_default_keys: usize,
     pub translated_keys: usize,
@@ -78,17 +77,11 @@ pub fn audit_mod_i18n(mod_name: &str, mod_dir: &Path) -> Option<ModI18nAuditRepo
         return None;
     }
 
-    let mod_dir_name = mod_dir
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| mod_name.to_string());
-
     let default_map = match load_flat_i18n_map(&default_path) {
         Ok(m) => m,
         Err(err) => {
             return Some(ModI18nAuditReport {
                 mod_name: mod_name.to_string(),
-                mod_dir_name,
                 target_file: "default.json".into(),
                 total_default_keys: 0,
                 translated_keys: 0,
@@ -109,7 +102,6 @@ pub fn audit_mod_i18n(mod_name: &str, mod_dir: &Path) -> Option<ModI18nAuditRepo
     let Some(zh_path) = target_path else {
         return Some(ModI18nAuditReport {
             mod_name: mod_name.to_string(),
-            mod_dir_name,
             target_file: "缺少 zh.json".into(),
             total_default_keys: default_map.len(),
             translated_keys: 0,
@@ -130,7 +122,6 @@ pub fn audit_mod_i18n(mod_name: &str, mod_dir: &Path) -> Option<ModI18nAuditRepo
         Err(err) => {
             return Some(ModI18nAuditReport {
                 mod_name: mod_name.to_string(),
-                mod_dir_name,
                 target_file: target_file.clone(),
                 total_default_keys: default_map.len(),
                 translated_keys: 0,
@@ -168,7 +159,6 @@ pub fn audit_mod_i18n(mod_name: &str, mod_dir: &Path) -> Option<ModI18nAuditRepo
 
     Some(ModI18nAuditReport {
         mod_name: mod_name.to_string(),
-        mod_dir_name,
         target_file,
         total_default_keys: default_map.len(),
         translated_keys,

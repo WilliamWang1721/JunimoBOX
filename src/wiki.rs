@@ -392,10 +392,6 @@ fn read_cached_page(path: &Path) -> Option<WikiPage> {
     Some(page)
 }
 
-/// Returns a page that was saved before, however old, without touching the network.
-pub fn load_cached_page(lang: WikiLang, title: &str) -> Option<WikiPage> {
-    read_cached_page(&page_cache_path(&wiki_cache_root(), lang, title))
-}
 
 fn search_cache_path(root: &Path, lang: WikiLang, query: &str) -> PathBuf {
     let key = format!("{}_{}", lang.code(), fnv1a_hex(&normalize_title_key(query)));

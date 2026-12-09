@@ -15,8 +15,6 @@ pub struct FarmBuildingRect {
 
 #[derive(Debug, Clone, Default)]
 pub struct FarmSnapshotData {
-    pub save_folder: String,
-    pub farm_name: String,
     pub year: i32,
     pub season: String,
     pub day: i32,
@@ -50,7 +48,6 @@ pub fn parse_farm_layout_from_xml(saves_root: &Path, save_folder: &str) -> Resul
     let year = read_xml_val(&xml, "year").and_then(|s| s.parse().ok()).unwrap_or(1);
     let day = read_xml_val(&xml, "dayOfMonth").and_then(|s| s.parse().ok()).unwrap_or(1);
     let season = read_xml_val(&xml, "currentSeason").unwrap_or("spring").to_string();
-    let farm_name = read_xml_val(&xml, "farmName").unwrap_or(save_folder).to_string();
 
     // Narrow to the Farm GameLocation block if present
     let farm_slice = if let Some(idx) = xml.find("<name>Farm</name>") {
@@ -113,8 +110,6 @@ pub fn parse_farm_layout_from_xml(saves_root: &Path, save_folder: &str) -> Resul
     }
 
     Ok(FarmSnapshotData {
-        save_folder: save_folder.to_string(),
-        farm_name,
         year,
         season,
         day,
@@ -309,10 +304,6 @@ pub fn render_farm_snapshot_png(data: &FarmSnapshotData, out_path: &Path) -> Res
     Ok(out_path.to_path_buf())
 }
 
-/// Applies the JunimoBox branded wooden frame + Junimo icon directly onto a raw in-game screenshot PNG!
-pub fn frame_existing_screenshot(raw_path: &Path, caption: &str) -> Result<PathBuf, String> {
-    frame_existing_screenshot_to(raw_path, caption, None)
-}
 
 pub fn frame_existing_screenshot_to(
     raw_path: &Path,
@@ -352,10 +343,6 @@ pub fn list_timelapse_frames(save_folder: &str) -> Vec<PathBuf> {
     frames
 }
 
-/// Exports captured framed farm snapshots as GIF, MP4, or MOV using ffmpeg (auto-detected).
-pub fn export_timelapse_media(save_folder: &str, format_ext: &str) -> Result<PathBuf, String> {
-    export_timelapse_media_to(save_folder, format_ext, None)
-}
 
 pub fn export_timelapse_media_to(save_folder: &str, format_ext: &str, custom_out_dir: Option<&Path>) -> Result<PathBuf, String> {
     let frames = list_timelapse_frames(save_folder);
