@@ -574,7 +574,41 @@ xm\shell\open\command", "/ve", "/d", &open_cmd, "/f"],
         }
         Ok(r"已写入 Windows 注册表（HKCU\Software\Classes\nxm）！现在在 Nexus 点击「Mod Manager Download」即可直连 JunimoBox。".into())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        let exec_path = std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or(
+                std::env::current_exe().map_err(|e| format!("无法获取应用路径: {e}"))?,
+            );
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| crate::config::user_home_dir().map(|h| h.join(".local/share")))
+            .ok_or_else(|| "无法定位 XDG_DATA_HOME 目录".to_string())?;
+        let apps_dir = data_home.join("applications");
+        fs::create_dir_all(&apps_dir).map_err(|e| format!("创建桌面应用目录失败: {e}"))?;
+
+        let desktop_file = apps_dir.join("junimobox-nxm.desktop");
+        let exec_escaped = exec_path.display().to_string().replace('"', "\"");
+        let desktop_body = format!(
+            "[Desktop Entry]\nType=Application\nName=JunimoBOX\nComment=Stardew Valley Mod Manager (NXM Handler)\nExec=\"{exec_escaped}\" %u\nMimeType=x-scheme-handler/nxm;\nCategories=Game;Utility;\nNoDisplay=true\nTerminal=false\n"
+        );
+        fs::write(&desktop_file, desktop_body)
+            .map_err(|e| format!("写入 junimobox-nxm.desktop 失败: {e}"))?;
+
+        let st = Command::new("xdg-mime")
+            .args(["default", "junimobox-nxm.desktop", "x-scheme-handler/nxm"])
+            .status()
+            .map_err(|e| format!("调用 xdg-mime 失败（请确认已安装 xdg-utils）: {e}"))?;
+        if !st.success() {
+            return Err("xdg-mime 注册 x-scheme-handler/nxm 返回非零状态".into());
+        }
+        let _ = Command::new("update-desktop-database").arg(&apps_dir).status();
+        Ok("已通过 XDG 桌面规范注册 nxm:// 协议！现在在 Nexus 点击「Mod Manager Download」即可直连 JunimoBOX。".into())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = Command::new("true");
         Ok("当前环境已支持命令行与队列接入 nxm://".into())
@@ -638,7 +672,41 @@ pub fn is_nxm_protocol_registered() -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+pub fn is_nxm_protocol_registered() -> bool {
+    let mut mimeapps_paths = Vec::new();
+    if let Some(xdg_cfg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        mimeapps_paths.push(PathBuf::from(xdg_cfg).join("mimeapps.list"));
+    }
+    if let Some(home) = crate::config::user_home_dir() {
+        mimeapps_paths.push(home.join(".config/mimeapps.list"));
+        mimeapps_paths.push(home.join(".local/share/applications/mimeapps.list"));
+    }
+    for p in mimeapps_paths {
+        if let Ok(raw) = fs::read_to_string(&p) {
+            for line in raw.lines() {
+                let l = line.trim();
+                if let Some(val) = l.strip_prefix("x-scheme-handler/nxm=") {
+                    if val.to_ascii_lowercase().contains("junimobox") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    Command::new("xdg-mime")
+        .args(["query", "default", "x-scheme-handler/nxm"])
+        .output()
+        .map(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .to_ascii_lowercase()
+                    .contains("junimobox")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn is_nxm_protocol_registered() -> bool {
     false
 }

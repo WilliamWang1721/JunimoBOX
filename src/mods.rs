@@ -158,9 +158,58 @@ impl GamePaths {
     pub fn detect() -> Self {
         let mut game_dirs: Vec<PathBuf> = Vec::new();
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            #[cfg(target_os = "macos")]
             game_dirs.push(
                 home.join("Library/Application Support/Steam/steamapps/common/Stardew Valley/Contents/MacOS"),
             );
+
+            #[cfg(target_os = "linux")]
+            {
+                let steam_roots = [
+                    home.join(".local/share/Steam"),
+                    home.join(".steam/steam"),
+                    home.join(".steam/debian-installation"),
+                    home.join(".steam/root"),
+                    home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+                    home.join("snap/steam/common/.local/share/Steam"),
+                ];
+                for root in &steam_roots {
+                    game_dirs.push(root.join("steamapps/common/Stardew Valley"));
+                    for vdf in [
+                        root.join("steamapps/libraryfolders.vdf"),
+                        root.join("config/libraryfolders.vdf"),
+                    ] {
+                        if let Ok(raw) = fs::read_to_string(&vdf) {
+                            for lib in parse_steam_library_folders_vdf(&raw) {
+                                game_dirs.push(lib.join("steamapps/common/Stardew Valley"));
+                            }
+                        }
+                    }
+                }
+                game_dirs.push(home.join("GOG Games/Stardew Valley/game"));
+                game_dirs.push(home.join("Games/Heroic/Stardew Valley/game"));
+                game_dirs.push(home.join("Games/stardew-valley"));
+                game_dirs.push(PathBuf::from("/opt/Stardew Valley"));
+
+                for mount_root in ["/run/media", "/media", "/mnt"] {
+                    if let Ok(entries) = fs::read_dir(mount_root) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            game_dirs.push(p.join("SteamLibrary/steamapps/common/Stardew Valley"));
+                            game_dirs.push(p.join("steamapps/common/Stardew Valley"));
+                            if let Ok(sub) = fs::read_dir(&p) {
+                                for s in sub.flatten() {
+                                    let sp = s.path();
+                                    game_dirs.push(sp.join("SteamLibrary/steamapps/common/Stardew Valley"));
+                                    game_dirs.push(sp.join("steamapps/common/Stardew Valley"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             game_dirs.push(home.join(".local/share/Steam/steamapps/common/Stardew Valley"));
         }
         game_dirs.push(PathBuf::from("/Applications/Stardew Valley.app/Contents/MacOS"));
@@ -207,6 +256,28 @@ impl GamePaths {
         Self::default()
     }
 }
+#[cfg(any(target_os = "linux", test))]
+fn parse_steam_library_folders_vdf(raw: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix(r#""path""#) else {
+            continue;
+        };
+        let rest = rest.trim();
+        if let Some(inner) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            let unescaped = inner.replace("\\\\", "\\");
+            if !unescaped.is_empty() {
+                let p = PathBuf::from(unescaped);
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    out
+}
+
 
 pub fn normalize_game_dir(selected: PathBuf) -> PathBuf {
     if selected.file_name().and_then(|n| n.to_str()) == Some("Mods") {
@@ -1191,6 +1262,28 @@ fn merge_translation_mods(mods: &mut Vec<ModEntry>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_steam_library_folders_vdf() {
+        let sample = r#"
+"libraryfolders"
+{
+    "0"
+    {
+        "path"		"/home/deck/.local/share/Steam"
+    }
+    "1"
+    {
+        "path"		"/run/media/mmcblk0p1/SteamLibrary"
+    }
+}
+"#;
+        let libs = parse_steam_library_folders_vdf(sample);
+        assert_eq!(libs.len(), 2);
+        assert_eq!(libs[0], PathBuf::from("/home/deck/.local/share/Steam"));
+        assert_eq!(libs[1], PathBuf::from("/run/media/mmcblk0p1/SteamLibrary"));
+    }
+
 
     #[test]
     fn parses_case_insensitive_manifest_aliases_and_checks_disabled_deps() {

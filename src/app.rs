@@ -2399,7 +2399,33 @@ impl JunimoApp {
         #[cfg(target_os = "windows")]
         let _ = Command::new("explorer").arg(path).spawn();
         #[cfg(target_os = "linux")]
-        let _ = Command::new("xdg-open").arg(path).spawn();
+        {
+            if path.is_file() {
+                let p = path.to_path_buf();
+                std::thread::spawn(move || {
+                    let uri = format!("file://{}", p.to_string_lossy().replace(' ', "%20"));
+                    let ok = Command::new("dbus-send")
+                        .args([
+                            "--session",
+                            "--dest=org.freedesktop.FileManager1",
+                            "--type=method_call",
+                            "/org/freedesktop/FileManager1",
+                            "org.freedesktop.FileManager1.ShowItems",
+                            &format!("array:string:{uri}"),
+                            "string:",
+                        ])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if !ok {
+                        let target = p.parent().unwrap_or(p.as_path());
+                        let _ = Command::new("xdg-open").arg(target).spawn();
+                    }
+                });
+            } else {
+                let _ = Command::new("xdg-open").arg(path).spawn();
+            }
+        }
     }
 
     fn open_unified_mod_settings(&mut self, dir_name: &str) {
@@ -2842,8 +2868,8 @@ impl eframe::App for JunimoApp {
             });
         }
 
-        // Native Windows in-window Top Menu Bar (macOS uses native system NSMenu instead!)
-        #[cfg(target_os = "windows")]
+        // Native in-window Top Menu Bar for Windows & Linux (macOS uses native system NSMenu instead!)
+        #[cfg(not(target_os = "macos"))]
         egui::TopBottomPanel::top("win_top_menu_bar")
             .frame(
                 Frame::new()
@@ -7058,11 +7084,11 @@ impl JunimoApp {
                                         }
                                     }
                                 }
-                                #[cfg(not(target_os = "windows"))]
+                                #[cfg(target_os = "macos")]
                                 {
                                     if pixel_button(ui, "导入 .dmg 覆盖更新", PixelBtnStyle::Green).clicked() {
                                         if let Some(dmg) = rfd::FileDialog::new()
-                                            .set_title("选择新版 JunimoBox (.dmg)")
+                                            .set_title("选择新版 JunimoBOX (.dmg)")
                                             .add_filter("macOS 磁盘镜像", &["dmg"])
                                             .pick_file()
                                         {
@@ -7073,10 +7099,35 @@ impl JunimoApp {
                                     }
                                     if pixel_button(ui, "导入 .app 应用包覆盖更新", PixelBtnStyle::Gold).clicked() {
                                         if let Some(app_pkg) = rfd::FileDialog::new()
-                                            .set_title("选择新版 JunimoBox.app")
+                                            .set_title("选择新版 JunimoBOX.app")
                                             .pick_folder()
                                         {
                                             if let Err(e) = apply_overwrite_update(&app_pkg) {
+                                                self.show_important_notice("覆盖更新失败", e, true);
+                                            }
+                                        }
+                                    }
+                                }
+                                #[cfg(target_os = "linux")]
+                                {
+                                    if pixel_button(ui, "导入 .AppImage 覆盖更新", PixelBtnStyle::Green).clicked() {
+                                        if let Some(img) = rfd::FileDialog::new()
+                                            .set_title("选择新版 JunimoBOX (.AppImage)")
+                                            .add_filter("Linux AppImage", &["AppImage", "appimage"])
+                                            .pick_file()
+                                        {
+                                            if let Err(e) = apply_overwrite_update(&img) {
+                                                self.show_important_notice("覆盖更新失败", e, true);
+                                            }
+                                        }
+                                    }
+                                    if pixel_button(ui, "导入 .tar.gz 压缩包覆盖更新", PixelBtnStyle::Gold).clicked() {
+                                        if let Some(tgz) = rfd::FileDialog::new()
+                                            .set_title("选择新版 JunimoBOX (.tar.gz)")
+                                            .add_filter("Linux 压缩包", &["gz", "tgz"])
+                                            .pick_file()
+                                        {
+                                            if let Err(e) = apply_overwrite_update(&tgz) {
                                                 self.show_important_notice("覆盖更新失败", e, true);
                                             }
                                         }

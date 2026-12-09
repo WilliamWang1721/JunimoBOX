@@ -373,6 +373,9 @@ impl AppConfig {
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+                return Some(PathBuf::from(xdg).join("junimobox"));
+            }
             user_home_dir().map(|h| h.join(".config/junimobox"))
         }
     }

@@ -22,8 +22,30 @@ pub fn stardew_saves_dir() -> Option<PathBuf> {
             return Some(appdata.join("StardewValley").join("Saves"));
         }
     }
-    let home = crate::config::user_home_dir()?;
-    Some(home.join(".config/StardewValley/Saves"))
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(xdg).join("StardewValley/Saves");
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+        let home = crate::config::user_home_dir()?;
+        let native = home.join(".config/StardewValley/Saves");
+        if native.is_dir() {
+            return Some(native);
+        }
+        let flatpak = home.join(".var/app/com.valvesoftware.Steam/.config/StardewValley/Saves");
+        if flatpak.is_dir() {
+            return Some(flatpak);
+        }
+        return Some(native);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        let home = crate::config::user_home_dir()?;
+        Some(home.join(".config/StardewValley/Saves"))
+    }
 }
 
 pub fn dir_size_bytes(dir: &Path) -> u64 {

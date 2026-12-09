@@ -109,9 +109,52 @@ mod win_native {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_native {
+    use std::os::raw::c_int;
+
+    pub const SIGSTOP: c_int = 19;
+    pub const SIGCONT: c_int = 18;
+
+    extern "C" {
+        fn kill(pid: i32, sig: c_int) -> c_int;
+    }
+
+    pub fn signal_tree(root_pid: u32, sig: c_int) -> Result<(), String> {
+        let mut pids = crate::perf::linux_descendant_pids(&[root_pid]);
+        if pids.is_empty() {
+            pids.push(root_pid);
+        }
+        let mut ok_root = false;
+        // Stop children before parent; resume parent before children.
+        if sig == SIGSTOP {
+            pids.reverse();
+        }
+        for p in pids {
+            let rc = unsafe { kill(p as i32, sig) };
+            if p == root_pid && rc == 0 {
+                ok_root = true;
+            }
+        }
+        if ok_root {
+            Ok(())
+        } else {
+            Err("无法向游戏进程发送信号".into())
+        }
+    }
+}
+
 /// Freezes the running Stardew Valley / SMAPI process so CPU drops to 0.0% while preserving exact state.
 pub fn freeze_game_process(pid: u32, hide_window: bool) -> Result<(), String> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    {
+        linux_native::signal_tree(pid, linux_native::SIGSTOP)?;
+        if hide_window {
+            set_game_window_visible(false);
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         let pid_s = pid.to_string();
         let _ = Command::new("pkill").args(["-STOP", "-P", &pid_s]).status();
@@ -138,7 +181,15 @@ pub fn freeze_game_process(pid: u32, hide_window: bool) -> Result<(), String> {
 
 /// Resumes a frozen Stardew Valley / SMAPI process.
 pub fn resume_game_process(pid: u32, show_window: bool) -> Result<(), String> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = linux_native::signal_tree(pid, linux_native::SIGCONT);
+        if show_window {
+            set_game_window_visible(true);
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         let pid_s = pid.to_string();
         let _ = Command::new("kill").args(["-CONT", &pid_s]).status();
@@ -168,7 +219,38 @@ pub fn set_game_window_visible(visible: bool) {
         );
         let _ = Command::new("osascript").args(["-e", &script]).status();
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::spawn(move || {
+            if let Ok(out) = Command::new("xdotool")
+                .args(["search", "--name", "Stardew Valley"])
+                .output()
+            {
+                if out.status.success() {
+                    let action = if visible { "windowactivate" } else { "windowminimize" };
+                    for wid in String::from_utf8_lossy(&out.stdout).lines() {
+                        let w = wid.trim();
+                        if !w.is_empty() {
+                            let _ = Command::new("xdotool").args([action, w]).status();
+                        }
+                    }
+                    return;
+                }
+            }
+            let wm_flag = if visible { "-a" } else { "-r" };
+            let mut cmd = Command::new("wmctrl");
+            if visible {
+                cmd.args([wm_flag, "Stardew Valley"]);
+            } else {
+                cmd.args(["-r", "Stardew Valley", "-b", "add,hidden"]);
+            }
+            let _ = cmd
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = visible;
     }
@@ -207,6 +289,9 @@ impl SleepInhibitor {
         {
             let child = Command::new("systemd-inhibit")
                 .args(["--what=idle:sleep", "--who=JunimoBOX", "--why=Stardew AFK", "sleep", "86400"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .spawn()
                 .ok();
             return Self { child };

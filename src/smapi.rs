@@ -241,8 +241,13 @@ fn run_install_flow(game_dir: &Path, tx: &Sender<InstallEvent>) -> Result<(), St
         .map_err(|e| format!("等待安装器完成失败: {e}"))?;
 
     if !status.success() {
+        let dir_hint = if cfg!(target_os = "macos") {
+            "星露谷 Contents/MacOS"
+        } else {
+            "星露谷游戏根目录"
+        };
         return Err(format!(
-            "SMAPI 安装器返回错误码 ({:?})，请确认所选目录为星露谷 Contents/MacOS",
+            "SMAPI 安装器返回错误码 ({:?})，请确认所选目录为{dir_hint}",
             status.code()
         ));
     }

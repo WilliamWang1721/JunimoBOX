@@ -317,14 +317,7 @@ fn detect_drive_transport(target: &Path) -> (bool, String, String, bool) {
 
     #[cfg(target_os = "linux")]
     {
-        let s = target.to_string_lossy();
-        let is_ext = s.starts_with("/media/") || s.starts_with("/mnt/") || s.starts_with("/run/media/");
-        (
-            is_ext,
-            if is_ext { "External" } else { "Internal" }.into(),
-            if is_ext { "外置挂载卷" } else { "内置存储" }.into(),
-            false,
-        )
+        linux_detect_drive_transport(target)
     }
 }
 
@@ -351,7 +344,161 @@ fn parse_macos_usb_speed_for_volume(
     None
 }
 
+#[cfg(target_os = "linux")]
+fn linux_detect_drive_transport(target: &Path) -> (bool, String, String, bool) {
+    use std::os::unix::fs::MetadataExt;
+
+    fn resolve_base_block_dev(dev: u64) -> Option<PathBuf> {
+        let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+        let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+        let sys_dev = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+        let mut cur = fs::canonicalize(&sys_dev).ok()?;
+        // Unwrap partitions (parent has queue/) and device-mapper/LVM/RAID slaves.
+        for _ in 0..4 {
+            let slaves = cur.join("slaves");
+            if let Some(first) = fs::read_dir(&slaves)
+                .ok()
+                .and_then(|mut it| it.find_map(Result::ok))
+            {
+                if let Ok(next) = fs::canonicalize(first.path()) {
+                    cur = next;
+                    continue;
+                }
+            }
+            if !cur.join("queue").is_dir() {
+                if let Some(parent) = cur.parent() {
+                    if parent.join("queue").is_dir() {
+                        cur = parent.to_path_buf();
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        Some(cur)
+    }
+
+    fn read_usb_speed_label(sys_path: &Path) -> Option<String> {
+        for anc in sys_path.ancestors() {
+            if let Ok(spd) = fs::read_to_string(anc.join("speed")) {
+                let s = spd.trim();
+                let label = match s {
+                    "12" | "1.5" => "USB 1.1 (12 Mbps)",
+                    "480" => "USB 2.0 (480 Mbps)",
+                    "5000" => "USB 3.0 (5 Gbps)",
+                    "10000" => "USB 3.1/3.2 (10 Gbps)",
+                    "20000" => "USB 3.2x2 (20 Gbps)",
+                    "40000" => "USB4 / Thunderbolt (40 Gbps)",
+                    other if !other.is_empty() => return Some(format!("USB ({other} Mbps)")),
+                    _ => continue,
+                };
+                return Some(label.to_string());
+            }
+        }
+        None
+    }
+
+    let s = target.to_string_lossy();
+    let mount_ext =
+        s.starts_with("/media/") || s.starts_with("/mnt/") || s.starts_with("/run/media/");
+
+    if let Ok(meta) = fs::metadata(target) {
+        if let Some(block_dir) = resolve_base_block_dev(meta.dev()) {
+            let is_hdd = fs::read_to_string(block_dir.join("queue/rotational"))
+                .map(|v| v.trim() == "1")
+                .unwrap_or(false);
+            let removable = fs::read_to_string(block_dir.join("removable"))
+                .map(|v| v.trim() == "1")
+                .unwrap_or(false);
+            let sys_str = block_dir.to_string_lossy().to_ascii_lowercase();
+
+            if sys_str.contains("/usb") {
+                let spd = read_usb_speed_label(&block_dir)
+                    .unwrap_or_else(|| "USB 外置连接".to_string());
+                return (true, "USB".into(), spd, is_hdd);
+            }
+            if sys_str.contains("/nvme") {
+                return (
+                    removable || mount_ext,
+                    "NVMe".into(),
+                    if removable || mount_ext { "外置 NVMe" } else { "内置 NVMe PCIe" }.into(),
+                    false,
+                );
+            }
+            if sys_str.contains("/mmc") {
+                return (true, "SD/MMC".into(), "SD / microSD 存储卡".into(), false);
+            }
+            if sys_str.contains("/ata") || sys_str.contains("/sata") {
+                let is_ext = removable || mount_ext;
+                return (
+                    is_ext,
+                    "SATA".into(),
+                    if is_ext { "外置 SATA" } else { "内置 SATA" }.into(),
+                    is_hdd,
+                );
+            }
+            let is_ext = removable || mount_ext;
+            return (
+                is_ext,
+                if is_ext { "External" } else { "Internal" }.into(),
+                if is_ext { "外置存储" } else { "内置存储" }.into(),
+                is_hdd,
+            );
+        }
+    }
+
+    (
+        mount_ext,
+        if mount_ext { "External" } else { "Internal" }.into(),
+        if mount_ext { "外置挂载卷" } else { "内置存储" }.into(),
+        false,
+    )
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn linux_statvfs_free_gb(target: &Path) -> Option<f64> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_ulong};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct Statvfs {
+        f_bsize: c_ulong,
+        f_frsize: c_ulong,
+        f_blocks: c_ulong,
+        f_bfree: c_ulong,
+        f_bavail: c_ulong,
+        f_files: c_ulong,
+        f_ffree: c_ulong,
+        f_favail: c_ulong,
+        f_fsid: c_ulong,
+        f_flag: c_ulong,
+        f_namemax: c_ulong,
+        __f_spare: [c_int; 6],
+    }
+
+    extern "C" {
+        fn statvfs(path: *const c_char, buf: *mut Statvfs) -> c_int;
+    }
+
+    let cpath = CString::new(target.as_os_str().as_bytes()).ok()?;
+    let mut buf: Statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { statvfs(cpath.as_ptr(), &mut buf) };
+    if rc != 0 {
+        return None;
+    }
+    let block_size = if buf.f_frsize > 0 { buf.f_frsize } else { buf.f_bsize };
+    let free_bytes = (buf.f_bavail as f64) * (block_size as f64);
+    Some(free_bytes / (1024.0 * 1024.0 * 1024.0))
+}
+
 fn detect_free_space_gb(target: &Path) -> Option<f64> {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        if let Some(gb) = linux_statvfs_free_gb(target) {
+            return Some(gb);
+        }
+    }
     #[cfg(unix)]
     {
         // POSIX `-P -k` guarantees single-line output; anchoring on the `%` capacity column handles spaces in volume/mount names.
@@ -450,5 +597,12 @@ mod tests {
         assert!(rep.storage.is_some());
         assert!(!tmp.join(".junimobox_io_probe.tmp").exists());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn linux_statvfs_reports_free_space() {
+        let gb = linux_statvfs_free_gb(Path::new("/tmp")).expect("statvfs should succeed on /tmp");
+        assert!(gb >= 0.0);
     }
 }

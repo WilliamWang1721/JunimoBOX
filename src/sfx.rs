@@ -1,6 +1,7 @@
 //! Zero-dependency Stardew-style UI sound effect player for JunimoBox.
 //! - macOS: caches embedded WAVs once in temp dir and plays non-blockingly via `/usr/bin/afplay`.
 //! - Windows: plays directly from memory via Win32 `winmm::PlaySoundW(SND_MEMORY | SND_ASYNC)` (zero temp files).
+//! - Linux: caches WAVs once in RAM-backed `$XDG_RUNTIME_DIR` and plays via PipeWire (`pw-play`), PulseAudio (`paplay`), or ALSA (`aplay`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -40,7 +41,7 @@ impl Sfx {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn filename(self) -> &'static str {
         match self {
             Self::UiClick => "ui_click.wav",
@@ -55,6 +56,27 @@ impl Sfx {
             Self::ErrorThud => "error_thud.wav",
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_audio_player() -> Option<&'static str> {
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+    static PLAYER: OnceLock<Option<&'static str>> = OnceLock::new();
+    *PLAYER.get_or_init(|| {
+        for bin in ["pw-play", "paplay", "aplay"] {
+            if Command::new(bin)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok()
+            {
+                return Some(bin);
+            }
+        }
+        None
+    })
 }
 
 pub fn play_sfx(sfx: Sfx) {
@@ -95,7 +117,38 @@ pub fn play_sfx(sfx: Sfx) {
         }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        let Some(player) = detect_linux_audio_player() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let base = std::env::var_os("XDG_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let dir = base.join("junimobox_sfx_cache");
+            let _ = std::fs::create_dir_all(&dir);
+            let p = dir.join(sfx.filename());
+            if !p.is_file() {
+                let _ = std::fs::write(&p, sfx.bytes());
+            }
+            let mut cmd = std::process::Command::new(player);
+            if player == "pw-play" {
+                cmd.args(["--volume", "0.65"]);
+            } else if player == "aplay" {
+                cmd.arg("-q");
+            }
+            let _ = cmd
+                .arg(&p)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = sfx.bytes();
     }

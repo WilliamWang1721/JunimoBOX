@@ -286,7 +286,7 @@ pub fn switch_to_english_ime() {
         fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
     }
 
-    // "00000409 " = EN-US English keyboard layout
+    // "00000409\0" = EN-US English keyboard layout
     let klid: Vec<u16> = "00000409\0".encode_utf16().collect();
     unsafe {
         let hkl = LoadKeyboardLayoutW(klid.as_ptr(), KLF_ACTIVATE);
@@ -300,7 +300,42 @@ pub fn switch_to_english_ime() {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+pub fn switch_to_english_ime() {
+    use std::process::{Command, Stdio};
+    std::thread::spawn(|| {
+        if Command::new("fcitx5-remote")
+            .arg("-c")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if Command::new("fcitx-remote")
+            .arg("-c")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let _ = Command::new("ibus")
+            .args(["engine", "xkb:us::eng"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn switch_to_english_ime() {}
 
 /// On Windows, ensures that launching `JunimoBox.exe nxm://...` while an instance is already open
@@ -321,6 +356,45 @@ pub fn windows_single_instance_mutex_already_running() -> bool {
         let h = CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr());
         !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS
     }
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_single_instance_handoff(nxm_urls: &[String]) -> bool {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+
+    let sock_path = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("junimobox.sock");
+
+    if let Ok(mut stream) = UnixStream::connect(&sock_path) {
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+        for url in nxm_urls {
+            let _ = writeln!(stream, "{url}");
+        }
+        let _ = stream.flush();
+        return true;
+    }
+
+    // Stale socket from a previous crash; remove before rebinding.
+    let _ = std::fs::remove_file(&sock_path);
+    if let Ok(listener) = UnixListener::bind(&sock_path) {
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let reader = BufReader::new(stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with("nxm://") {
+                        crate::nexus::enqueue_nxm_url(trimmed);
+                    }
+                }
+            }
+        });
+    }
+    false
 }
 
 #[cfg(not(target_os = "windows"))]

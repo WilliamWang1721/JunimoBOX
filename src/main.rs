@@ -53,12 +53,19 @@ mod wiki;
 mod loading_anim;
 
 fn main() -> eframe::Result {
-    let mut got_nxm = false;
-    for arg in std::env::args().skip(1) {
-        if arg.starts_with("nxm://") {
-            nexus::enqueue_nxm_url(&arg);
-            got_nxm = true;
-        }
+    let nxm_urls: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| arg.starts_with("nxm://"))
+        .collect();
+    let got_nxm = !nxm_urls.is_empty();
+
+    #[cfg(target_os = "linux")]
+    if macos_menu::linux_single_instance_handoff(&nxm_urls) && got_nxm {
+        return Ok(());
+    }
+
+    for url in &nxm_urls {
+        nexus::enqueue_nxm_url(url);
     }
     if macos_menu::windows_single_instance_mutex_already_running() && got_nxm {
         return Ok(());

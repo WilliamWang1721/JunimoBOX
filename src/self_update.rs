@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -152,7 +152,51 @@ fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
             .or_else(|| assets.iter().find(|a| a.name.to_lowercase().ends_with(".exe")))
             .or_else(|| assets.iter().find(|a| a.name.to_lowercase().ends_with(".zip")))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        let want_arch = if cfg!(target_arch = "aarch64") {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        let alt_arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "amd64"
+        };
+        let is_appimage = std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty());
+        let arch_match = |low: &str| low.contains(want_arch) || low.contains(alt_arch);
+        if is_appimage {
+            if let Some(a) = assets
+                .iter()
+                .find(|a| {
+                    let low = a.name.to_lowercase();
+                    low.ends_with(".appimage") && arch_match(&low)
+                })
+            {
+                return Some(a);
+            }
+        }
+        assets
+            .iter()
+            .find(|a| {
+                let low = a.name.to_lowercase();
+                low.ends_with(".tar.gz") && low.contains("linux") && arch_match(&low)
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let low = a.name.to_lowercase();
+                    low.ends_with(".appimage") && arch_match(&low)
+                })
+            })
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    let low = a.name.to_lowercase();
+                    low.ends_with(".tar.gz") && low.contains("linux")
+                })
+            })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         assets.first()
     }
@@ -549,14 +593,91 @@ rm -f {script_self}
         std::process::exit(0);
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        let low = source_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_appimage_src = low.ends_with(".appimage");
+        let is_targz_src = low.ends_with(".tar.gz") || low.ends_with(".tgz");
+        if !is_appimage_src && !is_targz_src {
+            return Err("请选择新版 JunimoBOX 的 .AppImage 或 .tar.gz 更新包".into());
+        }
+
+        let target_exe = std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or(
+                std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?,
+            );
+        let pid = std::process::id();
+        let script_path = std::env::temp_dir().join(format!("junimobox_self_update_{pid}.sh"));
+
+        let script = if is_appimage_src {
+            format!(
+                r#"#!/bin/sh
+sleep 1
+while kill -0 {pid} 2>/dev/null; do sleep 0.2; done
+TARGET={target}
+SRC={src}
+STAGE="$TARGET.updating"
+cp -f "$SRC" "$STAGE" && chmod +x "$STAGE" && mv -f "$STAGE" "$TARGET"
+nohup "$TARGET" >/dev/null 2>&1 &
+rm -f {script_self}
+"#,
+                pid = pid,
+                target = shell_quote(&target_exe),
+                src = shell_quote(source_path),
+                script_self = shell_quote(&script_path),
+            )
+        } else {
+            let stage_dir = std::env::temp_dir().join(format!("junimobox_update_stage_{pid}"));
+            format!(
+                r#"#!/bin/sh
+sleep 1
+while kill -0 {pid} 2>/dev/null; do sleep 0.2; done
+TARGET={target}
+SRC={src}
+STAGE={stage}
+rm -rf "$STAGE" && mkdir -p "$STAGE"
+if tar -xzf "$SRC" -C "$STAGE"; then
+  NEW_BIN=$(find "$STAGE" -maxdepth 3 -type f \( -name "JunimoBOX" -o -name "junimobox" \) | head -n 1)
+  if [ -n "$NEW_BIN" ]; then
+    cp -f "$NEW_BIN" "$TARGET.updating" && chmod +x "$TARGET.updating" && mv -f "$TARGET.updating" "$TARGET"
+  fi
+fi
+rm -rf "$STAGE"
+nohup "$TARGET" >/dev/null 2>&1 &
+rm -f {script_self}
+"#,
+                pid = pid,
+                target = shell_quote(&target_exe),
+                src = shell_quote(source_path),
+                stage = shell_quote(&stage_dir),
+                script_self = shell_quote(&script_path),
+            )
+        };
+
+        fs::write(&script_path, script).map_err(|e| format!("写入 Linux 更新脚本失败: {e}"))?;
+        let _ = Command::new("chmod").arg("+x").arg(&script_path).status();
+        Command::new("/bin/sh")
+            .arg(&script_path)
+            .spawn()
+            .map_err(|e| format!("启动更新守护脚本失败: {e}"))?;
+
+        std::process::exit(0);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = source_path;
         Err("当前系统暂不支持自动覆盖更新".into())
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn shell_quote(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\'', "'\\''");
     format!("'{s}'")
