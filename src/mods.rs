@@ -81,6 +81,7 @@ pub struct ModEntry {
     pub translations: Vec<String>,
     pub attached_translations: Vec<AttachedTranslation>,
     pub is_unmatched_translation: bool,
+    pub search_haystack: String,
 }
 
 #[derive(Debug, Clone)]
@@ -375,6 +376,7 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
         collect_manifests(&path, 0, &mut manifests);
 
         if manifests.is_empty() {
+            let search_haystack = format!("{display_fallback}\0{dir_name}").to_lowercase();
             mods.push(ModEntry {
                 dir_name,
                 path,
@@ -390,6 +392,7 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
                 category: ModCategory::Other,
                 translations: Vec::new(),
                 attached_translations: Vec::new(),
+                search_haystack,
                 is_unmatched_translation: false,
             });
             continue;
@@ -433,13 +436,15 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
         };
 
         let desc = primary.description.clone().unwrap_or_default();
+        let author = primary.author.clone().unwrap_or_default();
         let category = classify_mod(&name, &desc, &path, &required_deps);
+        let search_haystack = format!("{name}\0{author}\0{dir_name}").to_lowercase();
         mods.push(ModEntry {
             dir_name,
             path,
             enabled,
             name,
-            author: primary.author.clone().unwrap_or_default(),
+            author,
             version: format_version(primary.version.as_ref()),
             description: desc,
             unique_ids,
@@ -449,13 +454,14 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
             category,
             translations: Vec::new(),
             attached_translations: Vec::new(),
+            search_haystack,
             is_unmatched_translation: false,
         });
     }
 
     merge_translation_mods(&mut mods);
     recompute_missing_deps(&mut mods);
-    mods.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    mods.sort_by_key(|a| a.name.to_lowercase());
     mods
 }
 
@@ -1316,6 +1322,7 @@ mod tests {
             translations: Vec::new(),
             attached_translations: Vec::new(),
             is_unmatched_translation: false,
+            search_haystack: String::new(),
         }];
         recompute_missing_deps(&mut mods);
         assert_eq!(mods[0].missing_deps, vec!["Pathoschild.ContentPatcher"]);

@@ -1323,7 +1323,7 @@ pub fn inspect_companion_status(game_dir: Option<&Path>) -> CompanionInstallStat
 pub enum GatewayRequest {
     PollState { since_seq: u64 },
     TestConnection,
-    ApplyGodEdit(GodEditPayload),
+    ApplyGodEdit(Box<GodEditPayload>),
     GiveItem(GiveItemPayload),
     FetchGameItems,
     SendCommand(UnifiedCommandPayload),
@@ -1335,7 +1335,7 @@ pub enum GatewayRequest {
 
 pub enum CompanionEvent {
     StateUpdated {
-        state: RawGameState,
+        state: Box<RawGameState>,
         latency_ms: u32,
         via_push: bool,
     },
@@ -1459,7 +1459,7 @@ impl CompanionGatewayClient {
                                     let _ = evt_tx.send(CompanionEvent::PollUnchanged { latency_ms });
                                 } else if let Ok(state) = resp.into_json::<RawGameState>() {
                                     let _ = evt_tx.send(CompanionEvent::StateUpdated {
-                                        state,
+                                        state: Box::new(state),
                                         latency_ms,
                                         via_push: false,
                                     });
@@ -1681,7 +1681,7 @@ impl CompanionGatewayClient {
                     if reader.read_exact(&mut body).is_ok() {
                         if let Ok(state) = serde_json::from_slice::<RawGameState>(&body) {
                             let _ = evt_tx.send(CompanionEvent::StateUpdated {
-                                state,
+                                state: Box::new(state),
                                 latency_ms: 1,
                                 via_push: true,
                             });
@@ -1720,7 +1720,7 @@ impl CompanionGatewayClient {
     }
 
     pub fn send_god_edit(&self, payload: GodEditPayload) {
-        let _ = self.req_tx.send(GatewayRequest::ApplyGodEdit(payload));
+        let _ = self.req_tx.send(GatewayRequest::ApplyGodEdit(Box::new(payload)));
     }
 
     pub fn give_item(&self, payload: GiveItemPayload) {
@@ -1773,7 +1773,7 @@ impl CompanionGatewayClient {
                     if *via_push {
                         self.push_events_count += 1;
                     }
-                    self.live_state = Some(state.clone());
+                    self.live_state = Some((**state).clone());
                 }
                 CompanionEvent::PollUnchanged { latency_ms } => {
                     self.connected = true;

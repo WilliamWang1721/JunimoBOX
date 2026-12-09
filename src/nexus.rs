@@ -587,7 +587,7 @@ xm\shell\open\command", "/ve", "/d", &open_cmd, "/f"],
         fs::create_dir_all(&apps_dir).map_err(|e| format!("创建桌面应用目录失败: {e}"))?;
 
         let desktop_file = apps_dir.join("junimobox-nxm.desktop");
-        let exec_escaped = exec_path.display().to_string().replace('"', "\"");
+        let exec_escaped = exec_path.display().to_string().replace('"', "\\\"");
         let desktop_body = format!(
             "[Desktop Entry]\nType=Application\nName=JunimoBOX\nComment=Stardew Valley Mod Manager (NXM Handler)\nExec=\"{exec_escaped}\" %u\nMimeType=x-scheme-handler/nxm;\nCategories=Game;Utility;\nNoDisplay=true\nTerminal=false\n"
         );

@@ -40,16 +40,8 @@ const JUNIMO_COLORS: [Color32; 5] = [
 ];
 
 /// Simplified Chinese / English pair; Traditional is derived automatically.
-pub(super) fn t(zh: &'static str, en: &'static str) -> String {
-    match i18n::active_lang() {
-        AppLang::ZhHans => zh.to_string(),
-        AppLang::ZhHant => i18n::to_zh_hant(zh),
-        AppLang::En => en.to_string(),
-        _ => {
-            let loc = i18n::localize_str(zh);
-            if loc.as_ref() != zh { loc.into_owned() } else { en.to_string() }
-        }
-    }
+pub(super) fn t(zh: &'static str, en: &'static str) -> std::borrow::Cow<'static, str> {
+    i18n::tr_pair(zh, en)
 }
 
 // ============================================================================
@@ -267,7 +259,7 @@ impl JunimoApp {
         }
     }
 
-    fn ob_texts(&self, step: usize) -> (String, String) {
+    fn ob_texts(&self, step: usize) -> (std::borrow::Cow<'static, str>, std::borrow::Cow<'static, str>) {
         match step {
             0 => (
                 t("嗨，欢迎来到祝尼魔盒子！", "Hi, welcome to JunimoBOX!"),
@@ -470,7 +462,7 @@ impl JunimoApp {
         let done = shown >= n_total;
         let font = FontId::new(16.0, FontFamily::Proportional);
         let wrap = ui.available_width() - 16.0;
-        let full = ui.painter().layout(line.clone(), font.clone(), INK_PRIMARY, wrap);
+        let full = ui.painter().layout(line.to_string(), font.clone(), INK_PRIMARY, wrap);
         let (text_rect, tresp) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), full.size().y + 2.0), Sense::click());
         let visible: String = line.chars().take(shown.min(n_total)).collect();
@@ -1068,7 +1060,7 @@ impl JunimoApp {
                 (t("未安装", "Missing"), PARCHMENT_DIM, INK_MUTED)
             };
             let chip_font = FontId::new(11.5, FontFamily::Proportional);
-            let chip_g = clip.layout_no_wrap(chip_txt, chip_font, chip_fg.gamma_multiply(e));
+            let chip_g = clip.layout_no_wrap(chip_txt.into_owned(), chip_font, chip_fg.gamma_multiply(e));
             let chip = Rect::from_min_size(
                 Pos2::new(banner.right() - 12.0 - chip_g.size().x - 12.0, banner.top() + 8.0 + dy),
                 Vec2::new(chip_g.size().x + 12.0, 18.0),
@@ -1353,7 +1345,7 @@ impl JunimoApp {
         let smapi_ok = self.paths.smapi_bin.is_some();
         let items = [
             (self.paths.game_dir.is_some(), t("游戏", "Game")),
-            (smapi_ok, "SMAPI".to_string()),
+            (smapi_ok, std::borrow::Cow::Borrowed("SMAPI")),
             (self.config.enable_companion_mod, t("小帮手", "Helper")),
             (true, t("自动备份", "Backups")),
         ];
@@ -1645,17 +1637,17 @@ fn middle_ellipsis(s: &str, max: usize) -> String {
 }
 
 fn env_hw_summary(rep: &EnvCheckReport) -> String {
-    let ram = rep.total_ram_gb.map(|g| format!("{g:.1} GB")).unwrap_or_else(|| t("未知", "unknown"));
+    let ram = rep.total_ram_gb.map(|g| format!("{g:.1} GB")).unwrap_or_else(|| t("未知", "unknown").into_owned());
     let disk = match &rep.storage {
         Some(st) => {
             let io = match (st.read_mb_s, st.write_mb_s) {
                 (Some(r), Some(w)) => format!("{} {r:.0} MB/s · {} {w:.0} MB/s", t("读", "read"), t("写", "write")),
                 (Some(r), None) => format!("{} {r:.0} MB/s", t("读", "read")),
-                _ => t("只读卷", "read-only volume"),
+                _ => t("只读卷", "read-only volume").into_owned(),
             };
             format!("{} · {io}", st.link_speed_label)
         }
-        None => t("未检测到磁盘信息", "no disk info"),
+        None => t("未检测到磁盘信息", "no disk info").into_owned(),
     };
     format!("{} {} · {} {ram} · {disk}", rep.cpu_cores, t("核 CPU", "CPU cores"), t("内存", "RAM"))
 }
@@ -1795,7 +1787,7 @@ pub(super) fn check_chip(ui: &mut egui::Ui, label: &str, ok: bool) {
 }
 
 /// Row of equal picture tiles (icon + short caption).
-fn icon_tiles(ui: &mut egui::Ui, items: &[(PixelIcon, String)], time: f32, faded: bool) {
+fn icon_tiles(ui: &mut egui::Ui, items: &[(PixelIcon, std::borrow::Cow<'static, str>)], time: f32, faded: bool) {
     let n = items.len().max(1);
     let gap = 10.0;
     let cw = ((ui.available_width() - gap * (n - 1) as f32) / n as f32).floor();
@@ -1985,10 +1977,10 @@ fn paint_farm_scene(p: &egui::Painter, s: Rect, phase: f32, time: f32, season: S
             let tw = 0.55 + 0.45 * (time * (1.2 + (h % 3) as f32) + i as f32).sin();
             let a = (night * tw * 255.0) as u8;
             let c = Color32::from_rgba_unmultiplied(255, 250, 220, a);
-            if h % 9 == 0 {
+            if h.is_multiple_of(9) {
                 twinkle(&mut sh, Pos2::new(x, y), 3.0, c);
             } else {
-                let sz = if h % 3 == 0 { 3.0 } else { 2.0 };
+                let sz = if h.is_multiple_of(3) { 3.0 } else { 2.0 };
                 sh.xywh(x.floor(), y.floor(), sz, sz, c);
             }
         }
@@ -2125,28 +2117,28 @@ fn paint_farm_scene(p: &egui::Painter, s: Rect, phase: f32, time: f32, season: S
     let mut ty = gy + 6.0;
     let mut row = 0u32;
     while ty < s.bottom() {
-        let mut tx = s.left() + if row % 2 == 0 { 0.0 } else { 8.0 };
+        let mut tx = s.left() + if row.is_multiple_of(2) { 0.0 } else { 8.0 };
         let mut col = 0u32;
         while tx < s.right() {
             let h = hash32(col.wrapping_mul(31).wrapping_add(row.wrapping_mul(977)));
-            if h % 5 == 0 {
+            if h.is_multiple_of(5) {
                 sh.xywh(tx + 3.0, ty + 4.0, 1.0, 3.0, grass_dk);
                 sh.xywh(tx + 5.0, ty + 3.0, 1.0, 4.0, grass_dk);
             }
             match season {
-                Season::Spring if h % 13 == 0 => {
+                Season::Spring if h.is_multiple_of(13) => {
                     let c = if h & 0x100 != 0 { BLOSSOM_PINK } else { GOLD_HI };
                     sh.xywh(tx + 8.0, ty + 6.0, 3.0, 3.0, tint(c));
                     sh.xywh(tx + 9.0, ty + 7.0, 1.0, 1.0, tint(Color32::WHITE));
                 }
-                Season::Summer if h % 17 == 0 => {
+                Season::Summer if h.is_multiple_of(17) => {
                     sh.xywh(tx + 8.0, ty + 6.0, 3.0, 3.0, tint(GOLD_HI));
                 }
-                Season::Fall if h % 9 == 0 => {
+                Season::Fall if h.is_multiple_of(9) => {
                     let c = if h & 0x100 != 0 { AUTUMN_ORANGE } else { AUTUMN_RED };
                     sh.xywh(tx + 7.0, ty + 7.0, 4.0, 2.0, tint(c));
                 }
-                Season::Winter if h % 7 == 0 => {
+                Season::Winter if h.is_multiple_of(7) => {
                     sh.xywh(tx + 6.0, ty + 7.0, 4.0, 1.0, tint(ICE_BLUE));
                 }
                 _ => {}

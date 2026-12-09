@@ -46,18 +46,14 @@ fn detect_linux_audio_player() -> Option<&'static str> {
     use std::sync::OnceLock;
     static PLAYER: OnceLock<Option<&'static str>> = OnceLock::new();
     *PLAYER.get_or_init(|| {
-        for bin in ["pw-play", "paplay", "aplay"] {
-            if Command::new(bin)
+        ["pw-play", "paplay", "aplay"].into_iter().find(|&bin| {
+            Command::new(bin)
                 .arg("--version")
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
                 .is_ok()
-            {
-                return Some(bin);
-            }
-        }
-        None
+        })
     })
 }
 

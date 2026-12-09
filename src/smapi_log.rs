@@ -604,7 +604,7 @@ fn split_loaded_mod_line(msg: &str) -> (String, String) {
 }
 
 fn strip_trailing_version(s: &str) -> String {
-    let parts: Vec<&str> = s.trim().split_whitespace().collect();
+    let parts: Vec<&str> = s.split_whitespace().collect();
     if parts.len() >= 2
         && parts
             .last()

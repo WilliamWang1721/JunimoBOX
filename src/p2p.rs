@@ -192,7 +192,7 @@ pub enum P2pEvent {
         transport: CoopTransportMode,
     },
     Status(String),
-    PeerUpdated(PeerHandshakeSnapshot),
+    PeerUpdated(Box<PeerHandshakeSnapshot>),
     PeerDisconnected {
         peer: SocketAddr,
         reason: String,
@@ -915,7 +915,7 @@ fn run_coop_worker(
                     let session = PeerSession::new(addr, is_host, mods_chunks.clone());
                     let snap = session.snapshot();
                     peers.insert(addr, session);
-                    let _ = tx.send(P2pEvent::PeerUpdated(snap));
+                    let _ = tx.send(P2pEvent::PeerUpdated(Box::new(snap)));
                     let _ = tx.send(P2pEvent::Status(format!(
                         "正在向 {addr} 建立连接并发起 JunimoBox 握手…"
                     )));
@@ -933,7 +933,7 @@ fn run_coop_worker(
                                 let pkt = p.seal_or_plain(PKT_ADMIT, &payload);
                                 let _ = sock.send_to(&pkt, addr);
                             }
-                            let _ = tx.send(P2pEvent::PeerUpdated(p.snapshot()));
+                            let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
                             let _ = tx.send(P2pEvent::Connected {
                                 peer: addr,
                                 rtt_ms: p.rtt_ms,
@@ -1055,7 +1055,7 @@ fn run_coop_worker(
             if p.crypto_confirmed {
                 if p.active_send.is_none() {
                     if let Some((fid, name, bytes)) = p.send_queue.pop_front() {
-                        let total = ((bytes.len() + CHUNK_SIZE - 1) / CHUNK_SIZE).max(1) as u32;
+                        let total = (bytes.len().div_ceil(CHUNK_SIZE)).max(1) as u32;
                         p.active_send = Some((fid, name, bytes, 0, total, Instant::now() - Duration::from_secs(1)));
                     }
                 }
@@ -1117,7 +1117,7 @@ fn run_coop_worker(
                         session.transport_up = true;
                         let snap = session.snapshot();
                         peers.insert(from, session);
-                        let _ = tx.send(P2pEvent::PeerUpdated(snap));
+                        let _ = tx.send(P2pEvent::PeerUpdated(Box::new(snap)));
                     } else {
                         let reject = HandshakeAdmit {
                             admitted: false,
@@ -1142,13 +1142,13 @@ fn run_coop_worker(
                         if !p.transport_up {
                             p.transport_up = true;
                             p.rtt_ms = p.started_at.elapsed().as_millis().min(999) as u64;
-                            let _ = tx.send(P2pEvent::PeerUpdated(p.snapshot()));
+                            let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
                         }
                     } else if tag == PKT_ACK {
                         if !p.transport_up {
                             p.transport_up = true;
                             p.rtt_ms = p.last_punch.elapsed().as_millis().min(999) as u64;
-                            let _ = tx.send(P2pEvent::PeerUpdated(p.snapshot()));
+                            let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
                         }
                     } else if tag == PKT_HELLO {
                         if let Ok(remote_hello) = serde_json::from_slice::<HandshakeHello>(&buf[4..n]) {
@@ -1194,7 +1194,7 @@ fn run_coop_worker(
                                     };
                                 }
                             }
-                            let _ = tx.send(P2pEvent::PeerUpdated(p.snapshot()));
+                            let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
                         }
                     } else if tag == PKT_HELLO_ACK {
                         if let Ok(ack) = serde_json::from_slice::<HandshakeAck>(&buf[4..n]) {
@@ -1242,7 +1242,7 @@ fn run_coop_worker(
                                     };
                                 }
                             }
-                            let _ = tx.send(P2pEvent::PeerUpdated(p.snapshot()));
+                            let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
                         }
                     } else if tag == PKT_MODS_CHUNK && p.crypto_confirmed {
                         if let Some(raw) = p.open_or_plain(PKT_MODS_CHUNK, &buf[4..n]) {
@@ -1303,7 +1303,7 @@ fn run_coop_worker(
                                                 local_join_hint: "请在星露谷内正常开启「合作 → 主持游戏」（默认 UDP 24642）".into(),
                                             });
                                         }
-                                        let _ = tx.send(P2pEvent::PeerUpdated(p.snapshot()));
+                                        let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
                                     }
                                 }
                             }
@@ -1331,7 +1331,7 @@ fn run_coop_worker(
                                 } else {
                                     p.rejected_reason = Some(admit.reason);
                                 }
-                                let _ = tx.send(P2pEvent::PeerUpdated(p.snapshot()));
+                                let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
                             }
                         }
                     } else if tag == PKT_BYE {

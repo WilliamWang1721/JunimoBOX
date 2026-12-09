@@ -2111,6 +2111,7 @@ impl JunimoApp {
                     }
                     P2pEvent::Status(s) => self.p2p_status = s,
                     P2pEvent::PeerUpdated(snap) => {
+                        let snap = *snap;
                         let addr = snap.peer_addr;
                         if let Some(existing) = self.coop_peers.iter_mut().find(|p| p.peer_addr == addr) {
                             *existing = snap;
@@ -2542,6 +2543,7 @@ impl JunimoApp {
                 translations: Vec::new(),
                 attached_translations: Vec::new(),
                 is_unmatched_translation: false,
+                search_haystack: String::new(),
             }
         } else {
             self.mod_settings_dir = None;
@@ -2908,7 +2910,11 @@ impl JunimoApp {
                 } else if i.key_pressed(Key::Num6) {
                     self.view = ActiveView::Editor;
                 } else if i.key_pressed(Key::Num7) {
-                    self.view = ActiveView::Editor;
+                    self.view = ActiveView::Studio;
+                } else if i.key_pressed(Key::Num8) {
+                    self.view = ActiveView::Wiki;
+                } else if i.key_pressed(Key::Num9) {
+                    self.view = ActiveView::Guide;
                 }
             }
         });
@@ -3713,20 +3719,24 @@ impl JunimoApp {
     /// Compressed, high-density-content MOD Library with Grid/List mode, Nexus thumbnails, categories,
     /// merged Chinese translations, custom search box, square "查更新" & "添加" buttons, and inline flowchart chain!
     fn render_mods_view(&mut self, ui: &mut egui::Ui) {
-        let visible_mods_iter = || {
-            self.mods
-                .iter()
-                .filter(|m| !is_smapi_builtin_mod(m))
-        };
-        let main_mods_iter = || {
-            visible_mods_iter().filter(|m| m.category != ModCategory::Framework && !m.is_unmatched_translation)
-        };
-        let total = main_mods_iter().count();
-        let enabled_cnt = main_mods_iter().filter(|m| m.enabled).count();
-        let issue_cnt = visible_mods_iter().filter(|m| !m.missing_deps.is_empty()).count();
-        let upd_cnt = visible_mods_iter()
-            .filter(|m| self.available_updates.contains_key(&m.dir_name))
-            .count();
+        let (mut total, mut enabled_cnt, mut issue_cnt, mut upd_cnt) = (0usize, 0usize, 0usize, 0usize);
+        for m in &self.mods {
+            if is_smapi_builtin_mod(m) {
+                continue;
+            }
+            if m.category != ModCategory::Framework && !m.is_unmatched_translation {
+                total += 1;
+                if m.enabled {
+                    enabled_cnt += 1;
+                }
+            }
+            if !m.missing_deps.is_empty() {
+                issue_cnt += 1;
+            }
+            if self.available_updates.contains_key(&m.dir_name) {
+                upd_cnt += 1;
+            }
+        }
 
         let _gap = 8.0;
 
@@ -3831,9 +3841,11 @@ impl JunimoApp {
 
         // Highlighted Missing Dependencies Alert Bar (covers both enabled & disabled mods, with 1-click install!)
         let mut missing_map: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
-        for m in &self.mods {
-            for dep in &m.missing_deps {
-                *missing_map.entry(dep.clone()).or_insert(0) += 1;
+        if issue_cnt > 0 {
+            for m in &self.mods {
+                for dep in &m.missing_deps {
+                    *missing_map.entry(dep.clone()).or_insert(0) += 1;
+                }
             }
         }
         if !missing_map.is_empty() {
@@ -4118,11 +4130,15 @@ impl JunimoApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                     pixel_badge(ui, &onboarding::t("标签", "Tags"), HONEY_SOFT, WOOD_DARK);
-                    let tags = self.mod_org.tags.clone();
-                    for tag in tags {
+                    let mut next_tag: Option<Option<String>> = None;
+                    for tag in &self.mod_org.tags {
                         let active = self.tag_filter.as_deref() == Some(tag.id.as_str());
                         let bg = Color32::from_rgb(tag.color[0], tag.color[1], tag.color[2]);
-                        let lbl = if active { format!("✓ {}", tag.name) } else { tag.name.clone() };
+                        let lbl: std::borrow::Cow<'_, str> = if active {
+                            std::borrow::Cow::Owned(format!("✓ {}", tag.name))
+                        } else {
+                            std::borrow::Cow::Borrowed(tag.name.as_str())
+                        };
                         let resp = pixel_badge(
                             ui,
                             &lbl,
@@ -4132,8 +4148,11 @@ impl JunimoApp {
                         .interact(egui::Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand);
                         if resp.clicked() {
-                            self.tag_filter = if active { None } else { Some(tag.id) };
+                            next_tag = Some(if active { None } else { Some(tag.id.clone()) });
                         }
+                    }
+                    if let Some(nt) = next_tag {
+                        self.tag_filter = nt;
                     }
                 });
             }
@@ -4157,12 +4176,8 @@ impl JunimoApp {
                     FilterTab::Updatable => self.available_updates.contains_key(&m.dir_name),
                 };
                 let cat_ok = self.category_filter.map(|c| m.category == c).unwrap_or(true);
-                let mkey = m
-                    .unique_ids
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| m.dir_name.clone());
-                let meta = self.mod_org.get_meta(&mkey);
+                let mkey = m.unique_ids.first().map(|s| s.as_str()).unwrap_or(&m.dir_name);
+                let meta = self.mod_org.get_meta(mkey);
                 let custom_cat_ok = match &self.custom_cat_filter {
                     None => true,
                     Some(cf) => meta.and_then(|x| x.custom_category.as_deref()) == Some(cf.as_str()),
@@ -4171,10 +4186,7 @@ impl JunimoApp {
                     None => true,
                     Some(tf) => meta.map(|x| x.tags.iter().any(|t| t == tf)).unwrap_or(false),
                 };
-                let q_ok = query.is_empty()
-                    || m.name.to_lowercase().contains(&query)
-                    || m.author.to_lowercase().contains(&query)
-                    || m.dir_name.to_lowercase().contains(&query);
+                let q_ok = query.is_empty() || m.search_haystack.contains(&query);
                 tab_ok && cat_ok && custom_cat_ok && tag_ok && q_ok
             })
             .map(|(i, _)| i)
@@ -4188,10 +4200,7 @@ impl JunimoApp {
             .filter(|(_, m)| {
                 !is_smapi_builtin_mod(m)
                     && m.category == ModCategory::Framework
-                    && (query.is_empty()
-                        || m.name.to_lowercase().contains(&query)
-                        || m.author.to_lowercase().contains(&query)
-                        || m.dir_name.to_lowercase().contains(&query))
+                    && (query.is_empty() || m.search_haystack.contains(&query))
             })
             .map(|(i, _)| i)
             .collect();
@@ -4321,7 +4330,7 @@ impl JunimoApp {
                                         self.thumb_mgr.request(nid, &self.config.nexus_api_key);
                                     }
                                 }
-                                let has_upd = self.available_updates.get(&m.dir_name).is_some();
+                                let has_upd = self.available_updates.contains_key(&m.dir_name);
                                 let cat_color = category_color(m.category);
                                 let fill = if m.enabled { PARCHMENT_INPUT } else { Color32::from_rgb(220, 206, 182) };
                                 let is_card_sel = self.multi_select_mode && self.selected_mod_dirs.contains(&m.dir_name);
@@ -7945,7 +7954,7 @@ impl JunimoApp {
                                             DepNodeState::Missing => {
                                                 pixel_badge(ui, "未安装", BERRY_SOFT, BERRY_WARN);
                                                 ui.label(RichText::new(&node.id_or_name).size(13.0).strong().color(BERRY_WARN));
-                                                if let Some(ce) = self.compat_db.lookup_any(&[node.id_or_name.clone()]) {
+                                                if let Some(ce) = self.compat_db.lookup_any(std::slice::from_ref(&node.id_or_name)) {
                                                     pixel_badge(ui, ce.status.label_cn(), HONEY_SOFT, WOOD_DARK);
                                                 }
                                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -9066,7 +9075,7 @@ impl JunimoApp {
                                     let _ = archive_mod_version(&mkey, &cur_ver, &cur_path);
                                     self.version_mgr_list = list_stored_versions(&mkey);
                                     if let Some(files) = rfd::FileDialog::new()
-                                        .set_title(&format!("选择 {mname} 的新版压缩包"))
+                                        .set_title(format!("选择 {mname} 的新版压缩包"))
                                         .add_filter("Mod 压缩包", &["zip", "7z", "rar", "gz", "tgz", "xz", "tar"])
                                         .pick_files()
                                     {
@@ -9298,7 +9307,7 @@ impl JunimoApp {
                 self.essential_selected.clear();
             }
             let btn_lbl = if pending.is_empty() {
-                onboarding::t("请选择要安装的前置", "Select mods to install")
+                onboarding::t("请选择要安装的前置", "Select mods to install").into_owned()
             } else {
                 format!("{} ({})", onboarding::t("一键安装所选", "Install Selected"), pending.len())
             };

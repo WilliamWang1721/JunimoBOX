@@ -98,7 +98,7 @@ fn home_tile_label(id: &str) -> String {
         "gmcm" => ("模组配置", "Mod Configs"),
         _ => return id.to_string(),
     };
-    super::onboarding::t(zh, en)
+    super::onboarding::t(zh, en).into_owned()
 }
 
 fn ink_on(fill: Color32) -> (Color32, Color32, Option<Color32>) {

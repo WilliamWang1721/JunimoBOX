@@ -12,6 +12,7 @@ pub struct SlimReport {
 /// 1. Empty/orphan `<modData />` or `<modData></modData>` blocks left behind by uninstalled mods
 /// 2. Corrupted/null `<Item xsi:nil="true" />` bloat entries in storage/debris lists
 /// 3. Redundant whitespace between XML tags
+///
 /// Always creates a safety backup snapshot before writing back.
 pub fn slim_stardew_save(
     saves_root: &Path,

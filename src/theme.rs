@@ -285,7 +285,7 @@ pub fn season_garland(s: &mut PixelShapes, r: Rect, season: crate::seasons::Seas
                 // Glint on the drift
                 s.xywh(x + w * 0.35, top - 1.0, 1.0, 1.0, ICE_BLUE);
                 // Icicles hanging inside the frame
-                if h % 3 == 0 {
+                if h.is_multiple_of(3) {
                     let ix = (x + w * 0.6).floor();
                     let il = 3.0 + ((h >> 9) % 4) as f32;
                     s.xywh(ix, top + 4.0, 2.0, il, ICE_BLUE);
@@ -727,7 +727,7 @@ pub fn paint_sidebar_wood_grain(ui: &Ui) {
         let ph = plank_h.min(r.bottom() - y);
         sh.rect(
             Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(r.width(), ph)),
-            if row % 2 == 0 { WOOD_BAR_BG } else { light_plank },
+            if row.is_multiple_of(2) { WOOD_BAR_BG } else { light_plank },
         );
         sh.xywh(r.left(), y, r.width(), 2.0, WOOD_PLANK_LINE);
         sh.xywh(r.left(), y + 2.0, r.width(), 1.0, seam_hi);
@@ -855,7 +855,7 @@ pub fn paint_desk_pattern(ui: &Ui) {
             sh.xywh(gx.floor(), gy, 14.0 + ((g >> 4) % 46) as f32, 1.0, grain);
         }
         // Occasional wood knot
-        if h % 3 == 0 {
+        if h.is_multiple_of(3) {
             let kx = (r.left() + ((h >> 6) % 10_000) as f32 / 10_000.0 * (r.width() - 20.0)).floor();
             let ky = y + 12.0 + ((h >> 3) % 8) as f32;
             sh.xywh(kx, ky, 6.0, 2.0, mix(base, WOOD_MID, 0.30));
@@ -2257,7 +2257,7 @@ pub fn sidebar_garden_strip(ui: &mut Ui, width: f32) {
                 c.xywh(cx + 6.0, base_y - 13.0, 2.0, 13.0, JUNIMO_GREEN);
                 c.xywh(cx + 3.0, base_y - 7.0, 3.0, 2.0, JUNIMO_HI);
                 c.xywh(cx + 8.0, base_y - 9.0, 3.0, 2.0, JUNIMO_HI);
-                if k % 2 == 0 {
+                if k.is_multiple_of(2) {
                     // Sunflower
                     c.xywh(cx + 3.0, base_y - 18.0, 8.0, 6.0, GOLD_COIN);
                     c.xywh(cx + 4.0, base_y - 17.0, 6.0, 4.0, GOLD_HI);
