@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="docs/images/hero-banner.jpg" alt="主题盒子 · 星露谷物语助手" width="100%" />
+<img src="docs/images/hero-banner.jpg" alt="祝尼魔盒子 · 星露谷物语助手" width="100%" />
 
-# 主题盒子 (JunimoBOX)
+# 祝尼魔盒子 (JunimoBOX)
 
 **为《星露谷物语》打造的跨平台像素风全能 Mod 管理器、实时农场看板与加密联机助手**
 

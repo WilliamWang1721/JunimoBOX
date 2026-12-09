@@ -903,10 +903,19 @@ pub fn locate_companion_source_dir() -> Option<PathBuf> {
 /// Best-effort on-demand build when running from a source tree without a prebuilt DLL
 /// and the user has the .NET SDK + Stardew Valley installed locally.
 fn try_build_companion_on_demand(game_dir: &Path) -> Option<PathBuf> {
-    let csproj = PathBuf::from("companion_mod/JunimoBox.Companion.csproj");
-    if !csproj.is_file() {
-        return None;
+    let mut src_candidates = vec![PathBuf::from("companion_mod")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(contents) = exe.parent().and_then(|p| p.parent()) {
+            src_candidates.push(contents.join("Resources/Companion/src"));
+        }
+        if let Some(dir) = exe.parent() {
+            src_candidates.push(dir.join("Companion/src"));
+        }
     }
+    let src_dir = src_candidates
+        .into_iter()
+        .find(|d| d.join("JunimoBox.Companion.csproj").is_file())?;
+
     let dotnet = ["dotnet", "/opt/homebrew/bin/dotnet", "/usr/local/share/dotnet/dotnet"]
         .into_iter()
         .find(|bin| {
@@ -916,14 +925,31 @@ fn try_build_companion_on_demand(game_dir: &Path) -> Option<PathBuf> {
                 .map(|o| o.status.success())
                 .unwrap_or(false)
         })?;
+
+    // Copy C# source into a writable temp directory so building works even inside a read-only .app bundle
+    let build_dir = std::env::temp_dir().join("junimobox_companion_build");
+    let _ = fs::create_dir_all(&build_dir);
+    for fname in [
+        "JunimoBox.Companion.csproj",
+        "ModEntry.cs",
+        "IGenericModConfigMenuApi.cs",
+        "manifest.json",
+        "THIRD_PARTY_NOTICES.md",
+    ] {
+        let from = src_dir.join(fname);
+        if from.is_file() {
+            let _ = fs::copy(&from, build_dir.join(fname));
+        }
+    }
+    let csproj = build_dir.join("JunimoBox.Companion.csproj");
     let game_arg = format!("-p:GamePath={}", game_dir.display());
     let ok = std::process::Command::new(dotnet)
-        .args(["build", "companion_mod/JunimoBox.Companion.csproj", "-c", "Release", &game_arg])
+        .args(["build", &csproj.to_string_lossy(), "-c", "Release", &game_arg])
         .status()
         .map(|st| st.success())
         .unwrap_or(false);
     if ok {
-        let out_dir = PathBuf::from("companion_mod/bin/Release/net6.0");
+        let out_dir = build_dir.join("bin/Release/net6.0");
         if out_dir.join(COMPANION_DLL).is_file() {
             return Some(out_dir);
         }

@@ -270,7 +270,7 @@ impl JunimoApp {
     fn ob_texts(&self, step: usize) -> (String, String) {
         match step {
             0 => (
-                t("嗨，欢迎来到主题盒子！", "Hi, welcome to JunimoBOX!"),
+                t("嗨，欢迎来到祝尼魔盒子！", "Hi, welcome to JunimoBOX!"),
                 t(
                     "我是祝尼魔，以后由我来帮你打理星露谷的 Mod。跟着我走几步就好～",
                     "I'm a Junimo, and I'll look after your Stardew mods from now on. Just follow me for a few steps~",
@@ -615,8 +615,8 @@ impl JunimoApp {
         let rot_idx = ((time / 2.2) as usize) % langs.len();
         let rot_lang = langs[rot_idx];
         let rot_hello = match rot_lang {
-            AppLang::ZhHans => "简体中文 · 欢迎使用主题盒子",
-            AppLang::ZhHant => "繁體中文 · 歡迎使用主題盒子",
+            AppLang::ZhHans => "简体中文 · 欢迎使用祝尼魔盒子",
+            AppLang::ZhHant => "繁體中文 · 歡迎使用祝尼魔盒子",
             AppLang::En => "English · Welcome to JunimoBOX",
             AppLang::Fr => "Français · Bienvenue sur JunimoBOX",
             AppLang::Ru => "Русский · Добро пожаловать в JunimoBOX",

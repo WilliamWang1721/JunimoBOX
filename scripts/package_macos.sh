@@ -81,7 +81,9 @@ if [ -z "$DOTNET_BIN" ] && [ -x "/usr/local/share/dotnet/dotnet" ]; then DOTNET_
 COMPANION_DLL_SRC=""
 if [ -n "$DOTNET_BIN" ] && [ -f "companion_mod/JunimoBox.Companion.csproj" ]; then
   GAME_PATH_ARG=""
-  for candidate_game in     "${STARDEW_GAME_PATH:-}"     "$HOME/Library/Application Support/Steam/steamapps/common/Stardew Valley/Contents/MacOS"     "/Applications/Stardew Valley.app/Contents/MacOS"; do
+  for candidate_game in     "${STARDEW_GAME_PATH:-}"     "$HOME/Library/Application Support/Steam/steamapps/common/Stardew Valley/Contents/MacOS"     "/Applications/Stardew Valley.app/Contents/MacOS" \
+    /Volumes/*/SteamLibrary/steamapps/common/"Stardew Valley"/Contents/MacOS \
+    /Volumes/*/Steam/steamapps/common/"Stardew Valley"/Contents/MacOS; do
     if [ -n "$candidate_game" ] && [ -f "$candidate_game/Stardew Valley.dll" ]; then
       GAME_PATH_ARG="-p:GamePath=$candidate_game"
       break
@@ -100,11 +102,12 @@ if [ -z "$COMPANION_DLL_SRC" ] && [ -f "companion_mod/prebuilt/JunimoBox.Compani
   echo "Using checked-in prebuilt JunimoBox.Companion.dll"
   COMPANION_DLL_SRC="companion_mod/prebuilt/JunimoBox.Companion.dll"
 fi
+mkdir -p "$APP_BUNDLE/Contents/Resources/Companion/src"
+cp companion_mod/JunimoBox.Companion.csproj companion_mod/ModEntry.cs companion_mod/IGenericModConfigMenuApi.cs companion_mod/manifest.json companion_mod/THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/Companion/src/" 2>/dev/null || true
+cp companion_mod/manifest.json "$APP_BUNDLE/Contents/Resources/Companion/"
+cp companion_mod/THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/Companion/"
 if [ -n "$COMPANION_DLL_SRC" ]; then
-  mkdir -p "$APP_BUNDLE/Contents/Resources/Companion"
   cp "$COMPANION_DLL_SRC" "$APP_BUNDLE/Contents/Resources/Companion/JunimoBox.Companion.dll"
-  cp companion_mod/manifest.json "$APP_BUNDLE/Contents/Resources/Companion/"
-  cp companion_mod/THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/Companion/"
 else
   echo "WARNING: JunimoBox.Companion.dll was NOT bundled! Run 'dotnet build companion_mod/JunimoBox.Companion.csproj -c Release' on a machine with Stardew Valley and commit companion_mod/prebuilt/JunimoBox.Companion.dll." >&2
 fi

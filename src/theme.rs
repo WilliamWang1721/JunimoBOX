@@ -1051,12 +1051,18 @@ pub fn show_pixel_toast_at(ctx: &egui::Context, msg: &str, is_err: bool, x_offse
                     bottom: 11,
                 })
                 .show(ui, |ui| {
+                    ui.set_max_width(max_toast_w);
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         draw_pixel_icon(ui, if is_err { PixelIcon::Alert } else { PixelIcon::Junimo }, 2.0);
-                        ui.add_space(2.0);
-                        ui.set_max_width(max_toast_w);
-                        ui.label(egui::RichText::new(crate::i18n::localize_str(msg).as_ref()).size(13.5).color(INK_PRIMARY));
-                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(crate::i18n::localize_str(msg).as_ref())
+                                    .size(13.5)
+                                    .color(INK_PRIMARY),
+                            )
+                            .wrap(),
+                        );
                         if pixel_chip_button(ui, "×", PixelBtnStyle::Parchment).clicked() {
                             dismissed = true;
                         }
@@ -1627,6 +1633,164 @@ pub fn metro_tile(
     );
     child.set_clip_rect(inner.intersect(ui.clip_rect()));
     add_contents(&mut child);
+}
+
+
+/// Interactive whole-card clickable Metro tile with crisp high-contrast elevation,
+/// pixel hover lift (-2px), warm gold hover border, and pointing-hand cursor.
+/// Returns `true` when the card body itself was clicked (ignoring clicks on inner buttons/toggles).
+pub fn metro_tile_interactive(
+    ui: &mut Ui,
+    id: egui::Id,
+    width: f32,
+    height: f32,
+    fill: Color32,
+    selected: bool,
+    accent: Option<Color32>,
+    add_contents: impl FnOnce(&mut Ui),
+) -> bool {
+    let w = width.max(60.0);
+    let h = height.max(44.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+
+    // Reserve a click-sense hit layer underneath children so inner buttons always take priority.
+    let card_resp = ui.interact(rect, id, Sense::click());
+    let pointer_in = ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|p| rect.contains(p) && ui.clip_rect().contains(p));
+    let hovered = card_resp.hovered() || pointer_in;
+    if card_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let body_rect = if hovered {
+        rect.translate(Vec2::new(0.0, -2.0))
+    } else {
+        rect
+    };
+
+    if ui.is_rect_visible(rect) {
+        let mut sh = PixelShapes::new();
+        let shadow_off = if hovered { Vec2::new(3.0, 5.0) } else { Vec2::new(3.0, 3.0) };
+        let shadow_col = if hovered {
+            Color32::from_rgba_premultiplied(54, 22, 8, 108)
+        } else {
+            Color32::from_rgba_premultiplied(54, 22, 8, 86)
+        };
+        notched_fill(&mut sh, body_rect.translate(shadow_off), shadow_col, 2.0);
+        let draw_fill = if selected {
+            JUNIMO_SOFT
+        } else if hovered {
+            mix(fill, Color32::WHITE, 0.25)
+        } else {
+            fill
+        };
+        let outline = if selected {
+            JUNIMO_GREEN
+        } else if hovered {
+            GOLD_COIN
+        } else {
+            WOOD_OUTLINE
+        };
+        slot_frame(&mut sh, body_rect, draw_fill, outline, 2.5);
+        // Crisp top highlight bevel for unmistakable depth separation from background
+        let inner_top = body_rect.shrink(3.0);
+        sh.rect(
+            Rect::from_min_max(inner_top.min, Pos2::new(inner_top.right(), inner_top.top() + 2.0)),
+            mix(draw_fill, Color32::WHITE, 0.45),
+        );
+        if let Some(acc) = accent {
+            let stripe = Rect::from_min_size(
+                Pos2::new(body_rect.left() + 3.5, body_rect.top() + 3.5),
+                Vec2::new(6.0, body_rect.height() - 7.0),
+            );
+            sh.rect(stripe, acc);
+            sh.rect(Rect::from_min_size(stripe.min, Vec2::new(6.0, 2.0)), mix(acc, Color32::WHITE, 0.4));
+            sh.rect(
+                Rect::from_min_max(Pos2::new(stripe.left(), stripe.bottom() - 2.0), stripe.max),
+                mix(acc, WOOD_OUTLINE, 0.35),
+            );
+        }
+        ui.painter().set(bg_idx, sh.into_shape());
+    }
+
+    let left_pad = if accent.is_some() { 15.0 } else { 11.0 };
+    let inner = Rect::from_min_max(
+        Pos2::new(body_rect.left() + left_pad, body_rect.top() + 9.0),
+        Pos2::new(body_rect.right() - 10.0, body_rect.bottom() - 8.0),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    child.set_clip_rect(inner.intersect(ui.clip_rect()));
+    add_contents(&mut child);
+
+    card_resp.clicked()
+}
+
+/// Interactive whole-card clickable Stardew list mod card with hover lift & gold highlight.
+pub fn stardew_mod_card_interactive(
+    ui: &mut Ui,
+    id: egui::Id,
+    fill: Color32,
+    selected: bool,
+    status_stripe: Color32,
+    add_contents: impl FnOnce(&mut Ui),
+) -> bool {
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let resp = Frame::new()
+        .inner_margin(Margin {
+            left: 17,
+            right: 12,
+            top: 9,
+            bottom: 9,
+        })
+        .show(ui, add_contents);
+
+    let r = resp.response.rect;
+    let card_resp = ui.interact(r, id, Sense::click());
+    let pointer_in = ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|p| r.contains(p) && ui.clip_rect().contains(p));
+    let hovered = card_resp.hovered() || pointer_in;
+    if card_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let body = if hovered { r.translate(Vec2::new(0.0, -1.5)) } else { r };
+    let mut sh = PixelShapes::new();
+    let shadow_col = if hovered {
+        Color32::from_rgba_premultiplied(54, 22, 8, 102)
+    } else {
+        Color32::from_rgba_premultiplied(54, 22, 8, 82)
+    };
+    notched_fill(&mut sh, body.translate(Vec2::new(2.0, if hovered { 4.0 } else { 2.0 })), shadow_col, 2.0);
+    let draw_fill = if selected {
+        JUNIMO_SOFT
+    } else if hovered {
+        mix(fill, Color32::WHITE, 0.25)
+    } else {
+        fill
+    };
+    let border = if selected {
+        JUNIMO_GREEN
+    } else if hovered {
+        GOLD_COIN
+    } else {
+        WOOD_OUTLINE
+    };
+    slot_frame(&mut sh, body, draw_fill, border, 2.2);
+    let stripe = Rect::from_min_size(Pos2::new(body.left() + 3.0, body.top() + 3.0), Vec2::new(6.0, body.height() - 6.0));
+    sh.rect(stripe, status_stripe);
+    sh.rect(Rect::from_min_size(stripe.min, Vec2::new(6.0, 2.0)), mix(status_stripe, Color32::WHITE, 0.4));
+    ui.painter().set(bg_idx, sh.into_shape());
+
+    card_resp.clicked()
 }
 
 /// Compact Stardew page banner that fits cleanly in Row 1 alongside square action buttons.

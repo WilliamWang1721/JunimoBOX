@@ -554,7 +554,7 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
 
         // Onboarding
         "欢迎来到 JunimoBox" => "Welcome to JunimoBOX",
-        "欢迎来到主题盒子" => "Welcome to JunimoBOX",
+        "欢迎来到祝尼魔盒子" => "Welcome to JunimoBOX",
         "1. 游戏与存档" => "1. Game & Saves",
         "2. SMAPI与伴生" => "2. SMAPI & Mod",
         "3. 基础前置 Mod" => "3. Base Mods",
@@ -564,7 +564,7 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         // Settings Panels
         "界面语言 (Language)" => "Language / 界面语言",
         "JunimoBox 伴生 MOD 与统一网关" => "JunimoBOX Companion Mod & Gateway",
-        "主题盒子伴生模组与统一网关" => "JunimoBOX Companion Mod & Gateway",
+        "祝尼魔盒子伴生模组与统一网关" => "JunimoBOX Companion Mod & Gateway",
         "安装 / 修复伴生 MOD" => "Install / Repair Companion",
         "检测网关连接" => "Test Gateway",
         "游戏内截图" => "Take Screenshot",
@@ -623,7 +623,7 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         "立即下载并安装" => "Download & Install",
         "转入后台运行" => "Run in Background",
         "确认导入至 MOD 库" => "Confirm Import",
-        "主题盒子" => "JunimoBOX",
+        "祝尼魔盒子" => "JunimoBOX",
         "星露谷物语助手" => "Stardew Companion",
         "查看更新日志" => "Changelog",
         "GitHub 仓库 ↗" => "GitHub ↗",

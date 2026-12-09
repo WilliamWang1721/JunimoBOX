@@ -90,11 +90,11 @@ use crate::smapi_shortlink::{spawn_generate_smapi_shortlink, ShortlinkResult};
 use crate::env_check::{spawn_silent_env_check, EnvCheckReport, IssueSeverity};
 use crate::vfs::{sync_vfs_overwrite_on_exit, VfsSummary};
 use crate::theme::{
-    draw_pixel_junimo, metro_tile, page_header_banner, paint_desk_pattern, paint_sidebar_wood_grain,
+    draw_pixel_junimo, metro_tile, metro_tile_interactive, stardew_mod_card_interactive, PARCHMENT_INPUT, page_header_banner, paint_desk_pattern, paint_sidebar_wood_grain,
     paint_pixel_check, paint_pixel_flag, pixel_badge, pixel_bold_label, pixel_button, pixel_button_sized, pixel_checkbox, pixel_chip_button,
     pixel_kpi_card, pixel_perf_bars, pixel_pie_chart, pixel_progress_bar, format_gold_compact, pixel_search_box, truncate_ellipsis,
     show_pixel_toast_at, notched_fill, pixel_box, wood_frame, PixelShapes, GOLD_COIN, WOOD_OUTLINE, sidebar_calendar_hud, sidebar_garden_strip, sidebar_pixel_tab_with_icon, stardew_card, stardew_gold_coin_bar,
-    stardew_hero_button, stardew_mod_card, stardew_panel, stardew_stage_flowchart, toggle_switch, PixelBtnStyle, BERRY_SOFT, BERRY_WARN,
+    stardew_hero_button, stardew_panel, stardew_stage_flowchart, toggle_switch, PixelBtnStyle, BERRY_SOFT, BERRY_WARN,
     DESK_BG, GOLD_COIN as HONEY_GOLD, HONEY_SOFT, INK_MUTED, INK_PRIMARY, JUNIMO_GREEN,
     JUNIMO_SOFT, PARCHMENT_BG, PARCHMENT_CARD as CREAM_CARD, PARCHMENT_DIM, PARCHMENT_HI,
     PARCHMENT_OUTER as WARM_SURFACE, TERM_BG, TERM_DIM, TERM_GOLD, TERM_GREEN, TERM_RED,
@@ -3187,7 +3187,7 @@ impl eframe::App for JunimoApp {
                             draw_pixel_junimo(ui, 3.0);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
-                                pixel_bold_label(ui, crate::i18n::tr("主题盒子", "主題盒子", "JunimoBOX"), 16.5, PARCHMENT_HI);
+                                pixel_bold_label(ui, crate::i18n::tr("祝尼魔盒子", "祝尼魔盒子", "JunimoBOX"), 16.5, PARCHMENT_HI);
                                 ui.label(RichText::new(crate::i18n::tr("星露谷物语助手", "星露谷物語助手", "Stardew Companion")).size(11.5).color(WARM_SURFACE));
                             });
                         });
@@ -4088,66 +4088,82 @@ impl JunimoApp {
 
         ui.add_space(8.0);
 
-        // Custom Category & Colored Tag Filter Row + Tag/Category Manager + Multi-Select toggle
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            if !self.mod_org.custom_categories.is_empty() {
-                ui.label(RichText::new(crate::i18n::localize_str("自定义分类：").as_ref()).size(11.5).color(INK_MUTED));
-                let cats = self.mod_org.custom_categories.clone();
-                for cat in cats {
-                    let active = self.custom_cat_filter.as_deref() == Some(cat.as_str());
-                    let disp_cat = crate::mod_org::display_category(&cat);
+        // Structured Category & Tag Filter Panel (cleanly separated from Management & Multi-Select controls)
+        stardew_card(ui, PARCHMENT_INPUT, WOOD_BORDER, |ui| {
+            // Row 1: Custom Categories on the left, Management / Multi-Select actions pinned to the right
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if !self.mod_org.custom_categories.is_empty() {
+                    pixel_badge(ui, &onboarding::t("分类", "Categories"), WOOD_DARK, PARCHMENT_HI);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        let cats = self.mod_org.custom_categories.clone();
+                        for cat in cats {
+                            let active = self.custom_cat_filter.as_deref() == Some(cat.as_str());
+                            let disp_cat = crate::mod_org::display_category(&cat);
+                            if pixel_chip_button(
+                                ui,
+                                &disp_cat,
+                                if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                            )
+                            .clicked()
+                            {
+                                self.custom_cat_filter = if active { None } else { Some(cat) };
+                            }
+                        }
+                    });
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     if pixel_chip_button(
                         ui,
-                        &disp_cat,
-                        if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                        if self.multi_select_mode { "退出多选" } else { "多选" },
+                        if self.multi_select_mode { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
                     )
                     .clicked()
                     {
-                        self.custom_cat_filter = if active { None } else { Some(cat) };
+                        self.multi_select_mode = !self.multi_select_mode;
+                        if !self.multi_select_mode {
+                            self.selected_mod_dirs.clear();
+                        }
                     }
-                }
-            }
+                    if pixel_chip_button(ui, "管理标签与分类", PixelBtnStyle::Gold).clicked() {
+                        self.show_tag_manager_modal = true;
+                    }
+                    if self.waiting_for_nxm_before_next_batch && !self.batch_update_queue.is_empty() {
+                        let lbl = format!("{} ({})", crate::i18n::localize_str("打开下一个"), self.batch_update_queue.len());
+                        if pixel_chip_button(ui, &lbl, PixelBtnStyle::Green).clicked() {
+                            self.waiting_for_nxm_before_next_batch = false;
+                            self.pump_batch_update_queue();
+                        }
+                    }
+                });
+            });
+
+            // Row 2: Dedicated Tag Row (only shown when the user has created tags)
             if !self.mod_org.tags.is_empty() {
-                ui.add_space(6.0);
-                ui.label(RichText::new(crate::i18n::localize_str("标签：").as_ref()).size(11.5).color(INK_MUTED));
-                let tags = self.mod_org.tags.clone();
-                for tag in tags {
-                    let active = self.tag_filter.as_deref() == Some(tag.id.as_str());
-                    let bg = Color32::from_rgb(tag.color[0], tag.color[1], tag.color[2]);
-                    let lbl = if active { format!("✓ {}", tag.name) } else { tag.name.clone() };
-                    let resp = pixel_badge(
-                        ui,
-                        &lbl,
-                        if active { bg } else { bg.gamma_multiply(0.85) },
-                        Color32::WHITE,
-                    )
-                    .interact(egui::Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                    if resp.clicked() {
-                        self.tag_filter = if active { None } else { Some(tag.id) };
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    pixel_badge(ui, &onboarding::t("标签", "Tags"), HONEY_SOFT, WOOD_DARK);
+                    let tags = self.mod_org.tags.clone();
+                    for tag in tags {
+                        let active = self.tag_filter.as_deref() == Some(tag.id.as_str());
+                        let bg = Color32::from_rgb(tag.color[0], tag.color[1], tag.color[2]);
+                        let lbl = if active { format!("✓ {}", tag.name) } else { tag.name.clone() };
+                        let resp = pixel_badge(
+                            ui,
+                            &lbl,
+                            if active { bg } else { bg.gamma_multiply(0.85) },
+                            Color32::WHITE,
+                        )
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            self.tag_filter = if active { None } else { Some(tag.id) };
+                        }
                     }
-                }
-            }
-            if pixel_chip_button(ui, "管理标签与分类", PixelBtnStyle::Gold).clicked() {
-                self.show_tag_manager_modal = true;
-            }
-            if pixel_chip_button(
-                ui,
-                if self.multi_select_mode { "退出多选" } else { "多选" },
-                if self.multi_select_mode { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-            ).clicked() {
-                self.multi_select_mode = !self.multi_select_mode;
-                if !self.multi_select_mode {
-                    self.selected_mod_dirs.clear();
-                }
-            }
-            if self.waiting_for_nxm_before_next_batch && !self.batch_update_queue.is_empty() {
-                let lbl = format!("{} ({})", crate::i18n::localize_str("打开下一个"), self.batch_update_queue.len());
-                if pixel_chip_button(ui, &lbl, PixelBtnStyle::Green).clicked() {
-                    self.waiting_for_nxm_before_next_batch = false;
-                    self.pump_batch_update_queue();
-                }
+                });
             }
         });
         ui.add_space(6.0);
@@ -4336,10 +4352,19 @@ impl JunimoApp {
                                 }
                                 let has_upd = self.available_updates.get(&m.dir_name).is_some();
                                 let cat_color = category_color(m.category);
-                                let fill = if m.enabled { CREAM_CARD } else { PARCHMENT_DIM };
+                                let fill = if m.enabled { PARCHMENT_INPUT } else { Color32::from_rgb(220, 206, 182) };
+                                let is_card_sel = self.multi_select_mode && self.selected_mod_dirs.contains(&m.dir_name);
                                 let (disp_name, orig_name) = self.translator.get_pair(&m.name, self.config.auto_translate_zh);
 
-                                metro_tile(ui, tile_w, tile_h, fill, Some(cat_color), |ui| {
+                                let card_clicked = metro_tile_interactive(
+                                    ui,
+                                    egui::Id::new(("mod_grid_card", &m.dir_name)),
+                                    tile_w,
+                                    tile_h,
+                                    fill,
+                                    is_card_sel,
+                                    Some(cat_color),
+                                    |ui| {
                                     // Optional Nexus Cover Art Banner
                                     if let Some(tex) = m.nexus_id.and_then(|id| self.thumb_textures.get(&id)) {
                                         let img_w = ui.available_width();
@@ -4410,27 +4435,15 @@ impl JunimoApp {
                                         if let Some(icon) = umeta.as_ref().and_then(|x| x.icon) {
                                             draw_mod_badge_icon(ui, icon, 1.5);
                                         }
-                                        let title_resp = ui.add(
+                                        ui.add(
                                             egui::Label::new(
                                                 RichText::new(&disp_name)
                                                     .size(14.5)
                                                     .strong()
                                                     .color(if m.enabled { INK_PRIMARY } else { INK_MUTED }),
                                             )
-                                            .truncate()
-                                            .sense(egui::Sense::click()),
-                                        )
-                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                        .on_hover_text(format!("{} — {}", m.name, crate::i18n::localize_str("模组详情")));
-                                        if title_resp.clicked() {
-                                            if self.multi_select_mode {
-                                                if !self.selected_mod_dirs.remove(&m.dir_name) {
-                                                    self.selected_mod_dirs.insert(m.dir_name.clone());
-                                                }
-                                            } else {
-                                                action_mod_settings = Some(m.dir_name.clone());
-                                            }
-                                        }
+                                            .truncate(),
+                                        );
                                     });
                                     if let Some(ref um) = umeta {
                                         if um.custom_category.is_some() || !um.tags.is_empty() {
@@ -4465,13 +4478,10 @@ impl JunimoApp {
                                         ui.add(egui::Label::new(RichText::new(meta).size(11.5).color(INK_MUTED)).truncate());
                                     }
 
-                                    // Zone 3: Slim essential action bar (details/versions/deps open directly by clicking the card!)
+                                    // Zone 3: Essential quick action buttons only (whole card click opens Details!)
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
-                                        if pixel_chip_button(ui, "模组详情", PixelBtnStyle::Parchment).clicked() {
-                                            action_mod_settings = Some(m.dir_name.clone());
-                                        }
                                         if mod_has_previewable_skins(&m.path)
                                             && pixel_chip_button(ui, "皮肤", PixelBtnStyle::Gold).clicked()
                                         {
@@ -4493,6 +4503,15 @@ impl JunimoApp {
                                         });
                                     });
                                 });
+                                if card_clicked {
+                                    if self.multi_select_mode {
+                                        if !self.selected_mod_dirs.remove(&m.dir_name) {
+                                            self.selected_mod_dirs.insert(m.dir_name.clone());
+                                        }
+                                    } else {
+                                        action_mod_settings = Some(m.dir_name.clone());
+                                    }
+                                }
                             }
                         });
                         ui.add_space(tgap);
@@ -4524,9 +4543,16 @@ impl JunimoApp {
                             continue;
                         }
                         let cat_color = category_color(m.category);
-                        let fill = if m.enabled { CREAM_CARD } else { PARCHMENT_DIM };
+                        let fill = if m.enabled { PARCHMENT_INPUT } else { Color32::from_rgb(220, 206, 182) };
+                        let is_card_sel = self.multi_select_mode && self.selected_mod_dirs.contains(&m.dir_name);
 
-                        stardew_mod_card(ui, fill, WOOD_BORDER, cat_color, |ui| {
+                        let list_card_clicked = stardew_mod_card_interactive(
+                            ui,
+                            egui::Id::new(("mod_list_card", &m.dir_name)),
+                            fill,
+                            is_card_sel,
+                            cat_color,
+                            |ui| {
                             ui.horizontal(|ui| {
                                 if self.multi_select_mode {
                                     let mut is_sel = self.selected_mod_dirs.contains(&m.dir_name);
@@ -4599,9 +4625,6 @@ impl JunimoApp {
                                         let mkey = m.unique_ids.first().cloned().unwrap_or_else(|| m.dir_name.clone());
                                         action_edit_org = Some((mkey, m.name.clone()));
                                     }
-                                    if pixel_chip_button(ui, "模组详情", PixelBtnStyle::Parchment).clicked() {
-                                        action_mod_settings = Some(m.dir_name.clone());
-                                    }
                                     if mod_has_previewable_skins(&m.path)
                                         && pixel_chip_button(ui, "皮肤", PixelBtnStyle::Gold).clicked()
                                     {
@@ -4610,6 +4633,15 @@ impl JunimoApp {
                                 });
                             });
                         });
+                        if list_card_clicked {
+                            if self.multi_select_mode {
+                                if !self.selected_mod_dirs.remove(&m.dir_name) {
+                                    self.selected_mod_dirs.insert(m.dir_name.clone());
+                                }
+                            } else {
+                                action_mod_settings = Some(m.dir_name.clone());
+                            }
+                        }
                         if self.expanded_chain_dir.as_deref() == Some(m.dir_name.as_str()) {
                             ui.add_space(4.0);
                             render_inline_flowchart(
@@ -6617,7 +6649,7 @@ impl JunimoApp {
                                     draw_pixel_icon(ui, PixelIcon::Junimo, 6.0);
                                 }
                                 ui.add_space(10.0);
-                                pixel_bold_label(ui, crate::i18n::tr("主题盒子", "主題盒子", "JunimoBOX"), 22.0, INK_PRIMARY);
+                                pixel_bold_label(ui, crate::i18n::tr("祝尼魔盒子", "祝尼魔盒子", "JunimoBOX"), 22.0, INK_PRIMARY);
                                 ui.add_space(6.0);
                                 let ver_badge = format!("{} v{}", crate::i18n::tr("版本", "版本", "Version"), env!("CARGO_PKG_VERSION"));
                                 let b2 = crate::i18n::tr("Rust 原生", "Rust 原生", "Rust Native");
