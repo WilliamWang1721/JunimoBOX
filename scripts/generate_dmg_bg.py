@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Generate a Stardew-style pixel-art macOS DMG installer background PNG.
+"""Generate a Stardew-style bilingual pixel-art macOS DMG installer background PNG.
 
 Zero external dependencies (pure Python 3 stdlib: struct + zlib) so it runs
 identically both locally on macOS and on GitHub Actions runners.
 Canvas: 640x400 px (matches Finder icon-view bounds {200, 120, 840, 520}).
-App icon center: (170, 195), Applications alias center: (470, 195).
+App icon center: (170, 168), Applications alias center: (470, 168).
 """
 
 import os
@@ -41,9 +41,10 @@ FLOWER_PINK = (242, 138, 168)
 FLOWER_YEL = (255, 224, 92)
 CLOUD = (248, 250, 252)
 INK = (68, 38, 18)
+INK_MUTED = (112, 72, 40)
 WHITE = (255, 255, 255)
 
-# Minimal 5x7 uppercase/ASCII bitmap font for crisp pixel text
+# Minimal 5x7 ASCII bitmap font for crisp pixel text
 FONT_5X7 = {
     'A': ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
     'B': ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
@@ -89,6 +90,20 @@ FONT_5X7 = {
     '.': ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
 }
 
+# Crisp 12x12 pixel Chinese glyphs extracted from assets/pixel.ttf (zero runtime deps)
+FONT_CJK_12 = {
+    '将': ['000000000000', '001000011110', '001011100010', '101000100100', '011000011000', '001011100000', '001000000100', '011011111110', '101000000100', '001001000100', '001000100100', '001000001100'],
+    '拖': ['000000000000', '001001000000', '001001111110', '111110010000', '001010010110', '001001011010', '001001110010', '001111010010', '111001010110', '001001010000', '001001000010', '011000111110'],
+    '入': ['000000000000', '000100000000', '000010000000', '000001000000', '000001000000', '000010100000', '000010100000', '000100010000', '000100010000', '001000001000', '010000000100', '100000000010'],
+    '应': ['000000000000', '000000100000', '011111111110', '010000000000', '010001000100', '010101000100', '010100100100', '010010100100', '010010001000', '010000001000', '010000010000', '101111111110'],
+    '用': ['000000000000', '011111111100', '010001000100', '010001000100', '011111111100', '010001000100', '010001000100', '011111111100', '010001000100', '010001000100', '010001000100', '100001001100'],
+    '程': ['000000000000', '000101111100', '111001000100', '001001000100', '001001111100', '111100000000', '001011111110', '011000010000', '011101111100', '101000010000', '001000010000', '001011111110'],
+    '序': ['000000000000', '000000100000', '011111111110', '010000000000', '010111111100', '010000001000', '010001010000', '011111111110', '010000100010', '010000100100', '010000100000', '100011100000'],
+    '文': ['000000000000', '000010000000', '000001000000', '111111111110', '001000001000', '001000001000', '000100010000', '000100010000', '000010100000', '000001000000', '000110110000', '111000001110'],
+    '件': ['000000000000', '001010010000', '001010010000', '010011111110', '010100010000', '110000010000', '010000010000', '010111111110', '010000010000', '010000010000', '010000010000', '010000010000'],
+    '夹': ['000000000000', '000001000000', '011111111100', '000001000000', '001001001000', '000101010000', '000001000000', '111111111110', '000010100000', '000100010000', '001000001000', '110000000110'],
+}
+
 JUNIMO_SPRITE = [
     "....BBGG..",
     "....B.....",
@@ -108,13 +123,6 @@ class Canvas:
         self.w = w
         self.h = h
         self.buf = bytearray(w * h * 3)
-
-    def set_px(self, x: int, y: int, col):
-        if 0 <= x < self.w and 0 <= y < self.h:
-            i = (y * self.w + x) * 3
-            self.buf[i] = col[0]
-            self.buf[i + 1] = col[1]
-            self.buf[i + 2] = col[2]
 
     def rect(self, x: int, y: int, w: int, h: int, col):
         x0 = max(0, x)
@@ -136,7 +144,6 @@ class Canvas:
         self.rect(x + 10, y + 10, w - 20, h - 20, fill)
         self.rect(x + 10, y + 10, w - 20, 3, PARCHMENT_HI)
         self.rect(x + 10, y + h - 13, w - 20, 3, PARCHMENT_DIM)
-        # Corner rivets
         for rx, ry in [(x + 4, y + 4), (x + w - 8, y + 4), (x + 4, y + h - 8), (x + w - 8, y + h - 8)]:
             self.rect(rx, ry, 4, 4, GOLD_MID)
             self.rect(rx, ry, 2, 2, GOLD_HI)
@@ -153,6 +160,33 @@ class Canvas:
                         if shadow:
                             self.rect(gx + c * scale + scale, y + r * scale + scale, scale, scale, shadow)
                         self.rect(gx + c * scale, y + r * scale, scale, scale, col)
+
+    def draw_mixed_cjk(self, text: str, cx: int, y: int, col):
+        """Draw mixed 12x12 CJK + 5x7 ASCII pixel text centered at `cx`."""
+        widths = []
+        for ch in text:
+            if ch in FONT_CJK_12:
+                widths.append(13)
+            elif ch == ' ':
+                widths.append(5)
+            else:
+                widths.append(7)
+        total_w = sum(widths) - 1
+        gx = cx - total_w // 2
+        for ch, adv in zip(text, widths):
+            if ch in FONT_CJK_12:
+                glyph = FONT_CJK_12[ch]
+                for r, row in enumerate(glyph):
+                    for c, bit in enumerate(row):
+                        if bit == '1':
+                            self.rect(gx + c, y + r, 1, 1, col)
+            elif ch != ' ':
+                glyph = FONT_5X7.get(ch, FONT_5X7[' '])
+                for r, row in enumerate(glyph):
+                    for c, bit in enumerate(row):
+                        if bit == '1':
+                            self.rect(gx + c, y + 3 + r, 1, 1, col)
+            gx += adv
 
     def draw_junimo(self, x: int, y: int, scale: int, body, hi):
         cmap = {
@@ -173,7 +207,7 @@ class Canvas:
         raw = bytearray()
         stride = self.w * 3
         for y in range(self.h):
-            raw.append(0)  # filter type 0 (None)
+            raw.append(0)
             start = y * stride
             raw.extend(self.buf[start : start + stride])
 
@@ -190,88 +224,86 @@ class Canvas:
 def build_background(out_path: str):
     c = Canvas(W, H)
 
-    # 1. Stardew sky backdrop + clouds
-    for y in range(H):
+    # 1. Stepped pixel-art sky bands + clouds
+    band_h = 8
+    for y in range(0, H, band_h):
         t = min(1.0, y / 280.0)
         col = (
             int(SKY_TOP[0] + (SKY_BOT[0] - SKY_TOP[0]) * t),
             int(SKY_TOP[1] + (SKY_BOT[1] - SKY_TOP[1]) * t),
             int(SKY_TOP[2] + (SKY_BOT[2] - SKY_TOP[2]) * t),
         )
-        c.rect(0, y, W, 1, col)
+        c.rect(0, y, W, band_h, col)
 
-    # Pixel clouds
-    for cx, cy, cw in [(46, 22, 66), (480, 18, 84), (275, 14, 58)]:
+    for cx, cy, cw in [(46, 16, 66), (484, 14, 84), (275, 10, 58)]:
         c.rect(cx, cy + 6, cw, 12, CLOUD)
         c.rect(cx + 8, cy, cw - 16, 10, CLOUD)
 
     # 2. Meadow grass & soil strip at bottom
-    c.rect(0, 344, W, 8, GRASS_HI)
-    c.rect(0, 352, W, 18, GRASS_MID)
-    c.rect(0, 370, W, 8, GRASS_DARK)
-    c.rect(0, 378, W, 8, SOIL_TOP)
-    c.rect(0, 386, W, 14, SOIL_MID)
+    c.rect(0, 352, W, 8, GRASS_HI)
+    c.rect(0, 360, W, 16, GRASS_MID)
+    c.rect(0, 376, W, 6, GRASS_DARK)
+    c.rect(0, 382, W, 6, SOIL_TOP)
+    c.rect(0, 388, W, 12, SOIL_MID)
 
-    # Grass blades & tiny pixel flowers along bottom
     for gx in range(8, W - 8, 16):
-        c.rect(gx, 340, 4, 4, GRASS_HI)
+        c.rect(gx, 348, 4, 4, GRASS_HI)
     for fx, fcol in [(36, FLOWER_PINK), (92, FLOWER_YEL), (540, FLOWER_PINK), (596, FLOWER_YEL)]:
-        c.rect(fx, 356, 4, 4, fcol)
-        c.rect(fx - 4, 352, 4, 4, fcol)
-        c.rect(fx + 4, 352, 4, 4, fcol)
-        c.rect(fx, 348, 4, 4, fcol)
-        c.rect(fx, 352, 4, 4, WHITE)
+        c.rect(fx, 362, 4, 4, fcol)
+        c.rect(fx - 4, 358, 4, 4, fcol)
+        c.rect(fx + 4, 358, 4, 4, fcol)
+        c.rect(fx, 354, 4, 4, fcol)
+        c.rect(fx, 358, 4, 4, WHITE)
 
     # 3. Main Stardew carved wooden parchment board
-    c.wood_panel(26, 24, W - 52, 314, PARCHMENT)
+    c.wood_panel(22, 18, W - 44, 328, PARCHMENT)
 
-    # Subtle woven parchment pixel dots so the canvas never feels flat/blank
-    for py in range(44, 326, 12):
-        for px in range(46, W - 46, 12):
+    for py in range(38, 336, 12):
+        for px in range(42, W - 42, 12):
             if (px + py) % 24 == 0:
                 c.rect(px, py, 2, 2, PARCHMENT_DIM)
 
     # 4. Top header wooden ribbon: "JunimoBOX"
-    c.rect(206, 40, 228, 36, WOOD_OUTLINE)
-    c.rect(209, 43, 222, 30, WOOD_MID)
-    c.rect(209, 43, 222, 3, WOOD_LIGHT)
-    c.rect(209, 70, 222, 3, WOOD_DARK)
-    c.draw_text("JunimoBOX", 320, 48, 3, GOLD_HI, shadow=WOOD_OUTLINE)
+    c.rect(206, 34, 228, 36, WOOD_OUTLINE)
+    c.rect(209, 37, 222, 30, WOOD_MID)
+    c.rect(209, 37, 222, 3, WOOD_LIGHT)
+    c.rect(209, 64, 222, 3, WOOD_DARK)
+    c.draw_text("JunimoBOX", 320, 42, 3, GOLD_HI, shadow=WOOD_OUTLINE)
 
-    # 5. Recessed pixel slots under App icon (170, 195) and Applications (470, 195)
-    for sx in (96, 396):
-        c.rect(sx, 114, 148, 152, PARCHMENT_SHADE)
-        c.rect(sx + 3, 117, 142, 146, PARCHMENT_HI)
-        # Pixel corner notches
-        for nx, ny in [(sx + 6, 120), (sx + 138, 120), (sx + 6, 256), (sx + 138, 256)]:
+    # 5. Generous recessed pixel slots for App icon (170, 168) and Applications (470, 168)
+    # 112px icon spans y=112..224; Finder 13pt filename label sits at y~230..250 -> fits cleanly inside y=92..264!
+    for sx in (84, 384):
+        c.rect(sx, 92, 172, 172, PARCHMENT_SHADE)
+        c.rect(sx + 3, 95, 166, 166, PARCHMENT_HI)
+        for nx, ny in [(sx + 6, 98), (sx + 162, 98), (sx + 6, 254), (sx + 162, 254)]:
             c.rect(nx, ny, 4, 4, PARCHMENT_SHADE)
 
-    # 6. Bold pixel-art golden right arrow in the center (x=270..370, y=190)
-    ay = 190
-    # Outer wood outline
-    c.rect(270, ay - 12, 54, 24, WOOD_OUTLINE)
-    for step in range(28):
-        half_h = 26 - step
+    # 6. Bold pixel-art golden right arrow centered between the two slots (x=274..366, y=172)
+    ay = 172
+    c.rect(274, ay - 12, 50, 24, WOOD_OUTLINE)
+    for step in range(26):
+        half_h = 24 - step
         if half_h > 0:
             c.rect(322 + step, ay - half_h, 2, half_h * 2, WOOD_OUTLINE)
-    # Inner gold fill
-    c.rect(274, ay - 8, 52, 16, GOLD_MID)
-    c.rect(274, ay - 8, 52, 4, GOLD_HI)
-    c.rect(274, ay + 4, 52, 4, GOLD_LO)
-    for step in range(22):
-        half_h = 20 - step
+    c.rect(278, ay - 8, 48, 16, GOLD_MID)
+    c.rect(278, ay - 8, 48, 4, GOLD_HI)
+    c.rect(278, ay + 4, 48, 4, GOLD_LO)
+    for step in range(20):
+        half_h = 18 - step
         if half_h > 0:
             c.rect(324 + step, ay - half_h, 2, half_h * 2, GOLD_MID)
             c.rect(324 + step, ay - half_h, 2, min(4, half_h), GOLD_HI)
 
-    # 7. Two cheerful pixel Junimos perched on the bottom corners of the board
-    c.draw_junimo(48, 286, 4, JUNIMO_G, JUNIMO_GH)
-    c.draw_junimo(552, 286, 4, JUNIMO_Y, JUNIMO_YH)
+    # 7. Two cheerful pixel Junimos flanking the instruction strip
+    c.draw_junimo(44, 286, 3, JUNIMO_G, JUNIMO_GH)
+    c.draw_junimo(566, 286, 3, JUNIMO_Y, JUNIMO_YH)
 
-    # 8. Bottom installation instruction strip
-    c.rect(144, 290, 352, 28, PARCHMENT_DIM)
-    c.rect(146, 292, 348, 24, PARCHMENT_HI)
-    c.draw_text("Drag JunimoBOX to Applications", 320, 297, 2, INK)
+    # 8. Wide bilingual installation instruction ribbon (inner width 456px; English line is 358px, CJK line is 207px)
+    c.rect(90, 276, 460, 50, WOOD_OUTLINE)
+    c.rect(92, 278, 456, 46, PARCHMENT_DIM)
+    c.rect(94, 280, 452, 42, PARCHMENT_HI)
+    c.draw_text("Drag JunimoBOX to Applications", 320, 285, 2, INK)
+    c.draw_mixed_cjk("将 JunimoBOX 拖入应用程序文件夹", 320, 305, INK_MUTED)
 
     c.save_png(out_path)
 

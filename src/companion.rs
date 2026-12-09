@@ -437,44 +437,48 @@ pub fn format_stardew_time(time_of_day: i32) -> String {
 }
 
 pub fn season_to_cn(season: &str) -> &'static str {
+    use crate::i18n::tr;
     match season.to_lowercase().as_str() {
-        "spring" | "0" => "春",
-        "summer" | "1" => "夏",
-        "fall" | "autumn" | "2" => "秋",
-        "winter" | "3" => "冬",
-        _ => "春",
+        "spring" | "0" => tr("春季", "春季", "Spring"),
+        "summer" | "1" => tr("夏季", "夏季", "Summer"),
+        "fall" | "autumn" | "2" => tr("秋季", "秋季", "Fall"),
+        "winter" | "3" => tr("冬季", "冬季", "Winter"),
+        _ => tr("春季", "春季", "Spring"),
     }
 }
 
 pub fn weekday_to_cn(day_of_month: i32) -> &'static str {
+    use crate::i18n::tr;
     match day_of_month % 7 {
-        1 => "周一",
-        2 => "周二",
-        3 => "周三",
-        4 => "周四",
-        5 => "周五",
-        6 => "周六",
-        0 => "周日",
+        1 => tr("周一", "週一", "Mon"),
+        2 => tr("周二", "週二", "Tue"),
+        3 => tr("周三", "週三", "Wed"),
+        4 => tr("周四", "週四", "Thu"),
+        5 => tr("周五", "週五", "Fri"),
+        6 => tr("周六", "週六", "Sat"),
+        0 => tr("周日", "週日", "Sun"),
         _ => "",
     }
 }
 
 pub fn weather_to_cn(raw: &str) -> &'static str {
+    use crate::i18n::tr;
     match raw.trim().to_lowercase().as_str() {
-        "sun" | "sunny" | "0" => "晴天",
-        "rain" | "1" => "下雨",
-        "wind" | "debris" | "2" => "微风",
-        "storm" | "lightning" | "3" => "雷雨",
-        "festival" | "4" => "节日晴天",
-        "snow" | "5" => "下雪",
-        "wedding" | "6" => "婚礼晴天",
-        "greenrain" | "green_rain" => "绿雨",
-        "" => "未知",
-        _ => "晴天",
+        "sun" | "sunny" | "0" => tr("晴天", "晴天", "Sunny"),
+        "rain" | "1" => tr("下雨", "下雨", "Rain"),
+        "wind" | "debris" | "2" => tr("微风", "微風", "Windy"),
+        "storm" | "lightning" | "3" => tr("雷雨", "雷雨", "Storm"),
+        "festival" | "4" => tr("节日晴天", "節日晴天", "Festival"),
+        "snow" | "5" => tr("下雪", "下雪", "Snow"),
+        "wedding" | "6" => tr("婚礼晴天", "婚禮晴天", "Wedding"),
+        "greenrain" | "green_rain" => tr("绿雨", "綠雨", "Green Rain"),
+        "" => tr("未知", "未知", "Unknown"),
+        _ => tr("晴天", "晴天", "Sunny"),
     }
 }
 
 pub fn luck_analysis(daily_luck: f64) -> (u8, &'static str, String) {
+    use crate::i18n::tr;
     let pct = (daily_luck * 100.0).round() as i32;
     let pct_label = if pct >= 0 {
         format!("+{pct}%")
@@ -482,15 +486,15 @@ pub fn luck_analysis(daily_luck: f64) -> (u8, &'static str, String) {
         format!("{pct}%")
     };
     if daily_luck >= 0.07 {
-        (4, "极佳 · 星灵非常高兴", pct_label)
+        (4, tr("极佳 · 星灵非常高兴", "極佳 · 星靈非常高興", "Very Happy · Best luck"), pct_label)
     } else if daily_luck >= 0.02 {
-        (3, "良好 · 星灵心情不错", pct_label)
+        (3, tr("良好 · 星灵心情不错", "良好 · 星靈心情不錯", "Good Humor · Good luck"), pct_label)
     } else if daily_luck > -0.02 {
-        (2, "平平 · 星灵情绪稳定", pct_label)
+        (2, tr("平平 · 星灵情绪稳定", "平平 · 星靈情緒穩定", "Neutral · Normal luck"), pct_label)
     } else if daily_luck > -0.07 {
-        (1, "欠佳 · 星灵有点烦躁", pct_label)
+        (1, tr("欠佳 · 星灵有点烦躁", "欠佳 · 星靈有點煩躁", "Displeased · Bad luck"), pct_label)
     } else {
-        (0, "极差 · 星灵非常不满", pct_label)
+        (0, tr("极差 · 星灵非常不满", "極差 · 星靈非常不滿", "Very Displeased · Worst luck"), pct_label)
     }
 }
 
@@ -581,18 +585,20 @@ pub fn quality_to_cn(q: i32) -> &'static str {
 /// Pure-Rust analytics engine: transforms raw C# API telemetry into complete dashboard metrics.
 pub fn compute_derived(raw: &RawGameState) -> DerivedDashboard {
     let time_label = format_stardew_time(raw.time_of_day);
-    let calendar_label = format!(
-        "第 {} 年 · {}季 第 {} 日（{}）",
-        raw.year.max(1),
-        season_to_cn(&raw.season),
-        raw.day_of_month.max(1),
-        weekday_to_cn(raw.day_of_month.max(1))
-    );
+    let year = raw.year.max(1);
+    let day = raw.day_of_month.max(1);
+    let season_lbl = season_to_cn(&raw.season);
+    let wk_lbl = weekday_to_cn(day);
+    let calendar_label = if crate::i18n::active_lang().is_chinese() {
+        format!("第 {year} 年 · {season_lbl} 第 {day} 日（{wk_lbl}）")
+    } else {
+        format!("Year {year} · {season_lbl} {day} ({wk_lbl})")
+    };
 
     let (luck_tier, luck_label, luck_percent_label) = luck_analysis(raw.daily_luck);
     let weather_today_label = weather_to_cn(&raw.weather_today);
     let weather_tomorrow_label = if raw.is_green_rain_tomorrow {
-        "绿雨"
+        crate::i18n::tr("绿雨", "綠雨", "Green Rain")
     } else {
         weather_to_cn(&raw.weather_tomorrow)
     };
@@ -600,25 +606,26 @@ pub fn compute_derived(raw: &RawGameState) -> DerivedDashboard {
 
     let mut today_reminders = Vec::new();
     if !raw.festival_today.is_empty() {
-        today_reminders.push(format!("今日节日：{}", raw.festival_today));
+        today_reminders.push(format!("{} {}", crate::i18n::tr("今日节日：", "今日節日：", "Festival today:"), raw.festival_today));
     }
     if raw.is_wedding_today {
-        today_reminders.push("今日婚礼".into());
+        today_reminders.push(crate::i18n::tr("今日婚礼", "今日婚禮", "Wedding today").into());
     }
     if !raw.birthday_npcs.is_empty() {
-        today_reminders.push(format!("今日生日：{}", raw.birthday_npcs.join("、")));
+        let sep = if crate::i18n::active_lang().is_chinese() { "、" } else { ", " };
+        today_reminders.push(format!("{} {}", crate::i18n::tr("今日生日：", "今日生日：", "Birthday today:"), raw.birthday_npcs.join(sep)));
     }
     if raw.traveling_cart_today {
-        today_reminders.push("旅行货车（猪车）今日营业".into());
+        today_reminders.push(crate::i18n::tr("旅行货车（猪车）今日营业", "旅行貨車今日營業", "Traveling Cart is open today").into());
     }
     if raw.bookseller_today {
-        today_reminders.push("书商今日在镇上营业".into());
+        today_reminders.push(crate::i18n::tr("书商今日在镇上营业", "書商今日在鎮上營業", "Bookseller is in town today").into());
     }
     if raw.queen_of_sauce_today {
-        today_reminders.push("电视「酱料女皇」今日播出".into());
+        today_reminders.push(crate::i18n::tr("电视「酱料女皇」今日播出", "電視「醬料女皇」今日播出", "The Queen of Sauce airs on TV today").into());
     }
     if raw.is_green_rain_tomorrow {
-        today_reminders.push("明日将迎来特殊天气：绿雨".into());
+        today_reminders.push(crate::i18n::tr("明日将迎来特殊天气：绿雨", "明日將迎來特殊天氣：綠雨", "Special weather tomorrow: Green Rain").into());
     }
 
     let farm_todo_count = raw.farm_crops_ready
@@ -867,25 +874,61 @@ pub fn locate_companion_source_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(contents) = exe.parent().and_then(|p| p.parent()) {
             candidates.push(contents.join("Resources/Companion"));
+            candidates.push(contents.join("share/junimobox/Companion"));
         }
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("Companion"));
         }
     }
+    #[cfg(target_os = "linux")]
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(home).join(".local/share/junimobox/Companion"));
+    }
     candidates.push(PathBuf::from("companion_mod/bin/Release/net6.0"));
+    candidates.push(PathBuf::from("companion_mod/prebuilt"));
     candidates.push(PathBuf::from("dist/Companion"));
     candidates.push(PathBuf::from("companion_mod"));
 
-    // Prefer a directory that already contains the compiled DLL
-    if let Some(found) = candidates.iter().find(|p| {
-        p.join("JunimoBox.Companion.dll").is_file() && p.join("manifest.json").is_file()
-    }) {
+    // Prefer any directory that already contains the compiled DLL
+    // (manifest.json is always written/refreshed by write_companion_manifest).
+    if let Some(found) = candidates.iter().find(|p| p.join(COMPANION_DLL).is_file()) {
         return Some(found.clone());
     }
     // Fallback to source/manifest directory so installation status & packaging remain transparent
     candidates
         .into_iter()
         .find(|p| p.join("manifest.json").is_file())
+}
+
+/// Best-effort on-demand build when running from a source tree without a prebuilt DLL
+/// and the user has the .NET SDK + Stardew Valley installed locally.
+fn try_build_companion_on_demand(game_dir: &Path) -> Option<PathBuf> {
+    let csproj = PathBuf::from("companion_mod/JunimoBox.Companion.csproj");
+    if !csproj.is_file() {
+        return None;
+    }
+    let dotnet = ["dotnet", "/opt/homebrew/bin/dotnet", "/usr/local/share/dotnet/dotnet"]
+        .into_iter()
+        .find(|bin| {
+            std::process::Command::new(bin)
+                .arg("--version")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        })?;
+    let game_arg = format!("-p:GamePath={}", game_dir.display());
+    let ok = std::process::Command::new(dotnet)
+        .args(["build", "companion_mod/JunimoBox.Companion.csproj", "-c", "Release", &game_arg])
+        .status()
+        .map(|st| st.success())
+        .unwrap_or(false);
+    if ok {
+        let out_dir = PathBuf::from("companion_mod/bin/Release/net6.0");
+        if out_dir.join(COMPANION_DLL).is_file() {
+            return Some(out_dir);
+        }
+    }
+    None
 }
 
 /// Finds every standalone config-menu mod under `mods_dir`, the way SMAPI does:
@@ -1043,8 +1086,15 @@ pub fn install_companion_to_game_dir(
     let _ = remove_path_safely(&dst);
     fs::create_dir_all(&dst).map_err(|e| format!("创建伴生模组目录失败: {e}"))?;
 
-    if let Some(src) = locate_companion_source_dir() {
-        copy_dir_contents(&src, &dst)?;
+    let src = locate_companion_source_dir();
+    let has_dll = src.as_ref().is_some_and(|d| d.join(COMPANION_DLL).is_file());
+    let chosen_src = if has_dll {
+        src
+    } else {
+        try_build_companion_on_demand(game_dir).or(src)
+    };
+    if let Some(src_dir) = chosen_src {
+        copy_dir_contents(&src_dir, &dst)?;
     }
 
     let standalone_present = !find_standalone_config_menu(&mods_dir).is_empty();

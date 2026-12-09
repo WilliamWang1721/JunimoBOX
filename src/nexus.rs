@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::mods::install_zip;
+use crate::mods::install_archive;
 use serde::Deserialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -474,8 +474,18 @@ fn download_nxm_inner(
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
 
+    let url_path = cdn_url.split('?').next().unwrap_or("");
+    let ext = if url_path.to_lowercase().ends_with(".7z") {
+        "7z"
+    } else if url_path.to_lowercase().ends_with(".rar") {
+        "rar"
+    } else if url_path.to_lowercase().ends_with(".tar.gz") {
+        "tar.gz"
+    } else {
+        "zip"
+    };
     let tmp_zip = std::env::temp_dir().join(format!(
-        "junimobox_nxm_{}_{}.zip",
+        "junimobox_nxm_{}_{}.{ext}",
         link.mod_id, link.file_id
     ));
     let mut reader = dl_resp.into_reader();
@@ -510,7 +520,7 @@ fn download_nxm_inner(
         ratio: 0.90,
     });
 
-    let installed = install_zip(&tmp_zip, mods_dir)?;
+    let installed = install_archive(&tmp_zip, mods_dir)?;
     let _ = fs::remove_file(&tmp_zip);
 
     let _ = tx.send(NexusEvent::Installed {
@@ -809,7 +819,7 @@ fn download_direct_zip_inner(
         label: "正在自动解压安装…".into(),
         ratio: 0.90,
     });
-    let installed = install_zip(&tmp_zip, mods_dir)?;
+    let installed = install_archive(&tmp_zip, mods_dir)?;
     let _ = fs::remove_file(&tmp_zip);
     let _ = tx.send(NexusEvent::Installed {
         mod_name: installed,
@@ -1006,7 +1016,18 @@ pub struct EssentialModDef {
     pub unique_id: &'static str,
     pub nexus_id: u64,
     pub role_zh: &'static str,
+    pub role_en: &'static str,
     pub default_checked: bool,
+}
+
+impl EssentialModDef {
+    pub fn role_localized(&self) -> &'static str {
+        if crate::i18n::active_lang().is_chinese() {
+            self.role_zh
+        } else {
+            self.role_en
+        }
+    }
 }
 
 /// Curated list of foundational Stardew Valley framework mods users can optionally install during setup or anytime later.
@@ -1016,6 +1037,7 @@ pub const ESSENTIAL_BASE_MODS: &[EssentialModDef] = &[
         unique_id: "Pathoschild.ContentPatcher",
         nexus_id: 1915,
         role_zh: "核心贴图与内容加载框架，绝大多数美化、角色立绘与扩展 Mod 必备",
+        role_en: "Core texture & content loader required by almost all visual, portrait, and expansion mods.",
         default_checked: true,
     },
     EssentialModDef {
@@ -1023,6 +1045,7 @@ pub const ESSENTIAL_BASE_MODS: &[EssentialModDef] = &[
         unique_id: "spacechase0.SpaceCore",
         nexus_id: 1348,
         role_zh: "大型扩展、新技能、自定义物品与事件的核心引擎",
+        role_en: "Framework engine for big expansions, custom skills, items, and game events.",
         default_checked: true,
     },
     EssentialModDef {
@@ -1030,6 +1053,7 @@ pub const ESSENTIAL_BASE_MODS: &[EssentialModDef] = &[
         unique_id: "Esca.FarmTypeManager",
         nexus_id: 3231,
         role_zh: "控制地图刷怪、野外采集物与矿石生成（SVE 等大型扩展必备）",
+        role_en: "Controls custom forage, ore, and monster spawns (required by SVE & major expansions).",
         default_checked: true,
     },
     EssentialModDef {
@@ -1037,6 +1061,7 @@ pub const ESSENTIAL_BASE_MODS: &[EssentialModDef] = &[
         unique_id: "PeacefulEnd.AlternativeTextures",
         nexus_id: 9246,
         role_zh: "给家具、建筑、农具与动物自由切换多套外观皮肤，互不覆盖",
+        role_en: "Switch multiple skins for furniture, buildings, tools, and animals without conflicts.",
         default_checked: false,
     },
     EssentialModDef {
@@ -1044,6 +1069,7 @@ pub const ESSENTIAL_BASE_MODS: &[EssentialModDef] = &[
         unique_id: "PeacefulEnd.FashionSense",
         nexus_id: 9969,
         role_zh: "角色发型、服饰、饰品、配饰与动画外观扩展框架",
+        role_en: "Framework for custom hairstyles, outfits, accessories, and animated farmer looks.",
         default_checked: false,
     },
     EssentialModDef {
@@ -1051,6 +1077,7 @@ pub const ESSENTIAL_BASE_MODS: &[EssentialModDef] = &[
         unique_id: "DIGUS.MailFrameworkMod",
         nexus_id: 1536,
         role_zh: "允许 Mod 向玩家邮箱发送自定义信件、配方与任务引导",
+        role_en: "Lets mods send custom letters, crafting recipes, and quest clues to your mailbox.",
         default_checked: false,
     },
     EssentialModDef {
@@ -1058,6 +1085,7 @@ pub const ESSENTIAL_BASE_MODS: &[EssentialModDef] = &[
         unique_id: "PeacefulEnd.CustomCompanions",
         nexus_id: 8626,
         role_zh: "添加跟随小宠物、地图野生生物与自定义伙伴实体",
+        role_en: "Adds custom pets, map critters, and animated companion entities.",
         default_checked: false,
     },
     EssentialModDef {
@@ -1065,6 +1093,7 @@ pub const ESSENTIAL_BASE_MODS: &[EssentialModDef] = &[
         unique_id: "DecidedlyHuman.MappingExtensionsAndExtraProperties",
         nexus_id: 14493,
         role_zh: "地图扩展与额外图块属性，支持自定义特写交互、NPC 与场景触发",
+        role_en: "Extra map tile properties for custom interactions, NPC actions, and scene triggers.",
         default_checked: false,
     },
 ];

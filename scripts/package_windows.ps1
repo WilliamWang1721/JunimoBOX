@@ -26,10 +26,19 @@ $ZipPath = Join-Path $DistRoot "JunimoBox-Windows-x64.zip"
 if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
 $ZipItems = @($SingleExe)
 $CompDll = Join-Path $PSScriptRoot "..\companion_mod\bin\Release\net6.0\JunimoBox.Companion.dll"
+$PrebuiltDll = Join-Path $PSScriptRoot "..\companion_mod\prebuilt\JunimoBox.Companion.dll"
 if (Test-Path $CompDll) {
     $CompStage = Join-Path $DistRoot "Companion"
     New-Item -ItemType Directory -Path $CompStage -Force | Out-Null
     Copy-Item (Join-Path $PSScriptRoot "..\companion_mod\bin\Release\net6.0\*") $CompStage -Recurse -Force
+    $ZipItems += $CompStage
+} elseif (Test-Path $PrebuiltDll) {
+    Write-Host "Using checked-in prebuilt JunimoBox.Companion.dll" -ForegroundColor Cyan
+    $CompStage = Join-Path $DistRoot "Companion"
+    New-Item -ItemType Directory -Path $CompStage -Force | Out-Null
+    Copy-Item $PrebuiltDll (Join-Path $CompStage "JunimoBox.Companion.dll") -Force
+    Copy-Item (Join-Path $PSScriptRoot "..\companion_mod\manifest.json") $CompStage -Force
+    Copy-Item (Join-Path $PSScriptRoot "..\companion_mod\THIRD_PARTY_NOTICES.md") $CompStage -Force
     $ZipItems += $CompStage
 }
 Compress-Archive -Path $ZipItems -DestinationPath $ZipPath -Force

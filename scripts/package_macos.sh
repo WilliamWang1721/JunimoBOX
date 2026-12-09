@@ -73,15 +73,40 @@ APPLESCRIPT
   codesign --force --deep --sign - "$HELPER_APP"
 fi
 
-# Build & bundle unified JunimoBox.Companion SMAPI mod if dotnet SDK is available
-if command -v dotnet >/dev/null && [ -f "companion_mod/JunimoBox.Companion.csproj" ]; then
+# Build & bundle unified JunimoBox.Companion SMAPI mod (with prebuilt fallback for CI runners without Stardew Valley)
+DOTNET_BIN="$(command -v dotnet || true)"
+if [ -z "$DOTNET_BIN" ] && [ -x "/opt/homebrew/bin/dotnet" ]; then DOTNET_BIN="/opt/homebrew/bin/dotnet"; fi
+if [ -z "$DOTNET_BIN" ] && [ -x "/usr/local/share/dotnet/dotnet" ]; then DOTNET_BIN="/usr/local/share/dotnet/dotnet"; fi
+
+COMPANION_DLL_SRC=""
+if [ -n "$DOTNET_BIN" ] && [ -f "companion_mod/JunimoBox.Companion.csproj" ]; then
+  GAME_PATH_ARG=""
+  for candidate_game in     "${STARDEW_GAME_PATH:-}"     "$HOME/Library/Application Support/Steam/steamapps/common/Stardew Valley/Contents/MacOS"     "/Applications/Stardew Valley.app/Contents/MacOS"; do
+    if [ -n "$candidate_game" ] && [ -f "$candidate_game/Stardew Valley.dll" ]; then
+      GAME_PATH_ARG="-p:GamePath=$candidate_game"
+      break
+    fi
+  done
   echo "Building unified JunimoBox.Companion..."
-  if dotnet build companion_mod/JunimoBox.Companion.csproj -c Release; then
-    mkdir -p "$APP_BUNDLE/Contents/Resources/Companion"
-    cp companion_mod/bin/Release/net6.0/JunimoBox.Companion.dll "$APP_BUNDLE/Contents/Resources/Companion/" 2>/dev/null || true
-    cp companion_mod/manifest.json "$APP_BUNDLE/Contents/Resources/Companion/"
-    cp companion_mod/THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/Companion/"
+  if "$DOTNET_BIN" build companion_mod/JunimoBox.Companion.csproj -c Release ${GAME_PATH_ARG:+"$GAME_PATH_ARG"}; then
+    if [ -f "companion_mod/bin/Release/net6.0/JunimoBox.Companion.dll" ]; then
+      COMPANION_DLL_SRC="companion_mod/bin/Release/net6.0/JunimoBox.Companion.dll"
+    fi
+  else
+    echo "Warning: live dotnet build of JunimoBox.Companion failed (Stardew Valley not found on build host); checking prebuilt DLL..."
   fi
+fi
+if [ -z "$COMPANION_DLL_SRC" ] && [ -f "companion_mod/prebuilt/JunimoBox.Companion.dll" ]; then
+  echo "Using checked-in prebuilt JunimoBox.Companion.dll"
+  COMPANION_DLL_SRC="companion_mod/prebuilt/JunimoBox.Companion.dll"
+fi
+if [ -n "$COMPANION_DLL_SRC" ]; then
+  mkdir -p "$APP_BUNDLE/Contents/Resources/Companion"
+  cp "$COMPANION_DLL_SRC" "$APP_BUNDLE/Contents/Resources/Companion/JunimoBox.Companion.dll"
+  cp companion_mod/manifest.json "$APP_BUNDLE/Contents/Resources/Companion/"
+  cp companion_mod/THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/Companion/"
+else
+  echo "WARNING: JunimoBox.Companion.dll was NOT bundled! Run 'dotnet build companion_mod/JunimoBox.Companion.csproj -c Release' on a machine with Stardew Valley and commit companion_mod/prebuilt/JunimoBox.Companion.dll." >&2
 fi
 
 if command -v dotnet >/dev/null && [ -f "embedded_mods/Profiler/Profiler.csproj" ]; then
@@ -190,8 +215,8 @@ tell application "Finder"
     try
       set background picture of viewOptions to file ".background:dmg_background.png"
     end try
-    set position of item "${APP_NAME}.app" of container window to {170, 195}
-    set position of item "Applications" of container window to {470, 195}
+    set position of item "${APP_NAME}.app" of container window to {170, 168}
+    set position of item "Applications" of container window to {470, 168}
     close
     open
     update without registering applications

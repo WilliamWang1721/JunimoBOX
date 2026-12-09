@@ -200,6 +200,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub nexus_session_cookie: String,
     #[serde(default)]
+    pub nexus_open_all_at_once: bool,
+    #[serde(default)]
     pub onboarding_dismissed: bool,
     /// Spotlight feature tour has been completed or skipped at least once.
     #[serde(default)]

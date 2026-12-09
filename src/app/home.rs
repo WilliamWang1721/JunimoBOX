@@ -19,6 +19,24 @@ const COOP_BLUE: Color32 = Color32::from_rgb(64, 142, 204);
 const STARDROP_PURPLE: Color32 = Color32::from_rgb(128, 84, 176);
 const TILE_SHADOW: Color32 = Color32::from_rgba_premultiplied(40, 18, 6, 70);
 
+impl Tile {
+    fn id(self) -> &'static str {
+        match self {
+            Tile::Hero => "hero",
+            Tile::Digest => "digest",
+            Tile::Wiki => "wiki",
+            Tile::Features => "features",
+            Tile::Smapi => "smapi",
+            Tile::Terminal => "terminal",
+            Tile::Monitor => "monitor",
+            Tile::Rest => "rest",
+            Tile::Loaded => "loaded",
+            Tile::Profiler => "profiler",
+            Tile::Gmcm => "gmcm",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tile {
     Hero,
@@ -64,6 +82,25 @@ fn pack(cols: usize, spans: &[(usize, usize)]) -> (Vec<(usize, usize)>, usize) {
 }
 
 /// Text colors that stay readable on a given tile fill.
+
+fn home_tile_label(id: &str) -> String {
+    let (zh, en) = match id {
+        "hero" => ("启动控制", "Launch"),
+        "rest" => ("挂机与速眠", "AFK & Rest"),
+        "features" => ("功能快捷入口", "Quick Features"),
+        "digest" => ("今日星露谷", "Today in Valley"),
+        "wiki" => ("星露谷百科", "Stardew Wiki"),
+        "monitor" => ("运行监控", "Live Monitor"),
+        "smapi" => ("SMAPI 状态", "SMAPI Status"),
+        "terminal" => ("SMAPI 终端", "SMAPI Console"),
+        "loaded" => ("已加载模组", "Loaded Mods"),
+        "profiler" => ("性能分析", "Mod Profiler"),
+        "gmcm" => ("模组配置", "Mod Configs"),
+        _ => return id.to_string(),
+    };
+    super::onboarding::t(zh, en)
+}
+
 fn ink_on(fill: Color32) -> (Color32, Color32, Option<Color32>) {
     let l = 0.299 * fill.r() as f32 + 0.587 * fill.g() as f32 + 0.114 * fill.b() as f32;
     if l < 150.0 {
@@ -210,62 +247,66 @@ impl JunimoApp {
             1
         };
 
+        if self.config.home_layout.is_empty() {
+            self.config.home_layout = crate::config::default_home_layout();
+        }
+        let editing = self.home_edit_mode;
         // Configurable home layout (persisted in AppConfig.home_layout):
-        // AFK / Freeze / Quick Sleep & Exit (Tile::Rest) is prioritized above Dual-Instance / Monitor.
-        let mut tiles: Vec<(Tile, usize, usize)> = Vec::new();
-        let cfg_layout = if self.config.home_layout.is_empty() {
-            crate::config::default_home_layout()
-        } else {
-            self.config.home_layout.clone()
-        };
-        for item in &cfg_layout {
+        // In edit mode, show all enabled tiles (including in-game-only tiles) so users can arrange and resize with live preview.
+        let mut tiles: Vec<(usize, Tile, usize, usize, bool)> = Vec::new();
+        for (layout_idx, item) in self.config.home_layout.iter().enumerate() {
             if !item.enabled {
                 continue;
             }
-            let tile = match item.id.as_str() {
-                "hero" => Tile::Hero,
+            let (tile, runtime_only) = match item.id.as_str() {
+                "hero" => (Tile::Hero, false),
                 "rest" => {
-                    if !is_running { continue; }
-                    Tile::Rest
+                    if !is_running && !editing { continue; }
+                    (Tile::Rest, !is_running)
                 }
-                "features" => Tile::Features,
-                "digest" => Tile::Digest,
-                "wiki" => Tile::Wiki,
+                "features" => (Tile::Features, false),
+                "digest" => (Tile::Digest, false),
+                "wiki" => (Tile::Wiki, false),
                 "monitor" => {
-                    if !is_running { continue; }
-                    Tile::Monitor
+                    if !is_running && !editing { continue; }
+                    (Tile::Monitor, !is_running)
                 }
                 "smapi" => {
-                    if is_running { continue; }
-                    Tile::Smapi
+                    if is_running && !editing { continue; }
+                    (Tile::Smapi, is_running)
                 }
-                "terminal" => Tile::Terminal,
+                "terminal" => (Tile::Terminal, false),
                 "loaded" => {
-                    if !is_running { continue; }
-                    Tile::Loaded
+                    if !is_running && !editing { continue; }
+                    (Tile::Loaded, !is_running)
                 }
                 "profiler" => {
-                    if !is_running || !self.config.show_mod_profiler { continue; }
-                    Tile::Profiler
+                    if (!is_running || !self.config.show_mod_profiler) && !editing { continue; }
+                    (Tile::Profiler, !is_running)
                 }
                 "gmcm" => {
-                    if !is_running { continue; }
-                    Tile::Gmcm
+                    if !is_running && !editing { continue; }
+                    (Tile::Gmcm, !is_running)
                 }
                 _ => continue,
             };
-            let sw = if item.span_w == 4 { 4 } else { 2 };
-            let sh = if item.span_h == 2 { 2 } else { 1 };
-            tiles.push((tile, sw, sh));
+            let sw = if item.span_w >= 4 { 4 } else { 2 };
+            let sh = if item.span_h >= 2 { 2 } else { 1 };
+            tiles.push((layout_idx, tile, sw, sh, runtime_only));
         }
         if tiles.is_empty() {
-            tiles.push((Tile::Hero, 2, 2));
+            tiles.push((0, Tile::Hero, 2, 2, false));
         }
-        let spans: Vec<(usize, usize)> = tiles.iter().map(|t| (t.1, t.2)).collect();
+        let spans: Vec<(usize, usize)> = tiles.iter().map(|t| (t.2, t.3)).collect();
         let (pos, rows) = pack(COLS, &spans);
 
         let view_h = ui.available_height();
         let mut actions = HomeActions::default();
+        let mut swap_ids: Option<(String, String)> = None;
+        let mut resize_change: Option<(String, usize, usize)> = None;
+        let mut hide_id: Option<String> = None;
+        let mut restore_id: Option<String> = None;
+        let mut reset_layout = false;
 
         egui::ScrollArea::vertical()
             .id_salt("home_tiles_scroll")
@@ -274,6 +315,45 @@ impl JunimoApp {
                 let w = ui.available_width().max(480.0);
                 let top_y = ui.cursor().top();
                 self.home_header(ui, w, time);
+                if editing {
+                    stardew_card(ui, HONEY_SOFT, GOLD_COIN, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            pixel_badge(ui, &super::onboarding::t("布局编辑模式", "Layout Edit Mode"), JUNIMO_SOFT, JUNIMO_GREEN);
+                            ui.label(
+                                RichText::new(super::onboarding::t(
+                                    "直接拖动任意板块排序 · 拖动右下角手柄实时调整大小 · 点击 × 隐藏板块",
+                                    "Drag any tile to reorder · Drag bottom-right corner to resize live · Click × to hide",
+                                ))
+                                .size(12.0)
+                                .color(INK_PRIMARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if pixel_chip_button(ui, &super::onboarding::t("完成布局", "Done"), PixelBtnStyle::Green).clicked() {
+                                    self.home_edit_mode = false;
+                                    self.home_drag_tile = None;
+                                    self.home_resize_tile = None;
+                                }
+                                if pixel_chip_button(ui, &super::onboarding::t("重置默认布局", "Reset Default"), PixelBtnStyle::Parchment).clicked() {
+                                    reset_layout = true;
+                                }
+                            });
+                        });
+                        let hidden: Vec<String> = self.config.home_layout.iter().filter(|t| !t.enabled).map(|t| t.id.clone()).collect();
+                        if !hidden.is_empty() {
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(super::onboarding::t("已隐藏板块（点击恢复）：", "Hidden tiles (click to restore):")).size(11.5).color(INK_MUTED));
+                                for hid in hidden {
+                                    let lbl = format!("+ {}", home_tile_label(&hid));
+                                    if pixel_chip_button(ui, &lbl, PixelBtnStyle::Parchment).clicked() {
+                                        restore_id = Some(hid);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
                 self.home_alert_bar(ui, w, &mut actions);
                 let used = ui.cursor().top() - top_y;
                 let u = ((w - GAP * (COLS as f32 - 1.0)) / COLS as f32).floor();
@@ -283,7 +363,13 @@ impl JunimoApp {
                     .floor();
                 let grid_h = rows as f32 * rh + GAP * (rows as f32 - 1.0);
                 let (area, _) = ui.allocate_exact_size(Vec2::new(w, grid_h), Sense::hover());
-                for (k, &(tile, cw, chh)) in tiles.iter().enumerate() {
+
+                let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+                let pointer_released = ui.input(|i| i.pointer.any_released());
+
+                for (k, &(layout_idx, tile, cw, chh, runtime_only)) in tiles.iter().enumerate() {
+                    let _ = layout_idx;
+                    let tile_id_str = tile.id();
                     let (col, row) = pos[k];
                     let min = Pos2::new(area.left() + col as f32 * (u + GAP), area.top() + row as f32 * (rh + GAP));
                     let tw = if col + cw == COLS { area.right() - min.x } else { cw as f32 * u + (cw as f32 - 1.0) * GAP };
@@ -291,12 +377,183 @@ impl JunimoApp {
                     if !ui.is_rect_visible(r) {
                         continue;
                     }
-                    self.home_tile(ui, tile, r, time, &mut actions);
+                    if editing {
+                        // Render non-interactive live tile preview underneath edit overlay
+                        ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
+                            ui.add_enabled_ui(false, |ui| {
+                                self.home_tile(ui, tile, r, time, &mut actions);
+                            });
+                        });
+
+                        let is_dragging_this = self.home_drag_tile.as_deref() == Some(tile_id_str);
+                        let is_resizing_this = self.home_resize_tile.as_deref() == Some(tile_id_str);
+                        let is_drop_target = self.home_drag_tile.is_some()
+                            && !is_dragging_this
+                            && pointer_pos.is_some_and(|p| r.contains(p));
+
+                        // Interactive controls in top-right (size badge + hide button) and bottom-right resize handle
+                        let resize_rect = Rect::from_min_max(Pos2::new(r.right() - 26.0, r.bottom() - 26.0), r.max);
+                        let hide_rect = Rect::from_min_size(Pos2::new(r.right() - 26.0, r.top() + 6.0), Vec2::new(20.0, 20.0));
+                        let size_rect = Rect::from_min_size(Pos2::new(r.right() - 78.0, r.top() + 6.0), Vec2::new(48.0, 20.0));
+
+                        let drag_resp = ui.interact(r, Id::new(("home_tile_drag", tile_id_str)), Sense::drag());
+                        if drag_resp.drag_started() {
+                            if pointer_pos.is_some_and(|p| resize_rect.expand(4.0).contains(p)) {
+                                self.home_resize_tile = Some(tile_id_str.to_string());
+                            } else if !pointer_pos.is_some_and(|p| hide_rect.contains(p) || size_rect.contains(p)) {
+                                self.home_drag_tile = Some(tile_id_str.to_string());
+                            }
+                        }
+                        if is_resizing_this {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                            if let Some(p) = pointer_pos {
+                                let dx = (p.x - r.left()).max(40.0);
+                                let dy = (p.y - r.top()).max(40.0);
+                                let new_w = if dx > u * 2.55 + GAP * 2.0 { 4 } else { 2 };
+                                let new_h = if dy > rh * 1.45 + GAP { 2 } else { 1 };
+                                if new_w != cw || new_h != chh {
+                                    resize_change = Some((tile_id_str.to_string(), new_w, new_h));
+                                }
+                            }
+                        } else if is_dragging_this {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        } else if drag_resp.hovered() {
+                            if pointer_pos.is_some_and(|p| resize_rect.expand(4.0).contains(p)) {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                            } else {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                            }
+                        }
+
+                        if is_drop_target && pointer_released {
+                            if let Some(src_id) = self.home_drag_tile.clone() {
+                                swap_ids = Some((src_id, tile_id_str.to_string()));
+                            }
+                        }
+
+                        // Paint edit overlay frame, label badge, resize grip, and hide button
+                        let p = ui.painter();
+                        let border_col = if is_drop_target {
+                            JUNIMO_GREEN
+                        } else if is_dragging_this || is_resizing_this {
+                            GOLD_COIN
+                        } else {
+                            Color32::from_rgba_unmultiplied(212, 160, 44, 210)
+                        };
+                        let tint = if is_drop_target {
+                            Color32::from_rgba_unmultiplied(110, 196, 90, 52)
+                        } else if is_dragging_this {
+                            Color32::from_rgba_unmultiplied(255, 224, 120, 48)
+                        } else {
+                            Color32::from_rgba_unmultiplied(40, 24, 12, 22)
+                        };
+                        p.rect_filled(r, 3.0, tint);
+                        p.rect_stroke(r.shrink(1.0), 3.0, egui::Stroke::new(2.5_f32, border_col), egui::StrokeKind::Inside);
+
+                        // Top-left drag handle pill + runtime-only indicator
+                        let title_pill = Rect::from_min_size(Pos2::new(r.left() + 6.0, r.top() + 6.0), Vec2::new((r.width() - 94.0).clamp(72.0, 175.0), 20.0));
+                        p.rect_filled(title_pill, 3.0, Color32::from_rgba_unmultiplied(54, 30, 14, 215));
+                        let tag = if runtime_only {
+                            format!("⠿ {} ({})", home_tile_label(tile_id_str), super::onboarding::t("运行中", "Live"))
+                        } else {
+                            format!("⠿ {}", home_tile_label(tile_id_str))
+                        };
+                        text(p, Pos2::new(title_pill.left() + 6.0, title_pill.center().y), Align2::LEFT_CENTER, &tag, 11.0, PARCHMENT_HI, true, None);
+
+                        // Size cycle button (2x1 -> 4x1 -> 2x2 -> 4x2)
+                        let size_resp = ui.interact(size_rect, Id::new(("home_tile_sz", tile_id_str)), Sense::click());
+                        p.rect_filled(size_rect, 3.0, if size_resp.hovered() { GOLD_COIN } else { Color32::from_rgba_unmultiplied(54, 30, 14, 215) });
+                        text(
+                            p,
+                            size_rect.center(),
+                            Align2::CENTER_CENTER,
+                            &format!("{}×{}", cw, chh),
+                            11.0,
+                            if size_resp.hovered() { WOOD_DARK } else { PARCHMENT_HI },
+                            true,
+                            None,
+                        );
+                        if size_resp.clicked() {
+                            let (nw, nh) = match (cw, chh) {
+                                (2, 1) => (4, 1),
+                                (4, 1) => (2, 2),
+                                (2, 2) => (4, 2),
+                                _ => (2, 1),
+                            };
+                            resize_change = Some((tile_id_str.to_string(), nw, nh));
+                        }
+
+                        // Hide (×) button (keep Hero always enabled)
+                        if tile_id_str != "hero" {
+                            let hide_resp = ui.interact(hide_rect, Id::new(("home_tile_hide", tile_id_str)), Sense::click());
+                            p.rect_filled(hide_rect, 3.0, if hide_resp.hovered() { BERRY_WARN } else { Color32::from_rgba_unmultiplied(120, 42, 34, 220) });
+                            text(p, hide_rect.center(), Align2::CENTER_CENTER, "×", 13.0, Color32::WHITE, true, None);
+                            if hide_resp.clicked() {
+                                hide_id = Some(tile_id_str.to_string());
+                            }
+                        }
+
+                        // Bottom-right diagonal pixel resize grip
+                        let gcol = if is_resizing_this { GOLD_HI } else { PARCHMENT_HI };
+                        p.rect_filled(resize_rect, 2.0, Color32::from_rgba_unmultiplied(54, 30, 14, 200));
+                        for step in 0..3 {
+                            let off = step as f32 * 5.0;
+                            p.line_segment(
+                                [Pos2::new(resize_rect.left() + 5.0 + off, resize_rect.bottom() - 4.0), Pos2::new(resize_rect.right() - 4.0, resize_rect.top() + 5.0 + off)],
+                                egui::Stroke::new(2.0_f32, gcol),
+                            );
+                        }
+                    } else {
+                        self.home_tile(ui, tile, r, time, &mut actions);
+                    }
+                }
+
+                if editing && pointer_released {
+                    self.home_drag_tile = None;
+                    self.home_resize_tile = None;
                 }
 
                 ui.add_space(GAP);
                 stardew_stage_flowchart(ui, w, stage, is_running, active_cnt, skipped_cnt, err_cnt);
             });
+
+        if reset_layout {
+            self.config.home_layout = crate::config::default_home_layout();
+            self.config.save();
+        } else {
+            let mut dirty = false;
+            if let Some((a_id, b_id)) = swap_ids {
+                if let (Some(ia), Some(ib)) = (
+                    self.config.home_layout.iter().position(|x| x.id == a_id),
+                    self.config.home_layout.iter().position(|x| x.id == b_id),
+                ) {
+                    self.config.home_layout.swap(ia, ib);
+                    dirty = true;
+                }
+            }
+            if let Some((rid, nw, nh)) = resize_change {
+                if let Some(item) = self.config.home_layout.iter_mut().find(|x| x.id == rid) {
+                    item.span_w = nw;
+                    item.span_h = nh;
+                    dirty = true;
+                }
+            }
+            if let Some(hid) = hide_id {
+                if let Some(item) = self.config.home_layout.iter_mut().find(|x| x.id == hid) {
+                    item.enabled = false;
+                    dirty = true;
+                }
+            }
+            if let Some(rid) = restore_id {
+                if let Some(item) = self.config.home_layout.iter_mut().find(|x| x.id == rid) {
+                    item.enabled = true;
+                    dirty = true;
+                }
+            }
+            if dirty {
+                self.config.save();
+            }
+        }
 
         self.apply_home_actions(actions);
     }
@@ -381,18 +638,23 @@ impl JunimoApp {
         junimo(&mut js, r.left() + 2.0, r.top() + 8.0 - hop, 3.0, JUNIMO_GREEN, (time * 10.0) as i32 % 47 == 0);
         js.paint(p);
         let tx = r.left() + 46.0;
-        let title = format!("{}，{}", i18n::localize_str(greeting), i18n::localize_str(status));
+        let sep = if i18n::active_lang().is_chinese() { "，" } else { ", " };
+        let title = format!("{}{sep}{}", i18n::localize_str(greeting), i18n::localize_str(status));
         text(p, Pos2::new(tx, r.top() + 17.0), Align2::LEFT_CENTER, &title, 22.0, INK_PRIMARY, true, None);
         let enabled_cnt = self
             .mods
             .iter()
             .filter(|m| m.enabled && !is_smapi_builtin_mod(m) && m.category != ModCategory::Framework)
             .count();
+        let date_str = if i18n::active_lang().is_chinese() {
+            format!("{}月{}日 {}", now.month, now.day, now.weekday_label())
+        } else {
+            const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            let m_lbl = MONTHS.get(now.month.saturating_sub(1) as usize).copied().unwrap_or("Jan");
+            format!("{m_lbl} {} ({})", now.day, now.weekday_label())
+        };
         let sub = format!(
-            "{}月{}日 {} · {} · {} {} · {} {}",
-            now.month,
-            now.day,
-            now.weekday_label(),
+            "{date_str} · {} · {} {} · {} {}",
             now.season().label(),
             i18n::localize_str("方案"),
             self.profiles.active().name,
@@ -401,8 +663,26 @@ impl JunimoApp {
         );
         text(p, Pos2::new(tx, r.top() + 42.0), Align2::LEFT_CENTER, &sub, 12.5, INK_MUTED, false, None);
 
-        let slot = Rect::from_min_max(Pos2::new(r.right() - 260.0, r.top() + 6.0), Pos2::new(r.right(), r.top() + 32.0));
+        let slot = Rect::from_min_max(Pos2::new(r.right() - 380.0, r.top() + 6.0), Pos2::new(r.right(), r.top() + 32.0));
         let mut c = ui.new_child(UiBuilder::new().max_rect(slot).layout(Layout::right_to_left(Align::Center)));
+        let layout_btn_lbl = if self.home_edit_mode {
+            super::onboarding::t("完成布局", "Done Layout")
+        } else {
+            super::onboarding::t("自定义布局", "Edit Layout")
+        };
+        if pixel_chip_button(
+            &mut c,
+            &layout_btn_lbl,
+            if self.home_edit_mode { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+        )
+        .clicked()
+        {
+            self.home_edit_mode = !self.home_edit_mode;
+            if !self.home_edit_mode {
+                self.home_drag_tile = None;
+                self.home_resize_tile = None;
+            }
+        }
         if pixel_chip_button(&mut c, "Nexus 主页 ↗", PixelBtnStyle::Parchment).clicked() {
             open_url_in_browser(JUNIMOBOX_NEXUS_MOD_URL);
         }
@@ -980,7 +1260,7 @@ impl JunimoApp {
         let tx = ai.left() + 18.0;
         let title = crate::theme::truncate_ellipsis(&title, ((ai.width() - 90.0) / 20.0).max(6.0) as usize);
         text(p, Pos2::new(tx, ai.top() + 24.0), Align2::LEFT_CENTER, &title, 21.0, fg, true, shadow);
-        let smapi = self.paths.smapi_version.clone().unwrap_or_else(|| "未安装".into());
+        let smapi = if self.paths.smapi_bin.is_none() { i18n::localize_str("未安装").into_owned() } else { self.paths.smapi_version.clone().unwrap_or_else(|| i18n::localize_str("已安装").into_owned()) };
         let mut info = format!("SMAPI {smapi}  ·  {enabled_cnt} {}", i18n::localize_str("个 Mod 已启用"));
         if running && self.smapi_proc_second.is_some() {
             info = format!("{}  ·  {info}", i18n::localize_str("双开中"));
@@ -1244,13 +1524,19 @@ impl JunimoApp {
         let body = tile_bg(ui.painter(), r, fill, false, false);
         let p = ui.painter().clone();
         tile_header(&p, body, PixelIcon::Scroll, "SMAPI", INK_PRIMARY, None);
+        let installed = self.paths.smapi_bin.is_some();
         let cur = self.paths.smapi_version.clone();
         let latest = self.latest_smapi.as_ref().map(|r| r.version.clone());
+        let display_ver = if !installed {
+            i18n::localize_str("未安装").into_owned()
+        } else {
+            cur.clone().unwrap_or_else(|| i18n::localize_str("已安装").into_owned())
+        };
         text(
             &p,
             Pos2::new(body.left() + 12.0, body.center().y + 2.0),
             Align2::LEFT_CENTER,
-            &cur.clone().unwrap_or_else(|| i18n::localize_str("未安装").into_owned()),
+            &display_ver,
             24.0,
             INK_PRIMARY,
             true,

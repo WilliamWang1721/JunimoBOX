@@ -8,7 +8,7 @@ use crate::pixel_icons::{draw_pixel_icon, paint_pixel_icon_at, PixelIcon};
 use crate::seasons::{current_season, Season};
 use crate::theme::{
     hash32, mix, notched_fill, pixel_box, slot_frame, wood_frame, PixelShapes, AUTUMN_ORANGE,
-    AUTUMN_RED, BERRY_LO, BLOSSOM_PINK, DROP_SHADOW, GOLD_COIN, GOLD_HI, GOLD_LO, ICE_BLUE,
+    AUTUMN_RED, BERRY_HI, BERRY_LO, BLOSSOM_PINK, DROP_SHADOW, GOLD_COIN, GOLD_HI, GOLD_LO, ICE_BLUE,
     JUNIMO_HI, JUNIMO_LO, PARCHMENT_CARD, SNOW_SHADE, SNOW_WHITE, SOIL_DARK, SOIL_MID, WOOD_LIGHT,
     WOOD_MID, WOOD_OUTLINE,
 };
@@ -40,7 +40,7 @@ const JUNIMO_COLORS: [Color32; 5] = [
 ];
 
 /// Simplified Chinese / English pair; Traditional is derived automatically.
-fn t(zh: &'static str, en: &'static str) -> String {
+pub(super) fn t(zh: &'static str, en: &'static str) -> String {
     match i18n::active_lang() {
         AppLang::ZhHans => zh.to_string(),
         AppLang::ZhHant => i18n::to_zh_hant(zh),
@@ -403,14 +403,17 @@ impl JunimoApp {
                 let hy = hero_cy - (1.0 - drop) * 100.0 + bob * drop;
                 paint_hero(ui.painter(), Pos2::new(screen.center().x, hy), hero_px, OB_HERO[step], time);
 
-                // Dialog card slides in from the direction of travel.
-                let card_w = (screen.width() - 64.0).min(660.0);
-                let card_top = hero_cy + hero_px * 5.0 + hero_px * 4.0 + 18.0;
+                // Dialog card strictly centered horizontally & responsive to narrow windows.
+                let card_w = (screen.width() - 32.0).clamp(300.0, 660.0);
+                let pad_x = if card_w < 440.0 { 14 } else { 26 };
+                let inner_w = (card_w - (pad_x * 2) as f32).max(260.0);
+                let card_top = (hero_cy + hero_px * 5.0 + hero_px * 4.0 + 14.0).min(screen.top() + 185.0);
+                let max_card_h = (screen.bottom() - card_top - 14.0).max(220.0);
                 let enter = ease_out_cubic((since / 0.35).clamp(0.0, 1.0));
-                let slide = (1.0 - enter) * 46.0 * self.onboarding_dir;
+                let slide = (1.0 - enter) * 40.0 * self.onboarding_dir;
                 let max_card = Rect::from_min_size(
-                    Pos2::new(screen.center().x - card_w * 0.5 + slide, card_top),
-                    Vec2::new(card_w, (screen.bottom() - card_top - 12.0).max(220.0)),
+                    Pos2::new((screen.center().x - card_w * 0.5 + slide).round(), card_top),
+                    Vec2::new(card_w, max_card_h),
                 );
                 let mut cui = ui.new_child(
                     UiBuilder::new()
@@ -420,10 +423,18 @@ impl JunimoApp {
                 cui.multiply_opacity(enter.max(0.05));
                 let bg_idx = cui.painter().add(Shape::Noop);
                 let frame = Frame::new()
-                    .inner_margin(Margin { left: 26, right: 26, top: 22, bottom: 18 })
+                    .inner_margin(Margin { left: pad_x, right: pad_x, top: 20, bottom: 16 })
                     .show(&mut cui, |ui| {
-                        ui.set_width(card_w - 52.0);
-                        self.ob_card_contents(ui, step, since, time);
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("ob_card_scroll", step))
+                            .max_height((max_card_h - 36.0).max(180.0))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.set_width(inner_w);
+                                self.ob_card_contents(ui, step, since, time);
+                            });
                     });
                 let fr = frame.response.rect;
                 let mut sh = PixelShapes::new();
@@ -496,9 +507,9 @@ impl JunimoApp {
                 ui.disable();
             }
             match step {
-                0 => self.ob_step_welcome(ui),
+                0 => self.ob_step_welcome(ui, time),
                 1 => self.ob_step_game(ui),
-                2 => self.ob_step_smapi(ui),
+                2 => self.ob_step_smapi(ui, time),
                 3 => self.ob_step_companion(ui, time),
                 4 => self.ob_step_essentials(ui),
                 5 => self.ob_backup_cards(ui, time),
@@ -521,7 +532,9 @@ impl JunimoApp {
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
-            self.ob_progress_crops(ui, step, time);
+            if ui.available_width() >= 430.0 {
+                self.ob_progress_crops(ui, step, time);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if step == OB_LAST {
                     if pixel_button_sized(ui, &t("带我逛逛 ★", "Show me around ★"), PixelBtnStyle::Green, Vec2::new(156.0, 36.0))
@@ -596,34 +609,77 @@ impl JunimoApp {
         }
     }
 
-    fn ob_step_welcome(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Language / 语言").size(12.5).color(INK_MUTED));
-            ui.add_space(4.0);
-            let cur = i18n::active_lang();
-            for lang in AppLang::all() {
-                let st = if cur == lang { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment };
-                if pixel_chip_button(ui, lang.label(), st).clicked() {
-                    i18n::set_active_lang(lang);
-                    self.config.ui_lang = lang.code().to_string();
-                    self.config.save();
-                }
-            }
+    fn ob_step_welcome(&mut self, ui: &mut egui::Ui, time: f32) {
+        let langs = AppLang::all();
+        let cur = i18n::active_lang();
+        let rot_idx = ((time / 2.2) as usize) % langs.len();
+        let rot_lang = langs[rot_idx];
+        let rot_hello = match rot_lang {
+            AppLang::ZhHans => "简体中文 · 欢迎使用主题盒子",
+            AppLang::ZhHant => "繁體中文 · 歡迎使用主題盒子",
+            AppLang::En => "English · Welcome to JunimoBOX",
+            AppLang::Fr => "Français · Bienvenue sur JunimoBOX",
+            AppLang::Ru => "Русский · Добро пожаловать в JunimoBOX",
+            AppLang::Es => "Español · Bienvenido a JunimoBOX",
+            AppLang::Ja => "日本語 · JunimoBOX へようこそ",
+            AppLang::Ko => "한국어 · JunimoBOX에 오신 것을 환영합니다",
+            AppLang::De => "Deutsch · Willkommen bei JunimoBOX",
+            AppLang::PtBr => "Português · Bem-vindo ao JunimoBOX",
+        };
+
+        // Compact auto-rotating multilingual banner + picker button (never overflows horizontally)
+        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let (fr, _) = ui.allocate_exact_size(Vec2::new(24.0, 16.0), Sense::hover());
+                paint_pixel_flag(ui.painter(), fr, rot_lang);
+                ui.add_space(4.0);
+                ui.label(RichText::new(rot_hello).size(13.0).color(INK_PRIMARY));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let pick_lbl = format!("{} ({})", t("选择语言", "Language"), cur.label());
+                    if pixel_chip_button(ui, &pick_lbl, PixelBtnStyle::Gold).clicked() {
+                        self.show_lang_modal = true;
+                    }
+                });
+            });
         });
-        ui.add_space(8.0);
-        if pixel_chip_button(
-            ui,
-            &t("用过 JunimoBOX？导入备份配置", "Used JunimoBOX before? Import a backup"),
-            PixelBtnStyle::Parchment,
-        )
-        .on_hover_text(t(
-            "直接导入之前备份的 config.json，跳过全部设置",
-            "Import a previously backed-up config.json and skip setup",
-        ))
-        .clicked()
-        {
-            self.ob_import_backup();
-        }
+
+        ui.add_space(10.0);
+
+        // Styled pixel-art secondary action card for importing a backup config
+        stardew_card(ui, PARCHMENT_CARD, WOOD_BORDER, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                draw_pixel_icon(ui, PixelIcon::SaveBox, 1.9);
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    pixel_bold_label(
+                        ui,
+                        &t("用过 JunimoBOX？", "Used JunimoBOX before?"),
+                        13.0,
+                        INK_PRIMARY,
+                    );
+                    ui.label(
+                        RichText::new(t(
+                            "导入备份的 config.json，快速恢复全部设置",
+                            "Restore a saved config.json and skip setup",
+                        ))
+                        .size(11.5)
+                        .color(INK_MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pixel_button_sized(
+                        ui,
+                        &t("导入备份", "Import Backup"),
+                        PixelBtnStyle::Parchment,
+                        Vec2::new(124.0, 32.0),
+                    )
+                    .clicked()
+                    {
+                        self.ob_import_backup();
+                    }
+                });
+            });
+        });
     }
 
     fn ob_step_game(&mut self, ui: &mut egui::Ui) {
@@ -675,13 +731,115 @@ impl JunimoApp {
                 );
             }
         }
+        ui.add_space(10.0);
+        // Portable Mode choice upfront before data/mods accumulate
+        let portable = AppConfig::is_portable_active();
+        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                draw_pixel_icon(ui, PixelIcon::Chest, 1.8);
+                pixel_bold_label(ui, &t("应用数据存储方式", "Data Storage Mode"), 13.5, INK_PRIMARY);
+                pixel_badge(
+                    ui,
+                    &if portable { t("便携模式", "Portable") } else { t("标准本机", "Local") },
+                    if portable { JUNIMO_SOFT } else { HONEY_SOFT },
+                    if portable { JUNIMO_GREEN } else { WOOD_DARK },
+                );
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(t(
+                    "便携模式会把配置、MOD 库与备份存放在程序同级文件夹（适合 U 盘/移动硬盘）；一开始选好可避免日后迁移数据。",
+                    "Portable Mode keeps configs, Mod Library, and backups next to the app (great for USB/external drives). Pick early to avoid moving data later.",
+                ))
+                .size(11.5)
+                .color(INK_MUTED),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if pixel_chip_button(
+                    ui,
+                    &t("标准本机模式", "Standard Local Mode"),
+                    if !portable { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                )
+                .clicked()
+                    && portable
+                {
+                    match AppConfig::disable_portable_mode() {
+                        Ok(()) => {
+                            self.config.save();
+                            self.reload_mods();
+                            self.set_status(t("已切换为标准本机存储模式", "Switched to Standard Local Mode"), false);
+                        }
+                        Err(e) => self.set_status(e, true),
+                    }
+                }
+                if pixel_chip_button(
+                    ui,
+                    &t("便携模式 (Portable Mode)", "Portable Mode"),
+                    if portable { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                )
+                .clicked()
+                    && !portable
+                {
+                    match AppConfig::enable_portable_mode() {
+                        Ok(_) => {
+                            self.config.save();
+                            self.reload_mods();
+                            self.set_status(t("已启用便携模式，数据将保存在程序目录", "Portable Mode enabled"), false);
+                        }
+                        Err(e) => self.set_status(e, true),
+                    }
+                }
+            });
+        });
     }
 
-    fn ob_step_smapi(&mut self, ui: &mut egui::Ui) {
+    fn ob_step_smapi(&mut self, ui: &mut egui::Ui, time: f32) {
         let installed = self.paths.smapi_bin.is_some();
         let cur = self.paths.smapi_version.clone().unwrap_or_default();
         let latest = self.latest_smapi.as_ref().map(|r| r.version.clone());
-        ui.horizontal(|ui| {
+        if installed && self.paths.game_dir.is_some() && !self.smapi_has_update() {
+            // Cute centered pixel firework + celebratory message instead of stiff green box
+            stardew_card(ui, CREAM_CARD, JUNIMO_GREEN, |ui| {
+                ui.vertical_centered(|ui| {
+                    let (fw_rect, _) = ui.allocate_exact_size(Vec2::new(64.0, 36.0), Sense::hover());
+                    let mut sh = PixelShapes::new();
+                    let cx = fw_rect.center().x.floor();
+                    let cy = fw_rect.center().y.floor();
+                    let phase = (time * 1.8).fract();
+                    let rad = 5.0 + phase * 11.0;
+                    let cols = [GOLD_HI, JUNIMO_HI, AUTUMN_ORANGE, BERRY_HI, GOLD_COIN, JUNIMO_GREEN];
+                    for (k, &col) in cols.iter().enumerate() {
+                        let ang = k as f32 * TAU / 6.0 + time * 0.4;
+                        let px = (cx + ang.cos() * rad).floor();
+                        let py = (cy + ang.sin() * rad * 0.72).floor();
+                        sh.xywh(px - 1.5, py - 1.5, 3.0, 3.0, col);
+                    }
+                    star(&mut sh, Pos2::new(cx, cy), time);
+                    sh.paint(ui.painter());
+
+                    let ver_part = if cur.is_empty() { String::new() } else { format!(" v{cur}") };
+                    let msg = format!(
+                        "{}{ver_part}{}",
+                        t("太棒啦！SMAPI", "Congratulations! SMAPI"),
+                        t(" 已准备就绪 ✨", " is ready ✨")
+                    );
+                    ui.label(
+                        RichText::new(msg)
+                            .size(16.0)
+                            .strong()
+                            .italics()
+                            .color(JUNIMO_LO),
+                    );
+                });
+            });
+            if self.install_rx.is_some() || !self.install_stage.is_empty() {
+                ui.add_space(8.0);
+                pixel_progress_bar(ui, self.install_progress, &self.install_stage, JUNIMO_GREEN);
+            }
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
             if self.paths.game_dir.is_none() {
                 pixel_badge(ui, &t("请先在上一步找到游戏", "Find the game in the previous step first"), PARCHMENT_DIM, INK_MUTED);
             } else if installed && self.smapi_has_update() {
@@ -695,8 +853,6 @@ impl JunimoApp {
                 if pixel_button_sized(ui, &t("更新 SMAPI", "Update SMAPI"), PixelBtnStyle::Green, Vec2::new(140.0, 36.0)).clicked() {
                     self.start_smapi_install();
                 }
-            } else if installed {
-                check_chip(ui, &format!("SMAPI {cur} {}", t("已就绪", "is ready")), true);
             } else {
                 if pixel_button_sized(ui, &t("一键安装 SMAPI", "Install SMAPI"), PixelBtnStyle::Green, Vec2::new(170.0, 36.0))
                     .clicked()
@@ -782,26 +938,41 @@ impl JunimoApp {
         let avail = ui.available_width();
         let banner_w = (avail * 0.42).clamp(190.0, 300.0).floor();
         let tile = ((avail - banner_w - 12.0 - gap * (n - 1) as f32) / n as f32).clamp(26.0, 48.0).floor();
-        let row_h = tile.max(50.0);
+        let _row_h = tile.max(50.0);
         let time = ui.input(|i| i.time) as f32;
         let mut cells = Vec::with_capacity(n);
         let mut hovered_tile: Option<usize> = None;
         let mut banner = Rect::NOTHING;
         let mut banner_hovered = false;
+        let row_h = tile.max(66.0);
+        let mut clicked_tile: Option<usize> = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for i in 0..total {
-                let (cell, resp) = ui.allocate_exact_size(Vec2::new(tile, row_h), Sense::hover());
+                let (cell, resp) = ui.allocate_exact_size(Vec2::new(tile, row_h), Sense::click());
+                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                 if resp.hovered() {
                     hovered_tile = Some(i);
                 }
+                if resp.clicked() {
+                    clicked_tile = Some(i);
+                }
                 cells.push(Rect::from_center_size(cell.center(), Vec2::splat(tile)));
             }
-            ui.add_space(12.0 - gap);
-            let (b, bresp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
+            ui.add_space(10.0 - gap.min(10.0));
+            let (b, bresp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(150.0), row_h), Sense::hover());
             banner = b;
             banner_hovered = bresp.hovered();
         });
+        if let Some(ci) = clicked_tile {
+            if let Some(def) = ESSENTIAL_BASE_MODS.get(ci) {
+                if !flags.get(ci).copied().unwrap_or(false) {
+                    if !self.essential_selected.remove(&def.nexus_id) {
+                        self.essential_selected.insert(def.nexus_id);
+                    }
+                }
+            }
+        }
 
         // Rotation state: (current index, time it was shown)
         const PERIOD: f32 = 2.6;
@@ -823,15 +994,26 @@ impl JunimoApp {
         }
         ui.data_mut(|d| d.insert_temp(mem_id, (idx, shown_at)));
 
-        // Slots
+        // Slots (clicking a missing slot selects it in green)
         for (i, (r, &inst)) in cells.iter().zip(flags.iter()).enumerate() {
             let r = *r;
             let cur = i == idx;
+            let picked = !inst
+                && ESSENTIAL_BASE_MODS
+                    .get(i)
+                    .map(|d| self.essential_selected.contains(&d.nexus_id))
+                    .unwrap_or(false);
             let mut sh = PixelShapes::new();
-            match (inst, cur) {
-                (_, true) => slot_frame(&mut sh, r, if inst { JUNIMO_SOFT } else { HONEY_SOFT }, GOLD_LO, 3.0),
-                (true, false) => slot_frame(&mut sh, r, JUNIMO_SOFT, JUNIMO_GREEN, 2.0),
-                (false, false) => slot_frame(&mut sh, r, PARCHMENT_DIM, WOOD_BORDER, 2.0),
+            match (inst, picked, cur) {
+                (_, _, true) => slot_frame(
+                    &mut sh,
+                    r,
+                    if inst || picked { JUNIMO_SOFT } else { HONEY_SOFT },
+                    if picked { JUNIMO_GREEN } else { GOLD_LO },
+                    3.0,
+                ),
+                (true, _, false) | (false, true, false) => slot_frame(&mut sh, r, JUNIMO_SOFT, JUNIMO_GREEN, 2.0),
+                (false, false, false) => slot_frame(&mut sh, r, PARCHMENT_DIM, WOOD_BORDER, 2.0),
             }
             if cur {
                 // Little gold notch pointing at the active slot
@@ -847,7 +1029,7 @@ impl JunimoApp {
                 p.multiply_opacity(0.45);
             }
             paint_pixel_icon_at(&p, PixelIcon::Chest, o, px);
-            if inst {
+            if inst || picked {
                 let mut c = PixelShapes::new();
                 let (x, y) = (r.right() - 12.0, r.top() + 3.0);
                 c.xywh(x - 1.0, y - 1.0, 11.0, 10.0, WOOD_OUTLINE);
@@ -910,14 +1092,21 @@ impl JunimoApp {
             let ink = INK_PRIMARY.gamma_multiply(e);
             clip.text(name_pos, Align2::LEFT_CENTER, &name, FontId::new(15.0, FontFamily::Proportional), ink);
             clip.text(name_pos + Vec2::new(0.9, 0.0), Align2::LEFT_CENTER, &name, FontId::new(15.0, FontFamily::Proportional), ink);
-            let role = fit_text(&clip, def.role_zh, FontId::new(11.5, FontFamily::Proportional), banner.width() - 24.0);
-            clip.text(
-                Pos2::new(left, banner.top() + 35.0 + dy),
-                Align2::LEFT_CENTER,
-                role,
-                FontId::new(11.5, FontFamily::Proportional),
-                INK_MUTED.gamma_multiply(e),
+            let desc_rect = Rect::from_min_max(
+                Pos2::new(left, banner.top() + 28.0),
+                Pos2::new(banner.right() - 8.0, banner.bottom() - 8.0),
             );
+            let mut desc_ui = ui.new_child(UiBuilder::new().max_rect(desc_rect).layout(Layout::top_down(Align::LEFT)));
+            egui::ScrollArea::vertical()
+                .id_salt(("ob_ess_desc_scroll", idx))
+                .auto_shrink([false, false])
+                .show(&mut desc_ui, |ui| {
+                    ui.label(
+                        RichText::new(def.role_localized())
+                            .size(11.5)
+                            .color(INK_MUTED.gamma_multiply(e)),
+                    );
+                });
         }
         ui.add_space(10.0);
 
@@ -927,14 +1116,26 @@ impl JunimoApp {
             .filter(|(_, &inst)| !inst)
             .map(|(d, _)| (d.name, d.nexus_id))
             .collect();
-        ui.horizontal(|ui| {
+        let selected_missing: Vec<(&'static str, u64)> = ESSENTIAL_BASE_MODS
+            .iter()
+            .zip(flags.iter())
+            .filter(|(d, &inst)| !inst && self.essential_selected.contains(&d.nexus_id))
+            .map(|(d, _)| (d.name, d.nexus_id))
+            .collect();
+        ui.horizontal_wrapped(|ui| {
             if missing.is_empty() {
                 check_chip(ui, &t("全部装好了", "All installed"), true);
             } else {
-                let lbl = t("一键装好剩下的 {n} 个", "Install the {n} missing").replace("{n}", &missing.len().to_string());
-                if pixel_button_sized(ui, &lbl, PixelBtnStyle::Green, Vec2::new(196.0, 36.0)).clicked() {
-                    let cnt = missing.len();
-                    for (name, nid) in &missing {
+                let (target_list, lbl) = if !selected_missing.is_empty() {
+                    let n = selected_missing.len();
+                    (selected_missing, t("安装所选 ({n})", "Install Selected ({n})").replace("{n}", &n.to_string()))
+                } else {
+                    let m = missing.len();
+                    (missing, t("安装全部缺失前置 ({n})", "Install All Missing Mods ({n})").replace("{n}", &m.to_string()))
+                };
+                if pixel_button_sized(ui, &lbl, PixelBtnStyle::Green, Vec2::new(224.0, 36.0)).clicked() {
+                    let cnt = target_list.len();
+                    for (name, nid) in &target_list {
                         self.batch_update_queue.push_back((name.to_string(), *nid));
                     }
                     self.pump_batch_update_queue();
@@ -1395,7 +1596,7 @@ impl JunimoApp {
 // Pure painting helpers
 // ============================================================================
 
-fn ease_out_cubic(t: f32) -> f32 {
+pub(super) fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
@@ -1420,7 +1621,7 @@ fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
+pub(super) fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
     let l = |x: f32, y: f32| x + (y - x) * t;
     Rect::from_min_max(
         Pos2::new(l(a.min.x, b.min.x), l(a.min.y, b.min.y)),
@@ -1655,7 +1856,7 @@ fn paint_scan_anim(p: &egui::Painter, r: Rect, time: f32) {
 }
 
 /// Dims everything except `hole`, with pixel-notched hole corners and a pulsing gold bracket frame.
-fn paint_spotlight(p: &egui::Painter, s: Rect, hole: Rect, time: f32) {
+pub(super) fn paint_spotlight(p: &egui::Painter, s: Rect, hole: Rect, time: f32) {
     let dim = Color32::from_rgba_unmultiplied(18, 8, 4, 182);
     let h = Rect::from_min_max(hole.min.floor(), hole.max.ceil());
     let mut sh = PixelShapes::new();
@@ -1703,7 +1904,7 @@ fn paint_spotlight(p: &egui::Painter, s: Rect, hole: Rect, time: f32) {
 }
 
 /// Bobbing pixel arrow pointing at the spotlight from the bubble's side.
-fn paint_pointer(p: &egui::Painter, hole: Rect, right_side: bool, time: f32) {
+pub(super) fn paint_pointer(p: &egui::Painter, hole: Rect, right_side: bool, time: f32) {
     const GRID: [&str; 9] = [
         "....BB......",
         "...BhB......",
@@ -1755,17 +1956,24 @@ fn paint_farm_scene(p: &egui::Painter, s: Rect, phase: f32, time: f32, season: S
     let w = s.width();
     let mut sh = PixelShapes::new();
 
-    // Sky bands
-    let bands = 16;
+    // Authentic chunky Stardew pixel-art sky bands with lightweight sparse pixel dithering
+    let px_step = 12.0_f32;
+    let bands = 9usize;
     for i in 0..bands {
         let t0 = i as f32 / bands as f32;
         let t1 = (i + 1) as f32 / bands as f32;
-        let y0 = (s.top() + (gy - s.top()) * t0).floor();
-        let y1 = (s.top() + (gy - s.top()) * t1).ceil();
-        sh.rect(
-            Rect::from_min_max(Pos2::new(s.left(), y0), Pos2::new(s.right(), y1)),
-            mix(sky_top, sky_bot, t0.powf(1.3)),
-        );
+        let y0 = ((s.top() + (gy - s.top()) * t0) / px_step).floor() * px_step;
+        let y1 = ((s.top() + (gy - s.top()) * t1) / px_step).ceil() * px_step;
+        let col = mix(sky_top, sky_bot, t0.powf(1.25));
+        sh.rect(Rect::from_min_max(Pos2::new(s.left(), y0), Pos2::new(s.right(), y1)), col);
+        if i + 1 < bands && i % 2 == 0 {
+            let next_col = mix(sky_top, sky_bot, t1.powf(1.25));
+            let mut dx = s.left() + ((i % 3) as f32) * px_step;
+            while dx < s.right() {
+                sh.xywh(dx, y1 - px_step, px_step, px_step, next_col);
+                dx += px_step * 3.0;
+            }
+        }
     }
 
     // Stars

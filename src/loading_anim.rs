@@ -193,7 +193,7 @@ pub fn junimo_image_placeholder(ui: &mut Ui, size: Vec2) -> Rect {
     painter.rect_stroke(
         rect,
         4.0,
-        Stroke::new(1.0, PARCHMENT_SHADOW),
+        Stroke::new(1.0_f32, PARCHMENT_SHADOW),
         egui::StrokeKind::Inside,
     );
     let px = (size.y.min(size.x) / 22.0).clamp(1.0, 3.0).floor();

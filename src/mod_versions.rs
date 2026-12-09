@@ -82,7 +82,7 @@ pub fn archive_mod_version(
         .unwrap_or_else(|| sanitize_segment(mod_key));
     let ver_label = if version.trim().is_empty() { "unknown" } else { version.trim() };
     let root = mod_vault_root(mod_key);
-    let mut slot = root.join(sanitize_segment(ver_label));
+    let slot = root.join(sanitize_segment(ver_label));
     if slot.exists() {
         // Replace existing archive of the exact same version cleanly
         let _ = fs::remove_dir_all(&slot);

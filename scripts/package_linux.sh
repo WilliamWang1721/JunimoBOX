@@ -27,6 +27,22 @@ if [ -d "tsnet_helper" ] && command -v go >/dev/null 2>&1; then
   (cd tsnet_helper && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$STAGE_DIR/junimobox-tsnet" .) || true
 fi
 
+COMPANION_DLL_SRC=""
+if command -v dotnet >/dev/null 2>&1 && [ -f "companion_mod/JunimoBox.Companion.csproj" ]; then
+  if dotnet build companion_mod/JunimoBox.Companion.csproj -c Release; then
+    [ -f "companion_mod/bin/Release/net6.0/JunimoBox.Companion.dll" ] && COMPANION_DLL_SRC="companion_mod/bin/Release/net6.0/JunimoBox.Companion.dll"
+  fi
+fi
+if [ -z "$COMPANION_DLL_SRC" ] && [ -f "companion_mod/prebuilt/JunimoBox.Companion.dll" ]; then
+  COMPANION_DLL_SRC="companion_mod/prebuilt/JunimoBox.Companion.dll"
+fi
+if [ -n "$COMPANION_DLL_SRC" ]; then
+  mkdir -p "$STAGE_DIR/Companion"
+  cp "$COMPANION_DLL_SRC" "$STAGE_DIR/Companion/JunimoBox.Companion.dll"
+  cp companion_mod/manifest.json "$STAGE_DIR/Companion/"
+  cp companion_mod/THIRD_PARTY_NOTICES.md "$STAGE_DIR/Companion/"
+fi
+
 cat > "$STAGE_DIR/junimobox.desktop" << 'DESKTOP'
 [Desktop Entry]
 Type=Application
@@ -49,6 +65,7 @@ DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 mkdir -p "$BIN_DIR" "$DATA_HOME/applications" "$DATA_HOME/icons/hicolor/256x256/apps"
 install -m 755 "$DIR/JunimoBOX" "$BIN_DIR/JunimoBOX"
 [ -f "$DIR/junimobox-tsnet" ] && install -m 755 "$DIR/junimobox-tsnet" "$BIN_DIR/junimobox-tsnet"
+[ -d "$DIR/Companion" ] && mkdir -p "$DATA_HOME/junimobox/Companion" && cp -R "$DIR/Companion/." "$DATA_HOME/junimobox/Companion/"
 [ -f "$DIR/AppIcon.png" ] && install -m 644 "$DIR/AppIcon.png" "$DATA_HOME/icons/hicolor/256x256/apps/junimobox.png"
 sed "s|^Exec=.*|Exec=\"$BIN_DIR/JunimoBOX\" %u|" "$DIR/junimobox.desktop" > "$DATA_HOME/applications/junimobox.desktop"
 xdg-mime default junimobox.desktop x-scheme-handler/nxm 2>/dev/null || true
@@ -64,6 +81,7 @@ if command -v appimagetool >/dev/null 2>&1; then
   mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/icons/hicolor/256x256/apps"
   cp "$STAGE_DIR/$APP_NAME" "$APPDIR/usr/bin/$APP_NAME"
   [ -f "$STAGE_DIR/junimobox-tsnet" ] && cp "$STAGE_DIR/junimobox-tsnet" "$APPDIR/usr/bin/junimobox-tsnet"
+  [ -d "$STAGE_DIR/Companion" ] && cp -R "$STAGE_DIR/Companion" "$APPDIR/usr/bin/Companion"
   if [ -f "assets/AppIcon.png" ]; then
     cp "assets/AppIcon.png" "$APPDIR/junimobox.png"
     cp "assets/AppIcon.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/junimobox.png"

@@ -47,21 +47,26 @@ pub const PRESET_TAG_COLORS: &[(&str, [u8; 3])] = &[
     ("橡木棕", [126, 78, 42]),
 ];
 
+pub const BUILTIN_CATEGORIES: &[&str] = &["核心必装", "玩法扩展", "美化贴图", "联机专用"];
+
+pub fn is_builtin_category(name: &str) -> bool {
+    BUILTIN_CATEGORIES.iter().any(|&c| c == name)
+}
+
+/// Built-in default categories follow the active UI language; user-created categories are kept verbatim.
+pub fn display_category(name: &str) -> String {
+    if is_builtin_category(name) {
+        crate::i18n::localize_str(name).into_owned()
+    } else {
+        name.to_string()
+    }
+}
+
 impl Default for ModOrgStore {
     fn default() -> Self {
         Self {
-            tags: vec![
-                ModTagDef { id: "core".into(), name: "必装核心".into(), color: [76, 158, 52] },
-                ModTagDef { id: "coop".into(), name: "联机专用".into(), color: [56, 132, 196] },
-                ModTagDef { id: "visual".into(), name: "画面美化".into(), color: [214, 96, 138] },
-                ModTagDef { id: "expansion".into(), name: "大型扩展".into(), color: [132, 78, 178] },
-            ],
-            custom_categories: vec![
-                "核心必装".into(),
-                "玩法扩展".into(),
-                "美化贴图".into(),
-                "联机专用".into(),
-            ],
+            tags: Vec::new(),
+            custom_categories: BUILTIN_CATEGORIES.iter().map(|s| (*s).to_string()).collect(),
             mod_meta: HashMap::new(),
         }
     }

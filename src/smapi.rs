@@ -69,14 +69,47 @@ pub fn fetch_latest_smapi_release() -> Result<SmapiRelease, String> {
 }
 
 pub fn detect_installed_smapi_version(game_dir: &Path) -> Option<String> {
-    let deps_json = game_dir.join("StardewModdingAPI.deps.json");
-    if let Ok(content) = fs::read_to_string(&deps_json) {
-        if let Some(pos) = content.find("\"SMAPI/") {
-            let rest = &content[pos + 7..];
-            if let Some(end) = rest.find('"') {
-                let ver = rest[..end].trim();
-                if !ver.is_empty() {
-                    return Some(ver.to_string());
+    let candidates = [
+        game_dir.join("StardewModdingAPI.deps.json"),
+        game_dir.join("Contents/MacOS/StardewModdingAPI.deps.json"),
+        game_dir.join("Stardew Valley.app/Contents/MacOS/StardewModdingAPI.deps.json"),
+    ];
+    for deps_json in &candidates {
+        if let Ok(content) = fs::read_to_string(deps_json) {
+            for needle in ["\"SMAPI/", "\"StardewModdingAPI/"] {
+                if let Some(pos) = content.find(needle) {
+                    let rest = &content[pos + needle.len()..];
+                    if let Some(end) = rest.find('"') {
+                        let ver = rest[..end].trim();
+                        if !ver.is_empty() && ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                            return Some(ver.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: parse SMAPI-latest.txt header line ("SMAPI 4.1.10 with Stardew Valley ...")
+    let mut log_paths = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        log_paths.push(home.join(".config/StardewValley/ErrorLogs/SMAPI-latest.txt"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        log_paths.push(appdata.join("StardewValley/ErrorLogs/SMAPI-latest.txt"));
+    }
+    for lp in log_paths {
+        if let Ok(file) = File::open(&lp) {
+            let reader = BufReader::new(file);
+            for line in reader.lines().take(12).flatten() {
+                if let Some(pos) = line.find("SMAPI ") {
+                    let rest = &line[pos + 6..];
+                    let ver: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-' || c.is_ascii_alphabetic())
+                        .collect();
+                    if ver.contains('.') && ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                        return Some(ver);
+                    }
                 }
             }
         }

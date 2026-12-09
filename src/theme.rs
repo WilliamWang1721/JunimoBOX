@@ -1029,10 +1029,17 @@ pub fn pixel_progress_bar(ui: &mut Ui, ratio: f32, text: &str, fill: Color32) {
 
 /// Floating auto-dismiss Stardew Toast notification banner.
 pub fn show_pixel_toast(ctx: &egui::Context, msg: &str, is_err: bool) -> bool {
+    show_pixel_toast_at(ctx, msg, is_err, 0.0)
+}
+
+pub fn show_pixel_toast_at(ctx: &egui::Context, msg: &str, is_err: bool, x_offset: f32) -> bool {
     let mut dismissed = false;
+    let screen = ctx.screen_rect();
+    let max_toast_w = (screen.width() - 40.0).clamp(240.0, 620.0);
     egui::Area::new(egui::Id::new("junimo_pixel_toast"))
         .order(egui::Order::Foreground)
-        .anchor(Align2::CENTER_TOP, Vec2::new(60.0, 42.0))
+        .anchor(Align2::CENTER_TOP, Vec2::new(x_offset, 18.0))
+        .constrain(true)
         .show(ctx, |ui| {
             let bg = if is_err { BERRY_SOFT } else { HONEY_SOFT };
             let bg_idx = ui.painter().add(egui::Shape::Noop);
@@ -1047,7 +1054,8 @@ pub fn show_pixel_toast(ctx: &egui::Context, msg: &str, is_err: bool) -> bool {
                     ui.horizontal(|ui| {
                         draw_pixel_icon(ui, if is_err { PixelIcon::Alert } else { PixelIcon::Junimo }, 2.0);
                         ui.add_space(2.0);
-                        ui.label(egui::RichText::new(msg).size(13.5).color(INK_PRIMARY));
+                        ui.set_max_width(max_toast_w);
+                        ui.label(egui::RichText::new(crate::i18n::localize_str(msg).as_ref()).size(13.5).color(INK_PRIMARY));
                         ui.add_space(6.0);
                         if pixel_chip_button(ui, "×", PixelBtnStyle::Parchment).clicked() {
                             dismissed = true;
@@ -1240,17 +1248,12 @@ pub fn paint_pixel_flag(painter: &egui::Painter, rect: Rect, lang: crate::i18n::
     let white = Color32::from_rgb(248, 248, 248);
 
     match lang {
-        AppLang::ZhHans => {
+        AppLang::ZhHans | AppLang::ZhHant => {
             fill(0.0, 0.0, w, h, red);
             fill(w * 0.12, h * 0.18, w * 0.18, h * 0.28, yellow);
             fill(w * 0.35, h * 0.12, w * 0.08, h * 0.12, yellow);
             fill(w * 0.40, h * 0.28, w * 0.08, h * 0.12, yellow);
             fill(w * 0.36, h * 0.44, w * 0.08, h * 0.12, yellow);
-        }
-        AppLang::ZhHant => {
-            fill(0.0, 0.0, w, h, red);
-            fill(0.0, 0.0, w * 0.5, h * 0.55, navy);
-            fill(w * 0.17, h * 0.16, w * 0.16, h * 0.24, white);
         }
         AppLang::En => {
             for i in 0..7 {
@@ -1305,7 +1308,7 @@ pub fn paint_pixel_flag(painter: &egui::Painter, rect: Rect, lang: crate::i18n::
             fill((w - d) * 0.5, (h - d) * 0.5, d, d, navy);
         }
     }
-    painter.rect_stroke(r, 0.0, Stroke::new(1.0, WOOD_OUTLINE), egui::StrokeKind::Inside);
+    painter.rect_stroke(r, 0.0, Stroke::new(1.0_f32, WOOD_OUTLINE), egui::StrokeKind::Inside);
 }
 
 /// Independent square Stardew action button (for "查更新" and "添加").
