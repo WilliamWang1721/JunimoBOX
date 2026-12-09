@@ -2825,8 +2825,8 @@ impl JunimoApp {
                         });
                     } else {
                         stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                            ui.label("该 Mod 暂无 config.json，且尚未在运行中的游戏注册设置选项。");
-                            ui.label(RichText::new("提示：首次启动游戏后，支持配置的 Mod 会自动生成 config.json 或接入祝尼魔设置中心。").size(12.5).color(INK_MUTED));
+                            ui.label(i18n::localize_str("该 Mod 暂无 config.json，且尚未在运行中的游戏注册设置选项。").as_ref());
+                            ui.label(RichText::new(i18n::localize_str("提示：首次启动游戏后，支持配置的 Mod 会自动生成 config.json 或接入祝尼魔设置中心。").as_ref()).size(12.5).color(INK_MUTED));
                         });
                     }
                 });
@@ -2996,43 +2996,43 @@ impl eframe::App for JunimoApp {
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
                     ui.visuals_mut().override_text_color = Some(PARCHMENT_HI);
-                    ui.menu_button("文件", |ui| {
+                    ui.menu_button(i18n::localize_str("文件").as_ref(), |ui| {
                         ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
-                        if ui.button("添加 Mod 压缩包… (Ctrl+I)").clicked() {
+                        if ui.button(i18n::localize_str("添加 Mod 压缩包… (Ctrl+I)").as_ref()).clicked() {
                             self.pick_and_install_archive();
                             ui.close_menu();
                         }
-                        if ui.button("添加 Mod 文件夹…").clicked() {
+                        if ui.button(i18n::localize_str("添加 Mod 文件夹…").as_ref()).clicked() {
                             self.pick_and_install_folder();
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("立即备份存档 (Ctrl+B)").clicked() {
+                        if ui.button(i18n::localize_str("立即备份存档 (Ctrl+B)").as_ref()).clicked() {
                             self.run_save_backup("菜单备份");
                             ui.close_menu();
                         }
-                        if ui.button("打开 MOD 库目录").clicked() {
+                        if ui.button(i18n::localize_str("打开 MOD 库目录").as_ref()).clicked() {
                             Self::open_in_finder(&self.library_dir);
                             ui.close_menu();
                         }
                     });
-                    ui.menu_button("操作", |ui| {
+                    ui.menu_button(i18n::localize_str("操作").as_ref(), |ui| {
                         ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
-                        if ui.button("启动星露谷 (Ctrl+Enter)").clicked() {
+                        if ui.button(i18n::localize_str("启动星露谷 (Ctrl+Enter)").as_ref()).clicked() {
                             self.start_embedded_smapi();
                             ui.close_menu();
                         }
-                        if ui.button("一键双开游戏").clicked() {
+                        if ui.button(i18n::localize_str("一键双开游戏").as_ref()).clicked() {
                             self.start_dual_embedded_smapi();
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("后台查更新 (Ctrl+R)").clicked() {
+                        if ui.button(i18n::localize_str("后台查更新 (Ctrl+R)").as_ref()).clicked() {
                             self.start_silent_batch_update_check();
                             ui.close_menu();
                         }
                     });
-                    ui.menu_button("视图", |ui| {
+                    ui.menu_button(i18n::localize_str("视图").as_ref(), |ui| {
                         ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
                         for (v, lbl) in [
                             (ActiveView::Home, "首页 (Ctrl+1)"),
@@ -3053,17 +3053,17 @@ impl eframe::App for JunimoApp {
                             }
                         }
                     });
-                    ui.menu_button("帮助", |ui| {
+                    ui.menu_button(i18n::localize_str("帮助").as_ref(), |ui| {
                         ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
-                        if ui.button("重新打开开机引导").clicked() {
+                        if ui.button(i18n::localize_str("重新打开开机引导").as_ref()).clicked() {
                             self.open_onboarding();
                             ui.close_menu();
                         }
-                        if ui.button("功能导览").clicked() {
+                        if ui.button(i18n::localize_str("功能导览").as_ref()).clicked() {
                             self.start_feature_tour();
                             ui.close_menu();
                         }
-                        if ui.button("导出全量诊断报告").clicked() {
+                        if ui.button(i18n::localize_str("导出全量诊断报告").as_ref()).clicked() {
                             let prof = self.profiles.active().name.clone();
                             if let Ok(p) = export_full_error_report(
                                 self.paths.game_dir.as_deref(),
@@ -3323,7 +3323,7 @@ impl eframe::App for JunimoApp {
                                 ui.add_space(8.0);
                                 pixel_bold_label(ui, "将 Mod 压缩包或文件夹直接拖到这里", 15.5, INK_PRIMARY);
                                 ui.label(
-                                    RichText::new("自动识别 .zip / .7z / .rar / .tar.gz 及已解压文件夹")
+                                    RichText::new(i18n::localize_str("自动识别 .zip / .7z / .rar / .tar.gz 及已解压文件夹").as_ref())
                                         .size(12.5)
                                         .color(INK_MUTED),
                                 );
@@ -3343,7 +3343,7 @@ impl eframe::App for JunimoApp {
                                 let resp = ui.add_sized(
                                     Vec2::new(input_w, 30.0),
                                     egui::TextEdit::singleline(&mut self.link_import_input)
-                                        .hint_text("输入 Nexus ID（如 1915）、GitHub 仓库、nxm:// 或直链…"),
+                                        .hint_text(i18n::localize_str("输入 Nexus ID（如 1915）、GitHub 仓库、nxm:// 或直链…").as_ref()),
                                 );
                                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                                 if (pixel_button_sized(ui, "下载", PixelBtnStyle::Green, Vec2::new(btn_w, 30.0)).clicked() || enter)
@@ -3460,7 +3460,7 @@ impl eframe::App for JunimoApp {
                             pixel_bold_label(ui, &title, 18.0, INK_PRIMARY);
                         });
                         ui.add_space(10.0);
-                        ui.label(RichText::new(&body).size(14.5).color(INK_PRIMARY));
+                        ui.label(RichText::new(i18n::localize_str(&body).as_ref()).size(14.5).color(INK_PRIMARY));
 
                         // If triggered by an incoming nxm:// with missing API Key, allow pasting Key right here!
                         if self.pending_nxm_after_key.is_some() {
@@ -3470,7 +3470,7 @@ impl eframe::App for JunimoApp {
                                     Vec2::new(290.0, 28.0),
                                     egui::TextEdit::singleline(&mut self.config.nexus_api_key)
                                         .password(true)
-                                        .hint_text("粘贴 Nexus Personal API Key…"),
+                                        .hint_text(i18n::localize_str("粘贴 Nexus Personal API Key…").as_ref()),
                                 );
                                 if pixel_chip_button(ui, "去获取", PixelBtnStyle::Gold).clicked() {
                                     open_url_in_browser("https://www.nexusmods.com/users/myaccount?tab=api");
@@ -3538,7 +3538,7 @@ impl eframe::App for JunimoApp {
                         ui.add_space(10.0);
                         if self.save_previews.is_empty() {
                             metro_tile(ui, ui.available_width(), 72.0, CREAM_CARD, Some(BERRY_WARN), |ui| {
-                                ui.label("未找到本地存档，可在「系统设置」中添加额外存档目录。");
+                                ui.label(i18n::localize_str("未找到本地存档，可在「系统设置」中添加额外存档目录。").as_ref());
                             });
                         } else {
                             egui::ScrollArea::vertical()
@@ -3939,7 +3939,7 @@ impl JunimoApp {
             ui.add_space(6.0);
             stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("文档库:");
+                    ui.label(i18n::localize_str("文档库:").as_ref());
                     let cur_lib = self
                         .config
                         .libraries
@@ -3964,7 +3964,7 @@ impl JunimoApp {
                         self.add_library_dialog();
                     }
 
-                    ui.label("隔离方案:");
+                    ui.label(i18n::localize_str("隔离方案:").as_ref());
                     let cur_prof = self.profiles.active().name.clone();
                     egui::ComboBox::from_id_salt("prof_sel")
                         .selected_text(cur_prof)
@@ -4001,7 +4001,7 @@ impl JunimoApp {
                     ui.horizontal(|ui| {
                         ui.add_sized(
                             Vec2::new(190.0, 26.0),
-                            egui::TextEdit::singleline(&mut self.new_profile_name).hint_text("新方案名称"),
+                            egui::TextEdit::singleline(&mut self.new_profile_name).hint_text(i18n::localize_str("新方案名称").as_ref()),
                         );
                         pixel_checkbox(ui, &mut self.new_profile_copy_current, "复制当前启用项");
                         if pixel_chip_button(ui, "创建", PixelBtnStyle::Green).clicked()
@@ -4665,7 +4665,7 @@ impl JunimoApp {
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if pixel_chip_button(ui, "基础前置安装", PixelBtnStyle::Parchment)
-                                    .on_hover_text("一键检查并安装 Content Patcher、SpaceCore、FTM、AT、FS、MEEP 等常用底层前置")
+                                    .on_hover_text(i18n::localize_str("一键检查并安装 Content Patcher、SpaceCore、FTM、AT、FS、MEEP 等常用底层前置").as_ref())
                                     .clicked()
                                 {
                                     self.show_essentials_modal = true;
@@ -4677,7 +4677,7 @@ impl JunimoApp {
                             ui.add_space(8.0);
                             if framework_indices.is_empty() {
                                 ui.label(
-                                    RichText::new("当前尚未安装底层前置框架，可点击右侧「基础前置安装」一键补齐。")
+                                    RichText::new(i18n::localize_str("当前尚未安装底层前置框架，可点击右侧「基础前置安装」一键补齐。").as_ref())
                                         .size(12.0)
                                         .color(INK_MUTED),
                                 );
@@ -4824,13 +4824,13 @@ impl JunimoApp {
                     });
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("直接利用星露谷原生 _old 昨日存档，一键回到昨天（回档前会自动备份今日存档，随时可恢复）。")
+                        RichText::new(i18n::localize_str("直接利用星露谷原生 _old 昨日存档，一键回到昨天（回档前会自动备份今日存档，随时可恢复）。").as_ref())
                             .size(12.0)
                             .color(INK_MUTED),
                     );
                     ui.add_space(6.0);
                     if self.yesterday_saves.is_empty() {
-                        ui.label(RichText::new("当前未检测到含 _old 昨日记录的本地存档。").size(12.5).color(INK_MUTED));
+                        ui.label(RichText::new(i18n::localize_str("当前未检测到含 _old 昨日记录的本地存档。").as_ref()).size(12.5).color(INK_MUTED));
                     } else {
                         let mut rollback_req: Option<(PathBuf, String)> = None;
                         for ys in &self.yesterday_saves {
@@ -5164,7 +5164,7 @@ impl JunimoApp {
                     pixel_bold_label(ui, "上帝模式（作弊模式）当前未开启", 18.0, INK_PRIMARY);
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("为保护原版探索与农场养成乐趣，上帝模式默认关闭。开启后可实时修改金币、技能、时间，并通过伴生 MOD 直接向游戏背包发放任意物品。")
+                        RichText::new(i18n::localize_str("为保护原版探索与农场养成乐趣，上帝模式默认关闭。开启后可实时修改金币、技能、时间，并通过伴生 MOD 直接向游戏背包发放任意物品。").as_ref())
                             .size(13.0)
                             .color(INK_MUTED),
                     );
@@ -5195,7 +5195,7 @@ impl JunimoApp {
                     if is_live {
                         pixel_badge(ui, "● 实时模式 · UpdateTicked 即时生效", JUNIMO_GREEN, Color32::WHITE);
                         ui.label(
-                            RichText::new("无需关闭游戏，修改通过统一网关在下一帧游戏循环直接生效。")
+                            RichText::new(i18n::localize_str("无需关闭游戏，修改通过统一网关在下一帧游戏循环直接生效。").as_ref())
                                 .size(12.5)
                                 .color(INK_PRIMARY),
                         );
@@ -5210,7 +5210,7 @@ impl JunimoApp {
                     } else {
                         pixel_badge(ui, "离线存档模式", WOOD_SHADOW, PARCHMENT_HI);
                         ui.label(
-                            RichText::new("游戏未载入存档，当前编辑将写入本地存档 XML；启动游戏进入存档后将自动切换为实时修改。")
+                            RichText::new(i18n::localize_str("游戏未载入存档，当前编辑将写入本地存档 XML；启动游戏进入存档后将自动切换为实时修改。").as_ref())
                                 .size(12.5)
                                 .color(INK_MUTED),
                         );
@@ -5334,23 +5334,23 @@ impl JunimoApp {
                         pixel_bold_label(ui, "农夫档案", 16.0, INK_PRIMARY);
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.label("主角:");
+                            ui.label(i18n::localize_str("主角:").as_ref());
                             ui.text_edit_singleline(&mut fields.player_name);
                         });
                         ui.horizontal(|ui| {
-                            ui.label("农场:");
+                            ui.label(i18n::localize_str("农场:").as_ref());
                             ui.text_edit_singleline(&mut fields.farm_name);
                         });
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.label("体力上限:");
+                            ui.label(i18n::localize_str("体力上限:").as_ref());
                             ui.add(egui::DragValue::new(&mut fields.max_stamina).range(100..=2000));
-                            ui.label("生命上限:");
+                            ui.label(i18n::localize_str("生命上限:").as_ref());
                             ui.add(egui::DragValue::new(&mut fields.max_health).range(100..=2000));
                         });
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.label("背包:");
+                            ui.label(i18n::localize_str("背包:").as_ref());
                             for n in [12, 24, 36] {
                                 let st = if fields.max_items == n { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment };
                                 if pixel_chip_button(ui, &format!("{n}格"), st).clicked() {
@@ -5391,14 +5391,14 @@ impl JunimoApp {
                             pixel_bold_label(ui, "实时世界控制（UpdateTicked）", 15.0, INK_PRIMARY);
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                ui.label("冻结时间:");
+                                ui.label(i18n::localize_str("冻结时间:").as_ref());
                                 if toggle_switch(ui, self.live_god_freeze_time).clicked() {
                                     self.live_god_freeze_time = !self.live_god_freeze_time;
                                     self.companion
                                         .send_command("set_freeze_time", Some(self.live_god_freeze_time));
                                 }
                                 ui.add_space(8.0);
-                                ui.label("齐钻:");
+                                ui.label(i18n::localize_str("齐钻:").as_ref());
                                 ui.add(egui::DragValue::new(&mut self.live_god_qi_gems).range(0..=99999));
                                 if pixel_chip_button(ui, "应用", PixelBtnStyle::Parchment).clicked() {
                                     quick_live_payload = Some(GodEditPayload {
@@ -5409,7 +5409,7 @@ impl JunimoApp {
                             });
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                ui.label("跳转时间:");
+                                ui.label(i18n::localize_str("跳转时间:").as_ref());
                                 for (lbl, tod) in [("06:00", 600), ("09:00", 900), ("12:00", 1200), ("18:00", 1800), ("22:00", 2200)] {
                                     if pixel_chip_button(ui, lbl, PixelBtnStyle::Parchment).clicked() {
                                         self.live_god_time_of_day = tod;
@@ -5422,7 +5422,7 @@ impl JunimoApp {
                             });
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                ui.label("明日天气:");
+                                ui.label(i18n::localize_str("明日天气:").as_ref());
                                 for (lbl, code) in [("晴天", "Sun"), ("下雨", "Rain"), ("雷雨", "Storm"), ("下雪", "Snow"), ("绿雨", "GreenRain")] {
                                     let st = if self.live_god_weather_tomorrow.eq_ignore_ascii_case(code) {
                                         PixelBtnStyle::Green
@@ -5482,7 +5482,7 @@ impl JunimoApp {
         stardew_panel(ui, |ui| {
             let mut picked_dir: Option<String> = None;
             ui.horizontal(|ui| {
-                ui.label("选择 Mod:");
+                ui.label(i18n::localize_str("选择 Mod:").as_ref());
                 let cur = self.selected_mod_for_editor.as_deref().unwrap_or("请选择");
                 egui::ComboBox::from_id_salt("cfg_mod_picker")
                     .selected_text(cur)
@@ -5720,16 +5720,16 @@ impl JunimoApp {
                     });
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("我的昵称：").size(12.5).color(INK_MUTED));
+                        ui.label(RichText::new(i18n::localize_str("我的昵称：").as_ref()).size(12.5).color(INK_MUTED));
                         ui.add_sized(
                             Vec2::new(150.0, 26.0),
-                            egui::TextEdit::singleline(&mut self.coop_display_name).hint_text("农场主"),
+                            egui::TextEdit::singleline(&mut self.coop_display_name).hint_text(i18n::localize_str("农场主").as_ref()),
                         );
                         ui.add_space(8.0);
-                        ui.label(RichText::new("房间名（房主可见）：").size(12.5).color(INK_MUTED));
+                        ui.label(RichText::new(i18n::localize_str("房间名（房主可见）：").as_ref()).size(12.5).color(INK_MUTED));
                         ui.add_sized(
                             Vec2::new(190.0, 26.0),
-                            egui::TextEdit::singleline(&mut self.coop_room_name).hint_text("默认使用昵称命名"),
+                            egui::TextEdit::singleline(&mut self.coop_room_name).hint_text(i18n::localize_str("默认使用昵称命名").as_ref()),
                         );
                     });
                 });
@@ -5796,7 +5796,7 @@ impl JunimoApp {
                         ui.add_space(6.0);
                         stardew_card(ui, HONEY_SOFT, JUNIMO_GREEN, |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("请在浏览器完成 Tailscale Sign In 授权：").size(12.5).color(INK_PRIMARY));
+                                ui.label(RichText::new(i18n::localize_str("请在浏览器完成 Tailscale Sign In 授权：").as_ref()).size(12.5).color(INK_PRIMARY));
                                 if pixel_chip_button(ui, "打开登录页", PixelBtnStyle::Green).clicked() {
                                     open_url_in_browser(auth_url);
                                 }
@@ -5810,7 +5810,7 @@ impl JunimoApp {
                     } else if ts_snap.backend == TailscaleBackend::NotFound {
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("未检测到系统 Tailscale 或内嵌 junimobox-tsnet 组件。安装 Tailscale 客户端或使用 tsnet_helper 编译内嵌组件后点击「刷新」即可一键 Sign In 组网。")
+                            RichText::new(i18n::localize_str("未检测到系统 Tailscale 或内嵌 junimobox-tsnet 组件。安装 Tailscale 客户端或使用 tsnet_helper 编译内嵌组件后点击「刷新」即可一键 Sign In 组网。").as_ref())
                                 .size(12.0)
                                 .color(INK_MUTED),
                         );
@@ -5971,7 +5971,7 @@ impl JunimoApp {
 
                 if !self.p2p_my_code.is_empty() {
                     ui.horizontal(|ui| {
-                        ui.label("1. 我的联机码:");
+                        ui.label(i18n::localize_str("1. 我的联机码:").as_ref());
                         ui.add_sized(Vec2::new(280.0, 28.0), egui::TextEdit::singleline(&mut self.p2p_my_code));
                         if pixel_button(ui, "复制联机码", PixelBtnStyle::Gold).clicked() {
                             ui.ctx().copy_text(self.p2p_my_code.clone());
@@ -5992,7 +5992,7 @@ impl JunimoApp {
                             ui.add_sized(
                                 Vec2::new(280.0, 28.0),
                                 egui::TextEdit::singleline(&mut self.p2p_peer_input)
-                                    .hint_text("粘贴 JBOX 联机码或 IP:端口…"),
+                                    .hint_text(i18n::localize_str("粘贴 JBOX 联机码或 IP:端口…").as_ref()),
                             );
                             let btn_lbl = if self.p2p_role == Some(P2pRole::Host) {
                                 "添加并握手"
@@ -6019,7 +6019,7 @@ impl JunimoApp {
                     if !rooms.is_empty() {
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("发现局域网房间：").size(12.5).color(INK_MUTED));
+                            ui.label(RichText::new(i18n::localize_str("发现局域网房间：").as_ref()).size(12.5).color(INK_MUTED));
                             for rm in rooms {
                                 if pixel_chip_button(
                                     ui,
@@ -6259,7 +6259,7 @@ impl JunimoApp {
                     ui.add_space(8.0);
                     if diff.is_identical() {
                         ui.label(
-                            RichText::new("双方已启用的 Mod 清单、版本与内容哈希完全一致，可以直接进游戏联机。")
+                            RichText::new(i18n::localize_str("双方已启用的 Mod 清单、版本与内容哈希完全一致，可以直接进游戏联机。").as_ref())
                                 .size(13.0)
                                 .color(JUNIMO_GREEN),
                         );
@@ -6402,8 +6402,8 @@ impl JunimoApp {
         egui::ScrollArea::vertical().show(ui, |ui| {
             stardew_panel(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.add_sized(Vec2::new(190.0, 28.0), egui::TextEdit::singleline(&mut self.new_preset_name).hint_text("预设名称"));
-                    ui.add_sized(Vec2::new(200.0, 28.0), egui::TextEdit::singleline(&mut self.new_preset_desc).hint_text("简短备注"));
+                    ui.add_sized(Vec2::new(190.0, 28.0), egui::TextEdit::singleline(&mut self.new_preset_name).hint_text(i18n::localize_str("预设名称").as_ref()));
+                    ui.add_sized(Vec2::new(200.0, 28.0), egui::TextEdit::singleline(&mut self.new_preset_desc).hint_text(i18n::localize_str("简短备注").as_ref()));
                     if pixel_chip_button(ui, "选当前已开", PixelBtnStyle::Parchment).clicked() {
                         self.preset_selected_dirs = self.mods.iter().filter(|m| m.enabled).map(|m| m.dir_name.clone()).collect();
                     }
@@ -6442,7 +6442,7 @@ impl JunimoApp {
 
             stardew_panel(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add_sized(Vec2::new(ui.available_width() - 220.0, 28.0), egui::TextEdit::singleline(&mut self.preset_import_code).hint_text("粘贴分享码导入…"));
+                    ui.add_sized(Vec2::new(ui.available_width() - 220.0, 28.0), egui::TextEdit::singleline(&mut self.preset_import_code).hint_text(i18n::localize_str("粘贴分享码导入…").as_ref()));
                     if pixel_button(ui, "导入码", PixelBtnStyle::Green).clicked() && !self.preset_import_code.trim().is_empty() {
                         match decode_preset_share_code(&self.preset_import_code) {
                             Ok(p) => {
@@ -6688,7 +6688,7 @@ impl JunimoApp {
 
                                 ui.add_space(10.0);
                                 ui.label(
-                                    RichText::new("↓ 向下滚动进入分类系统设置 ↓")
+                                    RichText::new(i18n::localize_str("↓ 向下滚动进入分类系统设置 ↓").as_ref())
                                         .size(12.0)
                                         .color(INK_MUTED),
                                 );
@@ -7136,13 +7136,13 @@ impl JunimoApp {
                             });
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new("自动同步官方 SMAPI 兼容性状态，同时在「后台查更新」时隐式触发更新。")
+                                RichText::new(i18n::localize_str("自动同步官方 SMAPI 兼容性状态，同时在「后台查更新」时隐式触发更新。").as_ref())
                                     .size(12.0)
                                     .color(INK_MUTED),
                             );
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("同步频率：").size(12.5).color(INK_PRIMARY));
+                                ui.label(RichText::new(i18n::localize_str("同步频率：").as_ref()).size(12.5).color(INK_PRIMARY));
                                 for (hrs, lbl) in [(1u32, "每小时"), (12, "每 12 小时"), (24, "每 24 小时"), (168, "每 7 天"), (0, "仅手动")] {
                                     if pixel_chip_button(
                                         ui,
@@ -7194,7 +7194,7 @@ impl JunimoApp {
                                     Vec2::new(300.0, 28.0),
                                     egui::TextEdit::singleline(&mut self.config.nexus_session_cookie)
                                         .password(true)
-                                        .hint_text("可选：Nexus 浏览器 Cookie（免费账号免手动点击直链）"),
+                                        .hint_text(i18n::localize_str("可选：Nexus 浏览器 Cookie（免费账号免手动点击直链）").as_ref()),
                                 );
                                 if pixel_chip_button(ui, "保存 Cookie", PixelBtnStyle::Parchment).clicked() {
                                     self.config.save();
@@ -7242,7 +7242,7 @@ impl JunimoApp {
                             });
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("更新渠道：").size(12.5).color(INK_MUTED));
+                                ui.label(RichText::new(i18n::localize_str("更新渠道：").as_ref()).size(12.5).color(INK_MUTED));
                                 for ch in [UpdateChannel::Stable, UpdateChannel::Preview] {
                                     let active = self.config.update_channel == ch;
                                     if pixel_chip_button(
@@ -7299,7 +7299,7 @@ impl JunimoApp {
                             }
                             ui.add_space(8.0);
                             ui.label(
-                                RichText::new("本地手动覆盖更新（自动保留配置、Mod 与便携模式数据）：")
+                                RichText::new(i18n::localize_str("本地手动覆盖更新（自动保留配置、Mod 与便携模式数据）：").as_ref())
                                     .size(12.0)
                                     .color(INK_MUTED),
                             );
@@ -7917,7 +7917,7 @@ impl JunimoApp {
                             pixel_bold_label(ui, &format!("前置依赖 ({})", chain.upstream.len()), 14.5, INK_PRIMARY);
                             ui.add_space(6.0);
                             if chain.upstream.is_empty() {
-                                ui.label(RichText::new("该模组不依赖其他前置模组。").size(12.5).color(INK_MUTED));
+                                ui.label(RichText::new(i18n::localize_str("该模组不依赖其他前置模组。").as_ref()).size(12.5).color(INK_MUTED));
                             } else {
                                 for node in &chain.upstream {
                                     ui.horizontal(|ui| {
@@ -7977,7 +7977,7 @@ impl JunimoApp {
                             pixel_bold_label(ui, &format!("被以下模组依赖 ({})", chain.downstream.len()), 14.5, INK_PRIMARY);
                             ui.add_space(6.0);
                             if chain.downstream.is_empty() {
-                                ui.label(RichText::new("当前没有其他已安装模组依赖它。").size(12.5).color(INK_MUTED));
+                                ui.label(RichText::new(i18n::localize_str("当前没有其他已安装模组依赖它。").as_ref()).size(12.5).color(INK_MUTED));
                             } else {
                                 for dname in &chain.downstream {
                                     let found = self.mods.iter().find(|m| &m.name == dname);
@@ -8066,7 +8066,7 @@ impl JunimoApp {
                     ui.add_space(8.0);
                     egui::ScrollArea::vertical().id_salt("bg_tasks_scroll").max_height(380.0).show(ui, |ui| {
                         if self.bg_tasks.is_empty() {
-                            ui.label(RichText::new("当前没有后台任务记录。下载 Mod、检查更新或同步兼容性库时会自动出现在这里。").size(12.5).color(INK_MUTED));
+                            ui.label(RichText::new(i18n::localize_str("当前没有后台任务记录。下载 Mod、检查更新或同步兼容性库时会自动出现在这里。").as_ref()).size(12.5).color(INK_MUTED));
                         } else {
                             for task in &self.bg_tasks {
                                 stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
@@ -8620,7 +8620,7 @@ impl JunimoApp {
                     });
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("将从 GitHub Release 拉取适配当前系统的安装包，自动保留全部配置、Mod 与便携模式数据并完成替换重启。")
+                        RichText::new(i18n::localize_str("将从 GitHub Release 拉取适配当前系统的安装包，自动保留全部配置、Mod 与便携模式数据并完成替换重启。").as_ref())
                             .size(12.5)
                             .color(INK_MUTED),
                     );
@@ -8656,7 +8656,7 @@ impl JunimoApp {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if self.self_update_downloading {
-                            ui.label(RichText::new("正在后台下载，完成后将自动替换并重启…").size(12.5).color(JUNIMO_GREEN));
+                            ui.label(RichText::new(i18n::localize_str("正在后台下载，完成后将自动替换并重启…").as_ref()).size(12.5).color(JUNIMO_GREEN));
                         } else {
                             if !rel.asset_url.is_empty() {
                                 let mb = rel.asset_size as f64 / 1_048_576.0;
@@ -8715,7 +8715,7 @@ impl JunimoApp {
                         .max_height(380.0)
                         .show(ui, |ui| {
                             if self.changelog_entries.is_empty() {
-                                ui.label(RichText::new("暂无内置更新日志记录").color(INK_MUTED));
+                                ui.label(RichText::new(i18n::localize_str("暂无内置更新日志记录").as_ref()).color(INK_MUTED));
                             } else {
                                 let entries = self.changelog_entries.clone();
                                 if self.translator.has_inflight() {
@@ -8774,7 +8774,7 @@ impl JunimoApp {
                     });
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("您正在首次保存截图或导出文件。请先选择一个默认保存目录，后续所有截图与导出文件将自动存入此处（随时可在「系统设置 → 文件与路径」更改）。")
+                        RichText::new(i18n::localize_str("您正在首次保存截图或导出文件。请先选择一个默认保存目录，后续所有截图与导出文件将自动存入此处（随时可在「系统设置 → 文件与路径」更改）。").as_ref())
                             .size(13.0)
                             .color(INK_MUTED),
                     );
@@ -8842,7 +8842,7 @@ impl JunimoApp {
                             ui.horizontal(|ui| {
                                 ui.add_sized(
                                     Vec2::new(180.0, 26.0),
-                                    egui::TextEdit::singleline(&mut self.new_tag_name).hint_text("标签名（如 联机必装）"),
+                                    egui::TextEdit::singleline(&mut self.new_tag_name).hint_text(i18n::localize_str("标签名（如 联机必装）").as_ref()),
                                 );
                                 if pixel_chip_button(ui, "添加标签", PixelBtnStyle::Green).clicked() {
                                     let nm = self.new_tag_name.clone();
@@ -8852,7 +8852,7 @@ impl JunimoApp {
                             });
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("选择颜色：").size(12.0).color(INK_MUTED));
+                                ui.label(RichText::new(i18n::localize_str("选择颜色：").as_ref()).size(12.0).color(INK_MUTED));
                                 for &(cname, rgb) in PRESET_TAG_COLORS {
                                     let sel = self.new_tag_color == rgb;
                                     let lbl = if sel { format!("✓ {cname}") } else { cname.to_string() };
@@ -8876,7 +8876,7 @@ impl JunimoApp {
                                     let bg = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
                                     if pixel_badge(ui, &format!("{} ×", t.name), bg, Color32::WHITE)
                                         .interact(egui::Sense::click())
-                                        .on_hover_text("点击删除此标签")
+                                        .on_hover_text(i18n::localize_str("点击删除此标签").as_ref())
                                         .clicked()
                                     {
                                         rm_tag = Some(t.id.clone());
@@ -8894,7 +8894,7 @@ impl JunimoApp {
                             ui.horizontal(|ui| {
                                 ui.add_sized(
                                     Vec2::new(180.0, 26.0),
-                                    egui::TextEdit::singleline(&mut self.new_cat_name).hint_text("分类名（如 养老种田）"),
+                                    egui::TextEdit::singleline(&mut self.new_cat_name).hint_text(i18n::localize_str("分类名（如 养老种田）").as_ref()),
                                 );
                                 if pixel_chip_button(ui, "添加分类", PixelBtnStyle::Green).clicked() {
                                     let nm = self.new_cat_name.clone();
@@ -9112,7 +9112,7 @@ impl JunimoApp {
                         .show(ui, |ui| {
                             if versions.is_empty() {
                                 ui.label(
-                                    RichText::new("暂无本地存档版本。开启「安装新版保留旧版」或点击上方「归档当前版本快照」后，即可在此随时切换启动不同版本。")
+                                    RichText::new(i18n::localize_str("暂无本地存档版本。开启「安装新版保留旧版」或点击上方「归档当前版本快照」后，即可在此随时切换启动不同版本。").as_ref())
                                         .size(12.5)
                                         .color(INK_MUTED),
                                 );
@@ -9720,9 +9720,7 @@ impl JunimoApp {
 
             ui.add_space(6.0);
             ui.label(
-                RichText::new(
-                    "默认启动始终使用「星露谷主题（Rust 原生）」。切换为「简约主题」将保留原生界面并通过零 Electron 本地桥接打开基于 React + shadcn/ui 构建的极简页面；也支持按 JunimoBox Theme Standard v1.0 导入第三方主题。",
-                )
+                RichText::new(i18n::localize_str("默认启动始终使用「星露谷主题（Rust 原生）」。切换为「简约主题」将保留原生界面并通过零 Electron 本地桥接打开基于 React + shadcn/ui 构建的极简页面；也支持按 JunimoBox Theme Standard v1.0 导入第三方主题。").as_ref())
                 .size(12.5)
                 .color(INK_MUTED),
             );
@@ -9942,7 +9940,7 @@ impl JunimoApp {
             // Curated typography settings strip (preset font, font size, letter spacing)
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("阅读排版：").size(11.5).color(INK_MUTED));
+                ui.label(RichText::new(i18n::localize_str("阅读排版：").as_ref()).size(11.5).color(INK_MUTED));
                 for (preset, lbl) in [("default", "像素默认"), ("sans", "清晰阅读"), ("mono", "等宽字体")] {
                     let active = self.config.wiki_font_preset == preset;
                     if pixel_chip_button(ui, lbl, if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment }).clicked() {
@@ -9976,9 +9974,9 @@ impl JunimoApp {
             let mut quick_pick: Option<String> = None;
             let mut clear_recent = false;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("最近搜索：").size(12.5).color(INK_MUTED));
+                ui.label(RichText::new(i18n::localize_str("最近搜索：").as_ref()).size(12.5).color(INK_MUTED));
                 if self.config.wiki_recent_searches.is_empty() {
-                    ui.label(RichText::new("暂无搜索记录，在上方输入词条按回车即可记录").size(12.0).color(INK_MUTED));
+                    ui.label(RichText::new(i18n::localize_str("暂无搜索记录，在上方输入词条按回车即可记录").as_ref()).size(12.0).color(INK_MUTED));
                 } else {
                     for term in &self.config.wiki_recent_searches {
                         if pixel_chip_button(ui, term, PixelBtnStyle::Parchment).clicked() {
@@ -10472,9 +10470,7 @@ impl JunimoApp {
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new(
-                    "参考 Mod Organizer 2 优先级虚拟文件树理念纯自研实现：启动时按模组优先级通过硬链接/文件符号链接零拷贝投影到隔离 Mods 目录，退出游戏后自动将修改过的 config.json 回写至所属模组，并将运行期新生成文件统一收纳到 Overwrite 目录。",
-                )
+                RichText::new(i18n::localize_str("参考 Mod Organizer 2 优先级虚拟文件树理念纯自研实现：启动时按模组优先级通过硬链接/文件符号链接零拷贝投影到隔离 Mods 目录，退出游戏后自动将修改过的 config.json 回写至所属模组，并将运行期新生成文件统一收纳到 Overwrite 目录。").as_ref())
                 .size(12.0)
                 .color(INK_MUTED),
             );
@@ -10554,9 +10550,7 @@ impl JunimoApp {
                 );
             } else {
                 ui.label(
-                    RichText::new(
-                        "自动定位本机 SMAPI-crash.txt / SMAPI-latest.txt 并直传 smapi.io 生成官方短链，大崩溃日志自动截取最新 12MB 尾部防溢出。",
-                    )
+                    RichText::new(i18n::localize_str("自动定位本机 SMAPI-crash.txt / SMAPI-latest.txt 并直传 smapi.io 生成官方短链，大崩溃日志自动截取最新 12MB 尾部防溢出。").as_ref())
                     .size(12.0)
                     .color(INK_MUTED),
                 );
@@ -10662,7 +10656,7 @@ impl JunimoApp {
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new("唯一直接安装在星露谷游戏目录（Mods/JunimoBox.Companion）的伴生模组，不出现在「MOD 库」中；统一承载实时看板、游戏内浮屏、祝尼魔设置中心、截图与实时上帝编辑（全部计算在 Rust 端执行）。")
+                RichText::new(i18n::localize_str("唯一直接安装在星露谷游戏目录（Mods/JunimoBox.Companion）的伴生模组，不出现在「MOD 库」中；统一承载实时看板、游戏内浮屏、祝尼魔设置中心、截图与实时上帝编辑（全部计算在 Rust 端执行）。").as_ref())
                     .size(12.0)
                     .color(INK_MUTED),
             );
@@ -10725,7 +10719,7 @@ impl JunimoApp {
                 }
                 CompanionInstallStatus::NoGameDir => {
                     ui.label(
-                        RichText::new("请先在下方设置星露谷游戏目录后再安装伴生 MOD。")
+                        RichText::new(i18n::localize_str("请先在下方设置星露谷游戏目录后再安装伴生 MOD。").as_ref())
                             .size(12.0)
                             .color(BERRY_WARN),
                     );
@@ -10736,7 +10730,7 @@ impl JunimoApp {
             ui.add_space(8.0);
             let mut bridge_choice: Option<ConfigBridgeMode> = None;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("祝尼魔设置中心：").size(12.5).color(INK_PRIMARY));
+                ui.label(RichText::new(i18n::localize_str("祝尼魔设置中心：").as_ref()).size(12.5).color(INK_PRIMARY));
                 let cur = self.config.config_bridge_mode;
                 let pick = |m: ConfigBridgeMode| if cur == Some(m) { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment };
                 if pixel_chip_button(ui, "同步模式", pick(ConfigBridgeMode::Sync)).clicked() {
@@ -10750,7 +10744,7 @@ impl JunimoApp {
                 }
             });
             ui.label(
-                RichText::new("同步：安装独立设置菜单，游戏里照常用它，伴生 MOD 复制一份到 JunimoBox 读写。独立：不装独立设置菜单，由伴生 MOD 直接接收其他 Mod 的设置。")
+                RichText::new(i18n::localize_str("同步：安装独立设置菜单，游戏里照常用它，伴生 MOD 复制一份到 JunimoBox 读写。独立：不装独立设置菜单，由伴生 MOD 直接接收其他 Mod 的设置。").as_ref())
                     .size(11.5)
                     .color(INK_MUTED),
             );
@@ -10758,7 +10752,7 @@ impl JunimoApp {
                 && self.config.config_bridge_mode == Some(ConfigBridgeMode::Standalone)
             {
                 ui.label(
-                    RichText::new("已启用独立设置菜单，独立模式会自动改用同步模式。")
+                    RichText::new(i18n::localize_str("已启用独立设置菜单，独立模式会自动改用同步模式。").as_ref())
                         .size(11.5)
                         .color(BERRY_WARN),
                 );
@@ -10785,7 +10779,7 @@ impl JunimoApp {
                     }
                 }
                 ui.add_space(10.0);
-                ui.label(RichText::new("游戏内实时浮屏 HUD（F7）:").size(12.5).color(INK_PRIMARY));
+                ui.label(RichText::new(i18n::localize_str("游戏内实时浮屏 HUD（F7）:").as_ref()).size(12.5).color(INK_PRIMARY));
                 if toggle_switch(ui, self.config.companion_ingame_hud).clicked() {
                     self.config.companion_ingame_hud = !self.config.companion_ingame_hud;
                     self.config.save();
@@ -11077,7 +11071,7 @@ impl JunimoApp {
                         ui.add_space(10.0);
                         stardew_card(ui, BERRY_SOFT, BERRY_WARN, |ui| {
                             ui.label(
-                                RichText::new("检测到尚未填写 Nexus Personal API Key，填入后点击「立即下载并安装」即可自动完成：")
+                                RichText::new(i18n::localize_str("检测到尚未填写 Nexus Personal API Key，填入后点击「立即下载并安装」即可自动完成：").as_ref())
                                     .size(12.5)
                                     .color(BERRY_WARN),
                             );
@@ -11087,7 +11081,7 @@ impl JunimoApp {
                                     Vec2::new(340.0, 28.0),
                                     egui::TextEdit::singleline(&mut self.config.nexus_api_key)
                                         .password(true)
-                                        .hint_text("粘贴 Nexus Personal API Key…"),
+                                        .hint_text(i18n::localize_str("粘贴 Nexus Personal API Key…").as_ref()),
                                 );
                                 if pixel_chip_button(ui, "获取 Key", PixelBtnStyle::Gold).clicked() {
                                     open_url_in_browser("https://www.nexusmods.com/users/myaccount?tab=api");
@@ -11183,7 +11177,7 @@ impl JunimoApp {
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new("JunimoBox 会自动将所有报错与回退动作记录到本地持久化日志（logs/junimobox.log），遇到异常可一键导出发给开发者，或直接使用下方故障回退修复。")
+                RichText::new(i18n::localize_str("JunimoBox 会自动将所有报错与回退动作记录到本地持久化日志（logs/junimobox.log），遇到异常可一键导出发给开发者，或直接使用下方故障回退修复。").as_ref())
                     .size(12.0)
                     .color(INK_MUTED),
             );
@@ -11376,7 +11370,7 @@ impl JunimoApp {
                     draw_pixel_icon(ui, PixelIcon::Stardrop, 3.8);
                     ui.add_space(8.0);
                     pixel_bold_label(ui, "未检测到本地星露谷存档", 16.0, INK_PRIMARY);
-                    ui.label(RichText::new("可在「系统设置」中添加额外存档目录，点击右上角重新扫描即可。").size(12.5).color(INK_MUTED));
+                    ui.label(RichText::new(i18n::localize_str("可在「系统设置」中添加额外存档目录，点击右上角重新扫描即可。").as_ref()).size(12.5).color(INK_MUTED));
                     ui.add_space(20.0);
                 });
             });
@@ -11395,22 +11389,22 @@ impl JunimoApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     metro_tile(ui, kpi_w, kpi_h, CREAM_CARD, Some(JUNIMO_GREEN), |ui| {
-                        ui.label(RichText::new("100% 完美度总进度").size(11.5).color(INK_MUTED));
+                        ui.label(RichText::new(i18n::localize_str("100% 完美度总进度").as_ref()).size(11.5).color(INK_MUTED));
                         pixel_bold_label(ui, &format!("{:.1}%", rep.perfection_pct), 21.0, JUNIMO_GREEN);
                         ui.label(RichText::new(format!("{}农场 · 第{}年 {}季{}日", truncate_ellipsis(&rep.farm_name, 8), rep.year, rep.season_cn, rep.day)).size(11.0).color(INK_MUTED));
                     });
                     metro_tile(ui, kpi_w, kpi_h, CREAM_CARD, Some(HONEY_GOLD), |ui| {
-                        ui.label(RichText::new("爷爷的评价 (满分21)").size(11.5).color(INK_MUTED));
+                        ui.label(RichText::new(i18n::localize_str("爷爷的评价 (满分21)").as_ref()).size(11.5).color(INK_MUTED));
                         pixel_bold_label(ui, &format!("{} / 21 分", rep.grandpa_score), 20.0, WOOD_DARK);
                         ui.label(RichText::new(format!("点亮 {} 根蜡烛{}", rep.grandpa_candles, if rep.grandpa_candles >= 4 { " ✓ 完美雕像" } else { "" })).size(11.5).color(JUNIMO_GREEN));
                     });
                     metro_tile(ui, kpi_w, kpi_h, CREAM_CARD, Some(WOOD_BORDER), |ui| {
-                        ui.label(RichText::new("建筑与博物馆").size(11.5).color(INK_MUTED));
+                        ui.label(RichText::new(i18n::localize_str("建筑与博物馆").as_ref()).size(11.5).color(INK_MUTED));
                         pixel_bold_label(ui, &format!("图腾 {}/4 · 馆 {}/95", rep.obelisks_built, rep.museum_donations), 15.0, INK_PRIMARY);
                         ui.label(RichText::new(if rep.has_gold_clock { "黄金时钟：已建造 ✓" } else { "黄金时钟：未建造" }).size(11.5).color(if rep.has_gold_clock { JUNIMO_GREEN } else { INK_MUTED }));
                     });
                     metro_tile(ui, kpi_w, kpi_h, CREAM_CARD, Some(Color32::from_rgb(64, 142, 204)), |ui| {
-                        ui.label(RichText::new("累计收益与时长").size(11.5).color(INK_MUTED));
+                        ui.label(RichText::new(i18n::localize_str("累计收益与时长").as_ref()).size(11.5).color(INK_MUTED));
                         pixel_bold_label(ui, &format_gold_compact(rep.total_money_earned), 17.5, WOOD_DARK);
                         ui.label(RichText::new(format!("游玩时长：{}", rep.play_hours_label())).size(11.5).color(INK_MUTED));
                     });
@@ -11510,7 +11504,7 @@ impl JunimoApp {
                                     ui.horizontal_wrapped(|ui| {
                                         pixel_badge(ui, &format!("游戏种子 Seed: {}", pred.game_seed), JUNIMO_SOFT, JUNIMO_GREEN);
                                         pixel_badge(ui, &format!("已游玩 {} 天", pred.current_days_played), HONEY_SOFT, WOOD_DARK);
-                                        ui.label(RichText::new("基于存档 uniqueIDForThisGame 的确定性未来 14 天预报").size(12.0).color(INK_MUTED));
+                                        ui.label(RichText::new(i18n::localize_str("基于存档 uniqueIDForThisGame 的确定性未来 14 天预报").as_ref()).size(12.0).color(INK_MUTED));
                                     });
                                 });
                                 ui.add_space(6.0);
@@ -11552,7 +11546,7 @@ impl JunimoApp {
                                     ui.add_space(4.0);
                                 }
                             } else {
-                                ui.label(RichText::new("正在读取存档游戏种子，请点击右上角「重新扫描存档」。").size(12.5).color(INK_MUTED));
+                                ui.label(RichText::new(i18n::localize_str("正在读取存档游戏种子，请点击右上角「重新扫描存档」。").as_ref()).size(12.5).color(INK_MUTED));
                             }
                         }
                         _ => {
@@ -11561,7 +11555,7 @@ impl JunimoApp {
                                 pixel_bold_label(ui, "农场产值与加工精算师（按单格日均净利排序）", 15.0, INK_PRIMARY);
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label("季节:");
+                                    ui.label(i18n::localize_str("季节:").as_ref());
                                     for sea in [ProfitSeason::Spring, ProfitSeason::Summer, ProfitSeason::Fall, ProfitSeason::Greenhouse] {
                                         if pixel_chip_button(
                                             ui,
@@ -11574,12 +11568,12 @@ impl JunimoApp {
                                             self.profit_days = sea.default_days();
                                         }
                                     }
-                                    ui.label("可用天数:");
+                                    ui.label(i18n::localize_str("可用天数:").as_ref());
                                     ui.add(egui::DragValue::new(&mut self.profit_days).range(1..=112));
                                 });
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label("肥料:");
+                                    ui.label(i18n::localize_str("肥料:").as_ref());
                                     for f in [FertilizerKind::None, FertilizerKind::SpeedGro, FertilizerKind::DeluxeSpeedGro, FertilizerKind::HyperSpeedGro] {
                                         if pixel_chip_button(
                                             ui,
@@ -11594,7 +11588,7 @@ impl JunimoApp {
                                 });
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label("加工方式:");
+                                    ui.label(i18n::localize_str("加工方式:").as_ref());
                                     for pm in [ProcessMethod::Raw, ProcessMethod::PreservesJar, ProcessMethod::Keg, ProcessMethod::Dehydrator, ProcessMethod::IridiumCask] {
                                         if pixel_chip_button(
                                             ui,
@@ -11658,13 +11652,13 @@ impl JunimoApp {
                                 pixel_bold_label(ui, "电池组 / 避雷针与太阳能板充电计算器", 14.5, INK_PRIMARY);
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label("避雷针数量:");
+                                    ui.label(i18n::localize_str("避雷针数量:").as_ref());
                                     ui.add(egui::DragValue::new(&mut self.calc_lightning_rods).range(0..=500));
-                                    ui.label("太阳能板数量:");
+                                    ui.label(i18n::localize_str("太阳能板数量:").as_ref());
                                     ui.add(egui::DragValue::new(&mut self.calc_solar_panels).range(0..=500));
-                                    ui.label("单季雷雨天数:");
+                                    ui.label(i18n::localize_str("单季雷雨天数:").as_ref());
                                     ui.add(egui::DragValue::new(&mut self.calc_storm_days).range(0..=28));
-                                    ui.label("目标电池组:");
+                                    ui.label(i18n::localize_str("目标电池组:").as_ref());
                                     ui.add(egui::DragValue::new(&mut self.calc_target_batteries).range(1..=9999));
                                 });
                                 ui.add_space(6.0);
@@ -11687,9 +11681,9 @@ impl JunimoApp {
                                 pixel_bold_label(ui, "小桶酿酒收益与黄金时钟倒计时计算器", 14.5, INK_PRIMARY);
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label("小桶数量:");
+                                    ui.label(i18n::localize_str("小桶数量:").as_ref());
                                     ui.add(egui::DragValue::new(&mut self.calc_kegs).range(1..=5000));
-                                    ui.label("基础果价:");
+                                    ui.label(i18n::localize_str("基础果价:").as_ref());
                                     ui.add(egui::DragValue::new(&mut self.calc_fruit_price).range(10..=2000));
                                     if pixel_chip_button(ui, "上古水果(550G)", PixelBtnStyle::Parchment).clicked() {
                                         self.calc_fruit_price = 550;
@@ -11697,7 +11691,7 @@ impl JunimoApp {
                                     if pixel_chip_button(ui, "杨桃(750G)", PixelBtnStyle::Parchment).clicked() {
                                         self.calc_fruit_price = 750;
                                     }
-                                    ui.label("工匠(+40%):");
+                                    ui.label(i18n::localize_str("工匠(+40%):").as_ref());
                                     if toggle_switch(ui, self.calc_artisan).clicked() {
                                         self.calc_artisan = !self.calc_artisan;
                                     }
@@ -11740,7 +11734,7 @@ impl JunimoApp {
                     ui.add_space(10.0);
                     stardew_card(ui, BERRY_SOFT, BERRY_WARN, |ui| {
                         ui.label(
-                            RichText::new("上帝模式属于作弊模式：开启后可通过内置伴生 MOD 在游戏中实时修改金币、技能、时间，并向玩家背包直接发放任意原版或 Mod 物品。\n\n这可能会明显降低原版农场经营与收集乐趣，是否确认开启？")
+                            RichText::new(i18n::localize_str("上帝模式属于作弊模式：开启后可通过内置伴生 MOD 在游戏中实时修改金币、技能、时间，并向玩家背包直接发放任意原版或 Mod 物品。\n\n这可能会明显降低原版农场经营与收集乐趣，是否确认开启？").as_ref())
                                 .size(13.5)
                                 .color(INK_PRIMARY),
                         );
@@ -11786,7 +11780,7 @@ impl JunimoApp {
             // Search + Count + Quality + Custom ID row
             ui.horizontal_wrapped(|ui| {
                 pixel_search_box(ui, &mut self.god_item_search, "搜索物品名或 ID（如 五彩碎片、74、小桶…）", 230.0);
-                ui.label("数量:");
+                ui.label(i18n::localize_str("数量:").as_ref());
                 ui.add(egui::DragValue::new(&mut self.god_item_count).range(1..=999));
                 for n in [1, 5, 20, 99] {
                     if pixel_chip_button(
@@ -11799,7 +11793,7 @@ impl JunimoApp {
                         self.god_item_count = n;
                     }
                 }
-                ui.label("品质:");
+                ui.label(i18n::localize_str("品质:").as_ref());
                 for (q, lbl) in [(0, "普通"), (1, "银星"), (2, "金星"), (4, "铱星")] {
                     if pixel_chip_button(
                         ui,
@@ -11831,7 +11825,7 @@ impl JunimoApp {
                 ui.add_sized(
                     Vec2::new(150.0, 26.0),
                     egui::TextEdit::singleline(&mut self.god_item_custom_id)
-                        .hint_text("自定义 ID 如 (O)74"),
+                        .hint_text(i18n::localize_str("自定义 ID 如 (O)74").as_ref()),
                 );
                 if pixel_chip_button(ui, "按 ID 发放", PixelBtnStyle::Green).clicked() {
                     let raw_id = self.god_item_custom_id.trim();
@@ -11891,7 +11885,7 @@ impl JunimoApp {
                             }
                         }
                         if shown == 0 {
-                            ui.label(RichText::new("未找到匹配物品，可直接输入物品 ID 点击「按 ID 发放」。").size(12.5).color(INK_MUTED));
+                            ui.label(RichText::new(i18n::localize_str("未找到匹配物品，可直接输入物品 ID 点击「按 ID 发放」。").as_ref()).size(12.5).color(INK_MUTED));
                         }
                     });
                 });
@@ -11921,7 +11915,7 @@ impl JunimoApp {
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new("支持将存档、MOD 库与 JunimoBox config.json 一并同步至网盘、NAS 或 WebDAV/FTP，异地换机即开即玩。")
+                RichText::new(i18n::localize_str("支持将存档、MOD 库与 JunimoBox config.json 一并同步至网盘、NAS 或 WebDAV/FTP，异地换机即开即玩。").as_ref())
                     .size(12.0)
                     .color(INK_MUTED),
             );
@@ -11948,7 +11942,7 @@ impl JunimoApp {
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label("目标路径/URL:");
+                ui.label(i18n::localize_str("目标路径/URL:").as_ref());
                 let w = (ui.available_width() - 180.0).max(200.0);
                 ui.add_sized(
                     Vec2::new(w, 26.0),
@@ -11970,9 +11964,9 @@ impl JunimoApp {
             if matches!(self.config.cloud_sync.protocol, SyncProtocol::WebDav | SyncProtocol::Ftp) {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label("账号:");
+                    ui.label(i18n::localize_str("账号:").as_ref());
                     ui.add_sized(Vec2::new(150.0, 26.0), egui::TextEdit::singleline(&mut self.config.cloud_sync.username));
-                    ui.label("密码/应用令牌:");
+                    ui.label(i18n::localize_str("密码/应用令牌:").as_ref());
                     ui.add_sized(Vec2::new(170.0, 26.0), egui::TextEdit::singleline(&mut self.config.cloud_sync.password).password(true));
                 });
             }
@@ -12080,7 +12074,7 @@ impl JunimoApp {
                             self.config.timelapse_auto_capture = !self.config.timelapse_auto_capture;
                             self.config.save();
                         }
-                        ui.label(RichText::new("每周/换季自动拍快照:").size(12.0).color(INK_MUTED));
+                        ui.label(RichText::new(i18n::localize_str("每周/换季自动拍快照:").as_ref()).size(12.0).color(INK_MUTED));
                     });
                 });
 
@@ -12146,7 +12140,7 @@ impl JunimoApp {
                         if toggle_switch(ui, self.timelapse_auto_frame_border).clicked() {
                             self.timelapse_auto_frame_border = !self.timelapse_auto_frame_border;
                         }
-                        ui.label(RichText::new("自动添加 JunimoBox 品牌边框:").size(12.0).color(INK_MUTED));
+                        ui.label(RichText::new(i18n::localize_str("自动添加 JunimoBox 品牌边框:").as_ref()).size(12.0).color(INK_MUTED));
                     });
                 });
                 ui.add_space(6.0);
@@ -12291,7 +12285,7 @@ impl JunimoApp {
                             ui.add_space(4.0);
                         }
                     } else {
-                        ui.label(RichText::new("该按键当前未被任何系统或 Mod 占用，可放心分配。").size(12.5).color(JUNIMO_GREEN));
+                        ui.label(RichText::new(i18n::localize_str("该按键当前未被任何系统或 Mod 占用，可放心分配。").as_ref()).size(12.5).color(JUNIMO_GREEN));
                     }
                 });
             }
@@ -12366,7 +12360,7 @@ impl JunimoApp {
                             pixel_bold_label(ui, &format!("方案 A：{}", truncate_ellipsis(&c.mod_a, 18)), 14.5, INK_PRIMARY);
                             ui.add_space(6.0);
                             if self.conflict_gallery_a_textures.is_empty() {
-                                ui.label(RichText::new("（该 Mod 无可预览立绘/贴图，请按名称选择）").size(12.0).color(INK_MUTED));
+                                ui.label(RichText::new(i18n::localize_str("（该 Mod 无可预览立绘/贴图，请按名称选择）").as_ref()).size(12.0).color(INK_MUTED));
                             } else {
                                 ui.horizontal_wrapped(|ui| {
                                     for (lbl, tex) in &self.conflict_gallery_a_textures {
@@ -12388,7 +12382,7 @@ impl JunimoApp {
                             pixel_bold_label(ui, &format!("方案 B：{}", truncate_ellipsis(&c.mod_b, 18)), 14.5, INK_PRIMARY);
                             ui.add_space(6.0);
                             if self.conflict_gallery_b_textures.is_empty() {
-                                ui.label(RichText::new("（该 Mod 无可预览立绘/贴图，请按名称选择）").size(12.0).color(INK_MUTED));
+                                ui.label(RichText::new(i18n::localize_str("（该 Mod 无可预览立绘/贴图，请按名称选择）").as_ref()).size(12.0).color(INK_MUTED));
                             } else {
                                 ui.horizontal_wrapped(|ui| {
                                     for (lbl, tex) in &self.conflict_gallery_b_textures {
@@ -12519,21 +12513,21 @@ impl JunimoApp {
         let menu_present = !self.config_bridge_conflict.is_empty();
         let game_running = self.smapi_proc.is_some();
 
-        egui::Window::new("选择祝尼魔设置中心的工作方式")
+        egui::Window::new(i18n::localize_str("选择祝尼魔设置中心的工作方式").as_ref())
             .collapsible(false)
             .resizable(false)
             .default_width(580.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("祝尼魔设置中心让你在 JunimoBox 里读写其他 Mod 的设置。请选择它和游戏内设置菜单的配合方式，之后可在「系统设置 › 伴生 MOD」里随时更改：")
+                    RichText::new(i18n::localize_str("祝尼魔设置中心让你在 JunimoBox 里读写其他 Mod 的设置。请选择它和游戏内设置菜单的配合方式，之后可在「系统设置 › 伴生 MOD」里随时更改：").as_ref())
                         .size(13.0)
                         .color(INK_PRIMARY),
                 );
                 if menu_present {
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("当前方案已启用独立设置菜单。")
+                        RichText::new(i18n::localize_str("当前方案已启用独立设置菜单。").as_ref())
                             .size(12.0)
                             .color(INK_MUTED),
                     );
@@ -12558,7 +12552,7 @@ impl JunimoApp {
                     choice = Some(ConfigBridgeMode::Standalone);
                 }
                 ui.label(
-                    RichText::new("不装独立设置菜单，由伴生 MOD 直接接收其他 Mod 的设置，只在 JunimoBox 里调整。把设置菜单设为「必需前置」的 Mod 仍需要同步模式。")
+                    RichText::new(i18n::localize_str("不装独立设置菜单，由伴生 MOD 直接接收其他 Mod 的设置，只在 JunimoBox 里调整。把设置菜单设为「必需前置」的 Mod 仍需要同步模式。").as_ref())
                         .size(12.0)
                         .color(INK_MUTED),
                 );
@@ -12568,7 +12562,7 @@ impl JunimoApp {
                     choice = Some(ConfigBridgeMode::Off);
                 }
                 ui.label(
-                    RichText::new("JunimoBox 不再读写其他 Mod 的设置。")
+                    RichText::new(i18n::localize_str("JunimoBox 不再读写其他 Mod 的设置。").as_ref())
                         .size(12.0)
                         .color(INK_MUTED),
                 );
@@ -12576,7 +12570,7 @@ impl JunimoApp {
                 if game_running {
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("游戏正在运行：所选方式会在下次启动游戏时生效。")
+                        RichText::new(i18n::localize_str("游戏正在运行：所选方式会在下次启动游戏时生效。").as_ref())
                             .size(12.0)
                             .color(BERRY_WARN),
                     );
@@ -12600,7 +12594,7 @@ impl JunimoApp {
         let mut trigger_fetch = false;
         let mut pending_fix: Option<AutoFix> = None;
 
-        egui::Window::new("SMAPI 网页日志解析器 · smapi.io/log")
+        egui::Window::new(i18n::localize_str("SMAPI 网页日志解析器 · smapi.io/log").as_ref())
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -12609,7 +12603,7 @@ impl JunimoApp {
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.label(
-                    RichText::new("粘贴任意 smapi.io/log/<id> 分享链接或日志 ID，即可在本地可视化评分、解析所有已加载/跳过 Mod 与报错并一键修复。")
+                    RichText::new(i18n::localize_str("粘贴任意 smapi.io/log/<id> 分享链接或日志 ID，即可在本地可视化评分、解析所有已加载/跳过 Mod 与报错并一键修复。").as_ref())
                         .size(12.5)
                         .color(INK_MUTED),
                 );
@@ -12665,7 +12659,7 @@ impl JunimoApp {
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                         if res.alerts.is_empty() {
-                            ui.label(RichText::new("未发现需要处理的报错或警告！").size(13.0).color(JUNIMO_GREEN));
+                            ui.label(RichText::new(i18n::localize_str("未发现需要处理的报错或警告！").as_ref()).size(13.0).color(JUNIMO_GREEN));
                         } else {
                             for alert in &res.alerts {
                                 let border = match alert.severity {
@@ -12726,7 +12720,7 @@ impl JunimoApp {
                 });
             });
             ui.label(
-                RichText::new("自动对比每个 Mod 的 i18n/default.json 与 zh.json / zh-CN.json，精准定位漏译词条、过期词条、损坏的 {{变量}} 占位符与 JSON 语法错误。")
+                RichText::new(i18n::localize_str("自动对比每个 Mod 的 i18n/default.json 与 zh.json / zh-CN.json，精准定位漏译词条、过期词条、损坏的 {{变量}} 占位符与 JSON 语法错误。").as_ref())
                     .size(12.0)
                     .color(INK_MUTED),
             );
@@ -12735,7 +12729,7 @@ impl JunimoApp {
 
         if self.i18n_audit_reports.is_empty() {
             stardew_panel(ui, |ui| {
-                ui.label(RichText::new("当前 Mod 库中未发现包含 i18n/default.json 的 Mod。").size(13.0).color(INK_MUTED));
+                ui.label(RichText::new(i18n::localize_str("当前 Mod 库中未发现包含 i18n/default.json 的 Mod。").as_ref()).size(13.0).color(INK_MUTED));
             });
             return;
         }

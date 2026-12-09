@@ -52,7 +52,7 @@ impl JunimoApp {
                     pixel_bold_label(ui, "暂无实时数据或离线缓存记录", 17.0, INK_PRIMARY);
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("开启伴生 Mod 并进入一次存档后，这里会显示运势、天气、收益、村民和献祭进度。之后只要存档没变，不开游戏也能查看。")
+                        RichText::new(i18n::localize_str("开启伴生 Mod 并进入一次存档后，这里会显示运势、天气、收益、村民和献祭进度。之后只要存档没变，不开游戏也能查看。").as_ref())
                             .size(13.0)
                             .color(INK_MUTED),
                     );

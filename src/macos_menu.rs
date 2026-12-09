@@ -202,7 +202,7 @@ pub fn install_native_macos_menu() {
             let item = f(
                 alloc,
                 sel("initWithTitle:action:keyEquivalent:"),
-                nsstring(title),
+                nsstring(&crate::i18n::localize_str(title)),
                 sel("onMenuAction:"),
                 nsstring(key),
             );
@@ -223,7 +223,7 @@ pub fn install_native_macos_menu() {
             let item_cls = cls("NSMenuItem");
             let holder = msg0(msg0(item_cls, sel("alloc")), sel("init"));
             let menu_cls = cls("NSMenu");
-            let sub = msg1_id(msg0(menu_cls, sel("alloc")), sel("initWithTitle:"), nsstring(title));
+            let sub = msg1_id(msg0(menu_cls, sel("alloc")), sel("initWithTitle:"), nsstring(&crate::i18n::localize_str(title)));
             msg1_id(holder, sel("setSubmenu:"), sub);
             msg1_id(main_menu, sel("addItem:"), holder);
             sub

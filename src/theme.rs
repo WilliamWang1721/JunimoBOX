@@ -993,7 +993,7 @@ pub fn pixel_progress_bar(ui: &mut Ui, ratio: f32, text: &str, fill: Color32) {
         p,
         rect.center(),
         Align2::CENTER_CENTER,
-        text,
+        &crate::i18n::localize_str(text),
         FontId::new(13.0, FontFamily::Proportional),
         Color32::WHITE,
         WOOD_OUTLINE,
@@ -1278,7 +1278,7 @@ pub fn pixel_search_box(ui: &mut Ui, query: &mut String, hint: &str, width: f32)
             .desired_width(edit_w)
             .frame(false)
             .font(FontId::new(13.0, FontFamily::Proportional))
-            .hint_text(egui::RichText::new(hint).size(12.5).color(INK_MUTED)),
+            .hint_text(egui::RichText::new(crate::i18n::localize_str(hint).as_ref()).size(12.5).color(INK_MUTED)),
     );
     if has_query {
         let (clr_rect, clr_resp) = child.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::click());
