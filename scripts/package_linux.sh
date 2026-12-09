@@ -94,7 +94,7 @@ export PATH="$HERE/usr/bin:$PATH"
 exec "$HERE/usr/bin/JunimoBOX" "$@"
 APPRUN
   chmod +x "$APPDIR/AppRun"
-  ARCH="$ARCH" appimagetool --no-appstream "$APPDIR" "$APPIMAGE"
+  APPIMAGE_EXTRACT_AND_RUN=1 ARCH="$ARCH" appimagetool --no-appstream "$APPDIR" "$APPIMAGE"
   rm -rf "$APPDIR"
   echo "Built $APPIMAGE"
 fi

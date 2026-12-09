@@ -21,6 +21,7 @@ pub fn stardew_saves_dir() -> Option<PathBuf> {
         if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
             return Some(appdata.join("StardewValley").join("Saves"));
         }
+        None
     }
     #[cfg(target_os = "linux")]
     {
