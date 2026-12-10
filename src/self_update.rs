@@ -554,13 +554,15 @@ rm -f {script_self}
 
         let pid = std::process::id();
         let bat_path = std::env::temp_dir().join(format!("junimobox_self_update_{pid}.bat"));
-        let exe_s = current_exe.display().to_string();
-        let dir_s = app_dir.display().to_string();
-        let src_s = source_path.display().to_string();
-        // Paths go inside PowerShell single-quoted strings, where a `'` (e.g. a user folder like
-        // C:\Users\O'Brien) must be doubled or the command breaks.
-        let ps = |s: &str| s.replace('\'', "''");
-        let (exe_ps, dir_ps, src_ps) = (ps(&exe_s), ps(&dir_s), ps(&src_s));
+        let exe_raw = current_exe.display().to_string();
+        let dir_raw = app_dir.display().to_string();
+        let src_raw = source_path.display().to_string();
+        let bat_esc = |s: &str| s.replace('%', "%%");
+        let (exe_s, src_s) = (bat_esc(&exe_raw), bat_esc(&src_raw));
+        // Paths go inside PowerShell single-quoted strings inside a .bat file:
+        // escape `'` for PowerShell and `%` for cmd.exe batch variable expansion.
+        let ps = |s: &str| bat_esc(&s.replace('\'', "''"));
+        let (exe_ps, dir_ps, src_ps) = (ps(&exe_raw), ps(&dir_raw), ps(&src_raw));
         let stage_ps = ps(&std::env::temp_dir().join(format!("junimobox_update_stage_{pid}")).display().to_string());
 
         let body = if ext == "exe" {

@@ -178,14 +178,25 @@ fn locate_embedded_mod_dir(resource_subdir: &str, expected_dll: &str) -> Option<
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_dir_recursive_depth(src, dst, 0)
+}
+
+fn copy_dir_recursive_depth(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
+    if depth > 64 {
+        return Ok(());
+    }
     let entries = fs::read_dir(src).map_err(|e| format!("读取内置模块失败: {e}"))?;
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
         let out = dst.join(entry.file_name());
-        if p.is_dir() {
+        if ft.is_dir() {
             fs::create_dir_all(&out).map_err(|e| format!("创建子目录失败: {e}"))?;
-            copy_dir_recursive(&p, &out)?;
-        } else if p.is_file() {
+            copy_dir_recursive_depth(&p, &out, depth + 1)?;
+        } else if ft.is_file() {
             let _ = fs::copy(&p, &out);
         }
     }

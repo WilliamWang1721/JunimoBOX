@@ -707,19 +707,34 @@ pub fn is_nxm_protocol_registered() -> bool {
     false
 }
 
+pub fn is_safe_browser_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
 pub fn open_url_in_browser(url: &str) {
+    let trimmed = url.trim();
+    if !is_safe_browser_url(trimmed) {
+        return;
+    }
     #[cfg(target_os = "macos")]
-    let _ = Command::new("open").arg(url).spawn();
+    let _ = Command::new("open").arg(trimmed).spawn();
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", url])
+        // Invoke ShellExecute directly via url.dll instead of `cmd /C start` so `&` in query
+        // strings is never split or interpreted as a shell command separator.
+        let _ = Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", trimmed])
             .creation_flags(0x0800_0000)
             .spawn();
     }
     #[cfg(target_os = "linux")]
-    let _ = Command::new("xdg-open").arg(url).spawn();
+    let _ = Command::new("xdg-open").arg(trimmed).spawn();
 }
 
 
@@ -1086,6 +1101,15 @@ pub const ESSENTIAL_BASE_MODS: &[EssentialModDef] = &[
 
 #[cfg(test)]
 mod nxm_registration_tests {
+    #[test]
+    fn safe_browser_url_blocks_non_http_and_control_chars() {
+        assert!(super::is_safe_browser_url("https://www.nexusmods.com/stardewvalley/mods/56529?tab=files&file_id=1"));
+        assert!(super::is_safe_browser_url("http://127.0.0.1:8080/"));
+        assert!(!super::is_safe_browser_url("file:///etc/passwd"));
+        assert!(!super::is_safe_browser_url("javascript:alert(1)"));
+        assert!(!super::is_safe_browser_url("https://example.com\ncalc.exe"));
+    }
+
     #[test]
     fn nxm_registration_check_does_not_crash() {
         // Value depends on the machine; this only guards the native lookup itself.

@@ -653,9 +653,20 @@ pub fn install_folder(src_dir: &Path, mods_dir: &Path) -> Result<String, String>
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    copy_dir_recursive_depth(src, dst, 0)
+}
+
+fn copy_dir_recursive_depth(src: &Path, dst: &Path, depth: usize) -> io::Result<()> {
+    if depth > 64 {
+        return Ok(());
+    }
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str == ".DS_Store" || name_str == "__MACOSX" {
@@ -663,9 +674,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
         }
         let from = entry.path();
         let to = dst.join(&name);
-        if from.is_dir() {
-            copy_dir_recursive(&from, &to)?;
-        } else if from.is_file() {
+        if ft.is_dir() {
+            copy_dir_recursive_depth(&from, &to, depth + 1)?;
+        } else if ft.is_file() {
             fs::copy(&from, &to)?;
         }
     }
@@ -1435,4 +1446,26 @@ pub fn is_smapi_builtin_mod(entry: &ModEntry) -> bool {
             || ul == "junimobox.companion" || ul == "junimobox.gmcmbridge" || ul == "sinz.profiler" || ul == "pathoschild.debugmode"
     })
 
+}
+
+#[cfg(all(test, unix))]
+mod symlink_safety_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn copy_dir_recursive_skips_symlinks_without_looping() {
+        let base = std::env::temp_dir().join(format!("junimobox_sym_loop_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("manifest.json"), b"{}").unwrap();
+        symlink(&src, src.join("loop_self")).unwrap();
+
+        copy_dir_recursive(&src, &dst).unwrap();
+        assert!(dst.join("manifest.json").is_file());
+        assert!(!dst.join("loop_self").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -768,7 +768,7 @@ pub fn spawn_fetch_smapi_web_log(
         let res = (|| -> Result<WebLogParseResult, String> {
             let raw_url = normalize_smapi_log_raw_url(&url_or_id)?;
             let resp = ureq::get(&raw_url)
-                .set("User-Agent", "JunimoBox/3.9.0")
+                .set("User-Agent", concat!("JunimoBox/", env!("CARGO_PKG_VERSION")))
                 .timeout(std::time::Duration::from_secs(18))
                 .call()
                 .map_err(|e| format!("拉取 SMAPI 网页日志失败: {e}"))?;

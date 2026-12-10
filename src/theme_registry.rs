@@ -304,14 +304,25 @@ pub fn uninstall_user_theme(id: &str) -> Result<(), String> {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_dir_recursive_depth(src, dst, 0)
+}
+
+fn copy_dir_recursive_depth(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
+    if depth > 64 {
+        return Ok(());
+    }
     fs::create_dir_all(dst).map_err(|e| format!("创建目录失败: {e}"))?;
     for entry in fs::read_dir(src).map_err(|e| format!("读取目录失败: {e}"))? {
         let entry = entry.map_err(|e| format!("遍历目录失败: {e}"))?;
+        let ft = entry.file_type().map_err(|e| format!("读取文件类型失败: {e}"))?;
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         let target = dst.join(entry.file_name());
-        if path.is_dir() {
-            copy_dir_recursive(&path, &target)?;
-        } else {
+        if ft.is_dir() {
+            copy_dir_recursive_depth(&path, &target, depth + 1)?;
+        } else if ft.is_file() {
             fs::copy(&path, &target).map_err(|e| format!("复制文件失败: {e}"))?;
         }
     }

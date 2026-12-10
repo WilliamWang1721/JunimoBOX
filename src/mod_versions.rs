@@ -41,18 +41,29 @@ pub fn mod_vault_root(mod_key: &str) -> PathBuf {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<u64, String> {
+    copy_dir_recursive_depth(src, dst, 0)
+}
+
+fn copy_dir_recursive_depth(src: &Path, dst: &Path, depth: usize) -> Result<u64, String> {
+    if depth > 64 {
+        return Ok(0);
+    }
     fs::create_dir_all(dst).map_err(|e| format!("创建目录失败: {e}"))?;
     let mut total = 0u64;
     for entry in fs::read_dir(src).map_err(|e| format!("读取目录失败: {e}"))?.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
         let name = entry.file_name();
         if name == ".DS_Store" || name == "__MACOSX" {
             continue;
         }
         let sp = entry.path();
         let dp = dst.join(name);
-        if sp.is_dir() {
-            total += copy_dir_recursive(&sp, &dp)?;
-        } else if sp.is_file() {
+        if ft.is_dir() {
+            total += copy_dir_recursive_depth(&sp, &dp, depth + 1)?;
+        } else if ft.is_file() {
             total += fs::copy(&sp, &dp).map_err(|e| format!("复制文件失败: {e}"))?;
         }
     }

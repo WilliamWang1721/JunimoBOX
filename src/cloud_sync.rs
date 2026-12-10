@@ -109,13 +109,21 @@ pub enum SyncDirection {
 }
 
 fn copy_tree_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
-    if !src.exists() {
+    copy_tree_recursive_depth(src, dst, 0)
+}
+
+fn copy_tree_recursive_depth(src: &Path, dst: &Path, depth: usize) -> Result<usize, String> {
+    if depth > 64 || !src.exists() {
         return Ok(0);
     }
     fs::create_dir_all(dst).map_err(|e| format!("创建目标目录失败: {e}"))?;
     let mut copied = 0usize;
     let entries = fs::read_dir(src).map_err(|e| format!("读取目录失败: {e}"))?;
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
         let name = entry.file_name();
         let ns = name.to_string_lossy();
@@ -123,9 +131,9 @@ fn copy_tree_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
             continue;
         }
         let target = dst.join(&name);
-        if p.is_dir() {
-            copied += copy_tree_recursive(&p, &target)?;
-        } else if p.is_file() {
+        if ft.is_dir() {
+            copied += copy_tree_recursive_depth(&p, &target, depth + 1)?;
+        } else if ft.is_file() {
             // Skip identical mtime & size for fast incremental sync
             let skip = match (fs::metadata(&p), fs::metadata(&target)) {
                 (Ok(ms), Ok(mt)) => {
