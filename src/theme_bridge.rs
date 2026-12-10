@@ -418,12 +418,13 @@ fn is_allowed_loopback_origin(origin: &str) -> bool {
         Some(r) => r,
         None => return false,
     };
+    let is_valid_port = |p: &str| !p.is_empty() && p.parse::<u16>().is_ok();
     rest == "127.0.0.1"
-        || rest.starts_with("127.0.0.1:")
+        || rest.strip_prefix("127.0.0.1:").is_some_and(is_valid_port)
         || rest == "localhost"
-        || rest.starts_with("localhost:")
+        || rest.strip_prefix("localhost:").is_some_and(is_valid_port)
         || rest == "[::1]"
-        || rest.starts_with("[::1]:")
+        || rest.strip_prefix("[::1]:").is_some_and(is_valid_port)
 }
 
 fn write_response(
@@ -514,6 +515,9 @@ mod origin_tests {
         assert!(is_allowed_loopback_origin("http://[::1]:8080"));
         assert!(!is_allowed_loopback_origin("https://evil.example.com"));
         assert!(!is_allowed_loopback_origin("http://127.0.0.1.evil.com"));
+        assert!(!is_allowed_loopback_origin("http://localhost:80.evil.com"));
+        assert!(!is_allowed_loopback_origin("http://localhost:80@evil.com"));
+        assert!(!is_allowed_loopback_origin("http://127.0.0.1:99999"));
         assert!(!is_allowed_loopback_origin("null"));
     }
 
@@ -533,3 +537,4 @@ mod origin_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+

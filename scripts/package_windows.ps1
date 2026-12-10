@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 
-Write-Host "Building JunimoBox Single-File Executable for Windows (opt-level=3, fat LTO, single codegen-unit)..." -ForegroundColor Green
-cargo build --release
+Write-Host "Building JunimoBOX Single-File Executable for Windows (opt-level=3, thin LTO, PE hardened)..." -ForegroundColor Green
+cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
 $DistRoot = Join-Path $PSScriptRoot "..\dist"

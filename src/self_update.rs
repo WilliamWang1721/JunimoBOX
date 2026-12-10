@@ -136,57 +136,15 @@ fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     }
     #[cfg(target_os = "windows")]
     {
-        let current_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
-        let app_dir = current_exe
-            .parent()
-            .ok_or_else(|| "无法定位 JunimoBox.exe 所在目录".to_string())?;
-        let ext = source_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-
-        if ext != "exe" && ext != "zip" {
-            return Err("请选择新版 JunimoBox 的 .exe 可执行文件或 .zip 便携更新包".into());
-        }
-
-        let pid = std::process::id();
-        let stage_dir = std::env::temp_dir().join(format!("junimobox_update_stage_{pid}"));
-        let new_exe_path: PathBuf = if ext == "exe" {
-            source_path.to_path_buf()
-        } else {
-            let _ = fs::remove_dir_all(&stage_dir);
-            fs::create_dir_all(&stage_dir)
-                .map_err(|e| format!("创建临时解压目录失败: {e}"))?;
-            extract_zip_safely(source_path, &stage_dir)?;
-            let found_exe = find_file_case_insensitive(&stage_dir, "junimobox.exe")
-                .ok_or_else(|| "更新包中未找到 JunimoBox.exe".to_string())?;
-            // Copy companion resources (everything except JunimoBox.exe) into app_dir
-            copy_companion_entries(&stage_dir, app_dir, &found_exe)?;
-            found_exe
-        };
-
-        // Windows allows renaming a running executable in-place:
-        // Move current JunimoBox.exe -> JunimoBox.exe.old, copy new exe into place, then launch directly.
-        let backup_exe = current_exe.with_extension("exe.old");
-        let _ = fs::remove_file(&backup_exe);
-        fs::rename(&current_exe, &backup_exe)
-            .map_err(|e| format!("无法备份当前可执行文件: {e}"))?;
-        if let Err(e) = fs::copy(&new_exe_path, &current_exe) {
-            let _ = fs::rename(&backup_exe, &current_exe);
-            return Err(format!("写入新版 JunimoBox.exe 失败: {e}"));
-        }
-        if ext == "zip" {
-            let _ = fs::remove_dir_all(&stage_dir);
-        }
-
-        Command::new(&current_exe)
-            .spawn()
-            .map_err(|e| format!("重启新版 JunimoBox 失败: {e}"))?;
-
-        std::process::exit(0);
+        assets
+            .iter()
+            .find(|a| {
+                let low = a.name.to_lowercase();
+                low.ends_with(".zip") && low.contains("windows")
+            })
+            .or_else(|| assets.iter().find(|a| a.name.to_lowercase().ends_with(".exe")))
+            .or_else(|| assets.iter().find(|a| a.name.to_lowercase().ends_with(".zip")))
     }
-
     #[cfg(target_os = "linux")]
     {
         let want_arch = if cfg!(target_arch = "aarch64") {

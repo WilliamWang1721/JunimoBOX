@@ -725,13 +725,31 @@ pub fn open_url_in_browser(url: &str) {
     let _ = Command::new("open").arg(trimmed).spawn();
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        // Invoke ShellExecute directly via url.dll instead of `cmd /C start` so `&` in query
-        // strings is never split or interpreted as a shell command separator.
-        let _ = Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", trimmed])
-            .creation_flags(0x0800_0000)
-            .spawn();
+        // Call native Win32 ShellExecuteW directly: zero shell parsing (`&` safe) and
+        // zero `rundll32.exe` LOLBin subprocess that triggers EDR/AV heuristics.
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op_w: Vec<u16> = "open\0".encode_utf16().collect();
+        let url_w: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op_w.as_ptr(),
+                url_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            );
+        }
     }
     #[cfg(target_os = "linux")]
     let _ = Command::new("xdg-open").arg(trimmed).spawn();
