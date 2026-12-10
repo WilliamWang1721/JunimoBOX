@@ -1,16 +1,11 @@
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Instant;
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IssueSeverity {
@@ -177,18 +172,37 @@ fn detect_total_ram_gb() -> Option<f64> {
     }
     #[cfg(target_os = "windows")]
     {
-        let out = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        let s = String::from_utf8_lossy(&out.stdout);
-        let bytes: u64 = s.trim().parse().ok()?;
-        return Some(bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+        #[repr(C)]
+        struct MEMORYSTATUSEX {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MEMORYSTATUSEX) -> i32;
+        }
+        let mut ms = MEMORYSTATUSEX {
+            dw_length: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 && ms.ull_total_phys > 0 {
+            return Some(ms.ull_total_phys as f64 / (1024.0 * 1024.0 * 1024.0));
+        }
+        return None;
     }
     #[cfg(target_os = "linux")]
     {
@@ -293,25 +307,14 @@ fn detect_drive_transport(target: &Path) -> (bool, String, String, bool) {
             .next()
             .filter(|c| c.is_ascii_alphabetic())
             .unwrap_or('C');
-        let ps = format!(
-            "$d = Get-Partition -DriveLetter {drive_letter} -ErrorAction SilentlyContinue | Get-Disk -ErrorAction SilentlyContinue; if ($d) {{ Write-Output ($d.BusType.ToString() + '|' + $d.MediaType.ToString()) }}"
-        );
-        if let Ok(out) = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &ps])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if let Some((bus, media)) = s.split_once('|') {
-                let is_ext = bus.eq_ignore_ascii_case("USB") || bus.eq_ignore_ascii_case("SD");
-                let is_hdd = media.eq_ignore_ascii_case("HDD");
-                let speed = if is_ext {
-                    format!("{bus} 外置连接")
-                } else {
-                    format!("内置 {bus}")
-                };
-                return (is_ext, bus.to_string(), speed, is_hdd);
-            }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+        }
+        let root_w: Vec<u16> = format!("{drive_letter}:\\\0").encode_utf16().collect();
+        let dtype = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+        if dtype == 2 {
+            return (true, "USB".into(), "USB 外置连接".into(), false);
         }
         return (false, "Local".into(), "内置磁盘".into(), false);
     }
@@ -519,17 +522,21 @@ fn detect_free_space_gb(target: &Path) -> Option<f64> {
             .next()
             .filter(|c| c.is_ascii_alphabetic())
             .unwrap_or('C');
-        let out = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                &format!("(Get-PSDrive -Name {drive_letter} -ErrorAction SilentlyContinue).Free"),
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()?;
-        let bytes: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
-        return Some(bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let root_w: Vec<u16> = format!("{drive_letter}:\\\0").encode_utf16().collect();
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        if unsafe { GetDiskFreeSpaceExW(root_w.as_ptr(), &mut avail, &mut total, &mut free) } != 0 {
+            return Some(avail as f64 / (1024.0 * 1024.0 * 1024.0));
+        }
+        return None;
     }
 }
 

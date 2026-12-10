@@ -367,174 +367,284 @@ function run(argv) {
 }
 
 #[cfg(target_os = "windows")]
+fn find_edge_binary() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    for env_key in ["PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"] {
+        if let Ok(base) = std::env::var(env_key) {
+            candidates.push(PathBuf::from(&base).join(r"Microsoft\Edge\Application\msedge.exe"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(target_os = "windows")]
+fn cdp_ws_exchange(port: u16, ws_path: &str, commands: &[String]) -> Result<Vec<String>, String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("连接本地 Edge 调试端口失败: {e}"))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(12)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+
+    let req = format!(
+        "GET {ws_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("发送 WebSocket 握手失败: {e}"))?;
+
+    // Read HTTP 101 response headers
+    let mut hdr = Vec::with_capacity(512);
+    let mut b = [0u8; 1];
+    while !hdr.ends_with(b"\r\n\r\n") && hdr.len() < 8192 {
+        stream
+            .read_exact(&mut b)
+            .map_err(|e| format!("读取 WebSocket 握手响应失败: {e}"))?;
+        hdr.push(b[0]);
+    }
+    if !String::from_utf8_lossy(&hdr).contains("101") {
+        return Err("Edge 调试 WebSocket 握手被拒绝".into());
+    }
+
+    let send_text = |s: &mut TcpStream, msg: &str| -> Result<(), String> {
+        let payload = msg.as_bytes();
+        let mask: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
+        let mut frame = Vec::with_capacity(payload.len() + 14);
+        frame.push(0x81); // FIN + text frame
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else if payload.len() < 65536 {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &byte) in payload.iter().enumerate() {
+            frame.push(byte ^ mask[i % 4]);
+        }
+        s.write_all(&frame).map_err(|e| format!("发送 CDP 指令失败: {e}"))
+    };
+
+    let read_text = |s: &mut TcpStream| -> Result<String, String> {
+        loop {
+            let mut h2 = [0u8; 2];
+            s.read_exact(&mut h2).map_err(|e| format!("读取 CDP 帧头失败: {e}"))?;
+            let opcode = h2[0] & 0x0f;
+            let masked = (h2[1] & 0x80) != 0;
+            let mut len = (h2[1] & 0x7f) as usize;
+            if len == 126 {
+                let mut ext = [0u8; 2];
+                s.read_exact(&mut ext).map_err(|e| format!("读取 CDP 长度失败: {e}"))?;
+                len = u16::from_be_bytes(ext) as usize;
+            } else if len == 127 {
+                let mut ext = [0u8; 8];
+                s.read_exact(&mut ext).map_err(|e| format!("读取 CDP 长度失败: {e}"))?;
+                len = u64::from_be_bytes(ext) as usize;
+            }
+            let mut mask = [0u8; 4];
+            if masked {
+                s.read_exact(&mut mask).map_err(|e| format!("读取 CDP 掩码失败: {e}"))?;
+            }
+            if len > 16 * 1024 * 1024 {
+                return Err("CDP 响应超过 16MB 上限".into());
+            }
+            let mut data = vec![0u8; len];
+            s.read_exact(&mut data).map_err(|e| format!("读取 CDP 负载失败: {e}"))?;
+            if masked {
+                for (i, byte) in data.iter_mut().enumerate() {
+                    *byte ^= mask[i % 4];
+                }
+            }
+            if opcode == 0x08 {
+                return Err("Edge 调试连接已关闭".into());
+            }
+            if opcode == 0x01 {
+                return String::from_utf8(data).map_err(|e| format!("CDP UTF-8 解码失败: {e}"));
+            }
+        }
+    };
+
+    let mut responses = Vec::with_capacity(commands.len());
+    for (idx, cmd) in commands.iter().enumerate() {
+        let expect_id = (idx + 1) as u64;
+        send_text(&mut stream, cmd)?;
+        // Drain async CDP events until the matching reply `id` arrives
+        for _ in 0..40 {
+            let raw = read_text(&mut stream)?;
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if v.get("id").and_then(|x| x.as_u64()) == Some(expect_id) {
+                    responses.push(raw);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(responses)
+}
+
+#[cfg(target_os = "windows")]
 fn run_platform_webview(
     page_url: &str,
     api_url: &str,
     host: &str,
-    out_path: &Path,
+    _out_path: &Path,
 ) -> Result<WebViewFetchResult, String> {
-    use std::os::windows::process::CommandExt;
+    // Pure-Rust Microsoft Edge App-Window (WebView2/Chromium engine) + localhost CDP closed loop.
+    // Uses zero PowerShell scripts, zero Add-Type, and zero temp .ps1/.bat files.
+    let Some(edge_bin) = find_edge_binary() else {
+        let _ = std::process::Command::new("explorer.exe").arg(page_url).spawn();
+        return Err("未检测到 Microsoft Edge，已在默认浏览器中打开原页面；可尝试切换「直连模式」或改用 BWIKI 维基源。".to_string());
+    };
 
-    // PowerShell STA + Microsoft Edge WebView2 (when WinForms WebView2 assembly is available on system).
-    const PS_SCRIPT: &str = r##"
-param(
-    [string]$PageUrl,
-    [string]$ApiUrl,
-    [string]$TargetHost,
-    [string]$OutPath
-)
-$ErrorActionPreference = "Stop"
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("分配本地调试端口失败: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("获取本地调试端口失败: {e}"))?
+        .port();
+    drop(listener);
 
-$wv2Dll = $null
-$searchRoots = @(
-    $PSScriptRoot,
-    "$env:LOCALAPPDATA\Microsoft\EdgeWebView",
-    "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView",
-    "$env:ProgramFiles\Microsoft\EdgeWebView"
-)
-foreach ($r in $searchRoots) {
-    if ($r -and (Test-Path $r)) {
-        $found = Get-ChildItem -Path $r -Filter "Microsoft.Web.WebView2.WinForms.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($found) { $wv2Dll = $found.FullName; break }
-    }
-}
+    let profile_dir = std::env::temp_dir().join("junimobox_wiki_edge_profile");
+    let _ = fs::create_dir_all(&profile_dir);
 
-if (-not $wv2Dll) {
-    Write-Error "WEBVIEW2_WINFORMS_NOT_FOUND"
-    exit 2
-}
+    let mut child = std::process::Command::new(&edge_bin)
+        .arg(format!("--app={page_url}"))
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg(format!("--remote-debugging-port={port}"))
+        .arg("--window-size=980,720")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .spawn()
+        .map_err(|e| format!("启动 Edge 原生验证窗口失败: {e}"))?;
 
-$coreDll = Join-Path (Split-Path $wv2Dll -Parent) "Microsoft.Web.WebView2.Core.dll"
-if (Test-Path $coreDll) { Add-Type -Path $coreDll }
-Add-Type -Path $wv2Dll
+    let host_lower = host.to_ascii_lowercase();
+    let api_json = serde_json::to_string(api_url).unwrap_or_else(|_| "\"\"".to_string());
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(2))
+        .timeout_read(std::time::Duration::from_secs(3))
+        .build();
 
-$form = New-Object System.Windows.Forms.Form
-$form.Text = "JunimoBOX · 原生 WebView2 验证（通过后自动回传渲染）"
-$form.Width = 980
-$form.Height = 720
-$form.StartPosition = "CenterScreen"
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let mut final_res: Option<WebViewFetchResult> = None;
 
-$wv = New-Object Microsoft.Web.WebView2.WinForms.WebView2
-$wv.Dock = "Fill"
-$form.Controls.Add($wv)
-
-$apiJson = ($ApiUrl | ConvertTo-Json)
-$hostJson = ($TargetHost.ToLower() | ConvertTo-Json)
-$script:Done = $false
-
-$wv.add_CoreWebView2InitializationCompleted({
-    param($s, $e)
-    if (-not $e.IsSuccess) { $form.Close(); return }
-    $wv.CoreWebView2.add_WebMessageReceived({
-        param($sender, $args)
-        if ($script:Done) { return }
-        try {
-            $msg = $args.TryGetWebMessageAsString()
-            $obj = $msg | ConvertFrom-Json
-            if ($obj.body) {
-                $script:Done = $true
-                $res = @{
-                    body = $obj.body
-                    cookies = ""
-                    user_agent = $obj.ua
-                } | ConvertTo-Json -Depth 4
-                [System.IO.File]::WriteAllText($OutPath, $res, [System.Text.Encoding]::UTF8)
-                $form.Close()
-            }
-        } catch {}
-    })
-    $injected = @"
-(function(){
-  if(window.__junimoCfHooked) return; window.__junimoCfHooked = true;
-  var apiUrl = $apiJson;
-  var host = $hostJson;
-  var busy = false;
-  function isChallenge(){
-    var t = (document.title || "").toLowerCase();
-    if(t.indexOf("just a moment") !== -1 || t.indexOf("attention required") !== -1 || t.indexOf("请稍候") !== -1) return true;
-    if(document.querySelector("#challenge-running, #cf-please-wait, .cf-browser-verification, #turnstile-wrapper")) return true;
-    return false;
-  }
-  var timer = setInterval(function(){
-    if(busy) return;
-    var h = (location.hostname || "").toLowerCase();
-    if(h !== host && !h.endsWith("." + host)) return;
-    if(document.readyState === "loading" || isChallenge()) return;
-    busy = true;
-    fetch(apiUrl, { credentials: "include", headers: { "Accept": "application/json" } })
-      .then(function(r){ if(!r.ok) throw new Error("http " + r.status); return r.text(); })
-      .then(function(txt){
-        var s = txt.trim();
-        if(s.charAt(0) === "{" || s.charAt(0) === "["){
-          clearInterval(timer);
-          window.chrome.webview.postMessage(JSON.stringify({ body: txt, ua: navigator.userAgent || "" }));
-        } else { busy = false; }
-      })
-      .catch(function(){ busy = false; });
-  }, 900);
-})();
-"@
-    $null = $wv.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync($injected)
-    $wv.CoreWebView2.Navigate($PageUrl)
-})
-
-$form.add_Shown({ $null = $wv.EnsureCoreWebView2Async($null) })
-[void]$form.ShowDialog()
-"##;
-
-    let script_path = std::env::temp_dir().join(format!("junimobox_wv_{}.ps1", std::process::id()));
-    fs::write(&script_path, PS_SCRIPT)
-        .map_err(|e| format!("写入 Windows WebView2 脚本失败: {e}"))?;
-
-    let mut cmd = std::process::Command::new("powershell.exe");
-    cmd.creation_flags(0x0800_0000);
-    cmd.args([
-        "-NoProfile",
-        "-STA",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        &script_path.to_string_lossy(),
-        "-PageUrl",
-        page_url,
-        "-ApiUrl",
-        api_url,
-        "-TargetHost",
-        host,
-        "-OutPath",
-        &out_path.to_string_lossy(),
-    ]);
-    let out = cmd.output();
-    let _ = fs::remove_file(&script_path);
-
-    if out_path.is_file() {
-        let raw = fs::read_to_string(out_path)
-            .map_err(|e| format!("读取 WebView2 回传结果失败: {e}"))?;
-        let parsed: WebViewFetchResult = serde_json::from_str(&raw)
-            .map_err(|e| format!("解析 WebView2 回传 JSON 失败: {e}"))?;
-        if !parsed.body.trim().is_empty() {
-            return Ok(parsed);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
         }
-    }
 
-    match out {
-        Ok(o) => {
-            let err = String::from_utf8_lossy(&o.stderr);
-            if err.contains("WEBVIEW2_WINFORMS_NOT_FOUND") {
-                // Graceful fallback: open Edge app window so user can view immediately
-                let _ = std::process::Command::new("cmd")
-                    .creation_flags(0x0800_0000)
-                    .args(["/C", "start", "", page_url])
-                    .spawn();
-                Err("系统未检测到 WebView2 WinForms 组件，已为您在浏览器中打开原页面；可尝试切换「直连模式」或改用 BWIKI 维基源。".to_string())
-            } else {
-                Err("原生 WebView2 验证窗口已关闭，未获取到数据".to_string())
+        let list_url = format!("http://127.0.0.1:{port}/json/list");
+        let Ok(resp) = agent.get(&list_url).call() else {
+            continue;
+        };
+        let Ok(body_str) = resp.into_string() else {
+            continue;
+        };
+        let Ok(targets) = serde_json::from_str::<Vec<serde_json::Value>>(&body_str) else {
+            continue;
+        };
+
+        let target = targets.iter().find(|t| {
+            t.get("type").and_then(|v| v.as_str()) == Some("page")
+                && t.get("url")
+                    .and_then(|v| v.as_str())
+                    .map(|u| u.to_ascii_lowercase().contains(&host_lower))
+                    .unwrap_or(false)
+        });
+        let Some(t) = target else {
+            continue;
+        };
+        let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        if title.contains("just a moment")
+            || title.contains("attention required")
+            || title.contains("请稍候")
+            || title.is_empty()
+        {
+            continue;
+        }
+        let Some(ws_url) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(ws_path) = ws_url.find("/devtools/").map(|i| &ws_url[i..]) else {
+            continue;
+        };
+
+        let eval_expr = format!(
+            "(async()=>{{try{{const r=await fetch({api_json},{{credentials:'include',headers:{{'Accept':'application/json'}}}});if(!r.ok)return '';const t=await r.text();const s=t.trim();if(s.startsWith('{{')||s.startsWith('['))return JSON.stringify({{body:t,ua:navigator.userAgent||''}});return '';}}catch(e){{return '';}}}})()"
+        );
+        let cmd1 = serde_json::json!({
+            "id": 1,
+            "method": "Runtime.evaluate",
+            "params": {
+                "expression": eval_expr,
+                "awaitPromise": true,
+                "returnByValue": true
+            }
+        })
+        .to_string();
+        let cmd2 = serde_json::json!({
+            "id": 2,
+            "method": "Network.getCookies",
+            "params": { "urls": [api_url] }
+        })
+        .to_string();
+
+        if let Ok(replies) = cdp_ws_exchange(port, ws_path, &[cmd1, cmd2]) {
+            let mut fetched_body = String::new();
+            let mut fetched_ua = String::new();
+            let mut cookie_pairs = Vec::new();
+
+            if let Some(r1) = replies.first() {
+                if let Ok(v1) = serde_json::from_str::<serde_json::Value>(r1) {
+                    if let Some(s) = v1.pointer("/result/result/value").and_then(|x| x.as_str()) {
+                        if let Ok(inner) = serde_json::from_str::<serde_json::Value>(s) {
+                            fetched_body = inner
+                                .get("body")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            fetched_ua = inner
+                                .get("ua")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                        }
+                    }
+                }
+            }
+            if let Some(r2) = replies.get(1) {
+                if let Ok(v2) = serde_json::from_str::<serde_json::Value>(r2) {
+                    if let Some(arr) = v2.pointer("/result/cookies").and_then(|x| x.as_array()) {
+                        for c in arr {
+                            if let (Some(n), Some(v)) = (
+                                c.get("name").and_then(|x| x.as_str()),
+                                c.get("value").and_then(|x| x.as_str()),
+                            ) {
+                                cookie_pairs.push(format!("{n}={v}"));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !fetched_body.trim().is_empty() {
+                final_res = Some(WebViewFetchResult {
+                    body: fetched_body,
+                    cookies: cookie_pairs.join("; "),
+                    user_agent: fetched_ua,
+                });
+                break;
             }
         }
-        Err(e) => Err(format!("启动 Windows WebView2 失败: {e}")),
     }
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    final_res.ok_or_else(|| "原生 Edge 验证窗口已关闭，未获取到数据".to_string())
 }
 
 #[cfg(target_os = "linux")]

@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 #[cfg(not(target_os = "linux"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -256,39 +257,157 @@ fn sample_process_tree(root_pids: &[u32]) -> PerfSample {
 
 #[cfg(target_os = "windows")]
 fn sample_process_tree(root_pids: &[u32]) -> PerfSample {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+
     if root_pids.is_empty() {
         return PerfSample::default();
     }
-    let roots = root_pids
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-    let ps = format!(
-        "$roots=@({roots}); $all=New-Object System.Collections.Generic.HashSet[int]; foreach($r in $roots){{[void]$all.Add($r)}};         $procs=Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,WorkingSetSize;         $changed=$true; while($changed){{$changed=$false; foreach($p in $procs){{if($all.Contains([int]$p.ParentProcessId) -and $all.Add([int]$p.ProcessId)){{$changed=$true}}}}}};         $mem=0.0; $cnt=0; $ids=@(); foreach($p in $procs){{if($all.Contains([int]$p.ProcessId)){{$mem+=[double]$p.WorkingSetSize; $cnt++; $ids+=[int]$p.ProcessId}}}};         $c1=0.0; foreach($id in $ids){{$gp=Get-Process -Id $id -ErrorAction SilentlyContinue; if($gp){{$c1+=$gp.CPU}}}};         Start-Sleep -Milliseconds 250;         $c2=0.0; foreach($id in $ids){{$gp=Get-Process -Id $id -ErrorAction SilentlyContinue; if($gp){{$c2+=$gp.CPU}}}};         $cpu=[math]::Max(0.0, ($c2-$c1)/0.25*100.0);         Write-Output ('{{0:F1}} {{1:F1}} {{2}}' -f $cpu, ($mem/1048576.0), $cnt)"
-    );
-    let Ok(out) = Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return PerfSample::default();
+
+    type HANDLE = *mut c_void;
+    type DWORD = u32;
+    type BOOL = i32;
+
+    const TH32CS_SNAPPROCESS: DWORD = 0x0000_0002;
+    const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
+
+    #[repr(C)]
+    struct PROCESSENTRY32W {
+        dw_size: DWORD,
+        cnt_usage: DWORD,
+        th32_process_id: DWORD,
+        th32_default_heap_id: usize,
+        th32_module_id: DWORD,
+        cnt_threads: DWORD,
+        th32_parent_process_id: DWORD,
+        pc_pri_class_base: i32,
+        dw_flags: DWORD,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FILETIME {
+        dw_low_date_time: DWORD,
+        dw_high_date_time: DWORD,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct PROCESS_MEMORY_COUNTERS {
+        cb: DWORD,
+        page_fault_count: DWORD,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: DWORD, th32_process_id: DWORD) -> HANDLE;
+        fn Process32FirstW(h_snapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+        fn Process32NextW(h_snapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+        fn OpenProcess(dw_desired_access: DWORD, b_inherit_handle: BOOL, dw_process_id: DWORD) -> HANDLE;
+        fn GetProcessTimes(
+            h_process: HANDLE,
+            lp_creation_time: *mut FILETIME,
+            lp_exit_time: *mut FILETIME,
+            lp_kernel_time: *mut FILETIME,
+            lp_user_time: *mut FILETIME,
+        ) -> BOOL;
+        fn K32GetProcessMemoryInfo(
+            process: HANDLE,
+            ppsmem_counters: *mut PROCESS_MEMORY_COUNTERS,
+            cb: DWORD,
+        ) -> BOOL;
+        fn CloseHandle(h_object: HANDLE) -> BOOL;
+    }
+
+    let ft_to_u64 = |ft: FILETIME| -> u64 {
+        ((ft.dw_high_date_time as u64) << 32) | (ft.dw_low_date_time as u64)
     };
-    if !out.status.success() {
-        return PerfSample::default();
+
+    // 1. Enumerate process tree via native Toolhelp snapshot (zero PowerShell!)
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if !snap.is_null() && (snap as isize) != -1 {
+            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+            pe.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as DWORD;
+            if Process32FirstW(snap, &mut pe) != 0 {
+                loop {
+                    pairs.push((pe.th32_process_id, pe.th32_parent_process_id));
+                    if Process32NextW(snap, &mut pe) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
     }
-    let line = String::from_utf8_lossy(&out.stdout);
-    let mut parts = line.split_whitespace();
-    if let (Some(c), Some(m), Some(cnt)) = (parts.next(), parts.next(), parts.next()) {
-        return PerfSample {
-            cpu_percent: c.parse().unwrap_or(0.0),
-            mem_mb: m.parse().unwrap_or(0.0),
-            process_count: cnt.parse().unwrap_or(0),
-        };
+
+    let mut all: HashSet<u32> = root_pids.iter().copied().collect();
+    loop {
+        let mut added = false;
+        for &(pid, ppid) in &pairs {
+            if all.contains(&ppid) && all.insert(pid) {
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
     }
-    PerfSample::default()
+
+    let read_cpu_and_mem = |pids: &HashSet<u32>| -> (u64, f64, usize) {
+        let mut total_100ns: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut alive: usize = 0;
+        for &pid in pids {
+            unsafe {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if h.is_null() {
+                    continue;
+                }
+                alive += 1;
+                let (mut ct, mut et, mut kt, mut ut) = (
+                    FILETIME::default(),
+                    FILETIME::default(),
+                    FILETIME::default(),
+                    FILETIME::default(),
+                );
+                if GetProcessTimes(h, &mut ct, &mut et, &mut kt, &mut ut) != 0 {
+                    total_100ns = total_100ns.saturating_add(ft_to_u64(kt) + ft_to_u64(ut));
+                }
+                let mut pmc = PROCESS_MEMORY_COUNTERS {
+                    cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as DWORD,
+                    ..Default::default()
+                };
+                if K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb) != 0 {
+                    total_bytes = total_bytes.saturating_add(pmc.working_set_size as u64);
+                }
+                CloseHandle(h);
+            }
+        }
+        (total_100ns, total_bytes as f64 / 1_048_576.0, alive)
+    };
+
+    let (t1, _, _) = read_cpu_and_mem(&all);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let (t2, mem_mb, cnt) = read_cpu_and_mem(&all);
+    // 100ns units over 250ms = 2_500_000 ticks per 100% of 1 core
+    let cpu_percent = ((t2.saturating_sub(t1)) as f64 / 2_500_000.0 * 100.0).max(0.0) as f32;
+
+    PerfSample {
+        cpu_percent,
+        mem_mb: mem_mb as f32,
+        process_count: cnt,
+    }
 }
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]

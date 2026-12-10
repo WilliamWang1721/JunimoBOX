@@ -136,15 +136,57 @@ fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     }
     #[cfg(target_os = "windows")]
     {
-        assets
-            .iter()
-            .find(|a| {
-                let low = a.name.to_lowercase();
-                low.ends_with(".zip") && low.contains("windows")
-            })
-            .or_else(|| assets.iter().find(|a| a.name.to_lowercase().ends_with(".exe")))
-            .or_else(|| assets.iter().find(|a| a.name.to_lowercase().ends_with(".zip")))
+        let current_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+        let app_dir = current_exe
+            .parent()
+            .ok_or_else(|| "无法定位 JunimoBox.exe 所在目录".to_string())?;
+        let ext = source_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        if ext != "exe" && ext != "zip" {
+            return Err("请选择新版 JunimoBox 的 .exe 可执行文件或 .zip 便携更新包".into());
+        }
+
+        let pid = std::process::id();
+        let stage_dir = std::env::temp_dir().join(format!("junimobox_update_stage_{pid}"));
+        let new_exe_path: PathBuf = if ext == "exe" {
+            source_path.to_path_buf()
+        } else {
+            let _ = fs::remove_dir_all(&stage_dir);
+            fs::create_dir_all(&stage_dir)
+                .map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+            extract_zip_safely(source_path, &stage_dir)?;
+            let found_exe = find_file_case_insensitive(&stage_dir, "junimobox.exe")
+                .ok_or_else(|| "更新包中未找到 JunimoBox.exe".to_string())?;
+            // Copy companion resources (everything except JunimoBox.exe) into app_dir
+            copy_companion_entries(&stage_dir, app_dir, &found_exe)?;
+            found_exe
+        };
+
+        // Windows allows renaming a running executable in-place:
+        // Move current JunimoBox.exe -> JunimoBox.exe.old, copy new exe into place, then launch directly.
+        let backup_exe = current_exe.with_extension("exe.old");
+        let _ = fs::remove_file(&backup_exe);
+        fs::rename(&current_exe, &backup_exe)
+            .map_err(|e| format!("无法备份当前可执行文件: {e}"))?;
+        if let Err(e) = fs::copy(&new_exe_path, &current_exe) {
+            let _ = fs::rename(&backup_exe, &current_exe);
+            return Err(format!("写入新版 JunimoBox.exe 失败: {e}"));
+        }
+        if ext == "zip" {
+            let _ = fs::remove_dir_all(&stage_dir);
+        }
+
+        Command::new(&current_exe)
+            .spawn()
+            .map_err(|e| format!("重启新版 JunimoBox 失败: {e}"))?;
+
+        std::process::exit(0);
     }
+
     #[cfg(target_os = "linux")]
     {
         let want_arch = if cfg!(target_arch = "aarch64") {
@@ -428,7 +470,7 @@ pub fn current_app_bundle_path() -> Option<PathBuf> {
 
 /// Applies an overwrite self-update while preserving all user data (including macOS Portable `JunimoBoxData`):
 /// - macOS: `.dmg` disk image or `.app` bundle
-/// - Windows: `.exe` executable or `.zip` portable package (handles Windows file locking via detached `.bat` swapper)
+/// - Windows: `.exe` executable or `.zip` portable package (pure-Rust in-place rename + restart, zero batch/PowerShell)
 pub fn apply_overwrite_update(source_path: &Path) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
@@ -535,9 +577,6 @@ rm -f {script_self}
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
         let current_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
         let app_dir = current_exe
             .parent()
@@ -552,36 +591,44 @@ rm -f {script_self}
             return Err("请选择新版 JunimoBox 的 .exe 可执行文件或 .zip 便携更新包".into());
         }
 
+        // Pure-Rust in-place update: Windows permits renaming a running .exe on the same volume.
+        // This avoids generating self-deleting .bat / hidden PowerShell scripts that trigger AV heuristics.
         let pid = std::process::id();
-        let bat_path = std::env::temp_dir().join(format!("junimobox_self_update_{pid}.bat"));
-        let exe_raw = current_exe.display().to_string();
-        let dir_raw = app_dir.display().to_string();
-        let src_raw = source_path.display().to_string();
-        let bat_esc = |s: &str| s.replace('%', "%%");
-        let (exe_s, src_s) = (bat_esc(&exe_raw), bat_esc(&src_raw));
-        // Paths go inside PowerShell single-quoted strings inside a .bat file:
-        // escape `'` for PowerShell and `%` for cmd.exe batch variable expansion.
-        let ps = |s: &str| bat_esc(&s.replace('\'', "''"));
-        let (exe_ps, dir_ps, src_ps) = (ps(&exe_raw), ps(&dir_raw), ps(&src_raw));
-        let stage_ps = ps(&std::env::temp_dir().join(format!("junimobox_update_stage_{pid}")).display().to_string());
-
-        let body = if ext == "exe" {
-            format!(
-                "@echo off\r\n:wait\r\ntasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\nif not errorlevel 1 (\r\n  timeout /t 1 /nobreak >NUL\r\n  goto wait\r\n)\r\ncopy /Y \"{src_s}\" \"{exe_s}\" >NUL\r\npowershell -NoProfile -WindowStyle Hidden -Command \"Unblock-File -LiteralPath '{exe_ps}' -ErrorAction SilentlyContinue\"\r\nstart \"\" \"{exe_s}\"\r\ndel \"%~f0\"\r\n"
-            )
+        let stage_dir = std::env::temp_dir().join(format!("junimobox_update_stage_{pid}"));
+        let new_exe_src: PathBuf = if ext == "exe" {
+            source_path.to_path_buf()
         } else {
-            format!(
-                "@echo off\r\n:wait\r\ntasklist /FI \"PID eq {pid}\" 2>NUL | find /I \"{pid}\" >NUL\r\nif not errorlevel 1 (\r\n  timeout /t 1 /nobreak >NUL\r\n  goto wait\r\n)\r\npowershell -NoProfile -WindowStyle Hidden -Command \"$ErrorActionPreference='Stop'; $st='{stage_ps}'; if (Test-Path -LiteralPath $st) {{ Remove-Item -LiteralPath $st -Recurse -Force }}; Expand-Archive -LiteralPath '{src_ps}' -DestinationPath $st -Force; $new = Get-ChildItem -LiteralPath $st -Recurse -Filter 'JunimoBox.exe' | Select-Object -First 1; if ($new) {{ Copy-Item -LiteralPath $new.FullName -Destination '{exe_ps}' -Force; Remove-Item -LiteralPath $new.FullName -Force }}; Get-ChildItem -LiteralPath $st | Copy-Item -Destination '{dir_ps}' -Recurse -Force; Remove-Item -LiteralPath $st -Recurse -Force; Get-ChildItem -LiteralPath '{dir_ps}' -Recurse | Unblock-File -ErrorAction SilentlyContinue\"\r\nstart \"\" \"{exe_s}\"\r\ndel \"%~f0\"\r\n"
-            )
+            let _ = fs::remove_dir_all(&stage_dir);
+            fs::create_dir_all(&stage_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+            extract_zip_safely(source_path, &stage_dir)?;
+            let found = find_file_case_insensitive(&stage_dir, "junimobox.exe")
+                .ok_or_else(|| {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    "更新压缩包中未找到 JunimoBox.exe".to_string()
+                })?;
+            copy_companion_entries(&stage_dir, app_dir, &found)?;
+            found
         };
 
-        fs::write(&bat_path, body).map_err(|e| format!("写入 Windows 更新脚本失败: {e}"))?;
-        Command::new("cmd")
-            .args(["/C", "start", "", "/MIN"])
-            .arg(&bat_path)
-            .creation_flags(CREATE_NO_WINDOW)
+        let old_exe = current_exe.with_extension("exe.old");
+        let _ = fs::remove_file(&old_exe);
+        fs::rename(&current_exe, &old_exe)
+            .map_err(|e| format!("暂存当前程序失败（请确认目录可写）: {e}"))?;
+
+        if let Err(e) = fs::copy(&new_exe_src, &current_exe) {
+            let _ = fs::rename(&old_exe, &current_exe);
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(format!("写入新版 JunimoBox.exe 失败: {e}"));
+        }
+
+        // Clear NTFS Mark-of-the-Web alternate data stream if present (pure filesystem op).
+        let motw = PathBuf::from(format!("{}:Zone.Identifier", current_exe.display()));
+        let _ = fs::remove_file(&motw);
+        let _ = fs::remove_dir_all(&stage_dir);
+
+        Command::new(&current_exe)
             .spawn()
-            .map_err(|e| format!("启动更新脚本失败: {e}"))?;
+            .map_err(|e| format!("启动新版 JunimoBox 失败: {e}"))?;
 
         std::process::exit(0);
     }
@@ -674,6 +721,84 @@ rm -f {script_self}
 fn shell_quote(p: &Path) -> String {
     let s = p.to_string_lossy().replace('\'', "'\\''");
     format!("'{s}'")
+}
+
+
+/// Removes the previous `.exe.old` left by an in-place Windows self-update.
+pub fn cleanup_old_exe_backup() {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(cur) = std::env::current_exe() {
+            let old = cur.with_extension("exe.old");
+            if old.is_file() {
+                let _ = fs::remove_file(&old);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn extract_zip_safely(zip_path: &Path, dst_dir: &Path) -> Result<(), String> {
+    let file = fs::File::open(zip_path).map_err(|e| format!("打开更新压缩包失败: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("解析更新压缩包失败: {e}"))?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| format!("读取压缩条目失败: {e}"))?;
+        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let out_path = dst_dir.join(rel);
+        if entry.is_dir() {
+            let _ = fs::create_dir_all(&out_path);
+        } else {
+            if let Some(parent) = out_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let mut out_file = fs::File::create(&out_path)
+                .map_err(|e| format!("写出更新文件失败: {e}"))?;
+            std::io::copy(&mut entry, &mut out_file)
+                .map_err(|e| format!("解压更新文件失败: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn find_file_case_insensitive(dir: &Path, target_lower: &str) -> Option<PathBuf> {
+    let rd = fs::read_dir(dir).ok()?;
+    for ent in rd.flatten() {
+        let path = ent.path();
+        if path.is_dir() {
+            if let Some(found) = find_file_case_insensitive(&path, target_lower) {
+                return Some(found);
+            }
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(target_lower))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn copy_companion_entries(src_root: &Path, dst_root: &Path, skip_exe: &Path) -> Result<(), String> {
+    let rd = fs::read_dir(src_root).map_err(|e| format!("读取解压目录失败: {e}"))?;
+    for ent in rd.flatten() {
+        let path = ent.path();
+        if path == skip_exe {
+            continue;
+        }
+        let dst = dst_root.join(ent.file_name());
+        if path.is_dir() {
+            let _ = fs::create_dir_all(&dst);
+            copy_companion_entries(&path, &dst, skip_exe)?;
+        } else if path.is_file() {
+            let _ = fs::copy(&path, &dst);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

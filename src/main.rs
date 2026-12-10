@@ -54,6 +54,7 @@ mod wiki_webview;
 mod loading_anim;
 
 fn main() -> eframe::Result {
+    self_update::cleanup_old_exe_backup();
     let nxm_urls: Vec<String> = std::env::args()
         .skip(1)
         .filter(|arg| arg.starts_with("nxm://"))
