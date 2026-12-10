@@ -1328,6 +1328,11 @@ pub enum GatewayRequest {
     FetchGameItems,
     SendCommand(UnifiedCommandPayload),
     TakeScreenshot,
+    StartLivePhoto(crate::live_photo::LivePhotoCaptureRequest),
+    CancelLivePhoto,
+    SyncLivePhotoConfig(crate::live_photo::LivePhotoCompanionConfig),
+    PollLivePhotoStatus,
+    AckLivePhotoJob(String),
     FetchGmcmMods,
     SetGmcmOption { mod_id: String, field_id: String, value: Value },
     ResetGmcmMod { mod_id: String },
@@ -1357,6 +1362,8 @@ pub enum CompanionEvent {
         detail: String,
     },
     ScreenshotDone(Result<String, String>),
+    LivePhotoStatusUpdated(crate::live_photo::LivePhotoStatus),
+    LivePhotoStartResult(Result<(), String>),
     GmcmMods(Result<Vec<GmcmModSchema>, String>),
 }
 
@@ -1609,6 +1616,50 @@ impl CompanionGatewayClient {
                             });
                         let _ = evt_tx.send(CompanionEvent::ScreenshotDone(res));
                     }
+                    GatewayRequest::StartLivePhoto(req) => {
+                        let res = agent
+                            .post(&format!("{COMPANION_GATEWAY_BASE}/v1/livephoto/start"))
+                            .send_json(serde_json::to_value(&req).unwrap_or(Value::Null))
+                            .map_err(|e| format!("启动 Live Photo 失败: {e}"))
+                            .and_then(|r| {
+                                let v: Value = r.into_json().unwrap_or(Value::Null);
+                                if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
+                                    Ok(())
+                                } else {
+                                    Err(v
+                                        .get("error")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("伴生 MOD 拒绝启动 Live Photo")
+                                        .to_string())
+                                }
+                            });
+                        let _ = evt_tx.send(CompanionEvent::LivePhotoStartResult(res));
+                    }
+                    GatewayRequest::CancelLivePhoto => {
+                        let _ = agent
+                            .post(&format!("{COMPANION_GATEWAY_BASE}/v1/livephoto/cancel"))
+                            .send_string("");
+                    }
+                    GatewayRequest::SyncLivePhotoConfig(cfg) => {
+                        let _ = agent
+                            .post(&format!("{COMPANION_GATEWAY_BASE}/v1/livephoto/config"))
+                            .send_json(serde_json::to_value(&cfg).unwrap_or(Value::Null));
+                    }
+                    GatewayRequest::PollLivePhotoStatus => {
+                        if let Ok(r) = agent
+                            .get(&format!("{COMPANION_GATEWAY_BASE}/v1/livephoto/status"))
+                            .call()
+                        {
+                            if let Ok(st) = r.into_json::<crate::live_photo::LivePhotoStatus>() {
+                                let _ = evt_tx.send(CompanionEvent::LivePhotoStatusUpdated(st));
+                            }
+                        }
+                    }
+                    GatewayRequest::AckLivePhotoJob(job_id) => {
+                        let _ = agent
+                            .post(&format!("{COMPANION_GATEWAY_BASE}/v1/livephoto/ack"))
+                            .send_json(serde_json::json!({ "jobId": job_id }));
+                    }
                     GatewayRequest::FetchGmcmMods => {
                         let res = agent
                             .get(&format!("{COMPANION_GATEWAY_BASE}/v1/gmcm/mods"))
@@ -1742,6 +1793,26 @@ impl CompanionGatewayClient {
 
     pub fn request_screenshot(&self) {
         let _ = self.req_tx.send(GatewayRequest::TakeScreenshot);
+    }
+
+    pub fn start_live_photo(&self, req: crate::live_photo::LivePhotoCaptureRequest) {
+        let _ = self.req_tx.send(GatewayRequest::StartLivePhoto(req));
+    }
+
+    pub fn cancel_live_photo(&self) {
+        let _ = self.req_tx.send(GatewayRequest::CancelLivePhoto);
+    }
+
+    pub fn sync_live_photo_config(&self, cfg: crate::live_photo::LivePhotoCompanionConfig) {
+        let _ = self.req_tx.send(GatewayRequest::SyncLivePhotoConfig(cfg));
+    }
+
+    pub fn poll_live_photo_status(&self) {
+        let _ = self.req_tx.send(GatewayRequest::PollLivePhotoStatus);
+    }
+
+    pub fn ack_live_photo_job(&self, job_id: String) {
+        let _ = self.req_tx.send(GatewayRequest::AckLivePhotoJob(job_id));
     }
 
     pub fn request_gmcm_mods(&self) {

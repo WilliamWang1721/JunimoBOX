@@ -34,7 +34,7 @@ namespace JunimoBox.Companion
     public sealed class ModEntry : Mod
     {
         private const int GatewayPort = 24649;
-        private const string ModVersion = "3.6.0";
+        private const string ModVersion = "3.7.0";
         private static readonly int[] SkillXpThresholds = { 0, 100, 380, 770, 1300, 2150, 3300, 4800, 6900, 10000, 15000 };
 
         private readonly GmcmBridgeApi _gmcm = new();
@@ -90,6 +90,32 @@ namespace JunimoBox.Companion
         private volatile string _hudLine1 = "JunimoBox";
         private volatile string _hudLine2 = "";
 
+        // Live Photo capture state machine (countdown + multi-mode ring/post capture)
+        private readonly object _lpLock = new();
+        private volatile bool _lpEnabled = true;
+        private SButton _lpHotkey = SButton.F8;
+        private float _lpCountdownSec = 3.0f;
+        private float _lpDurationSec = 3.0f;
+        private int _lpFps = 15;
+        private string _lpMode = "start_after_countdown";
+        private bool _lpHideHud = true;
+
+        private string _lpPhase = "idle"; // idle | countdown | recording | saving | ready | error
+        private DateTime _lpCountdownEndUtc;
+        private int _lpCountdownTotalMs;
+        private DateTime _lpRecStartUtc;
+        private int _lpRecTotalMs;
+        private int _lpTickStride = 4;
+        private int _lpTickAcc;
+        private volatile bool _lpCaptureThisFrame;
+        private int _lpMaxFrames = 45;
+        private readonly Queue<byte[]> _lpFrameQueue = new();
+        private Color[]? _lpColorBuf;
+        private int _lpCapW;
+        private int _lpCapH;
+        private LivePhotoReadyJobDto? _lpReadyJob;
+        private string? _lpLastError;
+
         private static readonly JsonSerializerOptions JsonOpts = new()
         {
             PropertyNameCaseInsensitive = true,
@@ -116,9 +142,10 @@ namespace JunimoBox.Companion
                     Monitor.Log("JunimoBox: Save completed, exiting Stardew Valley cleanly.", LogLevel.Info);
                 }
             };
-            helper.Events.GameLoop.ReturnedToTitle += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _sleepStarted = false; _exitCountdownTicks = 0; MarkDirty(immediate: true); };
+            helper.Events.GameLoop.ReturnedToTitle += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _sleepStarted = false; _exitCountdownTicks = 0; lock (_lpLock) { CancelLivePhotoLocked(); } MarkDirty(immediate: true); };
             helper.Events.Player.InventoryChanged += (_, _) => MarkDirty(immediate: false);
             helper.Events.Input.ButtonPressed += OnButtonPressed;
+            helper.Events.Display.RenderedWorld += OnRenderedWorld;
             helper.Events.Display.RenderedHud += OnRenderedHud;
 
             _configMode = ReadConfigMode(helper);
@@ -281,10 +308,24 @@ namespace JunimoBox.Companion
 
         private void OnButtonPressed(object? sender, ButtonPressedEventArgs e)
         {
-            if (e.Button == SButton.F7 && Context.IsWorldReady)
+            if (!Context.IsWorldReady) return;
+            if (e.Button == SButton.F7)
             {
                 _hudEnabled = !_hudEnabled;
                 MarkDirty(immediate: true);
+            }
+            else if (_lpEnabled && e.Button == _lpHotkey)
+            {
+                lock (_lpLock)
+                {
+                    if (_lpPhase == "countdown" || _lpPhase == "recording")
+                    {
+                        CancelLivePhotoLocked();
+                        Game1.addHUDMessage(new HUDMessage("JunimoBox: 已取消 Live Photo 拍摄", HUDMessage.error_type));
+                        return;
+                    }
+                }
+                StartLivePhotoCapture(_lpCountdownSec, _lpDurationSec, _lpFps, _lpMode, _lpHideHud);
             }
         }
 
@@ -313,6 +354,9 @@ namespace JunimoBox.Companion
 
             // 3b. Drive instant warp-to-bed -> sleep -> save -> exit state machine
             TickQuickSleepExit(e);
+
+            // 3c. Drive Live Photo synchronized countdown & frame capture cadence
+            TickLivePhoto();
 
             // 4. Refresh pre-serialized snapshot immediately after mutations
             if (mutated)
@@ -462,8 +506,25 @@ namespace JunimoBox.Companion
             }
         }
 
+        private void OnRenderedWorld(object? sender, RenderedWorldEventArgs e)
+        {
+            if (_lpCaptureThisFrame && _lpHideHud)
+            {
+                _lpCaptureThisFrame = false;
+                CaptureBackBufferFrame();
+            }
+        }
+
         private void OnRenderedHud(object? sender, RenderedHudEventArgs e)
         {
+            if (_lpCaptureThisFrame && !_lpHideHud)
+            {
+                _lpCaptureThisFrame = false;
+                CaptureBackBufferFrame();
+            }
+
+            DrawLivePhotoOverlay(e.SpriteBatch);
+
             if (!_hudEnabled || !Context.IsWorldReady || Game1.eventUp || Game1.activeClickableMenu is not null)
                 return;
 
@@ -494,6 +555,327 @@ namespace JunimoBox.Companion
             sb.DrawString(font, line1, new Vector2(x + padX, y + padY), new Color(255, 246, 222));
             if (!string.IsNullOrEmpty(line2))
                 sb.DrawString(font, line2, new Vector2(x + padX, y + padY + s1.Y + 4), new Color(250, 214, 118));
+        }
+
+        private void StartLivePhotoCapture(float countdownSec, float durationSec, int fps, string mode, bool hideHud)
+        {
+            lock (_lpLock)
+            {
+                _lpCountdownSec = Math.Clamp(countdownSec, 0f, 15f);
+                _lpDurationSec = Math.Clamp(durationSec, 1.0f, 15f);
+                _lpFps = Math.Clamp(fps, 10, 30);
+                _lpMode = string.Equals(mode, "stop_at_countdown", StringComparison.OrdinalIgnoreCase)
+                    ? "stop_at_countdown"
+                    : "start_after_countdown";
+                _lpHideHud = hideHud;
+                _lpTickStride = Math.Max(1, (int)Math.Round(60.0 / _lpFps));
+                _lpTickAcc = 0;
+                _lpCaptureThisFrame = false;
+                _lpFrameQueue.Clear();
+                _lpReadyJob = null;
+                _lpLastError = null;
+                _lpRecTotalMs = (int)Math.Round(_lpDurationSec * 1000.0);
+                _lpMaxFrames = Math.Max(4, (int)Math.Ceiling(_lpDurationSec * _lpFps) + 2);
+                _lpCountdownTotalMs = (int)Math.Round(_lpCountdownSec * 1000.0);
+
+                var now = DateTime.UtcNow;
+                if (_lpCountdownTotalMs > 0)
+                {
+                    _lpPhase = "countdown";
+                    _lpCountdownEndUtc = now.AddMilliseconds(_lpCountdownTotalMs);
+                    if (_lpMode == "stop_at_countdown")
+                        _lpRecStartUtc = now;
+                }
+                else
+                {
+                    _lpPhase = "recording";
+                    _lpRecStartUtc = now;
+                }
+            }
+        }
+
+        private void CancelLivePhotoLocked()
+        {
+            _lpPhase = "idle";
+            _lpCaptureThisFrame = false;
+            _lpFrameQueue.Clear();
+            _lpLastError = null;
+        }
+
+        private void TickLivePhoto()
+        {
+            if (!Context.IsWorldReady) return;
+            bool shouldFinish = false;
+            lock (_lpLock)
+            {
+                if (_lpPhase == "countdown")
+                {
+                    var remMs = (_lpCountdownEndUtc - DateTime.UtcNow).TotalMilliseconds;
+                    if (_lpMode == "stop_at_countdown")
+                    {
+                        if (_lpTickAcc % _lpTickStride == 0)
+                            _lpCaptureThisFrame = true;
+                        _lpTickAcc++;
+                    }
+                    if (remMs <= 0)
+                    {
+                        if (_lpMode == "stop_at_countdown")
+                        {
+                            _lpCaptureThisFrame = false;
+                            shouldFinish = true;
+                        }
+                        else
+                        {
+                            _lpPhase = "recording";
+                            _lpRecStartUtc = DateTime.UtcNow;
+                            _lpTickAcc = 0;
+                            _lpCaptureThisFrame = true; // capture immediate frame 0 right after countdown ends
+                        }
+                    }
+                }
+                else if (_lpPhase == "recording")
+                {
+                    var elapsedMs = (DateTime.UtcNow - _lpRecStartUtc).TotalMilliseconds;
+                    if (_lpTickAcc % _lpTickStride == 0)
+                        _lpCaptureThisFrame = true;
+                    _lpTickAcc++;
+                    if (elapsedMs >= _lpRecTotalMs)
+                    {
+                        _lpCaptureThisFrame = false;
+                        shouldFinish = true;
+                    }
+                }
+            }
+
+            if (shouldFinish)
+                FlushLivePhotoFramesAsync();
+        }
+
+        private void CaptureBackBufferFrame()
+        {
+            try
+            {
+                var gd = Game1.graphics?.GraphicsDevice;
+                if (gd is null) return;
+                var pp = gd.PresentationParameters;
+                int w = pp.BackBufferWidth;
+                int h = pp.BackBufferHeight;
+                if (w <= 0 || h <= 0) return;
+
+                int pixelCount = w * h;
+                if (_lpColorBuf is null || _lpColorBuf.Length != pixelCount)
+                    _lpColorBuf = new Color[pixelCount];
+
+                gd.GetBackBufferData(_lpColorBuf);
+
+                // Downscale on-the-fly if wider than 1280px (keep even dimensions for H.264)
+                int step = w > 1280 ? 2 : 1;
+                int outW = (w / step) & ~1;
+                int outH = (h / step) & ~1;
+                if (outW <= 0 || outH <= 0) return;
+
+                var bytes = new byte[outW * outH * 4];
+                int dst = 0;
+                for (int y = 0; y < outH; y++)
+                {
+                    int rowOffset = (y * step) * w;
+                    for (int x = 0; x < outW; x++)
+                    {
+                        var c = _lpColorBuf[rowOffset + (x * step)];
+                        bytes[dst++] = c.R;
+                        bytes[dst++] = c.G;
+                        bytes[dst++] = c.B;
+                        bytes[dst++] = 255;
+                    }
+                }
+
+                lock (_lpLock)
+                {
+                    if (_lpFrameQueue.Count == 0)
+                    {
+                        _lpCapW = outW;
+                        _lpCapH = outH;
+                    }
+                    else if (outW != _lpCapW || outH != _lpCapH)
+                    {
+                        // Ignore mid-recording window resize frames to keep frames.rgba stride uniform
+                        return;
+                    }
+                    _lpFrameQueue.Enqueue(bytes);
+                    while (_lpFrameQueue.Count > _lpMaxFrames)
+                        _lpFrameQueue.Dequeue();
+                }
+            }
+            catch (Exception ex)
+            {
+                Monitor.Log($"LivePhoto frame capture skipped: {ex.Message}", LogLevel.Trace);
+            }
+        }
+
+        private void FlushLivePhotoFramesAsync()
+        {
+            List<byte[]> frames;
+            int w, h, fps;
+            string mode;
+            string gameDate = $"Y{Game1.year}_{Game1.currentSeason ?? "spring"}_D{Game1.dayOfMonth:D2}";
+            lock (_lpLock)
+            {
+                if (_lpFrameQueue.Count == 0)
+                {
+                    _lpPhase = "error";
+                    _lpLastError = "未采集到任何游戏画面帧";
+                    return;
+                }
+                frames = new List<byte[]>(_lpFrameQueue);
+                _lpFrameQueue.Clear();
+                w = _lpCapW;
+                h = _lpCapH;
+                fps = _lpFps;
+                mode = _lpMode;
+                _lpPhase = "saving";
+            }
+
+            Task.Run(() =>
+            {
+                try
+                {
+                    var jobId = $"{DateTime.Now:yyyyMMdd_HHmmss}";
+                    var rootTemp = Path.Combine(Path.GetTempPath(), "junimobox_livephoto");
+                    Directory.CreateDirectory(rootTemp);
+                    try
+                    {
+                        var stale = new DirectoryInfo(rootTemp)
+                            .GetDirectories()
+                            .OrderByDescending(d => d.CreationTimeUtc)
+                            .Skip(2);
+                        foreach (var oldDir in stale)
+                            try { oldDir.Delete(true); } catch { }
+                    }
+                    catch { }
+                    var tempDir = Path.Combine(rootTemp, jobId);
+                    Directory.CreateDirectory(tempDir);
+                    var rawFile = Path.Combine(tempDir, "frames.rgba");
+                    using (var fs = new FileStream(rawFile, FileMode.Create, FileAccess.Write, FileShare.Read, 1 << 20))
+                    {
+                        foreach (var f in frames)
+                            fs.Write(f, 0, f.Length);
+                    }
+                    int keyIdx = mode == "stop_at_countdown" ? frames.Count - 1 : 0;
+                    var job = new LivePhotoReadyJobDto
+                    {
+                        JobId = jobId,
+                        TempDir = tempDir,
+                        Width = w,
+                        Height = h,
+                        Fps = fps,
+                        FrameCount = frames.Count,
+                        KeyFrameIndex = keyIdx,
+                        GameDate = gameDate,
+                        Mode = mode
+                    };
+                    lock (_lpLock)
+                    {
+                        _lpReadyJob = job;
+                        _lpPhase = "ready";
+                    }
+                }
+                catch (Exception ex)
+                {
+                    lock (_lpLock)
+                    {
+                        _lpPhase = "error";
+                        _lpLastError = $"实况帧落盘失败: {ex.Message}";
+                    }
+                }
+            });
+        }
+
+        private void DrawLivePhotoOverlay(SpriteBatch sb)
+        {
+            string phase, mode;
+            double remMs = 0, totalCdMs = 1, recElapsedMs = 0, recTotalMs = 1;
+            lock (_lpLock)
+            {
+                phase = _lpPhase;
+                mode = _lpMode;
+                if (phase == "countdown")
+                {
+                    remMs = Math.Max(0, (_lpCountdownEndUtc - DateTime.UtcNow).TotalMilliseconds);
+                    totalCdMs = Math.Max(1, _lpCountdownTotalMs);
+                }
+                else if (phase == "recording")
+                {
+                    recElapsedMs = Math.Max(0, (DateTime.UtcNow - _lpRecStartUtc).TotalMilliseconds);
+                    recTotalMs = Math.Max(1, _lpRecTotalMs);
+                }
+            }
+
+            if (phase != "countdown" && phase != "recording" && phase != "saving")
+                return;
+
+            var vp = Game1.uiViewport;
+            var font = Game1.smallFont;
+
+            if (phase == "countdown")
+            {
+                int sec = Math.Max(1, (int)Math.Ceiling(remMs / 1000.0));
+                string title = mode == "stop_at_countdown"
+                    ? $"● LIVE 录制中 · {sec} 秒后定格"
+                    : $"LIVE 倒计时  {sec}";
+                string sub = mode == "stop_at_countdown"
+                    ? "倒计时结束自动停止录制"
+                    : "倒计时结束自动开始录制";
+                var s1 = font.MeasureString(title);
+                var s2 = font.MeasureString(sub);
+                int padX = 20, padY = 12;
+                int w = (int)Math.Ceiling(Math.Max(s1.X, s2.X)) + padX * 2;
+                int h = (int)Math.Ceiling(s1.Y + s2.Y) + padY * 2 + 16;
+                int x = (vp.Width - w) / 2;
+                int y = 26;
+
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, h), new Color(42, 20, 10, 228));
+                var border = mode == "stop_at_countdown" ? new Color(230, 82, 74, 250) : new Color(242, 196, 72, 250);
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, 3), border);
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y + h - 3, w, 3), border);
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, 3, h), border);
+                sb.Draw(Game1.staminaRect, new Rectangle(x + w - 3, y, 3, h), border);
+
+                sb.DrawString(font, title, new Vector2(x + (w - s1.X) / 2f, y + padY), new Color(255, 246, 212));
+                sb.DrawString(font, sub, new Vector2(x + (w - s2.X) / 2f, y + padY + s1.Y + 2), new Color(236, 200, 134));
+
+                float pct = (float)Math.Clamp(remMs / totalCdMs, 0.0, 1.0);
+                int barW = w - padX * 2;
+                int barY = y + h - 12;
+                sb.Draw(Game1.staminaRect, new Rectangle(x + padX, barY, barW, 5), new Color(82, 46, 26, 220));
+                sb.Draw(Game1.staminaRect, new Rectangle(x + padX, barY, (int)(barW * pct), 5), border);
+            }
+            else if (phase == "recording")
+            {
+                string txt = $"● LIVE REC  {recElapsedMs / 1000.0:0.0}s / {recTotalMs / 1000.0:0.0}s";
+                var sz = font.MeasureString(txt);
+                int w = (int)Math.Ceiling(sz.X) + 28;
+                int h = (int)Math.Ceiling(sz.Y) + 16;
+                int x = vp.Width - w - 18;
+                int y = 18;
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, h), new Color(46, 16, 14, 220));
+                var red = new Color(235, 76, 68, 250);
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, 2), red);
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y + h - 2, w, 2), red);
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, 2, h), red);
+                sb.Draw(Game1.staminaRect, new Rectangle(x + w - 2, y, 2, h), red);
+                sb.DrawString(font, txt, new Vector2(x + 14, y + 8), new Color(255, 232, 228));
+            }
+            else if (phase == "saving")
+            {
+                string txt = "JunimoBox: 正在保存实况帧…";
+                var sz = font.MeasureString(txt);
+                int w = (int)Math.Ceiling(sz.X) + 24;
+                int h = (int)Math.Ceiling(sz.Y) + 14;
+                int x = vp.Width - w - 18;
+                int y = 18;
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, h), new Color(36, 18, 10, 210));
+                sb.DrawString(font, txt, new Vector2(x + 12, y + 7), new Color(250, 214, 118));
+            }
         }
 
         /// <summary>
@@ -1269,6 +1651,105 @@ namespace JunimoBox.Companion
                     return;
                 }
 
+                // 6b. Live Photo Synchronized Countdown, Config & Capture Routes
+                if (method == "GET" && path == "/v1/livephoto/status")
+                {
+                    object payload;
+                    lock (_lpLock)
+                    {
+                        int cdRem = _lpPhase == "countdown"
+                            ? Math.Max(0, (int)Math.Ceiling((_lpCountdownEndUtc - DateTime.UtcNow).TotalMilliseconds))
+                            : 0;
+                        int recEl = _lpPhase == "recording" || (_lpPhase == "countdown" && _lpMode == "stop_at_countdown")
+                            ? Math.Max(0, (int)(DateTime.UtcNow - _lpRecStartUtc).TotalMilliseconds)
+                            : 0;
+                        payload = new
+                        {
+                            phase = _lpPhase,
+                            countdownRemainingMs = cdRem,
+                            countdownTotalMs = _lpCountdownTotalMs,
+                            recordingElapsedMs = recEl,
+                            recordingTotalMs = _lpRecTotalMs,
+                            capturedFrames = _lpFrameQueue.Count,
+                            mode = _lpMode,
+                            hotkey = _lpHotkey.ToString(),
+                            enabled = _lpEnabled,
+                            readyJob = _lpReadyJob,
+                            error = _lpLastError
+                        };
+                    }
+                    WriteJson(ctx.Response, 200, payload);
+                    return;
+                }
+
+                if (method == "POST" && path == "/v1/livephoto/start")
+                {
+                    if (!Context.IsWorldReady)
+                    {
+                        WriteJson(ctx.Response, 409, new { ok = false, error = "游戏尚未载入存档，请先进入游戏画面" });
+                        return;
+                    }
+                    var req = JsonSerializer.Deserialize<LivePhotoStartDto>(ReadBody(ctx.Request), JsonOpts) ?? new LivePhotoStartDto();
+                    _mainThreadQueue.Enqueue(() =>
+                    {
+                        StartLivePhotoCapture(
+                            req.CountdownSec ?? _lpCountdownSec,
+                            req.DurationSec ?? _lpDurationSec,
+                            req.Fps ?? _lpFps,
+                            req.Mode ?? _lpMode,
+                            req.HideHud ?? _lpHideHud
+                        );
+                    });
+                    WriteJson(ctx.Response, 200, new { ok = true });
+                    return;
+                }
+
+                if (method == "POST" && path == "/v1/livephoto/cancel")
+                {
+                    lock (_lpLock) { CancelLivePhotoLocked(); }
+                    WriteJson(ctx.Response, 200, new { ok = true });
+                    return;
+                }
+
+                if (method == "POST" && path == "/v1/livephoto/config")
+                {
+                    var req = JsonSerializer.Deserialize<LivePhotoConfigDto>(ReadBody(ctx.Request), JsonOpts);
+                    if (req is not null)
+                    {
+                        lock (_lpLock)
+                        {
+                            if (req.Enabled.HasValue) _lpEnabled = req.Enabled.Value;
+                            if (!string.IsNullOrWhiteSpace(req.Hotkey) && Enum.TryParse<SButton>(req.Hotkey, true, out var btn))
+                                _lpHotkey = btn;
+                            if (req.CountdownSec.HasValue) _lpCountdownSec = Math.Clamp(req.CountdownSec.Value, 0f, 15f);
+                            if (req.DurationSec.HasValue) _lpDurationSec = Math.Clamp(req.DurationSec.Value, 1f, 15f);
+                            if (req.Fps.HasValue) _lpFps = Math.Clamp(req.Fps.Value, 10, 30);
+                            if (!string.IsNullOrWhiteSpace(req.Mode))
+                                _lpMode = string.Equals(req.Mode, "stop_at_countdown", StringComparison.OrdinalIgnoreCase)
+                                    ? "stop_at_countdown"
+                                    : "start_after_countdown";
+                            if (req.HideHud.HasValue) _lpHideHud = req.HideHud.Value;
+                        }
+                    }
+                    WriteJson(ctx.Response, 200, new { ok = true });
+                    return;
+                }
+
+                if (method == "POST" && path == "/v1/livephoto/ack")
+                {
+                    var req = JsonSerializer.Deserialize<LivePhotoAckDto>(ReadBody(ctx.Request), JsonOpts);
+                    lock (_lpLock)
+                    {
+                        if (_lpReadyJob is not null && (string.IsNullOrEmpty(req?.JobId) || _lpReadyJob.JobId == req.JobId))
+                        {
+                            _lpReadyJob = null;
+                            if (_lpPhase == "ready") _lpPhase = "idle";
+                        }
+                    }
+                    WriteJson(ctx.Response, 200, new { ok = true });
+                    return;
+                }
+
                 // 7. GMCM Bridge (Unified under /v1/gmcm/* + legacy /gmcm/* compatibility)
                 if (method == "GET" && (path == "/v1/gmcm/mods" || path == "/gmcm/mods"))
                 {
@@ -1796,5 +2277,43 @@ namespace JunimoBox.Companion
 
         private static string SafeCall(Func<string> f, string fallback) { try { return f() ?? fallback; } catch { return fallback; } }
         private static object? SafeObj(Func<object?> f) { try { return f(); } catch { return null; } }
+    }
+
+    internal sealed class LivePhotoStartDto
+    {
+        public float? CountdownSec { get; set; }
+        public float? DurationSec { get; set; }
+        public int? Fps { get; set; }
+        public string? Mode { get; set; }
+        public bool? HideHud { get; set; }
+    }
+
+    internal sealed class LivePhotoConfigDto
+    {
+        public bool? Enabled { get; set; }
+        public string? Hotkey { get; set; }
+        public float? CountdownSec { get; set; }
+        public float? DurationSec { get; set; }
+        public int? Fps { get; set; }
+        public string? Mode { get; set; }
+        public bool? HideHud { get; set; }
+    }
+
+    internal sealed class LivePhotoAckDto
+    {
+        public string? JobId { get; set; }
+    }
+
+    internal sealed class LivePhotoReadyJobDto
+    {
+        public string JobId { get; set; } = "";
+        public string TempDir { get; set; } = "";
+        public int Width { get; set; }
+        public int Height { get; set; }
+        public int Fps { get; set; }
+        public int FrameCount { get; set; }
+        public int KeyFrameIndex { get; set; }
+        public string GameDate { get; set; } = "";
+        public string Mode { get; set; } = "start_after_countdown";
     }
 }

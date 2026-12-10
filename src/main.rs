@@ -16,6 +16,7 @@ mod keybinds;
 mod predictor;
 mod process_ctrl;
 mod save_slimmer;
+mod live_photo;
 mod timelapse;
 mod xnb;
 mod config;

@@ -324,6 +324,26 @@ pub struct AppConfig {
     pub wiki_custom_sources: Vec<CustomWikiSource>,
     #[serde(default = "default_true")]
     pub wiki_webview_fallback: bool,
+    #[serde(default = "default_true")]
+    pub enable_companion_live_photo: bool,
+    #[serde(default = "default_live_photo_hotkey")]
+    pub live_photo_hotkey: String,
+    #[serde(default = "default_live_photo_countdown")]
+    pub live_photo_countdown_sec: f32,
+    #[serde(default = "default_live_photo_duration")]
+    pub live_photo_duration_sec: f32,
+    #[serde(default = "default_live_photo_fps")]
+    pub live_photo_fps: u8,
+    #[serde(default)]
+    pub live_photo_trigger_mode: crate::live_photo::LivePhotoTriggerMode,
+    #[serde(default = "default_true")]
+    pub live_photo_hide_hud: bool,
+    #[serde(default)]
+    pub live_photo_default_format: crate::live_photo::LivePhotoDefaultFormat,
+    #[serde(default = "default_true")]
+    pub live_photo_add_frame: bool,
+    #[serde(default)]
+    pub live_photo_custom_frame_path: Option<PathBuf>,
 }
 
 
@@ -615,6 +635,10 @@ fn default_compat_sync_hours() -> u32 { 24 }
 
 fn default_wiki_font_preset() -> String { "default".to_string() }
 fn default_wiki_font_size() -> f32 { 14.0 }
+fn default_live_photo_hotkey() -> String { "F8".to_string() }
+fn default_live_photo_countdown() -> f32 { 3.0 }
+fn default_live_photo_duration() -> f32 { 3.0 }
+fn default_live_photo_fps() -> u8 { 15 }
 
 pub fn default_wiki_enabled_sources() -> Vec<String> {
     vec![

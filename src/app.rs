@@ -127,6 +127,7 @@ use std::time::{Duration, Instant};
 
 mod farm_board;
 mod home;
+mod live_photo_view;
 mod onboarding;
 mod sections;
 use onboarding::{TourAnchor, TourState};
@@ -150,6 +151,7 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../assets/AppIcon.png");
 #[derive(Clone)]
 enum PendingSaveAction {
     CompanionScreenshot,
+    CompanionLivePhoto,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +196,7 @@ enum ActiveView {
     Editor,
     Checkup,
     Studio,
+    LivePhoto,
     Keybinds,
     Tools,
     Wiki,
@@ -565,6 +568,21 @@ pub struct JunimoApp {
     timelapse_selected_save: Option<(PathBuf, String)>,
     timelapse_auto_frame_border: bool,
     last_timelapse_msg: String,
+    // Live Photo Studio (Synchronized Companion Mod capture & multi-platform export)
+    live_photo_status: crate::live_photo::LivePhotoStatus,
+    live_photo_last_poll: Instant,
+    live_photo_config_synced: bool,
+    live_photo_handled_job_id: String,
+    live_photo_export_rx: Option<Receiver<Result<crate::live_photo::LivePhotoExportResult, String>>>,
+    live_photo_last_job: Option<crate::live_photo::LivePhotoReadyJob>,
+    live_photo_last_result: Option<crate::live_photo::LivePhotoExportResult>,
+    live_photo_preview_tex: Option<egui::TextureHandle>,
+    live_photo_last_msg: String,
+    live_photo_use_custom_export: bool,
+    live_photo_custom_ios: bool,
+    live_photo_custom_android: bool,
+    live_photo_custom_mp4: bool,
+    live_photo_custom_caption: String,
 }
 
 impl JunimoApp {
@@ -914,6 +932,20 @@ impl JunimoApp {
             timelapse_selected_save: None,
             timelapse_auto_frame_border: true,
             last_timelapse_msg: String::new(),
+            live_photo_status: crate::live_photo::LivePhotoStatus::default(),
+            live_photo_last_poll: Instant::now() - Duration::from_secs(10),
+            live_photo_config_synced: false,
+            live_photo_handled_job_id: String::new(),
+            live_photo_export_rx: None,
+            live_photo_last_job: None,
+            live_photo_last_result: None,
+            live_photo_preview_tex: None,
+            live_photo_last_msg: String::new(),
+            live_photo_use_custom_export: false,
+            live_photo_custom_ios: true,
+            live_photo_custom_android: true,
+            live_photo_custom_mp4: true,
+            live_photo_custom_caption: String::new(),
         };
         if app.config.enable_companion_mod {
             if let Some(gd) = app.paths.game_dir.clone() {
@@ -2226,6 +2258,69 @@ impl JunimoApp {
         // Unified Single-Channel Companion Gateway: state telemetry, push receiver, GMCM, screenshots & live commands
         self.companion.poll_if_due(self.smapi_proc.is_some());
         self.companion_watchdog();
+
+        // Synchronize Live Photo config on connect & poll countdown/recording/ready status
+        if self.companion.connected {
+            if !self.live_photo_config_synced {
+                self.sync_live_photo_config_to_companion();
+                self.live_photo_config_synced = true;
+            }
+            let poll_interval = if self.live_photo_status.is_busy() {
+                Duration::from_millis(120)
+            } else if self.view == ActiveView::LivePhoto {
+                Duration::from_millis(500)
+            } else if self.config.enable_companion_live_photo {
+                Duration::from_millis(1200)
+            } else {
+                Duration::from_secs(10)
+            };
+            if self.live_photo_last_poll.elapsed() >= poll_interval {
+                self.live_photo_last_poll = Instant::now();
+                self.companion.poll_live_photo_status();
+            }
+        } else {
+            self.live_photo_config_synced = false;
+            if self.live_photo_status.is_busy() {
+                self.live_photo_status.phase = "idle".to_string();
+            }
+        }
+
+        // Drain background Live Photo export result
+        if let Some(rx) = &self.live_photo_export_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.live_photo_export_rx = None;
+                match res {
+                    Ok(exported) => {
+                        if let Ok(img) = image::open(&exported.preview_path) {
+                            let rgba = img.to_rgba8();
+                            let sz = [rgba.width() as usize, rgba.height() as usize];
+                            let ci = egui::ColorImage::from_rgba_unmultiplied(sz, rgba.as_raw());
+                            self.live_photo_preview_tex = Some(ctx.load_texture(
+                                format!("lp_preview_{}", exported.job.job_id),
+                                ci,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+                        let cnt = exported.outputs.len();
+                        let first_path = exported.outputs.first().map(|o| o.path.clone());
+                        self.live_photo_last_msg = format!(
+                            "✓ Live Photo 导出完成，共生成 {cnt} 个文件（{}×{} · {} 帧）",
+                            exported.job.width, exported.job.height, exported.job.frame_count
+                        );
+                        self.set_status(self.live_photo_last_msg.clone(), false);
+                        self.live_photo_last_result = Some(exported);
+                        if let Some(p) = first_path {
+                            Self::open_in_finder(&p);
+                        }
+                    }
+                    Err(e) => {
+                        self.live_photo_last_msg = format!("导出失败：{e}");
+                        self.set_status(e, true);
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
         let comp_events = self.companion.drain_events();
         for evt in comp_events {
             match evt {
@@ -2301,6 +2396,36 @@ impl JunimoApp {
                         }
                     }
                     Err(err) => self.set_status(err, true),
+                },
+                CompanionEvent::LivePhotoStartResult(res) => match res {
+                    Ok(()) => {
+                        self.live_photo_last_msg = "已通知伴生 MOD，游戏界面与工具棚同步倒计时中…".to_string();
+                        self.companion.poll_live_photo_status();
+                    }
+                    Err(err) => {
+                        self.live_photo_last_msg = format!("启动失败：{err}");
+                        self.set_status(err, true);
+                    }
+                },
+                CompanionEvent::LivePhotoStatusUpdated(st) => {
+                    if let Some(err) = st.error.clone() {
+                        if st.phase == "error" && self.live_photo_status.phase != "error" {
+                            self.set_status(err, true);
+                        }
+                    }
+                    if st.phase == "ready" {
+                        if let Some(job) = st.ready_job.clone() {
+                            if !job.job_id.is_empty() && job.job_id != self.live_photo_handled_job_id {
+                                self.live_photo_handled_job_id = job.job_id.clone();
+                                self.companion.ack_live_photo_job(job.job_id.clone());
+                                self.spawn_live_photo_export(job);
+                            }
+                        }
+                    }
+                    self.live_photo_status = st;
+                    if self.live_photo_status.is_busy() {
+                        ctx.request_repaint();
+                    }
                 },
                 CompanionEvent::GmcmMods(res) => match res {
                     Ok(mods) => {
@@ -3321,7 +3446,7 @@ impl eframe::App for JunimoApp {
                     ActiveView::P2p => self.render_p2p_view(ui),
                     ActiveView::Backup => self.render_backup_view(ui),
                     ActiveView::Editor => self.render_editor_view(ui),
-                    ActiveView::Studio | ActiveView::Keybinds | ActiveView::Tools => self.render_tool_shed(ui),
+                    ActiveView::Studio | ActiveView::LivePhoto | ActiveView::Keybinds | ActiveView::Tools => self.render_tool_shed(ui),
                     ActiveView::Wiki => self.render_wiki_view(ui),
                     ActiveView::Guide => self.render_guide_view(ui),
                     ActiveView::SmapiTerminal => self.render_smapi_terminal_view(ui),
@@ -6590,6 +6715,15 @@ impl JunimoApp {
         match action {
             PendingSaveAction::CompanionScreenshot => {
                 self.companion.request_screenshot();
+            }
+            PendingSaveAction::CompanionLivePhoto => {
+                self.companion.start_live_photo(crate::live_photo::LivePhotoCaptureRequest {
+                    countdown_sec: self.config.live_photo_countdown_sec,
+                    duration_sec: self.config.live_photo_duration_sec,
+                    fps: self.config.live_photo_fps,
+                    mode: self.config.live_photo_trigger_mode.as_wire().to_string(),
+                    hide_hud: self.config.live_photo_hide_hud,
+                });
             }
         }
     }
@@ -11369,6 +11503,77 @@ impl JunimoApp {
                         .send_command("set_hud", Some(self.config.companion_ingame_hud));
                 }
             });
+
+            // Companion Mod Live Photo settings (enable, in-game hotkey, default export format & brand border)
+            ui.add_space(10.0);
+            let mut lp_cfg_dirty = false;
+            ui.horizontal_wrapped(|ui| {
+                pixel_bold_label(ui, "伴生 MOD Live Photo 实况截图", 13.5, INK_PRIMARY);
+                ui.add_space(6.0);
+                if toggle_switch(ui, self.config.enable_companion_live_photo).clicked() {
+                    self.config.enable_companion_live_photo = !self.config.enable_companion_live_photo;
+                    lp_cfg_dirty = true;
+                }
+                ui.label(
+                    RichText::new(if self.config.enable_companion_live_photo { "已启用" } else { "已关闭" })
+                        .size(12.0)
+                        .color(INK_MUTED),
+                );
+                ui.add_space(12.0);
+                ui.label(RichText::new("游戏内快捷键：").size(12.5).color(INK_PRIMARY));
+                for key in ["F6", "F8", "F9", "F10", "F11", "F12"] {
+                    let sel = self.config.live_photo_hotkey.eq_ignore_ascii_case(key);
+                    if pixel_chip_button(
+                        ui,
+                        key,
+                        if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
+                    )
+                    .clicked()
+                    {
+                        self.config.live_photo_hotkey = key.to_string();
+                        lp_cfg_dirty = true;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("默认导出格式：").size(12.5).color(INK_PRIMARY));
+                for fmt in [
+                    crate::live_photo::LivePhotoDefaultFormat::AllPlatforms,
+                    crate::live_photo::LivePhotoDefaultFormat::IosLivePhoto,
+                    crate::live_photo::LivePhotoDefaultFormat::AndroidMotionPhoto,
+                    crate::live_photo::LivePhotoDefaultFormat::DesktopMp4,
+                ] {
+                    let sel = self.config.live_photo_default_format == fmt;
+                    if pixel_chip_button(
+                        ui,
+                        fmt.label(),
+                        if sel { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                    )
+                    .clicked()
+                    {
+                        self.config.live_photo_default_format = fmt;
+                        lp_cfg_dirty = true;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("默认叠加 JunimoBOX 边框：").size(12.5).color(INK_PRIMARY));
+                if toggle_switch(ui, self.config.live_photo_add_frame).clicked() {
+                    self.config.live_photo_add_frame = !self.config.live_photo_add_frame;
+                    lp_cfg_dirty = true;
+                }
+                ui.add_space(8.0);
+                if pixel_chip_button(ui, "前往工具棚 → Live Photo", PixelBtnStyle::Parchment).clicked() {
+                    self.view = ActiveView::LivePhoto;
+                    self.view_switched_at = Instant::now();
+                }
+            });
+            if lp_cfg_dirty {
+                self.config.save();
+                self.sync_live_photo_config_to_companion();
+            }
         });
     }
 

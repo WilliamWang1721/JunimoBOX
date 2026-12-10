@@ -35,22 +35,30 @@ impl JunimoApp {
     pub(super) fn render_tool_shed(&mut self, ui: &mut egui::Ui) {
         let tabs = [
             (PixelIcon::Camera, "延迟摄影", "农场布局与延迟摄影"),
+            (PixelIcon::Sparkle, "Live Photo", "游戏实况照片截取与多端导出"),
             (PixelIcon::Keyboard, "快捷键", "按键占用与冲突"),
             (PixelIcon::Alert, "排障工具", "日志、故障方案库"),
         ];
         let active = match self.view {
-            ActiveView::Keybinds => 1,
-            ActiveView::Tools => 2,
+            ActiveView::LivePhoto => 1,
+            ActiveView::Keybinds => 2,
+            ActiveView::Tools => 3,
             _ => 0,
         };
         if let Some(i) = folder_tabs(ui, &tabs, active) {
-            let v = [ActiveView::Studio, ActiveView::Keybinds, ActiveView::Tools][i];
+            let v = [
+                ActiveView::Studio,
+                ActiveView::LivePhoto,
+                ActiveView::Keybinds,
+                ActiveView::Tools,
+            ][i];
             if v != self.view {
                 self.view = v;
                 self.view_switched_at = Instant::now();
             }
         }
         match self.view {
+            ActiveView::LivePhoto => self.render_live_photo_view(ui),
             ActiveView::Keybinds => self.render_keybinds_heatmap_view(ui),
             ActiveView::Tools => self.render_troubleshoot_tools(ui),
             _ => self.render_timelapse_studio_view(ui),
