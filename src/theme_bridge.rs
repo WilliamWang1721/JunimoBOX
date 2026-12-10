@@ -358,19 +358,45 @@ fn handle_connection(
     }
 }
 
-fn serve_static_file(stream: &mut TcpStream, root: &Path, req_path: &str) -> std::io::Result<()> {
-    let rel = req_path.trim_start_matches('/');
-    if rel.contains("..") {
-        return write_response(stream, 403, "text/plain", b"Forbidden");
+fn resolve_safe_static_target(root: &Path, req_path: &str) -> Result<Option<PathBuf>, ()> {
+    let decoded = percent_decode(req_path);
+    if decoded.contains('\0') || decoded.contains('\\') {
+        return Err(());
     }
-    let mut target = if rel.is_empty() {
-        root.join("index.html")
-    } else {
-        root.join(rel)
+    let rel = decoded.trim_start_matches('/');
+    if rel.split('/').any(|seg| seg == "..") {
+        return Err(());
+    }
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return Ok(None);
     };
-    if !target.is_file() {
-        target = root.join("index.html");
-    }
+    let candidate = if rel.is_empty() {
+        canon_root.join("index.html")
+    } else {
+        canon_root.join(rel)
+    };
+    let resolved = if candidate.is_file() {
+        match fs::canonicalize(&candidate) {
+            Ok(p) if p.starts_with(&canon_root) => p,
+            Ok(_) => return Err(()),
+            Err(_) => return Ok(None),
+        }
+    } else {
+        let fallback = canon_root.join("index.html");
+        match fs::canonicalize(&fallback) {
+            Ok(p) if p.starts_with(&canon_root) => p,
+            _ => return Ok(None),
+        }
+    };
+    Ok(Some(resolved))
+}
+
+fn serve_static_file(stream: &mut TcpStream, root: &Path, req_path: &str) -> std::io::Result<()> {
+    let target = match resolve_safe_static_target(root, req_path) {
+        Ok(Some(p)) => p,
+        Ok(None) => return write_response(stream, 404, "text/plain", b"Not Found"),
+        Err(()) => return write_response(stream, 403, "text/plain", b"Forbidden"),
+    };
     let Ok(bytes) = fs::read(&target) else {
         return write_response(stream, 404, "text/plain", b"Not Found");
     };
@@ -490,5 +516,21 @@ mod origin_tests {
         assert!(!is_allowed_loopback_origin("https://evil.example.com"));
         assert!(!is_allowed_loopback_origin("http://127.0.0.1.evil.com"));
         assert!(!is_allowed_loopback_origin("null"));
+    }
+
+    #[test]
+    fn resolve_static_file_blocks_traversal_and_encoded_dotdot() {
+        let base = std::env::temp_dir().join(format!("junimobox_tb_static_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("dist");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("index.html"), b"<h1>ok</h1>").unwrap();
+        std::fs::write(base.join("secret.txt"), b"secret").unwrap();
+
+        assert!(super::resolve_safe_static_target(&root, "/").unwrap().is_some());
+        assert!(super::resolve_safe_static_target(&root, "/../secret.txt").is_err());
+        assert!(super::resolve_safe_static_target(&root, "/%2e%2e/secret.txt").is_err());
+        assert!(super::resolve_safe_static_target(&root, "/..\\secret.txt").is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

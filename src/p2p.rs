@@ -5,7 +5,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1605,9 +1605,7 @@ fn zip_dir_recursive<W: Write + std::io::Seek>(
         } else if p.is_file() {
             zw.start_file(&rel, opts).map_err(|e| format!("{e}"))?;
             let mut f = fs::File::open(&p).map_err(|e| format!("{e}"))?;
-            let mut tmp = Vec::new();
-            f.read_to_end(&mut tmp).map_err(|e| format!("{e}"))?;
-            zw.write_all(&tmp).map_err(|e| format!("{e}"))?;
+            std::io::copy(&mut f, zw).map_err(|e| format!("{e}"))?;
         }
     }
     Ok(())

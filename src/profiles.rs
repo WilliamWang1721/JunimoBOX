@@ -66,7 +66,7 @@ impl ProfileStore {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
+            let _ = crate::config::atomic_write(&path, json);
         }
     }
 

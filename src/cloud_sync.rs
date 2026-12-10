@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
@@ -142,13 +142,61 @@ fn copy_tree_recursive(src: &Path, dst: &Path) -> Result<usize, String> {
     Ok(copied)
 }
 
+fn unique_temp_zip_path(prefix: &str) -> PathBuf {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir().join(format!("{prefix}_{}_{ts}.zip", std::process::id()))
+}
+
+fn format_curl_user_config(username: &str, password: &str) -> String {
+    let sanitize = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '\r' | '\n' | '\0' => {}
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                other => out.push(other),
+            }
+        }
+        out
+    };
+    format!("user = \"{}:{}\"\n", sanitize(username.trim()), sanitize(password))
+}
+
+fn run_curl(args: &[&str], username: &str, password: &str) -> Result<std::process::Output, String> {
+    use std::process::Stdio;
+    let mut cmd = Command::new("curl");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.args(args);
+    let has_auth = !username.trim().is_empty();
+    if has_auth {
+        cmd.args(["-K", "-"]).stdin(Stdio::piped());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("调用传输组件失败: {e}"))?;
+    if has_auth {
+        if let Some(mut stdin) = child.stdin.take() {
+            let cfg_line = format_curl_user_config(username, password);
+            let _ = stdin.write_all(cfg_line.as_bytes());
+        }
+    }
+    child.wait_with_output().map_err(|e| format!("调用传输组件失败: {e}"))
+}
+
 fn pack_sync_bundle_zip(
     saves_dir: Option<&Path>,
     library_dir: &Path,
     data_root: &Path,
     cfg: &CloudSyncConfig,
 ) -> Result<PathBuf, String> {
-    let out_zip = std::env::temp_dir().join("junimobox_cloud_bundle.zip");
+    let out_zip = unique_temp_zip_path("junimobox_cloud_bundle");
     let file = fs::File::create(&out_zip).map_err(|e| format!("创建同步包失败: {e}"))?;
     let mut zw = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default()
@@ -186,9 +234,8 @@ fn add_file_to_zip<W: Write + std::io::Seek>(
 ) -> Result<(), String> {
     zw.start_file(name, opts).map_err(|e| format!("{e}"))?;
     let mut f = fs::File::open(path).map_err(|e| format!("{e}"))?;
-    let mut buf = Vec::new();
-    f.read_to_end(&mut buf).map_err(|e| format!("{e}"))?;
-    zw.write_all(&buf).map_err(|e| format!("{e}"))
+    std::io::copy(&mut f, zw).map_err(|e| format!("{e}"))?;
+    Ok(())
 }
 
 fn add_dir_to_zip<W: Write + std::io::Seek>(
@@ -339,22 +386,15 @@ pub fn run_sync_blocking(
             match direction {
                 SyncDirection::Upload => {
                     let zip_path = pack_sync_bundle_zip(saves_dir, library_dir, data_root, cfg)?;
-                    let mut cmd = Command::new("curl");
-                    #[cfg(target_os = "windows")]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(0x0800_0000);
-                    }
-                    cmd.args(["-fsSL", "--max-time", "120"]);
+                    let zip_str = zip_path.to_string_lossy().into_owned();
+                    let mut args = vec!["-fsSL", "--max-time", "120"];
                     if matches!(cfg.protocol, SyncProtocol::Ftp) {
-                        cmd.arg("--ftp-create-dirs");
+                        args.push("--ftp-create-dirs");
                     }
-                    if !cfg.username.trim().is_empty() {
-                        cmd.args(["-u", &format!("{}:{}", cfg.username.trim(), cfg.password)]);
-                    }
-                    cmd.args(["-T", &zip_path.to_string_lossy(), &remote_file]);
-                    let out = cmd.output().map_err(|e| format!("调用传输组件失败: {e}"))?;
+                    args.extend(["-T", zip_str.as_str(), remote_file.as_str()]);
+                    let out = run_curl(&args, &cfg.username, &cfg.password);
                     let _ = fs::remove_file(&zip_path);
+                    let out = out?;
                     if out.status.success() {
                         Ok(format!("✓ 已通过 {} 上传完整同步包至 {remote_file}", cfg.protocol.label()))
                     } else {
@@ -362,24 +402,24 @@ pub fn run_sync_blocking(
                     }
                 }
                 SyncDirection::Download => {
-                    let dl_zip = std::env::temp_dir().join("junimobox_cloud_dl.zip");
-                    let mut cmd = Command::new("curl");
-                    #[cfg(target_os = "windows")]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(0x0800_0000);
-                    }
-                    cmd.args(["-fsSL", "--max-time", "120"]);
-                    if !cfg.username.trim().is_empty() {
-                        cmd.args(["-u", &format!("{}:{}", cfg.username.trim(), cfg.password)]);
-                    }
-                    cmd.args(["-o", &dl_zip.to_string_lossy(), &remote_file]);
-                    let out = cmd.output().map_err(|e| format!("下载同步包失败: {e}"))?;
+                    let dl_zip = unique_temp_zip_path("junimobox_cloud_dl");
+                    let dl_str = dl_zip.to_string_lossy().into_owned();
+                    let args = ["-fsSL", "--max-time", "120", "-o", dl_str.as_str(), remote_file.as_str()];
+                    let out = run_curl(&args, &cfg.username, &cfg.password);
+                    let out = match out {
+                        Ok(o) => o,
+                        Err(e) => {
+                            let _ = fs::remove_file(&dl_zip);
+                            return Err(e);
+                        }
+                    };
                     if !out.status.success() {
+                        let _ = fs::remove_file(&dl_zip);
                         return Err(format!("{} 拉取失败: {}", cfg.protocol.label(), String::from_utf8_lossy(&out.stderr).trim()));
                     }
-                    let cnt = unpack_sync_bundle_zip(&dl_zip, saves_dir, library_dir, data_root, cfg)?;
+                    let res = unpack_sync_bundle_zip(&dl_zip, saves_dir, library_dir, data_root, cfg);
                     let _ = fs::remove_file(&dl_zip);
+                    let cnt = res?;
                     Ok(format!("✓ 已从 {} 拉取并恢复 {cnt} 个文件", cfg.protocol.label()))
                 }
             }
@@ -461,5 +501,11 @@ mod review_tests {
         assert_eq!(fs::read_to_string(data_root.join("app.json")).unwrap(), r#"{"ok":true}"#);
         assert!(!base.join("evil.txt").exists());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn curl_auth_config_escapes_special_chars_and_strips_newlines() {
+        let cfg = format_curl_user_config(" alice ", "p@\"ss\\word\nurl = evil");
+        assert_eq!(cfg, "user = \"alice:p@\\\"ss\\\\wordurl = evil\"\n");
     }
 }
