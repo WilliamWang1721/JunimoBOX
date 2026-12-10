@@ -601,7 +601,7 @@ impl JunimoApp {
             Tile::Smapi => self.tile_smapi(ui, r, time),
             Tile::Terminal => self.tile_terminal(ui, r, time),
             Tile::Monitor => self.tile_monitor(ui, r),
-            Tile::Rest => self.tile_rest(ui, r),
+            Tile::Rest => self.tile_rest(ui, r, time),
             Tile::Loaded => self.tile_loaded(ui, r),
             Tile::Profiler => self.tile_profiler(ui, r),
             Tile::Gmcm => self.tile_gmcm(ui, r, act),
@@ -917,6 +917,7 @@ impl JunimoApp {
     }
 
     /// "运行监控" card while the game runs: health, CPU, memory and SMAPI together.
+    /// Adaptive 3-band / compact 2-row layout prevents any font overlap at every tile height.
     fn tile_monitor(&mut self, ui: &mut egui::Ui, r: Rect) {
         let uptime = self
             .game_launched_at
@@ -927,7 +928,7 @@ impl JunimoApp {
         let top = split_cols(rows[0], 2, 6.0);
         let bottom = split_cols(rows[1], 2, 6.0);
 
-        // Health
+        // Top-Left: SMAPI Health
         let health = summarize_smapi_health(&self.runtime_status, &self.smart_alerts);
         let col = if health.health_score >= 85 {
             JUNIMO_GREEN
@@ -937,10 +938,9 @@ impl JunimoApp {
             BERRY_WARN
         };
         let body = cell_bg(ui.painter(), top[0], mix(col, PARCHMENT_HI, 0.84), false);
-        let p = ui.painter();
-        text(p, Pos2::new(body.left() + 9.0, body.top() + 13.0), Align2::LEFT_CENTER, &i18n::localize_str("SMAPI 健康度"), 12.5, INK_MUTED, false, None);
+        let cp = ui.painter().with_clip_rect(body.shrink(2.0));
         let shown = ui.ctx().animate_value_with_time(Id::new("home_health"), health.health_score as f32, 0.8).round();
-        big_value(p, Pos2::new(body.left() + 9.0, body.center().y + 14.0), &format!("{shown:.0}"), "分", 28.0, col, INK_MUTED, None);
+        let score_str = format!("{shown:.0}");
         let cap = format!(
             "{} {} · {} {} · {} {}",
             i18n::localize_str("正常"),
@@ -950,46 +950,90 @@ impl JunimoApp {
             i18n::localize_str("异常"),
             health.error_or_skipped_count
         );
-        let cap = crate::theme::truncate_ellipsis(&cap, ((body.width() - 16.0) / 6.5) as usize);
-        text(p, Pos2::new(body.left() + 9.0, body.bottom() - 11.0), Align2::LEFT_CENTER, &cap, 11.0, INK_MUTED, false, None);
+        let cap = crate::theme::truncate_ellipsis(&cap, ((body.width() - 16.0) / 6.8).max(6.0) as usize);
+        if body.height() < 68.0 {
+            // Compact cell: label left + score right on top row, caption on bottom row (zero overlap)
+            text(&cp, Pos2::new(body.left() + 8.0, body.top() + 14.0), Align2::LEFT_CENTER, &i18n::localize_str("SMAPI 健康度"), 11.5, INK_MUTED, false, None);
+            let val_txt = format!("{score_str}{}", i18n::localize_str("分"));
+            text(&cp, Pos2::new(body.right() - 8.0, body.top() + 14.0), Align2::RIGHT_CENTER, &val_txt, 15.0, col, true, None);
+            text(&cp, Pos2::new(body.left() + 8.0, body.bottom() - 10.0), Align2::LEFT_CENTER, &cap, 10.5, INK_MUTED, false, None);
+        } else {
+            // Spacious 3-band layout: top label, strictly centered middle value, bottom caption
+            let top_y = body.top() + 12.0;
+            let bot_y = body.bottom() - 10.0;
+            let mid_top = top_y + 8.0;
+            let mid_bot = bot_y - 8.0;
+            let mid_h = (mid_bot - mid_top).max(16.0);
+            let mid_y = (mid_top + mid_bot) * 0.5;
+            let val_sz = (mid_h * 0.72).clamp(15.0, 22.0).floor();
+            text(&cp, Pos2::new(body.left() + 9.0, top_y), Align2::LEFT_CENTER, &i18n::localize_str("SMAPI 健康度"), 11.5, INK_MUTED, false, None);
+            let val_w = cp.layout_no_wrap(score_str.clone(), FontId::new(val_sz, FontFamily::Proportional), col).size().x;
+            text(&cp, Pos2::new(body.left() + 9.0, mid_y), Align2::LEFT_CENTER, &score_str, val_sz, col, true, None);
+            text(&cp, Pos2::new(body.left() + 13.0 + val_w, mid_y + 2.0), Align2::LEFT_CENTER, &i18n::localize_str("分"), 12.0, INK_MUTED, false, None);
+            text(&cp, Pos2::new(body.left() + 9.0, bot_y), Align2::LEFT_CENTER, &cap, 10.5, INK_MUTED, false, None);
+        }
 
-        // SMAPI
+        // Top-Right: SMAPI Version & Process Count
         let body = cell_bg(ui.painter(), top[1], PARCHMENT_CARD, false);
-        let p = ui.painter().clone();
-        text(&p, Pos2::new(body.left() + 9.0, body.top() + 13.0), Align2::LEFT_CENTER, "SMAPI", 12.5, INK_MUTED, false, None);
+        let cp = ui.painter().with_clip_rect(body.shrink(2.0));
         let ver = self.paths.smapi_version.clone().unwrap_or_else(|| "?".into());
-        text(&p, Pos2::new(body.left() + 9.0, body.center().y + 2.0), Align2::LEFT_CENTER, &ver, 21.0, INK_PRIMARY, true, None);
         let procs = self.perf_history.latest.process_count.max(1);
         let tag = if self.smapi_proc_second.is_some() {
             format!("{} · {procs} {}", i18n::localize_str("双开"), i18n::localize_str("进程"))
         } else {
             format!("{procs} {}", i18n::localize_str("进程"))
         };
-        if self.smapi_has_update() {
-            let slot = Rect::from_min_max(Pos2::new(body.left() + 6.0, body.bottom() - 24.0), Pos2::new(body.right() - 6.0, body.bottom() - 3.0));
-            let mut c = ui.new_child(UiBuilder::new().max_rect(slot).layout(Layout::left_to_right(Align::Center)));
-            if pixel_chip_button(&mut c, "有新版本", PixelBtnStyle::Gold).on_hover_text(i18n::localize_str("关闭游戏后再更新 SMAPI")).clicked() {
-                self.start_smapi_install();
+        if body.height() < 68.0 {
+            text(&cp, Pos2::new(body.left() + 8.0, body.top() + 14.0), Align2::LEFT_CENTER, "SMAPI", 11.5, INK_MUTED, false, None);
+            text(&cp, Pos2::new(body.right() - 8.0, body.top() + 14.0), Align2::RIGHT_CENTER, &ver, 14.5, INK_PRIMARY, true, None);
+            if self.smapi_has_update() {
+                let slot = Rect::from_min_max(Pos2::new(body.left() + 6.0, body.bottom() - 22.0), Pos2::new(body.right() - 6.0, body.bottom() - 2.0));
+                let mut c = ui.new_child(UiBuilder::new().max_rect(slot).layout(Layout::left_to_right(Align::Center)));
+                if pixel_chip_button(&mut c, "有新版本", PixelBtnStyle::Gold).on_hover_text(i18n::localize_str("关闭游戏后再更新 SMAPI")).clicked() {
+                    self.start_smapi_install();
+                }
+            } else {
+                text(&cp, Pos2::new(body.left() + 8.0, body.bottom() - 10.0), Align2::LEFT_CENTER, &tag, 10.5, INK_MUTED, false, None);
             }
         } else {
-            text(&p, Pos2::new(body.left() + 9.0, body.bottom() - 11.0), Align2::LEFT_CENTER, &tag, 11.0, INK_MUTED, false, None);
+            let top_y = body.top() + 12.0;
+            let bot_reserve = if self.smapi_has_update() { 24.0 } else { 18.0 };
+            let mid_top = top_y + 8.0;
+            let mid_bot = body.bottom() - bot_reserve;
+            let mid_h = (mid_bot - mid_top).max(15.0);
+            let mid_y = (mid_top + mid_bot) * 0.5;
+            let ver_sz = (mid_h * 0.65).clamp(14.0, 19.0).floor();
+            text(&cp, Pos2::new(body.left() + 9.0, top_y), Align2::LEFT_CENTER, "SMAPI", 11.5, INK_MUTED, false, None);
+            text(&cp, Pos2::new(body.left() + 9.0, mid_y), Align2::LEFT_CENTER, &ver, ver_sz, INK_PRIMARY, true, None);
+            if self.smapi_has_update() {
+                let slot = Rect::from_min_max(Pos2::new(body.left() + 6.0, body.bottom() - 23.0), Pos2::new(body.right() - 6.0, body.bottom() - 3.0));
+                let mut c = ui.new_child(UiBuilder::new().max_rect(slot).layout(Layout::left_to_right(Align::Center)));
+                if pixel_chip_button(&mut c, "有新版本", PixelBtnStyle::Gold).on_hover_text(i18n::localize_str("关闭游戏后再更新 SMAPI")).clicked() {
+                    self.start_smapi_install();
+                }
+            } else {
+                text(&cp, Pos2::new(body.left() + 9.0, body.bottom() - 10.0), Align2::LEFT_CENTER, &tag, 10.5, INK_MUTED, false, None);
+            }
         }
 
-        // CPU / memory
+        // Bottom: CPU / Memory
         for (k, cpu) in [(0usize, true), (1usize, false)] {
             let body = cell_bg(ui.painter(), bottom[k], PARCHMENT_CARD, false);
-            let inner = body.shrink2(Vec2::new(8.0, 5.0));
+            let inner = body.shrink2(Vec2::new(8.0, 4.0));
             let mut c = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
             c.set_clip_rect(body.shrink(2.0));
+            c.spacing_mut().item_spacing.y = 2.0;
             let latest = &self.perf_history.latest;
-            let bars_h = (inner.height() - 26.0).max(14.0);
+            let val_sz = if inner.height() < 54.0 { 14.0 } else { 16.0 };
+            let header_h = val_sz + 4.0;
+            let bars_h = (inner.height() - header_h - 4.0).clamp(10.0, 48.0);
             if cpu {
                 let v = latest.cpu_percent;
                 let colr = if v >= 140.0 { BERRY_WARN } else if v >= 75.0 { HONEY_GOLD } else { JUNIMO_GREEN };
                 c.horizontal(|ui| {
-                    ui.label(RichText::new("CPU").size(12.5).color(INK_MUTED));
+                    ui.label(RichText::new("CPU").size(11.5).color(INK_MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        pixel_bold_label(ui, &format!("{v:.0}%"), 17.0, colr);
+                        pixel_bold_label(ui, &format!("{v:.0}%"), val_sz, colr);
                     });
                 });
                 let max_cpu = self.perf_history.cpu_points.iter().copied().fold(100.0_f32, f32::max);
@@ -998,10 +1042,10 @@ impl JunimoApp {
                 let mem = latest.mem_mb;
                 let peak = self.perf_history.peak_mem_mb.max(mem);
                 c.horizontal(|ui| {
-                    ui.label(RichText::new(i18n::localize_str("内存")).size(12.5).color(INK_MUTED));
+                    ui.label(RichText::new(i18n::localize_str("内存")).size(11.5).color(INK_MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let t = if mem >= 1024.0 { format!("{:.2} GB", mem / 1024.0) } else { format!("{mem:.0} MB") };
-                        pixel_bold_label(ui, &t, 17.0, COOP_BLUE);
+                        pixel_bold_label(ui, &t, val_sz, COOP_BLUE);
                     });
                 });
                 pixel_perf_bars(&mut c, &self.perf_history.mem_points, (peak * 1.15).max(512.0), COOP_BLUE, bars_h);
@@ -1009,37 +1053,25 @@ impl JunimoApp {
         }
     }
 
-    /// "挂机与省电": timed AFK and freeze side by side (they're the same kind of thing).
-    fn tile_rest(&mut self, ui: &mut egui::Ui, r: Rect) {
+    /// Redesigned "挂机与快捷控制" control deck:
+    /// Combines the group_card + inset cell language of SMAPI/Monitor with two prominent
+    /// hero-style beveled pixel action tiles (Freeze/Resume + Quick Sleep & Save) plus a clean AFK strip.
+    fn tile_rest(&mut self, ui: &mut egui::Ui, r: Rect, time: f32) {
         let frozen_now = self.freeze_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
         let total_frozen = self.total_frozen_secs + if self.game_frozen { frozen_now } else { 0 };
-        let body = tile_bg(ui.painter(), r, PARCHMENT_CARD, false, false);
-        let pad = 8.0;
-        let inner = Rect::from_min_max(
-            Pos2::new(body.left() + pad, body.top() + 6.0),
-            Pos2::new(body.right() - pad, body.bottom() - 6.0),
-        );
-        let mut root = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
-        root.set_clip_rect(body.shrink(2.0));
-        root.spacing_mut().item_spacing.y = 5.0;
+        let status_right = if self.afk_active {
+            let el = self.afk_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            format!("● {} {} / {} {}", i18n::localize_str("挂机"), format_duration_hms(el), self.afk_target_minutes, i18n::localize_str("分"))
+        } else if self.game_frozen {
+            format!("● {} {}", i18n::localize_str("已冻结"), format_duration_hms(frozen_now))
+        } else if total_frozen > 0 {
+            format!("{} {}", i18n::localize_str("累计冻结"), format_duration_hms(total_frozen))
+        } else {
+            i18n::localize_str("省电 · 挂机 · 一键回床").into_owned()
+        };
 
-        // Compact live header bar (no nested card-in-card!)
-        root.horizontal(|ui| {
-            draw_pixel_icon(ui, PixelIcon::Calendar, 1.8);
-            pixel_bold_label(ui, "挂机与快捷控制", 14.0, INK_PRIMARY);
-            if self.afk_active {
-                let el = self.afk_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                pixel_badge(ui, &format!("挂机 {}", format_duration_hms(el)), Color32::from_rgb(218, 236, 250), COOP_BLUE);
-            } else if self.game_frozen {
-                pixel_badge(ui, &format!("冻结 {}", format_duration_hms(frozen_now)), Color32::from_rgb(214, 232, 248), COOP_BLUE);
-            } else if total_frozen > 0 {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(format!("{} {}", i18n::localize_str("累计冻结"), format_duration_hms(total_frozen))).size(11.0).color(INK_MUTED));
-                });
-            }
-        });
+        let inner = group_card(ui.painter(), r, PixelIcon::Sparkle, "挂机与快捷控制", &status_right);
 
-        let tall = inner.height() >= 150.0;
         let armed = self
             .quick_exit_armed_at
             .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4));
@@ -1050,94 +1082,129 @@ impl JunimoApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }
 
-        if tall {
-            // Spacious 2x2 or 4x2 layout: 3 clean horizontal live-status strips (no clipping, no card nesting)
-            let strip_h = ((inner.height() - 36.0) / 3.0).max(38.0);
-            // 1. Timed AFK
-            root.horizontal(|ui| {
-                ui.set_min_height(strip_h);
-                draw_pixel_icon(ui, PixelIcon::Calendar, 1.6);
-                pixel_bold_label(ui, "定时挂机", 13.5, INK_PRIMARY);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.afk_active {
-                        if pixel_chip_button(ui, "停止挂机", PixelBtnStyle::Red).clicked() {
-                            self.stop_afk_mode();
-                        }
-                        let el = self.afk_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-                        ui.label(RichText::new(format!("{} / {} {}", format_duration_hms(el), self.afk_target_minutes, i18n::localize_str("分"))).size(12.0).color(COOP_BLUE));
-                    } else {
-                        if pixel_chip_button(ui, "开始", PixelBtnStyle::Green).clicked() && !self.game_frozen {
-                            self.start_afk_mode();
-                        }
-                        ui.add(egui::DragValue::new(&mut self.afk_target_minutes).range(1..=600).suffix(" 分"));
-                    }
-                });
-            });
-            // 2. Freeze / Power Save
-            root.horizontal(|ui| {
-                ui.set_min_height(strip_h);
-                draw_pixel_icon(ui, PixelIcon::Sparkle, 1.6);
-                pixel_bold_label(ui, "冻结省电", 13.5, INK_PRIMARY);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.game_frozen {
-                        if pixel_chip_button(ui, "恢复运行", PixelBtnStyle::Green).clicked() {
-                            self.toggle_freeze();
-                        }
-                        ui.label(RichText::new(format_duration_hms(frozen_now)).size(12.0).color(COOP_BLUE));
-                    } else {
-                        if pixel_chip_button(ui, "立即冻结", PixelBtnStyle::Gold).clicked() {
-                            self.toggle_freeze();
-                        }
-                        ui.label(RichText::new(i18n::localize_str("CPU 归零")).size(11.5).color(INK_MUTED));
-                    }
-                });
-            });
-            // 3. Quick Sleep, Save & Exit
-            root.horizontal(|ui| {
-                ui.set_min_height(strip_h);
-                draw_pixel_icon(ui, PixelIcon::SaveBox, 1.6);
-                pixel_bold_label(ui, "回床保存退出", 13.5, INK_PRIMARY);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (label, style) = if armed {
-                        ("再点一次确认", PixelBtnStyle::Red)
-                    } else {
-                        ("立即回床保存", PixelBtnStyle::Green)
-                    };
-                    if pixel_chip_button(ui, label, style).clicked() {
-                        self.trigger_quick_sleep_exit(armed);
-                    }
-                });
-            });
+        // Helper for hero-inspired beveled big action tiles (matching left-side Launch / Dual buttons)
+        let draw_action_tile = |ui: &mut egui::Ui,
+                                slot: Rect,
+                                id_salt: &str,
+                                icon: PixelIcon,
+                                fill: Color32,
+                                title: &str,
+                                sub: &str|
+         -> bool {
+            let resp = ui
+                .interact(slot, Id::new(("rest_action", id_salt)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let hovered = ui.rect_contains_pointer(slot);
+            let pressed = resp.is_pointer_button_down_on();
+            let paint_fill = if hovered { mix(fill, Color32::WHITE, 0.14) } else { fill };
+            let body = tile_bg(ui.painter(), slot, paint_fill, hovered, pressed);
+            let (fg, subc, shadow) = ink_on(fill);
+            let cp = ui.painter().with_clip_rect(body.shrink(2.0));
+            let compact = body.height() < 56.0 || body.width() < 145.0;
+            let px = if compact { 2.0 } else { 2.5 };
+            let icon_x = body.left() + 10.0;
+            let icon_y = body.center().y - px * 5.0;
+            paint_pixel_icon_at(&cp, icon, Pos2::new(icon_x, icon_y), px);
+            let tx = icon_x + px * 10.0 + 8.0;
+            let title_sz = if compact { 14.0 } else { 16.5 };
+            let avail_chars = ((body.right() - tx - 14.0) / (title_sz * 0.72)).max(4.0) as usize;
+            let title_fit = crate::theme::truncate_ellipsis(&i18n::localize_str(title), avail_chars);
+            if body.height() >= 48.0 && !sub.is_empty() {
+                text(&cp, Pos2::new(tx, body.center().y - 9.0), Align2::LEFT_CENTER, &title_fit, title_sz, fg, true, shadow);
+                let sub_chars = ((body.right() - tx - 10.0) / 6.8).max(5.0) as usize;
+                let sub_fit = crate::theme::truncate_ellipsis(&i18n::localize_str(sub), sub_chars);
+                text(&cp, Pos2::new(tx, body.center().y + 10.0), Align2::LEFT_CENTER, &sub_fit, 11.0, subc, false, None);
+            } else {
+                text(&cp, Pos2::new(tx, body.center().y), Align2::LEFT_CENTER, &title_fit, title_sz, fg, true, shadow);
+            }
+            if hovered {
+                hover_arrow(&cp, body, fg, time);
+            }
+            resp.clicked()
+        };
+
+        let (freeze_fill, freeze_title, freeze_sub) = if self.game_frozen {
+            (COOP_BLUE, "恢复运行", "解除冻结并恢复窗口")
         } else {
-            // Compact 1-row tile (2x1 or 4x1): wrap cleanly so all 3 primary controls stay 100% visible!
-            root.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+            (GOLD_COIN, "冻结省电", "CPU 归零 · 隐藏窗口")
+        };
+        let (sleep_fill, sleep_title, sleep_sub) = if armed {
+            (BERRY_WARN, "再点一次确认", "立即回床保存并退出")
+        } else {
+            (JUNIMO_GREEN, "回床保存退出", "自动回家睡觉并存档")
+        };
+
+        let show_bottom_afk = inner.height() >= 92.0;
+        let gap = 6.0;
+        if show_bottom_afk {
+            let afk_h = 34.0_f32.min((inner.height() * 0.34).max(30.0));
+            let actions_rect = Rect::from_min_max(inner.min, Pos2::new(inner.right(), inner.bottom() - afk_h - gap));
+            let afk_rect = Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - afk_h), inner.max);
+
+            // Two prominent beveled action tiles (52% / 48% split)
+            let split_x = actions_rect.left() + ((actions_rect.width() - gap) * 0.52).floor();
+            let left_btn = Rect::from_min_max(actions_rect.min, Pos2::new(split_x, actions_rect.bottom()));
+            let right_btn = Rect::from_min_max(Pos2::new(split_x + gap, actions_rect.top()), actions_rect.max);
+
+            if draw_action_tile(ui, left_btn, "freeze", PixelIcon::Sparkle, freeze_fill, freeze_title, freeze_sub) {
+                self.toggle_freeze();
+            }
+            if draw_action_tile(ui, right_btn, "sleep", PixelIcon::SaveBox, sleep_fill, sleep_title, sleep_sub) {
+                self.trigger_quick_sleep_exit(armed);
+            }
+
+            // Bottom SMAPI-style inset cell for Timed AFK
+            let afk_body = cell_bg(ui.painter(), afk_rect, PARCHMENT_CARD, false);
+            let afk_inner = afk_body.shrink2(Vec2::new(8.0, 2.0));
+            let mut c = ui.new_child(UiBuilder::new().max_rect(afk_inner).layout(Layout::left_to_right(Align::Center)));
+            c.set_clip_rect(afk_body.shrink(2.0));
+            draw_pixel_icon(&mut c, PixelIcon::Calendar, 1.5);
+            pixel_bold_label(&mut c, "定时挂机", 12.5, INK_PRIMARY);
+            c.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.afk_active {
                     if pixel_chip_button(ui, "停止挂机", PixelBtnStyle::Red).clicked() {
                         self.stop_afk_mode();
                     }
+                    let el = self.afk_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {} {}",
+                            format_duration_hms(el),
+                            self.afk_target_minutes,
+                            i18n::localize_str("分")
+                        ))
+                        .size(11.5)
+                        .color(COOP_BLUE),
+                    );
                 } else {
-                    ui.add(egui::DragValue::new(&mut self.afk_target_minutes).range(1..=600).suffix(" 分"));
-                    if pixel_chip_button(ui, "开始", PixelBtnStyle::Green).clicked() && !self.game_frozen {
+                    if pixel_chip_button(ui, "开始挂机", PixelBtnStyle::Green).clicked() && !self.game_frozen {
                         self.start_afk_mode();
                     }
-                }
-                if self.game_frozen {
-                    if pixel_chip_button(ui, "恢复运行", PixelBtnStyle::Green).clicked() {
-                        self.toggle_freeze();
-                    }
-                } else if pixel_chip_button(ui, "立即冻结", PixelBtnStyle::Gold).clicked() {
-                    self.toggle_freeze();
-                }
-                let (label, style) = if armed {
-                    ("再点一次确认", PixelBtnStyle::Red)
-                } else {
-                    ("立即回床保存", PixelBtnStyle::Green)
-                };
-                if pixel_chip_button(ui, label, style).clicked() {
-                    self.trigger_quick_sleep_exit(armed);
+                    ui.add(egui::DragValue::new(&mut self.afk_target_minutes).range(1..=600).suffix(" 分"));
                 }
             });
+        } else {
+            // Compact 1-row tile: 3 side-by-side beveled action cards (Freeze | Sleep | AFK)
+            let cols = split_cols(inner, 3, gap);
+            if draw_action_tile(ui, cols[0], "freeze_c", PixelIcon::Sparkle, freeze_fill, freeze_title, freeze_sub) {
+                self.toggle_freeze();
+            }
+            if draw_action_tile(ui, cols[1], "sleep_c", PixelIcon::SaveBox, sleep_fill, sleep_title, sleep_sub) {
+                self.trigger_quick_sleep_exit(armed);
+            }
+            let afk_sub_buf = format!("{} 分钟", self.afk_target_minutes);
+            let (afk_fill, afk_title, afk_sub) = if self.afk_active {
+                (BERRY_WARN, "停止挂机", "正在计时挂机")
+            } else {
+                (PARCHMENT_CARD, "定时挂机", afk_sub_buf.as_str())
+            };
+            if draw_action_tile(ui, cols[2], "afk_c", PixelIcon::Calendar, afk_fill, afk_title, afk_sub) {
+                if self.afk_active {
+                    self.stop_afk_mode();
+                } else if !self.game_frozen {
+                    self.start_afk_mode();
+                }
+            }
         }
     }
 
