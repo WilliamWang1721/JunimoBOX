@@ -315,27 +315,33 @@ pub fn active_wiki_sources(cfg: &AppConfig) -> Vec<WikiSource> {
 }
 
 pub fn is_allowed_wiki_image_url(url: &str, custom: &[CustomWikiSource]) -> bool {
-    let host = url_host(url);
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return false;
+    }
+    let host = url_host(trimmed);
     if host.is_empty() {
         return false;
     }
-    // Allow official CDNs (e.g. Fandom static.wikia.nocookie.net, biligame patchwiki.biligame.com, wiki.gg)
-    if host.ends_with("stardewvalleywiki.com")
-        || host.ends_with("biligame.com")
-        || host.ends_with("hdslb.com")
-        || host.ends_with("wiki.gg")
-        || host.ends_with("fandom.com")
-        || host.ends_with("wikia.nocookie.net")
-        || host.ends_with("huijiwiki.com")
-        || host.ends_with("huijistatic.com")
-    {
+    const ALLOWED_DOMAINS: &[&str] = &[
+        "stardewvalleywiki.com",
+        "biligame.com",
+        "hdslb.com",
+        "wiki.gg",
+        "fandom.com",
+        "wikia.nocookie.net",
+        "huijiwiki.com",
+        "huijistatic.com",
+    ];
+    let host_matches = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    if ALLOWED_DOMAINS.iter().any(|d| host_matches(d)) {
         return true;
     }
     all_wiki_sources(custom)
         .iter()
         .any(|s| {
             let sh = s.host();
-            !sh.is_empty() && (host == sh || host.ends_with(&format!(".{sh}")))
+            !sh.is_empty() && host_matches(&sh)
         })
 }
 
@@ -635,15 +641,12 @@ fn pace_host_request(host: &str) {
         };
         let now = Instant::now();
         let min_gap = Duration::from_millis(HOST_MIN_GAP_MS);
-        let wait = map
-            .get(host)
-            .and_then(|last| min_gap.checked_sub(now.saturating_duration_since(*last)));
-        let next_mark = match wait {
-            Some(w) => now + w,
-            None => now,
+        let slot = match map.get(host).copied() {
+            Some(last) if last + min_gap > now => last + min_gap,
+            _ => now,
         };
-        map.insert(host.to_string(), next_mark);
-        wait
+        map.insert(host.to_string(), slot);
+        slot.checked_duration_since(now)
     };
     if let Some(dur) = sleep_dur {
         thread::sleep(dur);
@@ -655,6 +658,19 @@ fn coalesce_text_request(
     key: &str,
     work: impl FnOnce() -> Result<String, String>,
 ) -> Result<String, String> {
+    struct InflightGuard<'a> {
+        key: &'a str,
+        completed: bool,
+    }
+    impl Drop for InflightGuard<'_> {
+        fn drop(&mut self) {
+            if !self.completed {
+                let mut map = inflight_map().lock().unwrap_or_else(|e| e.into_inner());
+                map.remove(self.key);
+            }
+        }
+    }
+
     let waiter_rx = {
         let mut map = inflight_map().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(waiters) = map.get_mut(key) {
@@ -673,10 +689,12 @@ fn coalesce_text_request(
             .unwrap_or_else(|_| Err("合并请求等待结果失败".to_string()));
     }
 
+    let mut guard = InflightGuard { key, completed: false };
     let result = work();
 
     let waiters = {
         let mut map = inflight_map().lock().unwrap_or_else(|e| e.into_inner());
+        guard.completed = true;
         map.remove(key).unwrap_or_default()
     };
     for tx in waiters {
@@ -710,7 +728,17 @@ fn format_cf_blocked_err(
     api_url: &str,
     detail: &str,
 ) -> String {
-    format!("{CF_BLOCKED_MARKER}|{source_id}|{source_name}|{host}|{page_url}|{api_url}|{detail}")
+    let clean = |s: &str| s.replace('|', " ");
+    let clean_url = |s: &str| s.replace('|', "%7C");
+    format!(
+        "{CF_BLOCKED_MARKER}|{}|{}|{}|{}|{}|{}",
+        clean(source_id),
+        clean(source_name),
+        clean(host),
+        clean_url(page_url),
+        clean_url(api_url),
+        detail
+    )
 }
 
 pub fn parse_cf_blocked_err(err: &str) -> Option<CfChallengeInfo> {
@@ -788,13 +816,27 @@ fn curl_fetch_raw(
     ]);
 
     if let Some(ref sess) = session {
-        cmd.args(["-H", &format!("Cookie: {}", sess.cookie_header)]);
+        let safe_cookie: String = sess
+            .cookie_header
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .collect();
+        if !safe_cookie.is_empty() {
+            cmd.args(["-H", &format!("Cookie: {safe_cookie}")]);
+        }
     }
 
     if !use_proxy {
         cmd.args(["--noproxy", "*"]);
-    } else if !proxy_url.trim().is_empty() {
-        cmd.args(["-x", proxy_url.trim()]);
+    } else {
+        let p = proxy_url.trim();
+        let valid_scheme = p.starts_with("http://")
+            || p.starts_with("https://")
+            || p.starts_with("socks5://")
+            || p.starts_with("socks5h://");
+        if valid_scheme && !p.contains('\r') && !p.contains('\n') {
+            cmd.args(["-x", p]);
+        }
     }
 
     cmd.arg(url);
@@ -867,7 +909,6 @@ fn fetch_json_with_source(
                         }
                     }
                     if is_cf_challenge_body(status, &body) {
-                        invalidate_cf_session(&host);
                         last_cf_detail = Some(format!(
                             "HTTP {status}（{}通道触发 Cloudflare 防护）",
                             if use_proxy { "代理" } else { "直连" }
@@ -920,6 +961,7 @@ fn fetch_json_with_source(
         }
 
         if let Some(detail) = last_cf_detail {
+            invalidate_cf_session(&host);
             return Err(format_cf_blocked_err(
                 &source.id,
                 &source.name,
@@ -3037,6 +3079,26 @@ mod tests {
         let parsed = parse_cf_blocked_err(&err).expect("cf error parsed");
         assert_eq!(parsed.source_id, "stardew_zh");
         assert_eq!(parsed.host, "zh.stardewvalleywiki.com");
+
+        let pipe_err = format_cf_blocked_err(
+            "custom_1",
+            "My Wiki | Stardew",
+            "wiki.example.com",
+            "https://wiki.example.com/A|B",
+            "https://wiki.example.com/api.php?a=1|2",
+            "HTTP 403",
+        );
+        let parsed_pipe = parse_cf_blocked_err(&pipe_err).expect("pipe cf error parsed");
+        assert_eq!(parsed_pipe.host, "wiki.example.com");
+        assert_eq!(parsed_pipe.detail, "HTTP 403");
+    }
+
+    #[test]
+    fn enforces_strict_domain_matching_for_wiki_images() {
+        assert!(is_allowed_wiki_image_url("https://zh.stardewvalleywiki.com/mediawiki/images/a.png", &[]));
+        assert!(is_allowed_wiki_image_url("https://patchwiki.biligame.com/images/a.png", &[]));
+        assert!(!is_allowed_wiki_image_url("https://evil-biligame.com/a.png", &[]));
+        assert!(!is_allowed_wiki_image_url("file:///etc/passwd", &[]));
     }
 
     #[test]

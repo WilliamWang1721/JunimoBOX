@@ -7295,7 +7295,7 @@ impl JunimoApp {
                                     .clicked()
                                     {
                                         if enabled {
-                                            if self.config.wiki_enabled_sources.len() > 1 || !self.config.wiki_custom_sources.is_empty() {
+                                            if self.config.wiki_enabled_sources.len() > 1 || self.config.wiki_custom_sources.iter().any(|c| c.enabled) {
                                                 self.config.wiki_enabled_sources.retain(|id| id != &src.id);
                                             }
                                         } else {

@@ -606,7 +606,7 @@ rm -f {script_self}
                     let _ = fs::remove_dir_all(&stage_dir);
                     "更新压缩包中未找到 JunimoBox.exe".to_string()
                 })?;
-            copy_companion_entries(&stage_dir, app_dir, &found)?;
+            copy_companion_entries(found.parent().unwrap_or(&stage_dir), app_dir, &found)?;
             found
         };
 

@@ -950,7 +950,7 @@ impl JunimoApp {
             i18n::localize_str("异常"),
             health.error_or_skipped_count
         );
-        let cap = crate::theme::truncate_ellipsis(&cap, ((body.width() - 16.0) / 6.8).max(6.0) as usize);
+        let cap = crate::theme::truncate_ellipsis(&cap, ((body.width() - 16.0) / 8.8).max(6.0) as usize);
         if body.height() < 68.0 {
             // Compact cell: label left + score right on top row, caption on bottom row (zero overlap)
             text(&cp, Pos2::new(body.left() + 8.0, body.top() + 14.0), Align2::LEFT_CENTER, &i18n::localize_str("SMAPI 健康度"), 11.5, INK_MUTED, false, None);
@@ -1107,11 +1107,11 @@ impl JunimoApp {
             paint_pixel_icon_at(&cp, icon, Pos2::new(icon_x, icon_y), px);
             let tx = icon_x + px * 10.0 + 8.0;
             let title_sz = if compact { 14.0 } else { 16.5 };
-            let avail_chars = ((body.right() - tx - 14.0) / (title_sz * 0.72)).max(4.0) as usize;
+            let avail_chars = ((body.right() - tx - 12.0) / (title_sz * 1.02)).max(3.0) as usize;
             let title_fit = crate::theme::truncate_ellipsis(&i18n::localize_str(title), avail_chars);
             if body.height() >= 48.0 && !sub.is_empty() {
                 text(&cp, Pos2::new(tx, body.center().y - 9.0), Align2::LEFT_CENTER, &title_fit, title_sz, fg, true, shadow);
-                let sub_chars = ((body.right() - tx - 10.0) / 6.8).max(5.0) as usize;
+                let sub_chars = ((body.right() - tx - 10.0) / 10.2).max(4.0) as usize;
                 let sub_fit = crate::theme::truncate_ellipsis(&i18n::localize_str(sub), sub_chars);
                 text(&cp, Pos2::new(tx, body.center().y + 10.0), Align2::LEFT_CENTER, &sub_fit, 11.0, subc, false, None);
             } else {
@@ -1177,8 +1177,18 @@ impl JunimoApp {
                         .color(COOP_BLUE),
                     );
                 } else {
-                    if pixel_chip_button(ui, "开始挂机", PixelBtnStyle::Green).clicked() && !self.game_frozen {
-                        self.start_afk_mode();
+                    let start_resp = pixel_chip_button(ui, "开始挂机", PixelBtnStyle::Green);
+                    let start_resp = if self.game_frozen {
+                        start_resp.on_hover_text(i18n::localize_str("游戏已冻结，请先恢复运行后再开启定时挂机"))
+                    } else {
+                        start_resp
+                    };
+                    if start_resp.clicked() {
+                        if self.game_frozen {
+                            self.set_status("游戏已冻结，请先恢复运行再开启定时挂机", true);
+                        } else {
+                            self.start_afk_mode();
+                        }
                     }
                     ui.add(egui::DragValue::new(&mut self.afk_target_minutes).range(1..=600).suffix(" 分"));
                 }
@@ -1201,7 +1211,9 @@ impl JunimoApp {
             if draw_action_tile(ui, cols[2], "afk_c", PixelIcon::Calendar, afk_fill, afk_title, afk_sub) {
                 if self.afk_active {
                     self.stop_afk_mode();
-                } else if !self.game_frozen {
+                } else if self.game_frozen {
+                    self.set_status("游戏已冻结，请先恢复运行再开启定时挂机", true);
+                } else {
                     self.start_afk_mode();
                 }
             }

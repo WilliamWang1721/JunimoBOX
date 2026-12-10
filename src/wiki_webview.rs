@@ -125,15 +125,27 @@ pub fn active_cf_session_count() -> usize {
         .unwrap_or(0)
 }
 
-/// Extracts `host` (lowercase, without port) from an http(s) URL.
+/// Extracts `host` (lowercase, without userinfo or port) from an http(s) URL.
 pub fn url_host(url: &str) -> String {
-    let stripped = url
-        .trim()
+    let trimmed = url.trim();
+    let stripped = trimmed
         .strip_prefix("https://")
-        .or_else(|| url.trim().strip_prefix("http://"))
-        .unwrap_or(url.trim());
-    let authority = stripped.split('/').next().unwrap_or_default();
-    authority
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = stripped
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    // Strip optional `user:pass@` userinfo to prevent host-spoofing bypasses
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    if let Some(rest) = host_port.strip_prefix('[') {
+        return rest
+            .split(']')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+    }
+    host_port
         .split(':')
         .next()
         .unwrap_or_default()
@@ -230,26 +242,12 @@ function run(argv) {
                         var parsed = JSON.parse(raw);
                         if (parsed && parsed.body) {
                             done = true;
-                            var store = config.websiteDataStore.httpCookieStore;
-                            store.getAllCookies(function(nsCookies) {
-                                var pairs = [];
-                                try {
-                                    var count = nsCookies.count;
-                                    for (var i = 0; i < count; i++) {
-                                        var c = nsCookies.objectAtIndex(i);
-                                        var dom = ObjC.unwrap(c.domain).toLowerCase().replace(/^\./, '');
-                                        if (targetHost === dom || targetHost.endsWith('.' + dom)) {
-                                            pairs.push(ObjC.unwrap(c.name) + '=' + ObjC.unwrap(c.value));
-                                        }
-                                    }
-                                } catch (e) {}
-                                writeResult({
-                                    body: parsed.body,
-                                    cookies: pairs.join('; '),
-                                    user_agent: parsed.ua || ''
-                                });
-                                app.terminate(null);
+                            writeResult({
+                                body: parsed.body,
+                                cookies: parsed.cookies || '',
+                                user_agent: parsed.ua || ''
                             });
+                            app.terminate(null);
                         }
                     } catch (e) {}
                 }
@@ -283,7 +281,7 @@ function run(argv) {
         '      var s = txt.trim();' +
         '      if(s.charAt(0) === "{" || s.charAt(0) === "["){' +
         '        clearInterval(timer);' +
-        '        window.webkit.messageHandlers.junimoBridge.postMessage(JSON.stringify({ body: txt, ua: navigator.userAgent || "" }));' +
+        '        window.webkit.messageHandlers.junimoBridge.postMessage(JSON.stringify({ body: txt, cookies: document.cookie || "", ua: navigator.userAgent || "" }));' +
         '      } else { busy = false; }' +
         '    })' +
         '    .catch(function(){ busy = false; });' +
@@ -429,9 +427,12 @@ fn cdp_ws_exchange(port: u16, ws_path: &str, commands: &[String]) -> Result<Vec<
     };
 
     let read_text = |s: &mut TcpStream| -> Result<String, String> {
+        let mut msg_buf: Vec<u8> = Vec::new();
+        let mut collecting = false;
         loop {
             let mut h2 = [0u8; 2];
             s.read_exact(&mut h2).map_err(|e| format!("读取 CDP 帧头失败: {e}"))?;
+            let fin = (h2[0] & 0x80) != 0;
             let opcode = h2[0] & 0x0f;
             let masked = (h2[1] & 0x80) != 0;
             let mut len = (h2[1] & 0x7f) as usize;
@@ -448,7 +449,7 @@ fn cdp_ws_exchange(port: u16, ws_path: &str, commands: &[String]) -> Result<Vec<
             if masked {
                 s.read_exact(&mut mask).map_err(|e| format!("读取 CDP 掩码失败: {e}"))?;
             }
-            if len > 16 * 1024 * 1024 {
+            if len > 16 * 1024 * 1024 || msg_buf.len().saturating_add(len) > 16 * 1024 * 1024 {
                 return Err("CDP 响应超过 16MB 上限".into());
             }
             let mut data = vec![0u8; len];
@@ -458,11 +459,37 @@ fn cdp_ws_exchange(port: u16, ws_path: &str, commands: &[String]) -> Result<Vec<
                     *byte ^= mask[i % 4];
                 }
             }
-            if opcode == 0x08 {
-                return Err("Edge 调试连接已关闭".into());
-            }
-            if opcode == 0x01 {
-                return String::from_utf8(data).map_err(|e| format!("CDP UTF-8 解码失败: {e}"));
+            match opcode {
+                0x08 => return Err("Edge 调试连接已关闭".into()),
+                0x09 => {
+                    // Reply to Ping with masked Pong frame (RFC 6455)
+                    if data.len() < 126 {
+                        let pm: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
+                        let mut pong = Vec::with_capacity(6 + data.len());
+                        pong.push(0x8a);
+                        pong.push(0x80 | (data.len() as u8));
+                        pong.extend_from_slice(&pm);
+                        for (i, &b) in data.iter().enumerate() {
+                            pong.push(b ^ pm[i % 4]);
+                        }
+                        let _ = s.write_all(&pong);
+                    }
+                }
+                0x01 => {
+                    msg_buf.clear();
+                    msg_buf.extend_from_slice(&data);
+                    if fin {
+                        return String::from_utf8(msg_buf).map_err(|e| format!("CDP UTF-8 解码失败: {e}"));
+                    }
+                    collecting = true;
+                }
+                0x00 if collecting => {
+                    msg_buf.extend_from_slice(&data);
+                    if fin {
+                        return String::from_utf8(msg_buf).map_err(|e| format!("CDP UTF-8 解码失败: {e}"));
+                    }
+                }
+                _ => {}
             }
         }
     };
@@ -507,13 +534,18 @@ fn run_platform_webview(
         .port();
     drop(listener);
 
-    let profile_dir = std::env::temp_dir().join("junimobox_wiki_edge_profile");
+    let profile_dir = std::env::temp_dir().join(format!(
+        "junimobox_wiki_edge_{}_{}",
+        std::process::id(),
+        port
+    ));
     let _ = fs::create_dir_all(&profile_dir);
 
     let mut child = std::process::Command::new(&edge_bin)
         .arg(format!("--app={page_url}"))
         .arg(format!("--user-data-dir={}", profile_dir.display()))
         .arg(format!("--remote-debugging-port={port}"))
+        .arg("--disable-background-mode")
         .arg("--window-size=980,720")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
@@ -631,6 +663,8 @@ fn run_platform_webview(
             }
 
             if !fetched_body.trim().is_empty() {
+                let close_cmd = serde_json::json!({ "id": 1, "method": "Browser.close" }).to_string();
+                let _ = cdp_ws_exchange(port, ws_path, &[close_cmd]);
                 final_res = Some(WebViewFetchResult {
                     body: fetched_body,
                     cookies: cookie_pairs.join("; "),
@@ -643,6 +677,7 @@ fn run_platform_webview(
 
     let _ = child.kill();
     let _ = child.wait();
+    let _ = fs::remove_dir_all(&profile_dir);
 
     final_res.ok_or_else(|| "原生 Edge 验证窗口已关闭，未获取到数据".to_string())
 }
@@ -783,5 +818,8 @@ mod tests {
     fn extracts_lowercase_host_without_port() {
         assert_eq!(url_host("https://zh.stardewvalleywiki.com/mediawiki/api.php"), "zh.stardewvalleywiki.com");
         assert_eq!(url_host("http://Wiki.Example.org:8080/api.php"), "wiki.example.org");
+        assert_eq!(url_host("https://zh.stardewvalleywiki.com:pass@evil.com/x.png"), "evil.com");
+        assert_eq!(url_host("https://evil.com?foo=bar/baz"), "evil.com");
+        assert_eq!(url_host("http://[::1]:8080/api.php"), "::1");
     }
 }
