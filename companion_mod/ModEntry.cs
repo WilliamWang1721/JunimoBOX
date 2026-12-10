@@ -379,7 +379,6 @@ namespace JunimoBox.Companion
             if (Game1.activeClickableMenu is not null)
                 Game1.exitActiveMenu();
             Game1.player.isInBed.Value = true;
-            Game1.player.sleptInBed.Value = true;
             _sleepStarted = true;
 
             // Prefer the game's own "go to bed" path: it records bedtime (which sets tomorrow's
@@ -1032,7 +1031,7 @@ namespace JunimoBox.Companion
                         hudEnabled = _hudEnabled,
                         timeFrozen = _timeFrozen,
                         gmcmCount = _gmcm.RegisteredCount,
-                        pauseWhenUnfocused = Game1.options?.pauseWhenUnfocused ?? true
+                        pauseWhenUnfocused = Game1.options?.pauseWhenOutOfFocus ?? true
                     });
                     return;
                 }
@@ -1219,12 +1218,12 @@ namespace JunimoBox.Companion
                                 if (!target)
                                 {
                                     if (_savedPauseWhenUnfocused is null)
-                                        _savedPauseWhenUnfocused = Game1.options.pauseWhenUnfocused;
-                                    Game1.options.pauseWhenUnfocused = false;
+                                        _savedPauseWhenUnfocused = Game1.options.pauseWhenOutOfFocus;
+                                    Game1.options.pauseWhenOutOfFocus = false;
                                 }
                                 else
                                 {
-                                    Game1.options.pauseWhenUnfocused = _savedPauseWhenUnfocused ?? true;
+                                    Game1.options.pauseWhenOutOfFocus = _savedPauseWhenUnfocused ?? true;
                                     _savedPauseWhenUnfocused = null;
                                 }
                             });
@@ -1233,7 +1232,7 @@ namespace JunimoBox.Companion
                             WriteJson(ctx.Response, 400, new { ok = false, error = $"unknown command: {req.Command}" });
                             return;
                     }
-                    WriteJson(ctx.Response, 200, new { ok = true, hudEnabled = _hudEnabled, timeFrozen = _timeFrozen, pauseWhenUnfocused = Game1.options?.pauseWhenUnfocused ?? true });
+                    WriteJson(ctx.Response, 200, new { ok = true, hudEnabled = _hudEnabled, timeFrozen = _timeFrozen, pauseWhenUnfocused = Game1.options?.pauseWhenOutOfFocus ?? true });
                     return;
                 }
 

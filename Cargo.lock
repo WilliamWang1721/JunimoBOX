@@ -1505,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "junimobox"
-version = "4.3.0-preview.2"
+version = "4.3.0-preview.3"
 dependencies = [
  "base64",
  "eframe",
