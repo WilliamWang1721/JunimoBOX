@@ -197,11 +197,10 @@ impl FarmPlannerGrid {
         let yi = y as isize;
         for sy in 0..PLANNER_H as isize {
             for sx in 0..PLANNER_W as isize {
-                if self.get(sx as usize, sy as usize) == PlannerTool::JunimoHut {
-                    if (sx - xi).abs() <= 8 && (sy - yi).abs() <= 8 {
+                if self.get(sx as usize, sy as usize) == PlannerTool::JunimoHut
+                    && (sx - xi).abs() <= 8 && (sy - yi).abs() <= 8 {
                         return true;
                     }
-                }
             }
         }
         false

@@ -26,11 +26,10 @@ impl ModProfilerData {
     }
 
     pub fn ingest_log_line(&mut self, raw: &str) {
-        if raw.contains("[Debug Mode]") {
-            if self.debug_notes.len() < 120 {
+        if raw.contains("[Debug Mode]")
+            && self.debug_notes.len() < 120 {
                 self.debug_notes.push(raw.to_string());
             }
-        }
 
         if let Some(idx) = raw.find("[RawMetrics]") {
             self.profiler_detected = true;

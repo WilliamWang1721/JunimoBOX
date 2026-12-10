@@ -81,8 +81,6 @@ fn pack(cols: usize, spans: &[(usize, usize)]) -> (Vec<(usize, usize)>, usize) {
     (out, occ.len())
 }
 
-/// Text colors that stay readable on a given tile fill.
-
 fn home_tile_label(id: &str) -> String {
     let (zh, en) = match id {
         "hero" => ("启动控制", "Launch"),
@@ -110,6 +108,7 @@ fn ink_on(fill: Color32) -> (Color32, Color32, Option<Color32>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn text(p: &egui::Painter, pos: Pos2, align: Align2, s: &str, size: f32, color: Color32, bold: bool, shadow: Option<Color32>) {
     let f = FontId::new(size, FontFamily::Proportional);
     if let Some(sh) = shadow {
@@ -161,6 +160,7 @@ fn hover_arrow(p: &egui::Painter, body: Rect, color: Color32, time: f32) {
     sh.paint(p);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn big_value(p: &egui::Painter, pos: Pos2, main: &str, unit: &str, size: f32, fg: Color32, sub: Color32, shadow: Option<Color32>) {
     let f = FontId::new(size, FontFamily::Proportional);
     let w = p.layout_no_wrap(main.to_string(), f, fg).size().x;
@@ -211,7 +211,8 @@ pub(super) fn weather_icon(p: &egui::Painter, c: Pos2, label: &str, time: f32) {
         }
     } else {
         let r = 9.0 + ((time * 2.0).sin() * 0.8).round();
-        for (k, len) in [(0.0, r + 5.0)] {
+        {
+            let (k, len) = (0.0, r + 5.0);
             let _ = k;
             sh.xywh(x - 1.0, y - len, 2.0, len * 2.0, GOLD_COIN);
             sh.xywh(x - len, y - 1.0, len * 2.0, 2.0, GOLD_COIN);

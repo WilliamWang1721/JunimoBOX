@@ -60,7 +60,7 @@ pub fn find_best_local_smapi_log() -> Option<PathBuf> {
         }
     }
     // Prefer the most recently modified log file (crash or latest)
-    candidates.sort_by(|a, b| b.1.cmp(&a.1));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.1));
     candidates.into_iter().next().map(|(p, _)| p)
 }
 
@@ -108,10 +108,9 @@ pub fn normalize_smapi_shortlink(location_or_url: &str) -> Option<String> {
         trimmed.to_string()
     } else if trimmed.starts_with("http://smapi.io/log/") {
         trimmed.replacen("http://", "https://", 1)
-    } else if let Some(rest) = trimmed.strip_prefix("/log/") {
-        format!("https://smapi.io/log/{rest}")
     } else {
-        return None;
+        let rest = trimmed.strip_prefix("/log/")?;
+        format!("https://smapi.io/log/{rest}")
     };
     // Ensure there is an actual log ID after `/log/`
     let id_part = full

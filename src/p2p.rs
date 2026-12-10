@@ -314,10 +314,10 @@ pub fn compute_mod_diff(local: &[PeerModSummary], remote: &[PeerModSummary]) -> 
             diff.extra_locally.push((*lm).clone());
         }
     }
-    diff.missing_locally.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    diff.extra_locally.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    diff.version_mismatch.sort_by(|a, b| a.0.name.to_lowercase().cmp(&b.0.name.to_lowercase()));
-    diff.content_mismatch.sort_by(|a, b| a.0.name.to_lowercase().cmp(&b.0.name.to_lowercase()));
+    diff.missing_locally.sort_by_key(|a| a.name.to_lowercase());
+    diff.extra_locally.sort_by_key(|a| a.name.to_lowercase());
+    diff.version_mismatch.sort_by_key(|a| a.0.name.to_lowercase());
+    diff.content_mismatch.sort_by_key(|a| a.0.name.to_lowercase());
     diff
 }
 
@@ -489,6 +489,8 @@ pub fn start_coop_session(cfg: CoopStartConfig) -> P2pTunnelHandle {
     }
 }
 
+type RecvFileBuffer = (String, u32, Vec<Option<Vec<u8>>>);
+
 struct PeerSession {
     addr: SocketAddr,
     started_at: Instant,
@@ -524,7 +526,7 @@ struct PeerSession {
     send_queue: VecDeque<(u16, String, Vec<u8>)>,
     next_file_id: u16,
     active_send: Option<(u16, String, Vec<u8>, u32, u32, Instant)>,
-    recv_files: HashMap<u16, (String, u32, Vec<Option<Vec<u8>>>)>,
+    recv_files: HashMap<u16, RecvFileBuffer>,
     /// Mod ZIPs this side asked for and still accepts (set only by our own RequestModSync).
     pull_files_left: u32,
     /// When the pull permission lapses; None means no transfer was requested.

@@ -40,7 +40,7 @@ pub fn stardew_saves_dir() -> Option<PathBuf> {
         if flatpak.is_dir() {
             return Some(flatpak);
         }
-        return Some(native);
+        Some(native)
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {

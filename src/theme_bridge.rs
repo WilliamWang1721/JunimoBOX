@@ -214,43 +214,68 @@ fn handle_connection(
         .unwrap_or((raw_target, ""));
     let query = parse_query(query_str);
 
+    let origin = lines.find_map(|line| {
+        if line.is_empty() {
+            return None;
+        }
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("origin") {
+            Some(v.trim())
+        } else {
+            None
+        }
+    });
+    let allowed_origin = origin.filter(|o| is_allowed_loopback_origin(o));
+
     let body = req
         .split_once("\r\n\r\n")
         .map(|(_, b)| b.trim())
         .unwrap_or_default();
 
     if method == "OPTIONS" {
-        return write_response(&mut stream, 204, "text/plain", b"");
+        return write_response_with_origin(&mut stream, 204, "text/plain", b"", allowed_origin);
+    }
+
+    if method == "POST" && origin.is_some() && allowed_origin.is_none() {
+        return write_response_with_origin(
+            &mut stream,
+            403,
+            "application/json; charset=utf-8",
+            br#"{"ok":false,"error":"forbidden origin"}"#,
+            None,
+        );
     }
 
     match (method, path) {
         ("GET", "/api/v1/state") => {
             let snap = state.lock().ok().map(|g| g.clone());
             let payload = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
-            write_response(&mut stream, 200, "application/json; charset=utf-8", &payload)
+            write_response_with_origin(&mut stream, 200, "application/json; charset=utf-8", &payload, allowed_origin)
         }
         ("GET", "/api/v1/themes") => {
             let payload = serde_json::to_vec(&list_all_themes()).unwrap_or_else(|_| b"[]".to_vec());
-            write_response(&mut stream, 200, "application/json; charset=utf-8", &payload)
+            write_response_with_origin(&mut stream, 200, "application/json; charset=utf-8", &payload, allowed_origin)
         }
         ("POST", "/api/v1/action") => {
             match serde_json::from_str::<BridgeCommand>(body) {
                 Ok(cmd) => {
                     let _ = cmd_tx.send(cmd);
-                    write_response(
+                    write_response_with_origin(
                         &mut stream,
                         200,
                         "application/json; charset=utf-8",
                         br#"{"ok":true}"#,
+                        allowed_origin,
                     )
                 }
                 Err(e) => {
                     let err = serde_json::json!({"ok": false, "error": format!("{e}")});
-                    write_response(
+                    write_response_with_origin(
                         &mut stream,
                         400,
                         "application/json; charset=utf-8",
                         err.to_string().as_bytes(),
+                        allowed_origin,
                     )
                 }
             }
@@ -363,11 +388,34 @@ fn serve_static_file(stream: &mut TcpStream, root: &Path, req_path: &str) -> std
     write_response(stream, 200, mime, &bytes)
 }
 
+fn is_allowed_loopback_origin(origin: &str) -> bool {
+    let rest = match origin.strip_prefix("http://") {
+        Some(r) => r,
+        None => return false,
+    };
+    rest == "127.0.0.1"
+        || rest.starts_with("127.0.0.1:")
+        || rest == "localhost"
+        || rest.starts_with("localhost:")
+        || rest == "[::1]"
+        || rest.starts_with("[::1]:")
+}
+
 fn write_response(
     stream: &mut TcpStream,
     status: u16,
     content_type: &str,
     body: &[u8],
+) -> std::io::Result<()> {
+    write_response_with_origin(stream, status, content_type, body, None)
+}
+
+fn write_response_with_origin(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    allowed_origin: Option<&str>,
 ) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
@@ -379,8 +427,14 @@ fn write_response(
         502 => "Bad Gateway",
         _ => "Error",
     };
+    let cors_headers = match allowed_origin {
+        Some(orig) => format!(
+            "Access-Control-Allow-Origin: {orig}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n"
+        ),
+        None => String::new(),
+    };
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{cors_headers}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -422,4 +476,19 @@ fn percent_decode(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::is_allowed_loopback_origin;
+
+    #[test]
+    fn loopback_origin_check_blocks_external_sites() {
+        assert!(is_allowed_loopback_origin("http://127.0.0.1:5173"));
+        assert!(is_allowed_loopback_origin("http://localhost:3000"));
+        assert!(is_allowed_loopback_origin("http://[::1]:8080"));
+        assert!(!is_allowed_loopback_origin("https://evil.example.com"));
+        assert!(!is_allowed_loopback_origin("http://127.0.0.1.evil.com"));
+        assert!(!is_allowed_loopback_origin("null"));
+    }
 }

@@ -50,7 +50,7 @@ pub const PRESET_TAG_COLORS: &[(&str, [u8; 3])] = &[
 pub const BUILTIN_CATEGORIES: &[&str] = &["核心必装", "玩法扩展", "美化贴图", "联机专用"];
 
 pub fn is_builtin_category(name: &str) -> bool {
-    BUILTIN_CATEGORIES.iter().any(|&c| c == name)
+    BUILTIN_CATEGORIES.contains(&name)
 }
 
 /// Built-in default categories follow the active UI language; user-created categories are kept verbatim.

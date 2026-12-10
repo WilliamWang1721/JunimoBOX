@@ -462,6 +462,8 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("Mod 多语言完整度与占位符校验器", "Mod I18N Completeness & Placeholder Auditor"),
         ("重新扫描所有 Mod 汉化", "Rescan All Mod I18N"),
         ("重新扫描所有 Mod 多语言", "Rescan All Mod I18N"),
+        ("扫描中…", "Scanning…"),
+        ("正在后台扫描所有 Mod 的多语言文件…", "Scanning all mod localization files in the background…"),
         ("全选未装", "Select All Missing"),
         ("自定义分类：", "Categories:"),
         ("标签：", "Tags:"),

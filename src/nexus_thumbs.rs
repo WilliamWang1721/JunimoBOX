@@ -4,7 +4,6 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
@@ -70,7 +69,7 @@ impl ThumbManager {
     }
 }
 
-fn fetch_or_load_thumb(nexus_id: u64, api_key: &str, cache_dir: &PathBuf) -> Option<ThumbFetched> {
+fn fetch_or_load_thumb(nexus_id: u64, api_key: &str, cache_dir: &std::path::Path) -> Option<ThumbFetched> {
     let cache_path = cache_dir.join(format!("nexus_{nexus_id}.img"));
     let bytes = if let Ok(cached) = fs::read(&cache_path) {
         cached

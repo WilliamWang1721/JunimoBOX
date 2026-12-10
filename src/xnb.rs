@@ -98,14 +98,12 @@ fn decompress_lz4_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Stri
                 }
             }
         }
-        let mut copy_pos = out.len() - offset;
-        for _ in 0..match_len {
+        for copy_pos in (out.len() - offset..).take(match_len) {
             if out.len() >= expected_len {
                 break;
             }
             let b = out[copy_pos];
             out.push(b);
-            copy_pos += 1;
         }
     }
     Ok(out)

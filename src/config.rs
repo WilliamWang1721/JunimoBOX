@@ -436,11 +436,8 @@ impl AppConfig {
 
     pub fn save(&self) {
         let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
+            let _ = atomic_write(&path, json);
         }
     }
 
@@ -577,5 +574,90 @@ mod tests {
         assert_eq!(cfg.compat_sync_interval_hours, 24);
         assert!(!cfg.home_layout.is_empty());
         assert_eq!(cfg.home_layout[1].id, "rest");
+    }
+}
+
+/// Crash-safe atomic file write (write to sibling temp file, fsync, then rename).
+pub fn atomic_write(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_path = path.with_file_name(format!(
+        ".{file_name}.{}.junimobox.tmp",
+        std::process::id()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes.as_ref())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    match fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            #[cfg(target_os = "windows")]
+            {
+                let bak_path = path.with_file_name(format!(
+                    ".{file_name}.{}.junimobox.bak",
+                    std::process::id()
+                ));
+                let _ = fs::remove_file(&bak_path);
+                if path.exists() {
+                    if let Err(e) = fs::rename(path, &bak_path) {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(e);
+                    }
+                }
+                match fs::rename(&tmp_path, path) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&bak_path);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let _ = fs::rename(&bak_path, path);
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(e);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = fs::remove_file(&tmp_path);
+                Err(rename_err)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod atomic_write_tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_creates_and_replaces_without_temp_leftover() {
+        let base = std::env::temp_dir().join(format!("junimobox_aw_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let target = base.join("config.json");
+
+        atomic_write(&target, br#"{"v":1}"#).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"v":1}"#);
+
+        atomic_write(&target, br#"{"v":2}"#).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"v":2}"#);
+
+        let entries: Vec<_> = fs::read_dir(&base).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
+        let _ = fs::remove_dir_all(&base);
     }
 }

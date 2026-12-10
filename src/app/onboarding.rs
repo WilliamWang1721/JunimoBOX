@@ -958,11 +958,10 @@ impl JunimoApp {
         });
         if let Some(ci) = clicked_tile {
             if let Some(def) = ESSENTIAL_BASE_MODS.get(ci) {
-                if !flags.get(ci).copied().unwrap_or(false) {
-                    if !self.essential_selected.remove(&def.nexus_id) {
+                if !flags.get(ci).copied().unwrap_or(false)
+                    && !self.essential_selected.remove(&def.nexus_id) {
                         self.essential_selected.insert(def.nexus_id);
                     }
-                }
             }
         }
 

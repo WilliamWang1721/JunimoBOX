@@ -132,7 +132,7 @@ pub fn save_god_fields(fields: &SaveGodFields) -> Result<(), String> {
     updated.push_str(&player_block);
     updated.push_str(&xml[b..]);
 
-    fs::write(&fields.xml_path, updated).map_err(|e| format!("写回存档失败: {e}"))?;
+    crate::config::atomic_write(&fields.xml_path, updated).map_err(|e| format!("写回存档失败: {e}"))?;
 
     // Sync SaveGameInfo preview file if present
     let info_path = fields
@@ -144,7 +144,7 @@ pub fn save_god_fields(fields: &SaveGodFields) -> Result<(), String> {
             info_xml = replace_xml_tag(&info_xml, "name", &fields.player_name);
             info_xml = replace_xml_tag(&info_xml, "farmName", &fields.farm_name);
             info_xml = replace_xml_tag(&info_xml, "money", &fields.money.to_string());
-            let _ = fs::write(ip, info_xml);
+            let _ = crate::config::atomic_write(&ip, info_xml);
         }
     }
     Ok(())
@@ -172,7 +172,7 @@ pub fn load_mod_config_json(mod_dir: &Path) -> Option<(PathBuf, Value)> {
 
 pub fn save_mod_config_json(path: &Path, val: &Value) -> Result<(), String> {
     let pretty = serde_json::to_string_pretty(val).map_err(|e| format!("序列化失败: {e}"))?;
-    fs::write(path, pretty).map_err(|e| format!("写入 config.json 失败: {e}"))
+    crate::config::atomic_write(path, pretty).map_err(|e| format!("写入 config.json 失败: {e}"))
 }
 
 pub fn list_editable_code_files(mod_dir: &Path) -> Vec<PathBuf> {

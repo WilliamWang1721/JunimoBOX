@@ -492,6 +492,7 @@ pub struct JunimoApp {
     compat_db: CompatDatabase,
     compat_sync_rx: Option<Receiver<Result<CompatDatabase, String>>>,
     i18n_audit_reports: Vec<ModI18nAuditReport>,
+    i18n_audit_rx: Option<Receiver<Vec<ModI18nAuditReport>>>,
     i18n_audit_scanned: bool,
     profit_season: ProfitSeason,
     profit_days: u32,
@@ -843,6 +844,7 @@ impl JunimoApp {
             compat_db: CompatDatabase::load_cached_or_baseline(),
             compat_sync_rx: None,
             i18n_audit_reports: Vec::new(),
+            i18n_audit_rx: None,
             i18n_audit_scanned: false,
             profit_season: ProfitSeason::Summer,
             profit_days: 28,
@@ -1138,15 +1140,12 @@ impl JunimoApp {
                 return;
             }
         };
-        self.companion_link_error = match ensure_companion_in_profile(
+        self.companion_link_error = ensure_companion_in_profile(
             &game_dir,
             &isolated_mods_dir,
             self.config.enable_companion_mod,
             self.config.config_bridge_mode,
-        ) {
-            Ok(_) => None,
-            Err(err) => Some(err),
-        };
+        ).err();
         self.companion_wait_since = None;
         self.companion_watchdog_done = false;
         self.companion_install_status = inspect_companion_status(Some(&game_dir));
@@ -1662,6 +1661,20 @@ impl JunimoApp {
                 self.env_check_rx = None;
                 self.env_report = Some(report);
                 ctx.request_repaint();
+            }
+        }
+
+        if let Some(rx) = &self.i18n_audit_rx {
+            match rx.try_recv() {
+                Ok(reports) => {
+                    self.i18n_audit_rx = None;
+                    self.i18n_audit_reports = reports;
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.i18n_audit_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -3797,9 +3810,7 @@ impl JunimoApp {
             {
                 self.mods_sub_tab = 2;
                 if !self.i18n_audit_scanned {
-                    let pairs: Vec<(String, PathBuf)> = self.mods.iter().map(|m| (m.name.clone(), m.path.clone())).collect();
-                    self.i18n_audit_reports = scan_all_mods_i18n(&pairs);
-                    self.i18n_audit_scanned = true;
+                    self.start_i18n_audit_scan();
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5108,13 +5119,12 @@ impl JunimoApp {
                         self.editor_tab = EditorSubTab::ModConfig;
                     }
                 }
-                if self.config.god_mode_enabled {
-                    if pixel_button(ui, "关闭上帝模式", PixelBtnStyle::Red).clicked() {
+                if self.config.god_mode_enabled
+                    && pixel_button(ui, "关闭上帝模式", PixelBtnStyle::Red).clicked() {
                         self.config.god_mode_enabled = false;
                         self.config.save();
                         self.set_status("已关闭上帝模式", false);
                     }
-                }
                 if pixel_button(ui, "选择存档", PixelBtnStyle::Gold).clicked() {
                     self.refresh_backups();
                     self.show_save_picker_modal = true;
@@ -5513,11 +5523,10 @@ impl JunimoApp {
                     render_json_visual_fields(ui, &mut val, "");
                 });
                 ui.add_space(8.0);
-                if pixel_button(ui, "保存配置", PixelBtnStyle::Green).clicked() {
-                    if save_mod_config_json(&path, &val).is_ok() {
+                if pixel_button(ui, "保存配置", PixelBtnStyle::Green).clicked()
+                    && save_mod_config_json(&path, &val).is_ok() {
                         self.set_status("config.json 已保存", false);
                     }
-                }
                 self.mod_config_val = Some(val);
             }
         });
@@ -6105,13 +6114,11 @@ impl JunimoApp {
                                         if !peer.admitted
                                             && peer.version_check.status != CheckStatus::Fail
                                             && peer.crypto_check.status == CheckStatus::Pass
-                                        {
-                                            if pixel_chip_button(ui, "放行加入", PixelBtnStyle::Green).clicked() {
+                                            && pixel_chip_button(ui, "放行加入", PixelBtnStyle::Green).clicked() {
                                                 if let Some(h) = &self.p2p_handle {
                                                     h.approve_peer(peer.peer_addr);
                                                 }
                                             }
-                                        }
                                     }
                                     if peer.remote_mods.is_some() {
                                         let selected = self.coop_selected_peer == Some(peer.peer_addr);
@@ -8142,13 +8149,14 @@ impl JunimoApp {
             return;
         }
         let ctx = ui.ctx().clone();
-        let (target_view, icon, title_pair, steps, demo_pair): (
+        type ViewGuideSpec<'a> = (
             ActiveView,
             PixelIcon,
             (&'static str, &'static str),
-            &[(&'static str, &'static str, &'static str, &'static str)],
+            &'a [(&'static str, &'static str, &'static str, &'static str)],
             (&'static str, &'static str),
-        ) = match view_key {
+        );
+        let (target_view, icon, title_pair, steps, demo_pair): ViewGuideSpec<'_> = match view_key {
             "wiki" => (
                 ActiveView::Wiki,
                 PixelIcon::Book,
@@ -9128,11 +9136,10 @@ impl JunimoApp {
                                                 pixel_badge(ui, "与当前一致", JUNIMO_SOFT, JUNIMO_GREEN);
                                             }
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if pixel_chip_button(ui, "删除", PixelBtnStyle::Red).clicked() {
-                                                    if delete_stored_version(&ver).is_ok() {
+                                                if pixel_chip_button(ui, "删除", PixelBtnStyle::Red).clicked()
+                                                    && delete_stored_version(&ver).is_ok() {
                                                         self.version_mgr_list = list_stored_versions(&mkey);
                                                     }
-                                                }
                                                 if pixel_chip_button(ui, "切换并启用此版本", PixelBtnStyle::Green).clicked() {
                                                     match switch_to_stored_version(
                                                         &mkey,
@@ -10773,11 +10780,10 @@ impl JunimoApp {
                     self.companion.test_connection();
                     self.set_status("正在检测伴生网关连接…", false);
                 }
-                if self.companion.connected {
-                    if pixel_chip_button(ui, "游戏内截图", PixelBtnStyle::Gold).clicked() {
+                if self.companion.connected
+                    && pixel_chip_button(ui, "游戏内截图", PixelBtnStyle::Gold).clicked() {
                         self.trigger_save_action(PendingSaveAction::CompanionScreenshot);
                     }
-                }
                 ui.add_space(10.0);
                 ui.label(RichText::new(i18n::localize_str("游戏内实时浮屏 HUD（F7）:").as_ref()).size(12.5).color(INK_PRIMARY));
                 if toggle_switch(ui, self.config.companion_ingame_hud).clicked() {
@@ -11105,12 +11111,11 @@ impl JunimoApp {
                                 close_modal = true;
                                 self.set_status("已转入后台任务队列继续下载安装，可在 MOD 库「后台任务」查看实时进度", false);
                             }
-                        } else if !dlg.paths.is_empty() && !dlg.started {
-                            if pixel_button(ui, "确认导入至 MOD 库", PixelBtnStyle::Green).clicked() {
+                        } else if !dlg.paths.is_empty() && !dlg.started
+                            && pixel_button(ui, "确认导入至 MOD 库", PixelBtnStyle::Green).clicked() {
                                 dlg.started = true;
                                 trigger_paths = Some(dlg.paths.clone());
                             }
-                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if pixel_button(ui, "关闭窗口", PixelBtnStyle::Parchment).clicked() {
                                 close_modal = true;
@@ -11951,14 +11956,13 @@ impl JunimoApp {
                 if matches!(
                     self.config.cloud_sync.protocol,
                     SyncProtocol::ICloud | SyncProtocol::OneDrive | SyncProtocol::GoogleDrive | SyncProtocol::SmbFolder
-                ) {
-                    if pixel_chip_button(ui, "选择目录", PixelBtnStyle::Parchment).clicked() {
+                )
+                    && pixel_chip_button(ui, "选择目录", PixelBtnStyle::Parchment).clicked() {
                         if let Some(dir) = rfd::FileDialog::new().set_title("选择云同步目录").pick_folder() {
                             self.config.cloud_sync.target_path_or_url = dir.display().to_string();
                             self.config.save();
                         }
                     }
-                }
             });
 
             if matches!(self.config.cloud_sync.protocol, SyncProtocol::WebDav | SyncProtocol::Ftp) {
@@ -12671,11 +12675,10 @@ impl JunimoApp {
                                     ui.horizontal(|ui| {
                                         pixel_bold_label(ui, &alert.title, 13.0, INK_PRIMARY);
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if alert.fix != AutoFix::None {
-                                                if pixel_chip_button(ui, "一键修复", PixelBtnStyle::Gold).clicked() {
+                                            if alert.fix != AutoFix::None
+                                                && pixel_chip_button(ui, "一键修复", PixelBtnStyle::Gold).clicked() {
                                                     pending_fix = Some(alert.fix.clone());
                                                 }
-                                            }
                                         });
                                     });
                                     ui.label(RichText::new(&alert.suggestion).size(11.5).color(INK_MUTED));
@@ -12707,15 +12710,33 @@ impl JunimoApp {
         }
     }
 
+    fn start_i18n_audit_scan(&mut self) {
+        if self.i18n_audit_rx.is_some() {
+            return;
+        }
+        let pairs: Vec<(String, PathBuf)> = self
+            .mods
+            .iter()
+            .map(|m| (m.name.clone(), m.path.clone()))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let reports = scan_all_mods_i18n(&pairs);
+            let _ = tx.send(reports);
+        });
+        self.i18n_audit_rx = Some(rx);
+        self.i18n_audit_scanned = true;
+    }
+
     fn render_i18n_audit_subview(&mut self, ui: &mut egui::Ui) {
+        let scanning = self.i18n_audit_rx.is_some();
         stardew_panel(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 pixel_bold_label(ui, "Mod 多语言完整度与占位符校验器", 15.0, INK_PRIMARY);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if pixel_button(ui, "重新扫描所有 Mod 多语言", PixelBtnStyle::Gold).clicked() {
-                        let pairs: Vec<(String, PathBuf)> = self.mods.iter().map(|m| (m.name.clone(), m.path.clone())).collect();
-                        self.i18n_audit_reports = scan_all_mods_i18n(&pairs);
-                        self.i18n_audit_scanned = true;
+                    let btn_lbl = if scanning { "扫描中…" } else { "重新扫描所有 Mod 多语言" };
+                    if pixel_button(ui, btn_lbl, PixelBtnStyle::Gold).clicked() && !scanning {
+                        self.start_i18n_audit_scan();
                     }
                 });
             });
@@ -12726,6 +12747,13 @@ impl JunimoApp {
             );
         });
         ui.add_space(8.0);
+
+        if scanning {
+            stardew_panel(ui, |ui| {
+                ui.label(RichText::new(i18n::localize_str("正在后台扫描所有 Mod 的多语言文件…").as_ref()).size(13.0).color(INK_MUTED));
+            });
+            return;
+        }
 
         if self.i18n_audit_reports.is_empty() {
             stardew_panel(ui, |ui| {

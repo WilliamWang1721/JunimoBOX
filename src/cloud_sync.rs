@@ -224,21 +224,27 @@ fn unpack_sync_bundle_zip(
     let mut count = 0usize;
     for i in 0..za.len() {
         let mut entry = za.by_index(i).map_err(|e| format!("{e}"))?;
-        let name = entry.name().to_string();
-        if name.contains("..") { continue; }
-        let dst = if let Some(rel) = name.strip_prefix("config/") {
+        let Some(enclosed) = entry.enclosed_name() else {
+            continue;
+        };
+        let (base, rel) = if let Ok(r) = enclosed.strip_prefix("config") {
             if !cfg.sync_config { continue; }
-            data_root.join(rel)
-        } else if let Some(rel) = name.strip_prefix("saves/") {
+            (data_root, r)
+        } else if let Ok(r) = enclosed.strip_prefix("saves") {
             if !cfg.sync_saves { continue; }
             let Some(sd) = saves_dir else { continue };
-            sd.join(rel)
-        } else if let Some(rel) = name.strip_prefix("mods/") {
+            (sd, r)
+        } else if let Ok(r) = enclosed.strip_prefix("mods") {
             if !cfg.sync_mods { continue; }
-            library_dir.join(rel)
+            (library_dir, r)
         } else {
             continue;
         };
+        let dst = base.join(rel);
+        if entry.is_dir() || rel.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(&dst);
+            continue;
+        }
         if let Some(parent) = dst.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -410,6 +416,50 @@ mod tests {
         assert!(remote.join("mods/TestMod/config.json").is_file());
         assert!(remote.join("saves/Farm_1/Farm_1").is_file());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn unpack_rejects_zip_slip_and_handles_dirs() {
+        let base = std::env::temp_dir().join(format!("junimobox_cs_zip_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let data_root = base.join("data");
+        let lib_dir = base.join("mods");
+        fs::create_dir_all(&data_root).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let zip_path = base.join("bundle.zip");
+        {
+            let f = fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.add_directory("config/", opts).unwrap();
+            zw.start_file("config/app.json", opts).unwrap();
+            zw.write_all(br#"{"ok":true}"#).unwrap();
+            zw.start_file("config/../../evil.txt", opts).unwrap();
+            zw.write_all(b"pwned").unwrap();
+            zw.start_file("/etc/evil_abs.txt", opts).unwrap();
+            zw.write_all(b"abs").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let cfg = CloudSyncConfig {
+            sync_config: true,
+            sync_saves: false,
+            sync_mods: false,
+            ..Default::default()
+        };
+        let n = unpack_sync_bundle_zip(&zip_path, None, &lib_dir, &data_root, &cfg).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(fs::read_to_string(data_root.join("app.json")).unwrap(), r#"{"ok":true}"#);
+        assert!(!base.join("evil.txt").exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

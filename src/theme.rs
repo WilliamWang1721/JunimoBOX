@@ -1569,6 +1569,7 @@ pub fn metro_tile(
 /// Interactive whole-card clickable Metro tile with crisp high-contrast elevation,
 /// pixel hover lift (-2px), warm gold hover border, and pointing-hand cursor.
 /// Returns `true` when the card body itself was clicked (ignoring clicks on inner buttons/toggles).
+#[allow(clippy::too_many_arguments)]
 pub fn metro_tile_interactive(
     ui: &mut Ui,
     id: egui::Id,
@@ -2084,7 +2085,7 @@ pub fn sidebar_calendar_hud(ui: &mut Ui) -> Rect {
 fn paint_sky_scene(sh: &mut PixelShapes, r: Rect, now: &crate::seasons::LocalStamp, season: crate::seasons::Season, time: f32) {
     use crate::seasons::Season;
     let hf = now.hour_f();
-    let night = hf < 5.0 || hf >= 20.0;
+    let night = !(5.0..20.0).contains(&hf);
     let (top, bot) = if night {
         (Color32::from_rgb(30, 34, 80), Color32::from_rgb(58, 62, 124))
     } else if hf < 7.0 {

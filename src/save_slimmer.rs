@@ -71,7 +71,7 @@ pub fn slim_stardew_save(
     let after_bytes = cleaned.len() as u64;
     let saved_bytes = before_bytes.saturating_sub(after_bytes);
     if saved_bytes > 0 {
-        fs::write(&xml_path, &cleaned).map_err(|e| format!("写回瘦身后存档失败: {e}"))?;
+        crate::config::atomic_write(&xml_path, &cleaned).map_err(|e| format!("写回瘦身后存档失败: {e}"))?;
     }
 
     Ok(SlimReport {

@@ -294,7 +294,7 @@ impl SleepInhibitor {
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .ok();
-            return Self { child };
+            Self { child }
         }
         #[cfg(target_os = "windows")]
         {

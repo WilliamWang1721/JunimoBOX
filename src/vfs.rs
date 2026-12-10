@@ -262,13 +262,11 @@ pub fn sync_vfs_overwrite_on_exit(
                             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
-                        if cur_mtime > orig.mtime_secs || meta.len() != orig.size_bytes {
-                            if orig.source_path.parent().map(|p| p.is_dir()).unwrap_or(false) {
-                                if fs::copy(&path, &orig.source_path).is_ok() {
+                        if (cur_mtime > orig.mtime_secs || meta.len() != orig.size_bytes)
+                            && orig.source_path.parent().map(|p| p.is_dir()).unwrap_or(false)
+                                && fs::copy(&path, &orig.source_path).is_ok() {
                                     report.written_back_configs += 1;
                                 }
-                            }
-                        }
                     }
                 } else {
                     // Brand-new file generated at runtime -> collect into Overwrite/

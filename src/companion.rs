@@ -828,7 +828,7 @@ pub fn load_all_cached_states(
         };
         out.push((rec, freshness));
     }
-    out.sort_by(|a, b| b.0.cached_at_unix.cmp(&a.0.cached_at_unix));
+    out.sort_by_key(|a| std::cmp::Reverse(a.0.cached_at_unix));
     out
 }
 
@@ -1661,7 +1661,7 @@ impl CompanionGatewayClient {
                     continue;
                 }
                 let mut content_len: usize = 0;
-                loop {
+                for _ in 0..64 {
                     let mut line = String::new();
                     if reader.read_line(&mut line).unwrap_or(0) == 0 {
                         break;
