@@ -50,6 +50,7 @@ mod theme_registry;
 mod translate;
 mod updates;
 mod wiki;
+mod wiki_webview;
 mod loading_anim;
 
 fn main() -> eframe::Result {

@@ -183,6 +183,45 @@ pub fn default_home_layout() -> Vec<HomeTileConfig> {
     ]
 }
 
+
+/// Network routing mode for Stardew Valley Wiki requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WikiNetworkMode {
+    /// Try direct connection first (bypassing dirty proxy exits), then fall back to proxy.
+    #[default]
+    Auto,
+    /// Force direct connection without any proxy (`--noproxy '*'`).
+    Direct,
+    /// Route through system proxy or user-configured custom proxy URL.
+    Proxy,
+}
+
+/// Display mode when searching and browsing Wiki entries across multiple sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WikiDisplayMode {
+    /// Default: aggregate all enabled wiki sources and merge same-title entries with version switcher.
+    #[default]
+    Aggregate,
+    /// Only search and display the explicitly selected wiki source(s).
+    Selected,
+}
+
+/// User-defined custom MediaWiki source configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomWikiSource {
+    pub id: String,
+    pub name: String,
+    pub api_url: String,
+    #[serde(default)]
+    pub article_base_url: String,
+    #[serde(default = "default_wiki_lang")]
+    pub lang: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     pub game_dir: Option<PathBuf>,
@@ -273,6 +312,18 @@ pub struct AppConfig {
     pub auto_check_updates: bool,
     #[serde(default = "default_true")]
     pub enable_ui_sfx: bool,
+    #[serde(default)]
+    pub wiki_network_mode: WikiNetworkMode,
+    #[serde(default)]
+    pub wiki_proxy_url: String,
+    #[serde(default)]
+    pub wiki_display_mode: WikiDisplayMode,
+    #[serde(default = "default_wiki_enabled_sources")]
+    pub wiki_enabled_sources: Vec<String>,
+    #[serde(default)]
+    pub wiki_custom_sources: Vec<CustomWikiSource>,
+    #[serde(default = "default_true")]
+    pub wiki_webview_fallback: bool,
 }
 
 
@@ -409,6 +460,9 @@ impl AppConfig {
         }
         if cfg.wiki_font_preset.trim().is_empty() {
             cfg.wiki_font_preset = default_wiki_font_preset();
+        }
+        if cfg.wiki_enabled_sources.is_empty() {
+            cfg.wiki_enabled_sources = default_wiki_enabled_sources();
         }
         if cfg.home_layout.is_empty() {
             cfg.home_layout = default_home_layout();
@@ -561,6 +615,15 @@ fn default_compat_sync_hours() -> u32 { 24 }
 
 fn default_wiki_font_preset() -> String { "default".to_string() }
 fn default_wiki_font_size() -> f32 { 14.0 }
+
+pub fn default_wiki_enabled_sources() -> Vec<String> {
+    vec![
+        "stardew_zh".to_string(),
+        "bwiki_zh".to_string(),
+        "stardew_en".to_string(),
+        "stardew_modding".to_string(),
+    ]
+}
 
 #[cfg(test)]
 mod tests {

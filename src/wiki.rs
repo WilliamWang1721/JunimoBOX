@@ -1,14 +1,24 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, CustomWikiSource, WikiDisplayMode, WikiNetworkMode};
+use crate::wiki_webview::{
+    self, fetch_via_native_webview, invalidate_cf_session, load_cf_session, url_host,
+    WebViewFetchResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const WIKI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const DEFAULT_WIKI_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+const MAX_CONCURRENT_IMAGES: usize = 3;
+const HOST_MIN_GAP_MS: u64 = 180;
+
+pub const MISSING_TITLE_MARKER: &str = "[missingtitle]";
+pub const CF_BLOCKED_MARKER: &str = "[cf_blocked]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -33,6 +43,7 @@ impl WikiLang {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Zh => "中文 Wiki",
@@ -47,10 +58,18 @@ impl WikiLang {
         }
     }
 
+    #[allow(dead_code)]
     pub fn api_url(self) -> &'static str {
         match self {
             Self::Zh => "https://zh.stardewvalleywiki.com/mediawiki/api.php",
             Self::En => "https://stardewvalleywiki.com/mediawiki/api.php",
+        }
+    }
+
+    pub fn default_source_id(self) -> &'static str {
+        match self {
+            Self::Zh => "stardew_zh",
+            Self::En => "stardew_en",
         }
     }
 
@@ -94,10 +113,309 @@ impl WikiLang {
     }
 }
 
+/// A MediaWiki-compatible Stardew Valley Wiki source (built-in or user-defined).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WikiSource {
+    pub id: String,
+    pub name: String,
+    pub short_tag: String,
+    pub api_url: String,
+    pub article_base_url: String,
+    pub lang: WikiLang,
+    pub builtin: bool,
+    pub default_enabled: bool,
+}
+
+impl WikiSource {
+    pub fn host(&self) -> String {
+        url_host(&self.api_url)
+    }
+
+    pub fn origin_base(&self) -> String {
+        let s = self.article_base_url.trim().trim_end_matches('/');
+        if let Some(rest) = s.strip_prefix("https://") {
+            let host = rest.split('/').next().unwrap_or_default();
+            format!("https://{host}")
+        } else if let Some(rest) = s.strip_prefix("http://") {
+            let host = rest.split('/').next().unwrap_or_default();
+            format!("http://{host}")
+        } else {
+            s.to_string()
+        }
+    }
+
+    pub fn article_url(&self, title: &str) -> String {
+        let base = self.article_base_url.trim_end_matches('/');
+        format!("{base}/{}", url_encode(&title.replace(' ', "_")))
+    }
+
+    pub fn page_api_url(&self, clean_title: &str) -> String {
+        format!(
+            "{}?action=parse&page={}&prop=text%7Cdisplaytitle%7Csections%7Clanglinks&redirects=1&disableeditsection=1&disabletoc=1&format=json&formatversion=2",
+            self.api_url.trim_end_matches('?'),
+            url_encode(clean_title)
+        )
+    }
+
+    pub fn search_api_url(&self, query: &str) -> String {
+        format!(
+            "{}?action=query&list=search&srsearch={}&srlimit=12&utf8=1&format=json&formatversion=2",
+            self.api_url.trim_end_matches('?'),
+            url_encode(query)
+        )
+    }
+}
+
+pub fn builtin_wiki_sources() -> Vec<WikiSource> {
+    vec![
+        WikiSource {
+            id: "stardew_zh".into(),
+            name: "星露谷官方维基（中文）".into(),
+            short_tag: "官方中文".into(),
+            api_url: "https://zh.stardewvalleywiki.com/mediawiki/api.php".into(),
+            article_base_url: "https://zh.stardewvalleywiki.com".into(),
+            lang: WikiLang::Zh,
+            builtin: true,
+            default_enabled: true,
+        },
+        WikiSource {
+            id: "bwiki_zh".into(),
+            name: "BWIKI 星露谷物语百科（B站中文）".into(),
+            short_tag: "BWIKI".into(),
+            api_url: "https://wiki.biligame.com/stardewvalley/api.php".into(),
+            article_base_url: "https://wiki.biligame.com/stardewvalley".into(),
+            lang: WikiLang::Zh,
+            builtin: true,
+            default_enabled: true,
+        },
+        WikiSource {
+            id: "stardew_en".into(),
+            name: "Stardew Valley Official Wiki (EN)".into(),
+            short_tag: "官方英文".into(),
+            api_url: "https://stardewvalleywiki.com/mediawiki/api.php".into(),
+            article_base_url: "https://stardewvalleywiki.com".into(),
+            lang: WikiLang::En,
+            builtin: true,
+            default_enabled: true,
+        },
+        WikiSource {
+            id: "stardew_modding".into(),
+            name: "Stardew Modding Wiki (wiki.gg)".into(),
+            short_tag: "Mod维基".into(),
+            api_url: "https://stardewmodding.wiki.gg/api.php".into(),
+            article_base_url: "https://stardewmodding.wiki.gg/wiki".into(),
+            lang: WikiLang::En,
+            builtin: true,
+            default_enabled: true,
+        },
+        WikiSource {
+            id: "stardew_fandom".into(),
+            name: "Stardew Valley Fandom Wiki".into(),
+            short_tag: "Fandom".into(),
+            api_url: "https://stardewvalley.fandom.com/api.php".into(),
+            article_base_url: "https://stardewvalley.fandom.com/wiki".into(),
+            lang: WikiLang::En,
+            builtin: true,
+            default_enabled: false,
+        },
+        WikiSource {
+            id: "sve_fandom".into(),
+            name: "Stardew Valley Expanded (SVE 扩展维基)".into(),
+            short_tag: "SVE".into(),
+            api_url: "https://stardew-valley-expanded.fandom.com/api.php".into(),
+            article_base_url: "https://stardew-valley-expanded.fandom.com/wiki".into(),
+            lang: WikiLang::En,
+            builtin: true,
+            default_enabled: false,
+        },
+        WikiSource {
+            id: "ridgeside_fandom".into(),
+            name: "Ridgeside Village (里奇赛德村维基)".into(),
+            short_tag: "里奇赛德".into(),
+            api_url: "https://ridgeside.fandom.com/api.php".into(),
+            article_base_url: "https://ridgeside.fandom.com/wiki".into(),
+            lang: WikiLang::En,
+            builtin: true,
+            default_enabled: false,
+        },
+    ]
+}
+
+/// Normalizes user-entered custom MediaWiki API URL & optional article base URL.
+pub fn normalize_custom_wiki_urls(raw_api: &str, raw_base: &str) -> (String, String) {
+    let mut api = raw_api.trim().trim_end_matches('/').to_string();
+    if !api.is_empty() && !api.starts_with("http://") && !api.starts_with("https://") {
+        api = format!("https://{api}");
+    }
+    if !api.is_empty() && !api.to_ascii_lowercase().ends_with("api.php") {
+        api = format!("{api}/api.php");
+    }
+    let mut base = raw_base.trim().trim_end_matches('/').to_string();
+    if base.is_empty() && !api.is_empty() {
+        base = api
+            .strip_suffix("/mediawiki/api.php")
+            .or_else(|| api.strip_suffix("/w/api.php"))
+            .or_else(|| api.strip_suffix("/api.php"))
+            .unwrap_or(&api)
+            .to_string();
+    } else if !base.is_empty() && !base.starts_with("http://") && !base.starts_with("https://") {
+        base = format!("https://{base}");
+    }
+    (api, base)
+}
+
+pub fn all_wiki_sources(custom: &[CustomWikiSource]) -> Vec<WikiSource> {
+    let mut list = builtin_wiki_sources();
+    for c in custom {
+        let (api_url, article_base_url) = normalize_custom_wiki_urls(&c.api_url, &c.article_base_url);
+        if api_url.is_empty() || c.name.trim().is_empty() {
+            continue;
+        }
+        let short_tag: String = c.name.trim().chars().take(8).collect();
+        list.push(WikiSource {
+            id: c.id.clone(),
+            name: c.name.trim().to_string(),
+            short_tag,
+            api_url,
+            article_base_url,
+            lang: WikiLang::from_code(&c.lang),
+            builtin: false,
+            default_enabled: c.enabled,
+        });
+    }
+    list
+}
+
+pub fn find_wiki_source(source_id: &str, custom: &[CustomWikiSource]) -> WikiSource {
+    let all = all_wiki_sources(custom);
+    all.iter()
+        .find(|s| s.id == source_id)
+        .cloned()
+        .unwrap_or_else(|| all[0].clone())
+}
+
+pub fn active_wiki_sources(cfg: &AppConfig) -> Vec<WikiSource> {
+    let all = all_wiki_sources(&cfg.wiki_custom_sources);
+    let enabled_set: HashSet<&str> = cfg.wiki_enabled_sources.iter().map(String::as_str).collect();
+    let mut active: Vec<WikiSource> = all
+        .iter()
+        .filter(|s| {
+            if s.builtin {
+                enabled_set.contains(s.id.as_str())
+            } else {
+                s.default_enabled
+            }
+        })
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        active.push(all[0].clone());
+    }
+    active
+}
+
+pub fn is_allowed_wiki_image_url(url: &str, custom: &[CustomWikiSource]) -> bool {
+    let host = url_host(url);
+    if host.is_empty() {
+        return false;
+    }
+    // Allow official CDNs (e.g. Fandom static.wikia.nocookie.net, biligame patchwiki.biligame.com, wiki.gg)
+    if host.ends_with("stardewvalleywiki.com")
+        || host.ends_with("biligame.com")
+        || host.ends_with("hdslb.com")
+        || host.ends_with("wiki.gg")
+        || host.ends_with("fandom.com")
+        || host.ends_with("wikia.nocookie.net")
+        || host.ends_with("huijiwiki.com")
+        || host.ends_with("huijistatic.com")
+    {
+        return true;
+    }
+    all_wiki_sources(custom)
+        .iter()
+        .any(|s| {
+            let sh = s.host();
+            !sh.is_empty() && (host == sh || host.ends_with(&format!(".{sh}")))
+        })
+}
+
+/// Network configuration for Wiki HTTP requests.
+#[derive(Debug, Clone)]
+pub struct WikiFetchConfig {
+    pub network_mode: WikiNetworkMode,
+    pub proxy_url: String,
+}
+
+impl Default for WikiFetchConfig {
+    fn default() -> Self {
+        Self {
+            network_mode: WikiNetworkMode::Auto,
+            proxy_url: String::new(),
+        }
+    }
+}
+
+impl WikiFetchConfig {
+    pub fn from_app_config(cfg: &AppConfig) -> Self {
+        Self {
+            network_mode: cfg.wiki_network_mode,
+            proxy_url: cfg.wiki_proxy_url.trim().to_string(),
+        }
+    }
+}
+
+/// Structured info when a Wiki host triggers Cloudflare 403/429/JS challenge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CfChallengeInfo {
+    pub source_id: String,
+    pub source_name: String,
+    pub host: String,
+    pub page_url: String,
+    pub api_url: String,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WikiSearchHit {
+    #[serde(default = "default_zh_source_id")]
+    pub source_id: String,
+    #[serde(default = "default_zh_source_tag")]
+    pub source_tag: String,
     pub title: String,
     pub snippet: String,
+}
+
+fn default_zh_source_id() -> String {
+    "stardew_zh".to_string()
+}
+
+fn default_zh_source_tag() -> String {
+    "官方中文".to_string()
+}
+
+/// Merged search entry grouping same-title results from multiple Wiki sources.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AggregatedSearchGroup {
+    pub display_title: String,
+    pub normalized_key: String,
+    pub variants: Vec<WikiSearchHit>,
+}
+
+/// Outcome of a single-source or aggregated multi-source search.
+#[derive(Debug, Clone)]
+pub struct AggregatedSearchOutcome {
+    pub groups: Vec<AggregatedSearchGroup>,
+    pub cf_blocked: Vec<CfChallengeInfo>,
+    pub from_local_index: bool,
+    pub error: Option<String>,
+}
+
+/// Entry in a page's cross-source version switcher.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WikiPageVariant {
+    pub source_id: String,
+    pub source_tag: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,11 +481,17 @@ pub enum WikiBlock {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WikiPage {
     pub lang: WikiLang,
+    #[serde(default = "default_zh_source_id")]
+    pub source_id: String,
+    #[serde(default = "default_zh_source_tag")]
+    pub source_tag: String,
     pub title: String,
     pub display_title: String,
     pub source_url: String,
     pub fetched_at: u64,
     pub from_cache: bool,
+    #[serde(default)]
+    pub via_webview: bool,
     pub infobox: Option<WikiInfobox>,
     pub sections: Vec<WikiSection>,
     pub blocks: Vec<WikiBlock>,
@@ -175,11 +499,60 @@ pub struct WikiPage {
     pub langlinks: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct WikiCacheStats {
+    pub pages: usize,
+    pub searches: usize,
+    pub images: usize,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LocalIndexEntry {
+    source_id: String,
+    source_tag: String,
+    title: String,
+    display_title: String,
+    snippet: String,
+}
+
 pub fn wiki_cache_root() -> PathBuf {
     let dir = AppConfig::data_root_dir().join("wiki_cache");
     let _ = fs::create_dir_all(dir.join("pages"));
+    let _ = fs::create_dir_all(dir.join("searches"));
     let _ = fs::create_dir_all(dir.join("images"));
     dir
+}
+
+pub fn wiki_cache_stats() -> WikiCacheStats {
+    let root = wiki_cache_root();
+    let mut stats = WikiCacheStats::default();
+    for (sub, counter) in [
+        ("pages", &mut stats.pages),
+        ("searches", &mut stats.searches),
+        ("images", &mut stats.images),
+    ] {
+        if let Ok(rd) = fs::read_dir(root.join(sub)) {
+            for ent in rd.flatten() {
+                if let Ok(meta) = ent.metadata() {
+                    if meta.is_file() {
+                        *counter += 1;
+                        stats.total_bytes = stats.total_bytes.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+    }
+    stats
+}
+
+pub fn clear_wiki_cache() {
+    let root = wiki_cache_root();
+    for sub in ["pages", "searches", "images"] {
+        let _ = fs::remove_dir_all(root.join(sub));
+        let _ = fs::create_dir_all(root.join(sub));
+    }
+    let _ = fs::remove_file(root.join("local_index.json"));
 }
 
 fn fnv1a_hex(input: &str) -> String {
@@ -236,40 +609,153 @@ fn url_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn http_agent() -> ureq::Agent {
+// ============================================================================
+// Request Coalescing (Single-Flight) & Per-Host Polite Rate Pacing
+// ============================================================================
+
+type InFlightWaiters = HashMap<String, Vec<mpsc::Sender<Result<String, String>>>>;
+
+fn inflight_map() -> &'static Mutex<InFlightWaiters> {
+    static MAP: OnceLock<Mutex<InFlightWaiters>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn host_pacing_map() -> &'static Mutex<HashMap<String, Instant>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pace_host_request(host: &str) {
+    if host.is_empty() {
+        return;
+    }
+    let sleep_dur = {
+        let Ok(mut map) = host_pacing_map().lock() else {
+            return;
+        };
+        let now = Instant::now();
+        let min_gap = Duration::from_millis(HOST_MIN_GAP_MS);
+        let wait = map
+            .get(host)
+            .and_then(|last| min_gap.checked_sub(now.saturating_duration_since(*last)));
+        let next_mark = match wait {
+            Some(w) => now + w,
+            None => now,
+        };
+        map.insert(host.to_string(), next_mark);
+        wait
+    };
+    if let Some(dur) = sleep_dur {
+        thread::sleep(dur);
+    }
+}
+
+/// Coalesces concurrent requests sharing the same `key` into a single upstream network call.
+fn coalesce_text_request(
+    key: &str,
+    work: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    let waiter_rx = {
+        let mut map = inflight_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(waiters) = map.get_mut(key) {
+            let (tx, rx) = mpsc::channel();
+            waiters.push(tx);
+            Some(rx)
+        } else {
+            map.insert(key.to_string(), Vec::new());
+            None
+        }
+    };
+
+    if let Some(rx) = waiter_rx {
+        return rx
+            .recv()
+            .unwrap_or_else(|_| Err("合并请求等待结果失败".to_string()));
+    }
+
+    let result = work();
+
+    let waiters = {
+        let mut map = inflight_map().lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(key).unwrap_or_default()
+    };
+    for tx in waiters {
+        let _ = tx.send(result.clone());
+    }
+    result
+}
+
+// ============================================================================
+// Anti-403 HTTP Transport (OS-Native curl Primary + Direct/Proxy + CF Detection)
+// ============================================================================
+
+fn is_cf_challenge_body(status: u16, body: &str) -> bool {
+    if matches!(status, 403 | 429 | 503) {
+        return true;
+    }
+    let head: String = body.chars().take(1200).collect();
+    let low = head.to_ascii_lowercase();
+    low.contains("just a moment")
+        || low.contains("cf-browser-verification")
+        || low.contains("challenge-platform")
+        || low.contains("attention required! | cloudflare")
+        || low.contains("enable javascript and cookies to continue")
+}
+
+fn format_cf_blocked_err(
+    source_id: &str,
+    source_name: &str,
+    host: &str,
+    page_url: &str,
+    api_url: &str,
+    detail: &str,
+) -> String {
+    format!("{CF_BLOCKED_MARKER}|{source_id}|{source_name}|{host}|{page_url}|{api_url}|{detail}")
+}
+
+pub fn parse_cf_blocked_err(err: &str) -> Option<CfChallengeInfo> {
+    let rest = err.strip_prefix(CF_BLOCKED_MARKER)?.strip_prefix('|')?;
+    let mut parts = rest.splitn(6, '|');
+    let source_id = parts.next()?.to_string();
+    let source_name = parts.next()?.to_string();
+    let host = parts.next()?.to_string();
+    let page_url = parts.next()?.to_string();
+    let api_url = parts.next()?.to_string();
+    let detail = parts.next().unwrap_or_default().to_string();
+    Some(CfChallengeInfo {
+        source_id,
+        source_name,
+        host,
+        page_url,
+        api_url,
+        detail,
+    })
+}
+
+fn http_agent_direct(ua: &str) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(8))
-        .timeout_read(Duration::from_secs(15))
-        .user_agent(WIKI_UA)
+        .timeout_read(Duration::from_secs(14))
+        .user_agent(ua)
         .build()
 }
 
-/// Fetches JSON from Stardew Valley Wiki API with browser-compatible headers,
-/// automatically falling back to OS-native `curl` (macOS SecureTransport / Windows Schannel)
-/// whenever Cloudflare WAF blocks rustls TLS fingerprints with HTTP 403/429.
-fn fetch_wiki_json(url: &str, lang: WikiLang) -> Result<Value, String> {
-    let accept_lang = match lang {
-        WikiLang::Zh => "zh-CN,zh;q=0.9,en;q=0.8",
-        WikiLang::En => "en-US,en;q=0.9",
-    };
-    let referer = format!("{}/", lang.base_url());
-    let agent = http_agent();
-    let ureq_err = match agent
-        .get(url)
-        .set("Accept", "application/json, text/plain, */*")
-        .set("Accept-Language", accept_lang)
-        .set("Referer", &referer)
-        .call()
-    {
-        Ok(resp) => {
-            return resp
-                .into_json::<Value>()
-                .map_err(|e| format!("解析 Wiki JSON 失败: {e}"));
-        }
-        Err(e) => format!("{e}"),
-    };
+fn curl_fetch_raw(
+    url: &str,
+    accept: &str,
+    accept_lang: &str,
+    referer: &str,
+    use_proxy: bool,
+    proxy_url: &str,
+) -> Result<(u16, Vec<u8>), String> {
+    let host = url_host(url);
+    let session = load_cf_session(&host);
+    let ua = session
+        .as_ref()
+        .filter(|s| !s.user_agent.is_empty())
+        .map(|s| s.user_agent.as_str())
+        .unwrap_or(DEFAULT_WIKI_UA);
 
-    // Fallback: OS-native curl uses native system TLS stack & HTTP/2, bypassing 403 WAF blocks
     let mut cmd = std::process::Command::new("curl");
     #[cfg(target_os = "windows")]
     {
@@ -277,44 +763,240 @@ fn fetch_wiki_json(url: &str, lang: WikiLang) -> Result<Value, String> {
         cmd.creation_flags(0x0800_0000);
     }
     cmd.args([
-        "-fsSL",
+        "-sSL",
         "--compressed",
+        "--connect-timeout",
+        "8",
         "--max-time",
-        "12",
+        "14",
+        "-w",
+        "\n%{http_code}",
         "-A",
-        WIKI_UA,
+        ua,
         "-H",
-        "Accept: application/json, text/plain, */*",
+        &format!("Accept: {accept}"),
         "-H",
         &format!("Accept-Language: {accept_lang}"),
         "-H",
         &format!("Referer: {referer}"),
-        url,
+        "-H",
+        "Sec-Fetch-Dest: empty",
+        "-H",
+        "Sec-Fetch-Mode: cors",
+        "-H",
+        "Sec-Fetch-Site: same-origin",
     ]);
-    if let Ok(out) = cmd.output() {
-        if out.status.success() {
-            if let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) {
-                return Ok(val);
-            }
-        }
+
+    if let Some(ref sess) = session {
+        cmd.args(["-H", &format!("Cookie: {}", sess.cookie_header)]);
     }
 
-    Err(format!("无法连接 Stardew Valley Wiki API: {ureq_err}"))
+    if !use_proxy {
+        cmd.args(["--noproxy", "*"]);
+    } else if !proxy_url.trim().is_empty() {
+        cmd.args(["-x", proxy_url.trim()]);
+    }
+
+    cmd.arg(url);
+
+    let out = cmd.output().map_err(|e| format!("调用系统 curl 失败: {e}"))?;
+    if !out.status.success() && out.stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("curl 网络连接失败: {stderr}"));
+    }
+
+    // Split trailing `\n<http_code>`
+    let stdout = out.stdout;
+    let Some(nl_pos) = stdout.iter().rposition(|&b| b == b'\n') else {
+        return Err("curl 返回格式异常".to_string());
+    };
+    let code_str = std::str::from_utf8(&stdout[nl_pos + 1..]).unwrap_or_default().trim();
+    let status = code_str.parse::<u16>().unwrap_or(0);
+    let body = stdout[..nl_pos].to_vec();
+    if status == 0 {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("网络连接超时或中断: {stderr}"));
+    }
+    Ok((status, body))
 }
 
-/// Search Stardew Valley Wiki via MediaWiki OpenSearch + Search API (zero browser engine).
+fn fetch_json_with_source(
+    api_url: &str,
+    page_url: &str,
+    source: &WikiSource,
+    cfg: &WikiFetchConfig,
+) -> Result<Value, String> {
+    let host = source.host();
+    let cache_key = format!(
+        "{}|{}|{:?}",
+        source.id,
+        fnv1a_hex(api_url),
+        cfg.network_mode
+    );
+    let raw_text = coalesce_text_request(&cache_key, || {
+        pace_host_request(&host);
+        let accept_lang = match source.lang {
+            WikiLang::Zh => "zh-CN,zh;q=0.9,en;q=0.8",
+            WikiLang::En => "en-US,en;q=0.9",
+        };
+        let referer = format!("{}/", source.origin_base());
+
+        let attempts: Vec<bool> = match cfg.network_mode {
+            WikiNetworkMode::Direct => vec![false],
+            WikiNetworkMode::Proxy => vec![true],
+            WikiNetworkMode::Auto => vec![false, true],
+        };
+
+        let mut last_cf_detail: Option<String> = None;
+        let mut last_err = String::new();
+
+        for use_proxy in attempts {
+            match curl_fetch_raw(
+                api_url,
+                "application/json, text/plain, */*",
+                accept_lang,
+                &referer,
+                use_proxy,
+                &cfg.proxy_url,
+            ) {
+                Ok((status, bytes)) => {
+                    let body = String::from_utf8_lossy(&bytes).into_owned();
+                    if status == 200 && !is_cf_challenge_body(status, &body) {
+                        if serde_json::from_str::<Value>(&body).is_ok() {
+                            return Ok(body);
+                        }
+                    }
+                    if is_cf_challenge_body(status, &body) {
+                        invalidate_cf_session(&host);
+                        last_cf_detail = Some(format!(
+                            "HTTP {status}（{}通道触发 Cloudflare 防护）",
+                            if use_proxy { "代理" } else { "直连" }
+                        ));
+                    } else {
+                        last_err = format!("HTTP {status}");
+                    }
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
+        }
+
+        // Secondary fallback: pure-Rust ureq (useful when curl binary is missing)
+        if cfg.network_mode != WikiNetworkMode::Proxy {
+            let sess = load_cf_session(&host);
+            let ua = sess
+                .as_ref()
+                .filter(|s| !s.user_agent.is_empty())
+                .map(|s| s.user_agent.as_str())
+                .unwrap_or(DEFAULT_WIKI_UA);
+            let mut req = http_agent_direct(ua)
+                .get(api_url)
+                .set("Accept", "application/json, text/plain, */*")
+                .set("Accept-Language", accept_lang)
+                .set("Referer", &referer);
+            if let Some(ref s) = sess {
+                req = req.set("Cookie", &s.cookie_header);
+            }
+            match req.call() {
+                Ok(resp) => {
+                    if let Ok(txt) = resp.into_string() {
+                        if !is_cf_challenge_body(200, &txt)
+                            && serde_json::from_str::<Value>(&txt).is_ok()
+                        {
+                            return Ok(txt);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let es = format!("{e}");
+                    if es.contains("403") || es.contains("429") {
+                        last_cf_detail = Some(es);
+                    } else if last_err.is_empty() {
+                        last_err = es;
+                    }
+                }
+            }
+        }
+
+        if let Some(detail) = last_cf_detail {
+            return Err(format_cf_blocked_err(
+                &source.id,
+                &source.name,
+                &host,
+                page_url,
+                api_url,
+                &detail,
+            ));
+        }
+
+        Err(format!("无法连接 {} API: {last_err}", source.name))
+    })?;
+
+    serde_json::from_str::<Value>(&raw_text).map_err(|e| format!("解析 Wiki JSON 失败: {e}"))
+}
+
+/// Probes a custom MediaWiki API endpoint (`action=query&meta=siteinfo`) to validate reachability
+/// and auto-discover its site name and article base URL.
+pub fn probe_custom_wiki_source(
+    raw_api: &str,
+    cfg: &WikiFetchConfig,
+) -> Result<(String, String), String> {
+    let (api_url, fallback_base) = normalize_custom_wiki_urls(raw_api, "");
+    if api_url.is_empty() {
+        return Err("请填写有效的 MediaWiki api.php 地址".to_string());
+    }
+    let probe_url = format!("{api_url}?action=query&meta=siteinfo&format=json");
+    let tmp_source = WikiSource {
+        id: "probe".into(),
+        name: "自定义维基".into(),
+        short_tag: "自定义".into(),
+        api_url: api_url.clone(),
+        article_base_url: fallback_base.clone(),
+        lang: WikiLang::Zh,
+        builtin: false,
+        default_enabled: true,
+    };
+    let val = fetch_json_with_source(&probe_url, &fallback_base, &tmp_source, cfg)?;
+    let general = val
+        .get("query")
+        .and_then(|q| q.get("general"))
+        .ok_or_else(|| "目标地址未返回标准 MediaWiki siteinfo 数据".to_string())?;
+    let sitename = general
+        .get("sitename")
+        .and_then(|v| v.as_str())
+        .unwrap_or("自定义维基")
+        .to_string();
+    let base = general
+        .get("base")
+        .and_then(|v| v.as_str())
+        .and_then(|b| b.rsplit_once('/').map(|(prefix, _)| prefix.to_string()))
+        .unwrap_or(fallback_base);
+    Ok((sitename, base))
+}
+
+/// Backwards-compatible search helper for official Zh/En Stardew Wiki.
 pub fn search_wiki(lang: WikiLang, query: &str) -> Result<Vec<WikiSearchHit>, String> {
+    let source = find_wiki_source(lang.default_source_id(), &[]);
+    search_wiki_source(&source, query, &WikiFetchConfig::default())
+}
+
+pub fn search_wiki_source(
+    source: &WikiSource,
+    query: &str,
+    cfg: &WikiFetchConfig,
+) -> Result<Vec<WikiSearchHit>, String> {
     let q = query.trim();
     if q.is_empty() {
         return Ok(Vec::new());
     }
-    let url = format!(
-        "{}?action=query&list=search&srsearch={}&srlimit=12&utf8=1&format=json&formatversion=2",
-        lang.api_url(),
-        url_encode(q)
-    );
-    let resp: Value = fetch_wiki_json(&url, lang)?;
+    let url = source.search_api_url(q);
+    let page_url = source.article_base_url.clone();
+    let resp: Value = fetch_json_with_source(&url, &page_url, source, cfg)?;
+    Ok(parse_search_response(&resp, source))
+}
 
+fn parse_search_response(resp: &Value, source: &WikiSource) -> Vec<WikiSearchHit> {
     let mut hits = Vec::new();
     if let Some(arr) = resp
         .get("query")
@@ -333,43 +1015,19 @@ pub fn search_wiki(lang: WikiLang, query: &str) -> Result<Vec<WikiSearchHit>, St
                 .unwrap_or_default();
             if !title.is_empty() {
                 hits.push(WikiSearchHit {
+                    source_id: source.id.clone(),
+                    source_tag: source.short_tag.clone(),
                     title,
                     snippet: strip_html_tags(raw_snip),
                 });
             }
         }
     }
-
-    // Fallback to opensearch if full-text search returned empty
-    if hits.is_empty() {
-        let open_url = format!(
-            "{}?action=opensearch&search={}&limit=10&format=json",
-            lang.api_url(),
-            url_encode(q)
-        );
-        if let Ok(val) = fetch_wiki_json(&open_url, lang) {
-            if let Some(titles) = val.get(1).and_then(|v| v.as_array()) {
-                for t in titles {
-                    if let Some(s) = t.as_str() {
-                        hits.push(WikiSearchHit {
-                            title: s.to_string(),
-                            snippet: String::new(),
-                        });
-                    }
-                }
-            }
-        }
-    }
-    Ok(hits)
+    hits
 }
-
-/// Marker put in the error text when the wiki says the requested title does not exist,
-/// so the UI can turn it into a search instead of a dead end.
-pub const MISSING_TITLE_MARKER: &str = "[missingtitle]";
 
 /// Normalizes a page title the way MediaWiki treats it for lookups: trims, drops any
 /// `#anchor`, turns `_` into spaces, collapses runs of whitespace and ignores case.
-/// Plain titles normalize exactly as the cache key always did, so old cache files still hit.
 pub fn normalize_title_key(title: &str) -> String {
     let no_anchor = title.split('#').next().unwrap_or_default();
     no_anchor
@@ -385,6 +1043,11 @@ fn page_cache_path(root: &Path, lang: WikiLang, title: &str) -> PathBuf {
     root.join("pages").join(format!("{key}.json"))
 }
 
+fn source_page_cache_path(root: &Path, source: &WikiSource, title: &str) -> PathBuf {
+    let key = format!("{}_{}", source.id, fnv1a_hex(&normalize_title_key(title)));
+    root.join("pages").join(format!("{key}.json"))
+}
+
 fn read_cached_page(path: &Path) -> Option<WikiPage> {
     let raw = fs::read_to_string(path).ok()?;
     let mut page = serde_json::from_str::<WikiPage>(&raw).ok()?;
@@ -392,18 +1055,269 @@ fn read_cached_page(path: &Path) -> Option<WikiPage> {
     Some(page)
 }
 
+fn read_cached_page_for_source(root: &Path, source: &WikiSource, title: &str) -> Option<WikiPage> {
+    let primary = source_page_cache_path(root, source, title);
+    if let Some(mut p) = read_cached_page(&primary) {
+        p.source_id = source.id.clone();
+        p.source_tag = source.short_tag.clone();
+        return Some(p);
+    }
+    // Backwards compatibility with legacy `zh_<hash>.json` / `en_<hash>.json` cache files
+    if source.id == "stardew_zh" || source.id == "stardew_en" {
+        let legacy = page_cache_path(root, source.lang, title);
+        if let Some(mut p) = read_cached_page(&legacy) {
+            p.source_id = source.id.clone();
+            p.source_tag = source.short_tag.clone();
+            return Some(p);
+        }
+    }
+    None
+}
 
+#[cfg(test)]
 fn search_cache_path(root: &Path, lang: WikiLang, query: &str) -> PathBuf {
     let key = format!("{}_{}", lang.code(), fnv1a_hex(&normalize_title_key(query)));
     root.join("searches").join(format!("{key}.json"))
 }
 
-/// Search with a local cache in front: a query searched before answers from disk at once;
-/// the wiki is only asked for new queries, and a cached answer covers a failed request.
-pub fn search_wiki_cached(lang: WikiLang, query: &str) -> Result<Vec<WikiSearchHit>, String> {
-    search_wiki_cached_with(&wiki_cache_root(), lang, query, |q| search_wiki(lang, q))
+fn source_search_cache_path(root: &Path, source: &WikiSource, query: &str) -> PathBuf {
+    let key = format!("{}_{}", source.id, fnv1a_hex(&normalize_title_key(query)));
+    root.join("searches").join(format!("{key}.json"))
 }
 
+fn update_local_index(root: &Path, page: &WikiPage) {
+    let path = root.join("local_index.json");
+    let mut entries: Vec<LocalIndexEntry> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let norm = normalize_title_key(&page.title);
+    entries.retain(|e| !(e.source_id == page.source_id && normalize_title_key(&e.title) == norm));
+    let snippet = page
+        .blocks
+        .iter()
+        .find_map(|b| match b {
+            WikiBlock::Paragraph { inlines } => {
+                let txt: String = inlines
+                    .iter()
+                    .map(|i| match i {
+                        WikiInline::Text { text }
+                        | WikiInline::Bold { text }
+                        | WikiInline::Italic { text }
+                        | WikiInline::Code { text }
+                        | WikiInline::Link { text, .. } => text.as_str(),
+                        WikiInline::InlineImage { .. } => "",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let trimmed = txt.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.chars().take(90).collect::<String>())
+                }
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    entries.insert(
+        0,
+        LocalIndexEntry {
+            source_id: page.source_id.clone(),
+            source_tag: page.source_tag.clone(),
+            title: page.title.clone(),
+            display_title: page.display_title.clone(),
+            snippet,
+        },
+    );
+    entries.truncate(500);
+    if let Ok(raw) = serde_json::to_string(&entries) {
+        let _ = fs::write(&path, raw);
+    }
+}
+
+pub fn search_local_cache_index(
+    root: &Path,
+    query: &str,
+    allowed_sources: &[WikiSource],
+) -> Vec<WikiSearchHit> {
+    let q = normalize_title_key(query);
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let allowed: HashSet<&str> = allowed_sources.iter().map(|s| s.id.as_str()).collect();
+    let entries: Vec<LocalIndexEntry> = fs::read_to_string(root.join("local_index.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    entries
+        .into_iter()
+        .filter(|e| {
+            (allowed.is_empty() || allowed.contains(e.source_id.as_str()))
+                && (normalize_title_key(&e.title).contains(&q)
+                    || normalize_title_key(&e.display_title).contains(&q)
+                    || e.snippet.to_lowercase().contains(&q))
+        })
+        .take(16)
+        .map(|e| WikiSearchHit {
+            source_id: e.source_id,
+            source_tag: e.source_tag,
+            title: e.title,
+            snippet: e.snippet,
+        })
+        .collect()
+}
+
+/// Groups search hits from multiple Wiki sources by normalized title, merging identical titles
+/// so the user can choose which Wiki source's version to view inside the entry.
+pub fn merge_search_hits(hits: Vec<WikiSearchHit>) -> Vec<AggregatedSearchGroup> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: HashMap<String, AggregatedSearchGroup> = HashMap::new();
+
+    for hit in hits {
+        let key = normalize_title_key(&hit.title);
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(group) = map.get_mut(&key) {
+            if !group.variants.iter().any(|v| v.source_id == hit.source_id) {
+                group.variants.push(hit);
+            }
+        } else {
+            order.push(key.clone());
+            map.insert(
+                key.clone(),
+                AggregatedSearchGroup {
+                    display_title: hit.title.clone(),
+                    normalized_key: key,
+                    variants: vec![hit],
+                },
+            );
+        }
+    }
+
+    order.into_iter().filter_map(|k| map.remove(&k)).collect()
+}
+
+pub fn search_wiki_source_cached(
+    source: &WikiSource,
+    query: &str,
+    cfg: &WikiFetchConfig,
+) -> Result<Vec<WikiSearchHit>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = wiki_cache_root();
+    let path = source_search_cache_path(&root, source, q);
+    if let Some(hits) = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<WikiSearchHit>>(&raw).ok())
+        .filter(|h| !h.is_empty())
+    {
+        return Ok(hits);
+    }
+    let hits = search_wiki_source(source, q, cfg)?;
+    if !hits.is_empty() {
+        if let Ok(raw) = serde_json::to_string(&hits) {
+            let _ = fs::create_dir_all(root.join("searches"));
+            let _ = fs::write(&path, raw);
+        }
+    }
+    Ok(hits)
+}
+
+/// Parallel multi-source search with automatic per-source CF isolation, title merging, and offline fallback.
+pub fn search_sources_aggregated(
+    sources: &[WikiSource],
+    query: &str,
+    cfg: &WikiFetchConfig,
+) -> AggregatedSearchOutcome {
+    let q = query.trim();
+    if q.is_empty() || sources.is_empty() {
+        return AggregatedSearchOutcome {
+            groups: Vec::new(),
+            cf_blocked: Vec::new(),
+            from_local_index: false,
+            error: None,
+        };
+    }
+
+    let handles: Vec<_> = sources
+        .iter()
+        .cloned()
+        .map(|src| {
+            let q_owned = q.to_string();
+            let cfg_owned = cfg.clone();
+            thread::spawn(move || {
+                let res = search_wiki_source_cached(&src, &q_owned, &cfg_owned);
+                (src, res)
+            })
+        })
+        .collect();
+
+    let mut all_hits: Vec<WikiSearchHit> = Vec::new();
+    let mut cf_blocked: Vec<CfChallengeInfo> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for h in handles {
+        if let Ok((_src, res)) = h.join() {
+            match res {
+                Ok(hits) => all_hits.extend(hits),
+                Err(e) => {
+                    if let Some(cf) = parse_cf_blocked_err(&e) {
+                        cf_blocked.push(cf);
+                    } else {
+                        errors.push(e);
+                    }
+                }
+            }
+        }
+    }
+
+    if !all_hits.is_empty() {
+        return AggregatedSearchOutcome {
+            groups: merge_search_hits(all_hits),
+            cf_blocked,
+            from_local_index: false,
+            error: None,
+        };
+    }
+
+    // Offline / all-blocked fallback: check local cached page index
+    let local_hits = search_local_cache_index(&wiki_cache_root(), q, sources);
+    if !local_hits.is_empty() {
+        return AggregatedSearchOutcome {
+            groups: merge_search_hits(local_hits),
+            cf_blocked,
+            from_local_index: true,
+            error: None,
+        };
+    }
+
+    let err_msg = if !cf_blocked.is_empty() {
+        let first = &cf_blocked[0];
+        Some(format_cf_blocked_err(
+            &first.source_id,
+            &first.source_name,
+            &first.host,
+            &first.page_url,
+            &first.api_url,
+            &first.detail,
+        ))
+    } else {
+        errors.into_iter().next()
+    };
+
+    AggregatedSearchOutcome {
+        groups: Vec::new(),
+        cf_blocked,
+        from_local_index: false,
+        error: err_msg,
+    }
+}
+
+#[cfg(test)]
 fn search_wiki_cached_with(
     root: &Path,
     lang: WikiLang,
@@ -419,7 +1333,7 @@ fn search_wiki_cached_with(
         .ok()
         .and_then(|raw| serde_json::from_str::<Vec<WikiSearchHit>>(&raw).ok())
         .filter(|hits| !hits.is_empty());
-    if let Some(hits) = cached.clone() {
+    if let Some(hits) = cached {
         return Ok(hits);
     }
     match search(q) {
@@ -436,21 +1350,69 @@ fn search_wiki_cached_with(
     }
 }
 
-/// Fetch a Stardew Valley Wiki page via MediaWiki `action=parse` API with local JSON disk caching.
-///
-/// A page that was opened before always opens from the local cache, whatever its age; only
-/// `force_refresh` (the 刷新 button) goes back to the wiki. If the wiki can't be reached or
-/// answers with an error, any cached copy is shown instead of an error.
+/// Backwards-compatible page fetch for official Zh/En wiki.
 pub fn fetch_wiki_page(
     lang: WikiLang,
     title: &str,
     force_refresh: bool,
 ) -> Result<WikiPage, String> {
-    fetch_wiki_page_with(&wiki_cache_root(), lang, title, force_refresh, |url| {
-        fetch_wiki_json(url, lang)
-    })
+    let source = find_wiki_source(lang.default_source_id(), &[]);
+    fetch_wiki_page_for_source(&source, title, force_refresh, &WikiFetchConfig::default())
 }
 
+pub fn fetch_wiki_page_for_source(
+    source: &WikiSource,
+    title: &str,
+    force_refresh: bool,
+    cfg: &WikiFetchConfig,
+) -> Result<WikiPage, String> {
+    let root = wiki_cache_root();
+    let clean_title = title.split('#').next().unwrap_or_default().trim().replace('_', " ");
+    let clean_title = if clean_title.is_empty() {
+        source.lang.default_home_page().replace('_', " ")
+    } else {
+        clean_title
+    };
+
+    if !force_refresh {
+        if let Some(cached) = read_cached_page_for_source(&root, source, &clean_title) {
+            return Ok(cached);
+        }
+    }
+
+    let api_url = source.page_api_url(&clean_title);
+    let page_url = source.article_url(&clean_title);
+    let fetched = fetch_json_with_source(&api_url, &page_url, source, cfg)
+        .and_then(|resp| parse_page_response_for_source(&resp, source, &clean_title, false));
+
+    let page = match fetched {
+        Ok(page) => page,
+        Err(e) => {
+            if let Some(cached) = read_cached_page_for_source(&root, source, &clean_title) {
+                return Ok(cached);
+            }
+            return Err(e);
+        }
+    };
+
+    save_page_to_disk_cache(&root, source, &clean_title, &page);
+    Ok(page)
+}
+
+fn save_page_to_disk_cache(root: &Path, source: &WikiSource, requested_title: &str, page: &WikiPage) {
+    if let Ok(serialized) = serde_json::to_string(page) {
+        let _ = fs::create_dir_all(root.join("pages"));
+        let cache_path = source_page_cache_path(root, source, requested_title);
+        let _ = fs::write(&cache_path, &serialized);
+        let canonical_path = source_page_cache_path(root, source, &page.title);
+        if canonical_path != cache_path {
+            let _ = fs::write(&canonical_path, &serialized);
+        }
+        update_local_index(root, page);
+    }
+}
+
+#[allow(dead_code)]
 fn fetch_wiki_page_with(
     root: &Path,
     lang: WikiLang,
@@ -458,6 +1420,7 @@ fn fetch_wiki_page_with(
     force_refresh: bool,
     fetch_json: impl Fn(&str) -> Result<Value, String>,
 ) -> Result<WikiPage, String> {
+    let source = find_wiki_source(lang.default_source_id(), &[]);
     let clean_title = title.split('#').next().unwrap_or_default().trim().replace('_', " ");
     let clean_title = if clean_title.is_empty() {
         lang.default_home_page().replace('_', " ")
@@ -473,17 +1436,12 @@ fn fetch_wiki_page_with(
         }
     }
 
-    let url = format!(
-        "{}?action=parse&page={}&prop=text%7Cdisplaytitle%7Csections%7Clanglinks&redirects=1&disableeditsection=1&disabletoc=1&format=json&formatversion=2",
-        lang.api_url(),
-        url_encode(&clean_title)
-    );
-
-    let fetched = fetch_json(&url).and_then(|resp| parse_page_response(&resp, lang, &clean_title));
+    let url = source.page_api_url(&clean_title);
+    let fetched = fetch_json(&url)
+        .and_then(|resp| parse_page_response_for_source(&resp, &source, &clean_title, false));
     let page = match fetched {
         Ok(page) => page,
         Err(e) => {
-            // Offline / rate-limited / API hiccup: a copy we already have beats an error.
             if let Some(cached) = read_cached_page(&cache_path) {
                 return Ok(cached);
             }
@@ -494,8 +1452,6 @@ fn fetch_wiki_page_with(
     if let Ok(serialized) = serde_json::to_string(&page) {
         let _ = fs::create_dir_all(root.join("pages"));
         let _ = fs::write(&cache_path, &serialized);
-        // Also file it under the title the wiki redirected to, so opening it by that name
-        // (links, the language switch, the refresh button) finds it in the cache too.
         let canonical_path = page_cache_path(root, lang, &page.title);
         if canonical_path != cache_path {
             let _ = fs::write(&canonical_path, &serialized);
@@ -505,7 +1461,12 @@ fn fetch_wiki_page_with(
     Ok(page)
 }
 
-fn parse_page_response(resp: &Value, lang: WikiLang, clean_title: &str) -> Result<WikiPage, String> {
+pub fn parse_page_response_for_source(
+    resp: &Value,
+    source: &WikiSource,
+    clean_title: &str,
+    via_webview: bool,
+) -> Result<WikiPage, String> {
     let clean_title = clean_title.to_string();
     if let Some(err) = resp.get("error") {
         let code = err.get("code").and_then(|v| v.as_str()).unwrap_or_default();
@@ -581,19 +1542,23 @@ fn parse_page_response(resp: &Value, lang: WikiLang, clean_title: &str) -> Resul
         }
     }
 
-    let (infobox, blocks, image_urls) = parse_mediawiki_html(html, lang);
+    let origin_base = source.origin_base();
+    let (infobox, blocks, image_urls) = parse_mediawiki_html_with_base(html, &origin_base);
 
     let page = WikiPage {
-        lang,
+        lang: source.lang,
+        source_id: source.id.clone(),
+        source_tag: source.short_tag.clone(),
         title: canonical_title.clone(),
         display_title: if display_title.is_empty() {
             canonical_title.clone()
         } else {
             display_title
         },
-        source_url: format!("{}/{}", lang.base_url(), url_encode(&canonical_title.replace(' ', "_"))),
+        source_url: source.article_url(&canonical_title),
         fetched_at: now_unix_secs(),
         from_cache: false,
+        via_webview,
         infobox,
         sections,
         blocks,
@@ -604,14 +1569,20 @@ fn parse_page_response(resp: &Value, lang: WikiLang, clean_title: &str) -> Resul
     Ok(page)
 }
 
-/// Download & locally cache a Wiki image by URL (returns raw bytes + local path).
+/// Download & locally cache a Wiki image by URL (supports direct/proxy, curl + CF cookies).
 pub fn fetch_or_load_cached_image(url: &str) -> Result<(Vec<u8>, PathBuf), String> {
+    fetch_or_load_cached_image_with_cfg(url, &WikiFetchConfig::default())
+}
+
+pub fn fetch_or_load_cached_image_with_cfg(
+    url: &str,
+    cfg: &WikiFetchConfig,
+) -> Result<(Vec<u8>, PathBuf), String> {
     let key = fnv1a_hex(url);
-    let ext = if url.to_ascii_lowercase().ends_with(".jpg")
-        || url.to_ascii_lowercase().ends_with(".jpeg")
-    {
+    let low = url.to_ascii_lowercase();
+    let ext = if low.ends_with(".jpg") || low.ends_with(".jpeg") {
         "jpg"
-    } else if url.to_ascii_lowercase().ends_with(".gif") {
+    } else if low.ends_with(".gif") {
         "gif"
     } else {
         "png"
@@ -628,38 +1599,82 @@ pub fn fetch_or_load_cached_image(url: &str) -> Result<(Vec<u8>, PathBuf), Strin
         }
     }
 
-    let agent = http_agent();
-    let resp = agent
-        .get(url)
-        .call()
-        .map_err(|e| format!("拉取图片失败: {e}"))?;
-    let mut bytes = Vec::new();
-    use std::io::Read;
-    resp.into_reader()
-        .take(8 * 1024 * 1024)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("读取图片流失败: {e}"))?;
-    let _ = fs::write(&path, &bytes);
-    Ok((bytes, path))
+    let host = url_host(url);
+    pace_host_request(&host);
+    let referer = format!("https://{host}/");
+    let attempts: Vec<bool> = match cfg.network_mode {
+        WikiNetworkMode::Direct => vec![false],
+        WikiNetworkMode::Proxy => vec![true],
+        WikiNetworkMode::Auto => vec![false, true],
+    };
+
+    for use_proxy in attempts {
+        if let Ok((status, bytes)) = curl_fetch_raw(
+            url,
+            "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            "zh-CN,zh;q=0.9,en;q=0.8",
+            &referer,
+            use_proxy,
+            &cfg.proxy_url,
+        ) {
+            if status == 200 && !bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024 {
+                let _ = fs::write(&path, &bytes);
+                return Ok((bytes, path));
+            }
+        }
+    }
+
+    if cfg.network_mode != WikiNetworkMode::Proxy {
+        let agent = http_agent_direct(DEFAULT_WIKI_UA);
+        if let Ok(resp) = agent.get(url).set("Referer", &referer).call() {
+            let mut bytes = Vec::new();
+            use std::io::Read;
+            if resp
+                .into_reader()
+                .take(8 * 1024 * 1024)
+                .read_to_end(&mut bytes)
+                .is_ok()
+                && !bytes.is_empty()
+            {
+                let _ = fs::write(&path, &bytes);
+                return Ok((bytes, path));
+            }
+        }
+    }
+
+    Err("拉取图片失败".to_string())
 }
 
+#[allow(dead_code)]
 pub fn resolve_media_url(src: &str, lang: WikiLang) -> String {
+    resolve_media_url_with_base(src, lang.base_url())
+}
+
+pub fn resolve_media_url_with_base(src: &str, base_url: &str) -> String {
     let s = src.trim();
+    let base = base_url.trim_end_matches('/');
     if s.starts_with("https://") || s.starts_with("http://") {
         s.to_string()
     } else if s.starts_with("//") {
         format!("https:{s}")
     } else if s.starts_with('/') {
-        format!("{}{}", lang.base_url(), s)
+        format!("{base}{s}")
     } else {
-        format!("{}/{}", lang.base_url(), s)
+        format!("{base}/{s}")
     }
 }
 
-/// Pure-Rust MediaWiki HTML → structured rich-text AST parser (zero Chromium/WebView).
+#[cfg(test)]
 pub fn parse_mediawiki_html(
     html: &str,
     lang: WikiLang,
+) -> (Option<WikiInfobox>, Vec<WikiBlock>, Vec<String>) {
+    parse_mediawiki_html_with_base(html, lang.base_url())
+}
+
+pub fn parse_mediawiki_html_with_base(
+    html: &str,
+    base_url: &str,
 ) -> (Option<WikiInfobox>, Vec<WikiBlock>, Vec<String>) {
     let cleaned = strip_noise_elements(html);
     let mut infobox: Option<WikiInfobox> = None;
@@ -678,7 +1693,7 @@ pub fn parse_mediawiki_html(
     if let Some((start, end, table_html)) = extract_first_table_matching(&body, |tag| {
         tag.contains("infoboxtable") || tag.contains("infobox")
     }) {
-        let ib = parse_infobox_table(&table_html, lang);
+        let ib = parse_infobox_table(&table_html, base_url);
         if let Some(ref u) = ib.image_url {
             register_img(u.clone());
         }
@@ -727,7 +1742,7 @@ pub fn parse_mediawiki_html(
             }
             "p" => {
                 if let Some((inner, next_pos)) = extract_balanced_tag(&body, lt, "p") {
-                    let inlines = parse_inlines(&inner, lang, &mut register_img);
+                    let inlines = parse_inlines(&inner, base_url, &mut register_img);
                     if !inlines.is_empty() {
                         blocks.push(WikiBlock::Paragraph { inlines });
                     }
@@ -738,7 +1753,7 @@ pub fn parse_mediawiki_html(
             "ul" | "ol" => {
                 if let Some((inner, next_pos)) = extract_balanced_tag(&body, lt, &tag_lower) {
                     let ordered = tag_lower == "ol";
-                    let items = parse_list_items(&inner, lang, &mut register_img);
+                    let items = parse_list_items(&inner, base_url, &mut register_img);
                     if !items.is_empty() {
                         blocks.push(WikiBlock::List { ordered, items });
                     }
@@ -773,7 +1788,7 @@ pub fn parse_mediawiki_html(
             "figure" => {
                 if let Some((inner, next_pos)) = extract_balanced_tag(&body, lt, "figure") {
                     if let Some((src, alt)) = extract_first_img(&inner) {
-                        let url = resolve_media_url(&src, lang);
+                        let url = resolve_media_url_with_base(&src, base_url);
                         register_img(url.clone());
                         let caption = extract_tag_text(&inner, "figcaption");
                         blocks.push(WikiBlock::Image { url, alt, caption });
@@ -873,13 +1888,13 @@ fn extract_first_table_matching(
     None
 }
 
-fn parse_infobox_table(table_inner: &str, lang: WikiLang) -> WikiInfobox {
+fn parse_infobox_table(table_inner: &str, base_url: &str) -> WikiInfobox {
     let mut title = String::new();
     let mut image_url = None;
     let mut rows = Vec::new();
 
     if let Some((src, _)) = extract_first_img(table_inner) {
-        image_url = Some(resolve_media_url(&src, lang));
+        image_url = Some(resolve_media_url_with_base(&src, base_url));
     }
 
     let mut pos = 0;
@@ -965,7 +1980,7 @@ fn extract_cells(tr_inner: &str) -> Vec<(bool, String)> {
 
 fn parse_list_items(
     list_inner: &str,
-    lang: WikiLang,
+    base_url: &str,
     register_img: &mut impl FnMut(String),
 ) -> Vec<Vec<WikiInline>> {
     let mut items = Vec::new();
@@ -976,7 +1991,7 @@ fn parse_list_items(
         let Some((inner, next_pos)) = extract_balanced_tag(list_inner, start, "li") else {
             break;
         };
-        let inlines = parse_inlines(&inner, lang, register_img);
+        let inlines = parse_inlines(&inner, base_url, register_img);
         if !inlines.is_empty() {
             items.push(inlines);
         }
@@ -990,7 +2005,7 @@ fn parse_list_items(
 
 fn parse_inlines(
     html: &str,
-    lang: WikiLang,
+    base_url: &str,
     register_img: &mut impl FnMut(String),
 ) -> Vec<WikiInline> {
     let mut out = Vec::new();
@@ -1059,7 +2074,7 @@ fn parse_inlines(
                     let href = extract_attr(tag_content, "href").unwrap_or_default();
                     if let Some((inner, next_pos)) = extract_balanced_tag(html, lt, "a") {
                         if let Some((src, alt)) = extract_first_img(&inner) {
-                            let url = resolve_media_url(&src, lang);
+                            let url = resolve_media_url_with_base(&src, base_url);
                             register_img(url.clone());
                             out.push(WikiInline::InlineImage { url, alt });
                         }
@@ -1088,7 +2103,7 @@ fn parse_inlines(
                 "img" => {
                     if let Some(src) = extract_attr(tag_content, "src") {
                         let alt = extract_attr(tag_content, "alt").unwrap_or_default();
-                        let url = resolve_media_url(&src, lang);
+                        let url = resolve_media_url_with_base(&src, base_url);
                         register_img(url.clone());
                         out.push(WikiInline::InlineImage { url, alt });
                     }
@@ -1118,8 +2133,17 @@ fn parse_internal_wiki_href(href: &str) -> Option<String> {
     if !href.starts_with('/') || href.starts_with("//") || href.starts_with("/mediawiki/") {
         return None;
     }
-    let path = href.trim_start_matches('/').split('#').next().unwrap_or_default();
-    if path.is_empty() || path.contains(':') && path.starts_with("Special:") {
+    let raw_path = href.trim_start_matches('/').split('#').next().unwrap_or_default();
+    let raw_path = raw_path.split('?').next().unwrap_or_default();
+    let path = raw_path
+        .strip_prefix("wiki/")
+        .or_else(|| raw_path.strip_prefix("stardewvalley/"))
+        .unwrap_or(raw_path);
+    if path.is_empty()
+        || path.starts_with("Special:")
+        || path.starts_with("File:")
+        || path.starts_with("index.php")
+    {
         return None;
     }
     let decoded = url_decode(path).replace('_', " ");
@@ -1221,60 +2245,86 @@ fn normalize_inline_space(s: &str) -> String {
     out
 }
 
-/// Async manager for egui native Wiki tab (non-blocking search, page fetch, and image decoding).
-/// What the article view should draw for one wiki image.
+
+/// Async manager for egui native Wiki tab (non-blocking multi-source search, page fetch,
+/// bounded image queue, and OS-native WebView closed-loop Cloudflare verification).
 pub enum WikiImageState {
     Ready(egui::TextureHandle),
     Loading,
     Failed,
 }
 
-/// Most pages kept in memory for instant back/forward and re-opening in one session.
 const MEM_PAGE_CAP: usize = 64;
-/// GPU texture cap for wiki images (least recently drawn are dropped first).
 const TEXTURE_CAP: usize = 48;
 
-type PageResult = (String, Result<WikiPage, String>);
+type PageResult = (String, String, Result<WikiPage, String>);
+
+struct WebViewTaskResult {
+    source: WikiSource,
+    title: Option<String>,
+    is_search: bool,
+    res: Result<WebViewFetchResult, String>,
+}
 
 pub struct WikiManager {
     pub lang: WikiLang,
+    pub active_source_id: String,
     pub query: String,
-    pub search_hits: Vec<WikiSearchHit>,
+    pub search_groups: Vec<AggregatedSearchGroup>,
+    pub search_cf_warnings: Vec<CfChallengeInfo>,
     pub searching: bool,
     pub current_page: Option<WikiPage>,
+    /// Available versions of the currently viewed entry across different Wiki sources.
+    pub current_variants: Vec<WikiPageVariant>,
     pub loading_page: bool,
+    pub webview_verifying: bool,
+    pub pending_cf: Option<CfChallengeInfo>,
     pub last_error: Option<String>,
-    /// A friendly, non-alarming note (e.g. "no such entry, searched for you instead").
     pub notice: Option<String>,
-    pub history: Vec<(WikiLang, String)>,
+    pub history: Vec<(String, String)>,
     pub history_idx: Option<usize>,
     pub textures: HashMap<String, egui::TextureHandle>,
     texture_last_used: HashMap<String, u64>,
     frame: u64,
     in_flight_images: HashSet<String>,
+    pending_images: VecDeque<String>,
     failed_images: HashSet<String>,
     mem_pages: HashMap<String, WikiPage>,
     mem_order: Vec<String>,
-    search_rx: Option<Receiver<Result<Vec<WikiSearchHit>, String>>>,
+    fetch_cfg: WikiFetchConfig,
+    display_mode: WikiDisplayMode,
+    active_sources: Vec<WikiSource>,
+    all_custom_sources: Vec<CustomWikiSource>,
+    search_rx: Option<Receiver<AggregatedSearchOutcome>>,
     page_rx: Option<Receiver<PageResult>>,
+    webview_rx: Option<Receiver<WebViewTaskResult>>,
     img_tx: mpsc::Sender<(String, Option<egui::ColorImage>)>,
     img_rx: Receiver<(String, Option<egui::ColorImage>)>,
 }
 
-fn mem_key(lang: WikiLang, title: &str) -> String {
-    format!("{}|{}", lang.code(), normalize_title_key(title))
+fn mem_key(source_id: &str, title: &str) -> String {
+    format!("{source_id}|{}", normalize_title_key(title))
 }
 
 impl WikiManager {
     pub fn new(initial_lang: WikiLang) -> Self {
         let (img_tx, img_rx) = mpsc::channel();
+        let active_sources = builtin_wiki_sources()
+            .into_iter()
+            .filter(|s| s.default_enabled)
+            .collect();
         Self {
             lang: initial_lang,
+            active_source_id: initial_lang.default_source_id().to_string(),
             query: String::new(),
-            search_hits: Vec::new(),
+            search_groups: Vec::new(),
+            search_cf_warnings: Vec::new(),
             searching: false,
             current_page: None,
+            current_variants: Vec::new(),
             loading_page: false,
+            webview_verifying: false,
+            pending_cf: None,
             last_error: None,
             notice: None,
             history: Vec::new(),
@@ -1283,40 +2333,89 @@ impl WikiManager {
             texture_last_used: HashMap::new(),
             frame: 0,
             in_flight_images: HashSet::new(),
+            pending_images: VecDeque::new(),
             failed_images: HashSet::new(),
             mem_pages: HashMap::new(),
             mem_order: Vec::new(),
+            fetch_cfg: WikiFetchConfig::default(),
+            display_mode: WikiDisplayMode::Aggregate,
+            active_sources,
+            all_custom_sources: Vec::new(),
             search_rx: None,
             page_rx: None,
+            webview_rx: None,
             img_tx,
             img_rx,
         }
     }
 
+    /// Synchronizes runtime Wiki network/source settings from `AppConfig`.
+    pub fn sync_config(&mut self, cfg: &AppConfig) {
+        self.fetch_cfg = WikiFetchConfig::from_app_config(cfg);
+        self.display_mode = cfg.wiki_display_mode;
+        self.all_custom_sources = cfg.wiki_custom_sources.clone();
+        self.active_sources = active_wiki_sources(cfg);
+        if !self.active_sources.iter().any(|s| s.id == self.active_source_id) {
+            if let Some(first) = self.active_sources.first() {
+                self.active_source_id = first.id.clone();
+                self.lang = first.lang;
+            }
+        }
+    }
+
+    pub fn active_sources(&self) -> &[WikiSource] {
+        &self.active_sources
+    }
+
+    pub fn current_source(&self) -> WikiSource {
+        find_wiki_source(&self.active_source_id, &self.all_custom_sources)
+    }
+
+    pub fn clear_memory_cache(&mut self) {
+        self.mem_pages.clear();
+        self.mem_order.clear();
+        self.failed_images.clear();
+        self.pending_images.clear();
+    }
+
     pub fn trigger_search(&mut self) {
         let q = self.query.trim().to_string();
         if q.is_empty() {
-            self.search_hits.clear();
+            self.search_groups.clear();
+            self.search_cf_warnings.clear();
             return;
         }
-        let lang = self.lang;
+        let sources = match self.display_mode {
+            WikiDisplayMode::Aggregate => self.active_sources.clone(),
+            WikiDisplayMode::Selected => {
+                if self.active_sources.is_empty() {
+                    vec![self.current_source()]
+                } else {
+                    self.active_sources.clone()
+                }
+            }
+        };
+        let cfg = self.fetch_cfg.clone();
         let (tx, rx) = mpsc::channel();
         self.searching = true;
+        self.last_error = None;
+        self.pending_cf = None;
         self.search_rx = Some(rx);
         thread::spawn(move || {
-            let _ = tx.send(search_wiki_cached(lang, &q));
+            let _ = tx.send(search_sources_aggregated(&sources, &q, &cfg));
         });
     }
 
-    /// True when this title was opened before (this session or any earlier one).
     pub fn has_cached_page(&self, lang: WikiLang, title: &str) -> bool {
-        self.mem_pages.contains_key(&mem_key(lang, title))
+        let src = find_wiki_source(&self.active_source_id, &self.all_custom_sources);
+        self.mem_pages.contains_key(&mem_key(&src.id, title))
+            || read_cached_page_for_source(&wiki_cache_root(), &src, title).is_some()
             || page_cache_path(&wiki_cache_root(), lang, title).is_file()
     }
 
     fn remember_page(&mut self, requested_title: &str, page: &WikiPage) {
         for title in [requested_title, page.title.as_str()] {
-            let key = mem_key(page.lang, title);
+            let key = mem_key(&page.source_id, title);
             if !self.mem_pages.contains_key(&key) {
                 self.mem_order.push(key.clone());
             }
@@ -1329,27 +2428,50 @@ impl WikiManager {
     }
 
     fn show_page(&mut self, page: WikiPage) {
+        self.active_source_id = page.source_id.clone();
+        self.lang = page.lang;
         let imgs = page.image_urls.clone();
         self.current_page = Some(page);
-        for u in imgs.into_iter().take(24) {
+        for u in imgs.into_iter().take(16) {
             self.ensure_image_loaded(&u);
         }
     }
 
     pub fn open_page(&mut self, lang: WikiLang, title: String, force_refresh: bool, push_history: bool) {
-        self.lang = lang;
+        let source_id = if self.current_source().lang == lang {
+            self.active_source_id.clone()
+        } else {
+            lang.default_source_id().to_string()
+        };
+        self.open_page_in_source(&source_id, title, force_refresh, push_history, None);
+    }
+
+    pub fn open_page_in_source(
+        &mut self,
+        source_id: &str,
+        title: String,
+        force_refresh: bool,
+        push_history: bool,
+        variants: Option<Vec<WikiPageVariant>>,
+    ) {
+        let source = find_wiki_source(source_id, &self.all_custom_sources);
+        self.active_source_id = source.id.clone();
+        self.lang = source.lang;
         self.last_error = None;
+        self.pending_cf = None;
         self.notice = None;
+        if let Some(v) = variants {
+            self.current_variants = v;
+        }
         if push_history {
             if let Some(idx) = self.history_idx {
                 self.history.truncate(idx + 1);
             }
-            self.history.push((lang, title.clone()));
+            self.history.push((source.id.clone(), title.clone()));
             self.history_idx = Some(self.history.len() - 1);
         }
-        // Opened before in this session: show it at once, no loading screen, no request.
         if !force_refresh {
-            if let Some(page) = self.mem_pages.get(&mem_key(lang, &title)).cloned() {
+            if let Some(page) = self.mem_pages.get(&mem_key(&source.id, &title)).cloned() {
                 self.page_rx = None;
                 self.loading_page = false;
                 self.show_page(page);
@@ -1357,11 +2479,64 @@ impl WikiManager {
             }
         }
         self.loading_page = true;
+        let cfg = self.fetch_cfg.clone();
+        let fallback_sources: Vec<WikiSource> = if self.display_mode == WikiDisplayMode::Aggregate && !force_refresh {
+            self.active_sources
+                .iter()
+                .filter(|s| s.id != source.id && s.lang == source.lang)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let (tx, rx) = mpsc::channel();
         self.page_rx = Some(rx);
         thread::spawn(move || {
-            let res = fetch_wiki_page(lang, &title, force_refresh);
-            let _ = tx.send((title, res));
+            let res = fetch_wiki_page_for_source(&source, &title, force_refresh, &cfg);
+            // Silent cross-source failover: if primary source hits CF 403, try same-language sibling source
+            if let Err(ref e) = res {
+                if parse_cf_blocked_err(e).is_some() {
+                    for alt in fallback_sources {
+                        if let Ok(alt_page) = fetch_wiki_page_for_source(&alt, &title, false, &cfg) {
+                            let _ = tx.send((
+                                title,
+                                format!(
+                                    "「{}」触发 Cloudflare 防护，已自动切换展示「{}」版本",
+                                    source.short_tag, alt.short_tag
+                                ),
+                                Ok(alt_page),
+                            ));
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = tx.send((title, String::new(), res));
+        });
+    }
+
+    /// Launches OS-native WebView closed-loop Cloudflare verification, fetches API JSON
+    /// directly inside the WebView, and routes the result back to native egui rendering.
+    pub fn start_webview_verify(&mut self, challenge: CfChallengeInfo, title: Option<String>, is_search: bool) {
+        if self.webview_verifying {
+            return;
+        }
+        let source = find_wiki_source(&challenge.source_id, &self.all_custom_sources);
+        self.webview_verifying = true;
+        self.notice = Some(format!(
+            "已拉起系统原生 WebView 打开「{}」，完成人机验证后将自动抓取并回传渲染…",
+            source.name
+        ));
+        let (tx, rx) = mpsc::channel();
+        self.webview_rx = Some(rx);
+        thread::spawn(move || {
+            let res = fetch_via_native_webview(&challenge.page_url, &challenge.api_url, &challenge.host);
+            let _ = tx.send(WebViewTaskResult {
+                source,
+                title,
+                is_search,
+                res,
+            });
         });
     }
 
@@ -1372,8 +2547,9 @@ impl WikiManager {
             .as_ref()
             .and_then(|p| p.langlinks.get(target_lang.code()).cloned())
             .unwrap_or_else(|| target_lang.default_home_page().to_string());
-        self.search_hits.clear();
-        self.open_page(target_lang, target_title, false, true);
+        self.search_groups.clear();
+        self.current_variants.clear();
+        self.open_page_in_source(target_lang.default_source_id(), target_title, false, true, None);
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -1391,8 +2567,8 @@ impl WikiManager {
             if idx > 0 {
                 let new_idx = idx - 1;
                 self.history_idx = Some(new_idx);
-                let (lang, title) = self.history[new_idx].clone();
-                self.open_page(lang, title, false, false);
+                let (source_id, title) = self.history[new_idx].clone();
+                self.open_page_in_source(&source_id, title, false, false, None);
             }
         }
     }
@@ -1402,9 +2578,45 @@ impl WikiManager {
             if idx + 1 < self.history.len() {
                 let new_idx = idx + 1;
                 self.history_idx = Some(new_idx);
-                let (lang, title) = self.history[new_idx].clone();
-                self.open_page(lang, title, false, false);
+                let (source_id, title) = self.history[new_idx].clone();
+                self.open_page_in_source(&source_id, title, false, false, None);
             }
+        }
+    }
+
+    fn pump_image_queue(&mut self) {
+        while self.in_flight_images.len() < MAX_CONCURRENT_IMAGES {
+            let Some(url_owned) = self.pending_images.pop_front() else {
+                break;
+            };
+            if self.textures.contains_key(&url_owned)
+                || self.in_flight_images.contains(&url_owned)
+                || self.failed_images.contains(&url_owned)
+            {
+                continue;
+            }
+            self.in_flight_images.insert(url_owned.clone());
+            let tx = self.img_tx.clone();
+            let cfg = self.fetch_cfg.clone();
+            thread::spawn(move || {
+                let decoded = fetch_or_load_cached_image_with_cfg(&url_owned, &cfg)
+                    .ok()
+                    .and_then(|(bytes, path)| match image::load_from_memory(&bytes) {
+                        Ok(img) => {
+                            let rgba = img.to_rgba8();
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+                        }
+                        Err(_) => {
+                            let low = url_owned.to_ascii_lowercase();
+                            if !low.ends_with(".gif") && !low.ends_with(".svg") {
+                                let _ = fs::remove_file(&path);
+                            }
+                            None
+                        }
+                    });
+                let _ = tx.send((url_owned, decoded));
+            });
         }
     }
 
@@ -1413,37 +2625,14 @@ impl WikiManager {
             || self.textures.contains_key(url)
             || self.in_flight_images.contains(url)
             || self.failed_images.contains(url)
+            || self.pending_images.iter().any(|u| u == url)
         {
             return;
         }
-        self.in_flight_images.insert(url.to_string());
-        let url_owned = url.to_string();
-        let tx = self.img_tx.clone();
-        thread::spawn(move || {
-            let decoded = fetch_or_load_cached_image(&url_owned).ok().and_then(|(bytes, path)| {
-                match image::load_from_memory(&bytes) {
-                    Ok(img) => {
-                        let rgba = img.to_rgba8();
-                        let size = [rgba.width() as usize, rgba.height() as usize];
-                        Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
-                    }
-                    Err(_) => {
-                        // A cut-off or bad download would otherwise fail forever: drop it so
-                        // the next session fetches it again (gif/svg just aren't supported).
-                        let low = url_owned.to_ascii_lowercase();
-                        if !low.ends_with(".gif") && !low.ends_with(".svg") {
-                            let _ = fs::remove_file(&path);
-                        }
-                        None
-                    }
-                }
-            });
-            let _ = tx.send((url_owned, decoded));
-        });
+        self.pending_images.push_back(url.to_string());
+        self.pump_image_queue();
     }
 
-    /// Texture for `url` if loaded; otherwise starts loading it and says whether it's coming.
-    /// Call this only for images on screen, so long pages don't load everything at once.
     pub fn image_state(&mut self, url: &str) -> WikiImageState {
         if let Some(tex) = self.textures.get(url) {
             self.texture_last_used.insert(url.to_string(), self.frame);
@@ -1456,8 +2645,6 @@ impl WikiManager {
         WikiImageState::Loading
     }
 
-    /// Like [`image_state`], but only starts a download when the image is on screen,
-    /// so a long article doesn't fetch (and evict) every picture at once.
     pub fn image_state_if_visible(&mut self, url: &str, visible: bool) -> WikiImageState {
         if visible {
             return self.image_state(url);
@@ -1469,7 +2656,6 @@ impl WikiManager {
         }
     }
 
-    /// Texture for `url` only if it is already loaded (no request is made).
     pub fn texture(&mut self, url: &str) -> Option<egui::TextureHandle> {
         let tex = self.textures.get(url).cloned();
         if tex.is_some() {
@@ -1480,51 +2666,140 @@ impl WikiManager {
 
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.frame = self.frame.wrapping_add(1);
+
         if let Some(rx) = &self.search_rx {
-            if let Ok(res) = rx.try_recv() {
+            if let Ok(outcome) = rx.try_recv() {
                 self.searching = false;
                 self.search_rx = None;
-                match res {
-                    Ok(hits) => {
-                        let q_low = self.query.trim().to_lowercase();
-                        let auto_title = hits
+                self.search_cf_warnings = outcome.cf_blocked;
+                if outcome.from_local_index {
+                    self.notice = Some("当前在线源暂不可达，已从本地离线百科缓存中检索到相关词条".to_string());
+                }
+                if let Some(err) = outcome.error {
+                    if let Some(cf) = parse_cf_blocked_err(&err) {
+                        self.pending_cf = Some(cf);
+                    }
+                    self.last_error = Some(err);
+                } else {
+                    let q_low = self.query.trim().to_lowercase();
+                    let auto_pick = outcome
+                        .groups
+                        .iter()
+                        .find(|g| g.display_title.to_lowercase() == q_low)
+                        .or_else(|| outcome.groups.first())
+                        .cloned();
+                    self.search_groups = outcome.groups;
+                    if let Some(grp) = auto_pick {
+                        let variants: Vec<WikiPageVariant> = grp
+                            .variants
                             .iter()
-                            .find(|h| h.title.to_lowercase() == q_low)
-                            .or_else(|| hits.first())
-                            .map(|h| h.title.clone());
-                        self.search_hits = hits;
-                        if let Some(title) = auto_title {
-                            let lang = self.lang;
-                            self.open_page(lang, title, false, true);
+                            .map(|v| WikiPageVariant {
+                                source_id: v.source_id.clone(),
+                                source_tag: v.source_tag.clone(),
+                                title: v.title.clone(),
+                            })
+                            .collect();
+                        if let Some(first) = grp.variants.first() {
+                            self.open_page_in_source(
+                                &first.source_id,
+                                first.title.clone(),
+                                false,
+                                true,
+                                Some(variants),
+                            );
                         }
                     }
-                    Err(e) => self.last_error = Some(e),
                 }
                 ctx.request_repaint();
             }
         }
+
         if let Some(rx) = &self.page_rx {
-            if let Ok((requested, res)) = rx.try_recv() {
+            if let Ok((requested, failover_note, res)) = rx.try_recv() {
                 self.loading_page = false;
                 self.page_rx = None;
                 match res {
                     Ok(page) => {
+                        if !failover_note.is_empty() {
+                            self.notice = Some(failover_note);
+                        }
                         self.remember_page(&requested, &page);
                         self.show_page(page);
                     }
                     Err(e) if e.starts_with(MISSING_TITLE_MARKER) => {
-                        // Not a real failure: the name just isn't a page title. Search for it.
                         let msg = e.trim_start_matches(MISSING_TITLE_MARKER).trim();
                         self.notice = Some(format!("{msg}，帮你搜了一下相近的词条"));
                         self.query = requested;
                         self.trigger_search();
                     }
-                    Err(e) => self.last_error = Some(e),
+                    Err(e) => {
+                        if let Some(cf) = parse_cf_blocked_err(&e) {
+                            self.pending_cf = Some(cf);
+                        }
+                        self.last_error = Some(e);
+                    }
                 }
                 ctx.request_repaint();
             }
         }
+
+        if let Some(rx) = &self.webview_rx {
+            if let Ok(wv_task) = rx.try_recv() {
+                self.webview_verifying = false;
+                self.webview_rx = None;
+                match wv_task.res {
+                    Ok(fetched) => {
+                        self.last_error = None;
+                        self.pending_cf = None;
+                        match serde_json::from_str::<Value>(&fetched.body) {
+                            Ok(val) if !wv_task.is_search => {
+                                let req_title = wv_task
+                                    .title
+                                    .unwrap_or_else(|| wv_task.source.lang.default_home_page().to_string());
+                                match parse_page_response_for_source(&val, &wv_task.source, &req_title, true) {
+                                    Ok(page) => {
+                                        save_page_to_disk_cache(&wiki_cache_root(), &wv_task.source, &req_title, &page);
+                                        self.remember_page(&req_title, &page);
+                                        self.show_page(page);
+                                        self.notice = Some(format!(
+                                            "原生 WebView 验证通过，已从「{}」回传渲染并缓存会话凭证",
+                                            wv_task.source.short_tag
+                                        ));
+                                    }
+                                    Err(e) => self.last_error = Some(e),
+                                }
+                            }
+                            Ok(val) => {
+                                let hits = parse_search_response(&val, &wv_task.source);
+                                self.search_cf_warnings.retain(|c| c.source_id != wv_task.source.id);
+                                if !hits.is_empty() {
+                                    self.search_groups = merge_search_hits(hits);
+                                    if let Some(first) = self.search_groups.first().and_then(|g| g.variants.first()).cloned() {
+                                        self.open_page_in_source(&first.source_id, first.title, false, true, None);
+                                    }
+                                }
+                                self.notice = Some(format!(
+                                    "原生 WebView 验证通过，已更新「{}」搜索结果与会话凭证",
+                                    wv_task.source.short_tag
+                                ));
+                            }
+                            Err(e) => {
+                                self.last_error = Some(format!("解析 WebView 回传内容失败: {e}"));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.notice = None;
+                        self.last_error = Some(e);
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
+
+        let mut drained = false;
         while let Ok((url, maybe_img)) = self.img_rx.try_recv() {
+            drained = true;
             self.in_flight_images.remove(&url);
             let Some(color_img) = maybe_img else {
                 self.failed_images.insert(url);
@@ -1550,7 +2825,18 @@ impl WikiManager {
             self.textures.insert(url, handle);
             ctx.request_repaint();
         }
+        if drained {
+            self.pump_image_queue();
+        }
     }
+}
+
+pub fn active_cf_sessions() -> usize {
+    wiki_webview::active_cf_session_count()
+}
+
+pub fn clear_cf_sessions() {
+    wiki_webview::clear_all_cf_sessions();
 }
 
 #[cfg(test)]
@@ -1619,7 +2905,6 @@ mod tests {
         .expect("first load");
         assert!(!first.from_cache);
 
-        // Age the file well past the old 7-day limit: it must still open from disk.
         let path = page_cache_path(&root, WikiLang::Zh, "铱锭");
         let mut aged: WikiPage = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         aged.fetched_at = 0;
@@ -1628,7 +2913,6 @@ mod tests {
         let again = fetch_wiki_page_with(&root, WikiLang::Zh, "铱锭", false, no_network).expect("from cache");
         assert!(again.from_cache);
         assert_eq!(again.title, "铱锭");
-        // Same entry reached through a link written differently still hits the cache.
         let via_link = fetch_wiki_page_with(&root, WikiLang::Zh, " 铱锭#用途", false, no_network).expect("anchor link");
         assert!(via_link.from_cache);
         let _ = fs::remove_dir_all(&root);
@@ -1678,7 +2962,6 @@ mod tests {
 
     #[test]
     fn title_keys_match_the_old_cache_file_names() {
-        // Old builds hashed `title.trim().replace('_', " ").to_lowercase()`; keep finding those files.
         for t in ["Iridium_Bar", "铱锭", "Modding:Player Guide/Getting Started", " Crops "] {
             let old = t.trim().replace('_', " ").to_lowercase();
             assert_eq!(normalize_title_key(t), old);
@@ -1690,7 +2973,12 @@ mod tests {
     fn repeated_search_answers_from_cache() {
         let root = temp_root("search");
         let hits = search_wiki_cached_with(&root, WikiLang::Zh, "鱼", |_| {
-            Ok(vec![WikiSearchHit { title: "鱼类".into(), snippet: String::new() }])
+            Ok(vec![WikiSearchHit {
+                source_id: "stardew_zh".into(),
+                source_tag: "官方中文".into(),
+                title: "鱼类".into(),
+                snippet: String::new(),
+            }])
         })
         .expect("first search");
         assert_eq!(hits.len(), 1);
@@ -1700,5 +2988,79 @@ mod tests {
         .expect("cached search");
         assert_eq!(again[0].title, "鱼类");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merges_same_title_hits_across_multiple_wiki_sources() {
+        let hits = vec![
+            WikiSearchHit {
+                source_id: "stardew_zh".into(),
+                source_tag: "官方中文".into(),
+                title: "铱锭".into(),
+                snippet: "官方描述".into(),
+            },
+            WikiSearchHit {
+                source_id: "bwiki_zh".into(),
+                source_tag: "BWIKI".into(),
+                title: " 铱锭 ".into(),
+                snippet: "B站百科描述".into(),
+            },
+            WikiSearchHit {
+                source_id: "stardew_en".into(),
+                source_tag: "官方英文".into(),
+                title: "Iridium Bar".into(),
+                snippet: "English entry".into(),
+            },
+        ];
+        let groups = merge_search_hits(hits);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].display_title, "铱锭");
+        assert_eq!(groups[0].variants.len(), 2);
+        assert_eq!(groups[1].display_title, "Iridium Bar");
+        assert_eq!(groups[1].variants.len(), 1);
+    }
+
+    #[test]
+    fn normalizes_custom_wiki_urls_and_parses_cf_marker() {
+        let (api, base) = normalize_custom_wiki_urls("mywiki.example.com", "");
+        assert_eq!(api, "https://mywiki.example.com/api.php");
+        assert_eq!(base, "https://mywiki.example.com");
+
+        let err = format_cf_blocked_err(
+            "stardew_zh",
+            "星露谷官方维基（中文）",
+            "zh.stardewvalleywiki.com",
+            "https://zh.stardewvalleywiki.com/铱锭",
+            "https://zh.stardewvalleywiki.com/mediawiki/api.php?action=parse&page=%E9%93%B1%E9%94%AD",
+            "HTTP 403",
+        );
+        let parsed = parse_cf_blocked_err(&err).expect("cf error parsed");
+        assert_eq!(parsed.source_id, "stardew_zh");
+        assert_eq!(parsed.host, "zh.stardewvalleywiki.com");
+    }
+
+    #[test]
+    fn coalesces_concurrent_requests_into_one_call() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let key = format!("test_coalesce_{}", std::process::id());
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let c = counter.clone();
+            let k = key.clone();
+            handles.push(thread::spawn(move || {
+                coalesce_text_request(&k, || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(40));
+                    Ok("ok".to_string())
+                })
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.join().unwrap().unwrap(), "ok");
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
 }

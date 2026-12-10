@@ -321,9 +321,8 @@ fn handle_connection(
         }
         ("GET", "/api/v1/wiki/image") => {
             let url = query.get("url").map(String::as_str).unwrap_or("");
-            if !url.starts_with("https://stardewvalleywiki.com/")
-                && !url.starts_with("https://zh.stardewvalleywiki.com/")
-            {
+            let cfg = crate::config::AppConfig::load();
+            if !crate::wiki::is_allowed_wiki_image_url(url, &cfg.wiki_custom_sources) {
                 return write_response(&mut stream, 403, "text/plain", b"Forbidden image host");
             }
             match fetch_or_load_cached_image(url) {

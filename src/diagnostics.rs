@@ -192,8 +192,8 @@ pub fn all_preset_bug_solutions() -> Vec<BugSolution> {
             symptom_summary: "加载中文或英文星露谷 Wiki 时提示 status code 403",
             root_cause: "Cloudflare 防护拦截了非浏览器 TLS 指纹、代理节点出口 IP 或异常请求头。",
             steps: vec![
-                BugFlowStep { badge: "步骤 1", title: "自动切换系统原生通道", detail: "JunimoBox 已内置原生 curl 回退，点击重试即可绕过 Rust TLS 指纹拦截。" },
-                BugFlowStep { badge: "步骤 2", title: "切换英文 Wiki 或代理节点", detail: "若当前出口 IP 被 zh 站临时风控，可先切至英文 Wiki 或更换网络节点。" },
+                BugFlowStep { badge: "步骤 1", title: "原生 WebView 闭环验证", detail: "点击「拉起原生 WebView 验证」完成人机校验后，自动在 WebView 内拉取 API 并回传渲染，同时保存 cf_clearance 会话。" },
+                BugFlowStep { badge: "步骤 2", title: "切换直连模式或改用 BWIKI", detail: "可在「系统设置 → 网络、百科与更新」开启强制直连（绕过脏代理出口），或在聚合模式中直接阅读 BWIKI 中文版本。" },
                 BugFlowStep { badge: "步骤 3", title: "浏览器直达兜底", detail: "一键在系统默认浏览器打开完整原词条页面。" },
             ],
             actions: vec![BugFixAction::RetryWiki, BugFixAction::SwitchWikiEn, BugFixAction::OpenWikiInBrowser],
@@ -310,7 +310,7 @@ pub fn match_bug_solution(error_text: &str) -> Option<BugSolution> {
     let all = all_preset_bug_solutions();
     let pick = |id: &str| all.iter().find(|b| b.id == id).cloned();
 
-    if low.contains("stardewvalleywiki") || (low.contains("wiki") && (low.contains("403") || low.contains("无法连接") || low.contains("429"))) {
+    if low.contains("[cf_blocked]") || low.contains("stardewvalleywiki") || (low.contains("wiki") && (low.contains("403") || low.contains("无法连接") || low.contains("429"))) {
         return pick("wiki_403");
     }
     if low.contains("24649") || low.contains("伴生") || low.contains("companion") || low.contains("网关") {

@@ -106,7 +106,12 @@ use crate::theme_registry::{
     InstalledTheme, ThemeEngine, DEFAULT_THEME_ID,
 };
 use crate::updates::{spawn_batch_update_check, ModUpdateInfo};
-use crate::wiki::{WikiBlock, WikiImageState, WikiInline, WikiLang, WikiManager};
+use crate::config::{CustomWikiSource, WikiDisplayMode, WikiNetworkMode};
+use crate::wiki::{
+    active_cf_sessions, clear_cf_sessions, clear_wiki_cache,
+    normalize_custom_wiki_urls, probe_custom_wiki_source, wiki_cache_stats, WikiBlock,
+    WikiFetchConfig, WikiImageState, WikiInline, WikiLang, WikiManager, WikiPageVariant,
+};
 use crate::loading_anim::{junimo_image_placeholder, junimo_loader, junimo_spinner};
 use egui::{
     Align, Color32, CornerRadius, CursorIcon, Frame, Key, Layout, Margin, RichText, Stroke, Vec2,
@@ -524,6 +529,12 @@ pub struct JunimoApp {
     // Wiki TOC collapse & scroll-to-heading
     wiki_toc_collapsed: bool,
     wiki_scroll_target: Option<String>,
+    custom_wiki_name: String,
+    custom_wiki_api: String,
+    custom_wiki_base: String,
+    custom_wiki_lang: String,
+    custom_wiki_probe_msg: Option<String>,
+    custom_wiki_probe_rx: Option<std::sync::mpsc::Receiver<Result<(String, String), String>>>,
     // Multi-protocol Cloud Sync
     cloud_sync_rx: Option<Receiver<Result<String, String>>>,
     cloud_sync_status: String,
@@ -606,6 +617,8 @@ impl JunimoApp {
         let backups = list_backups(&config.backup_root_dir());
         i18n::set_active_lang(AppLang::from_code(&config.ui_lang));
         let initial_wiki_lang = WikiLang::from_code(&config.wiki_lang);
+        let mut initial_wiki = WikiManager::new(initial_wiki_lang);
+        initial_wiki.sync_config(&config);
         let installed_themes = list_all_themes();
         // Default opening theme is ALWAYS Stardew Native unless user explicitly saved a custom native token theme.
         if config.active_theme_id.is_empty() {
@@ -804,7 +817,7 @@ impl JunimoApp {
                 .collect(),
             profiler_data: ModProfilerData::default(),
             peer_mods: None,
-            wiki: WikiManager::new(initial_wiki_lang),
+            wiki: initial_wiki,
             installed_themes,
             theme_bridge: None,
             bridge_last_sync: Instant::now() - Duration::from_secs(5),
@@ -874,6 +887,12 @@ impl JunimoApp {
             god_item_quality: 0,
             wiki_toc_collapsed: false,
             wiki_scroll_target: None,
+            custom_wiki_name: String::new(),
+            custom_wiki_api: String::new(),
+            custom_wiki_base: String::new(),
+            custom_wiki_lang: "zh".to_string(),
+            custom_wiki_probe_msg: None,
+            custom_wiki_probe_rx: None,
             cloud_sync_rx: None,
             cloud_sync_status: String::new(),
             game_frozen: false,
@@ -2968,6 +2987,26 @@ impl eframe::App for JunimoApp {
         self.tour_anchors.clear();
         self.poll_background_tasks(ctx);
         self.wiki.poll(ctx);
+        if let Some(rx) = &self.custom_wiki_probe_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.custom_wiki_probe_rx = None;
+                match res {
+                    Ok((sitename, base_url)) => {
+                        if self.custom_wiki_name.trim().is_empty() {
+                            self.custom_wiki_name = sitename.clone();
+                        }
+                        if self.custom_wiki_base.trim().is_empty() {
+                            self.custom_wiki_base = base_url.clone();
+                        }
+                        self.custom_wiki_probe_msg = Some(format!("连接成功：{sitename}（{base_url}）"));
+                    }
+                    Err(e) => {
+                        self.custom_wiki_probe_msg = Some(format!("连接测试失败：{e}"));
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
         self.poll_theme_bridge(ctx);
         self.handle_shortcuts(ctx);
 
@@ -6715,7 +6754,7 @@ impl JunimoApp {
                     (1, "文件与路径", "默认保存目录、便携模式、游戏与云同步"),
                     (2, "外观与主题", "主题引擎切换与性能图表"),
                     (3, "伴侣与工具", "Companion 网关、VFS、上帝与调试"),
-                    (4, "Nexus 与更新", "API Key、NXM 协议与覆盖升级"),
+                    (4, "网络、百科与更新", "维基直连/代理、多源聚合、自定义维基与 Nexus"),
                     (5, "日志与诊断", "运行日志记录与一键回滚"),
                 ];
 
@@ -7120,8 +7159,290 @@ impl JunimoApp {
                         });
                     }
 
-                    // Category 4: Nexus & Updates
+                    // Category 4: Network, Wiki Sources, Nexus & Updates
                     4 => {
+                        uniform_card(ui, &mut |ui| {
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "星露谷百科 · 网络连接与防 403 策略", 15.5, INK_PRIMARY);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let cf_cnt = active_cf_sessions();
+                                    if cf_cnt > 0 {
+                                        pixel_badge(ui, &format!("已缓存 {cf_cnt} 个 CF 会话"), JUNIMO_SOFT, JUNIMO_GREEN);
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(i18n::localize_str("选择访问 Stardew Valley Wiki 时是否经过代理：强制直连可绕过脏代理节点导致的 Cloudflare 403 撞盾。").as_ref())
+                                    .size(12.0)
+                                    .color(INK_MUTED),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(i18n::localize_str("连接模式：").as_ref()).size(12.5).color(INK_PRIMARY));
+                                for (mode, lbl) in [
+                                    (WikiNetworkMode::Auto, "智能模式（优先直连，失败切代理）"),
+                                    (WikiNetworkMode::Direct, "强制直连（不经过代理）"),
+                                    (WikiNetworkMode::Proxy, "经过代理"),
+                                ] {
+                                    let active = self.config.wiki_network_mode == mode;
+                                    if pixel_chip_button(
+                                        ui,
+                                        lbl,
+                                        if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                    )
+                                    .clicked()
+                                    {
+                                        self.config.wiki_network_mode = mode;
+                                        self.config.save();
+                                        self.wiki.sync_config(&self.config);
+                                    }
+                                }
+                            });
+                            if self.config.wiki_network_mode != WikiNetworkMode::Direct {
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(i18n::localize_str("自定义代理（可选）：").as_ref()).size(12.5).color(INK_PRIMARY));
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut self.config.wiki_proxy_url)
+                                            .desired_width(280.0)
+                                            .hint_text("留空则自动使用系统代理，如 http://127.0.0.1:7890"),
+                                    );
+                                    if resp.lost_focus() || resp.changed() {
+                                        self.config.save();
+                                        self.wiki.sync_config(&self.config);
+                                    }
+                                });
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "原生 WebView 闭环验证兜底（触发 CF 403 时拉起系统 WebView）", 13.0, INK_PRIMARY);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if toggle_switch(ui, self.config.wiki_webview_fallback).clicked() {
+                                        self.config.wiki_webview_fallback = !self.config.wiki_webview_fallback;
+                                        self.config.save();
+                                        self.wiki.sync_config(&self.config);
+                                    }
+                                });
+                            });
+                            ui.add_space(8.0);
+                            let stats = wiki_cache_stats();
+                            let mb = stats.total_bytes as f64 / 1_048_576.0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "本地离线缓存：{} 个词条 · {} 次搜索 · {} 张图片（{:.2} MB）",
+                                        stats.pages, stats.searches, stats.images, mb
+                                    ))
+                                    .size(12.0)
+                                    .color(INK_MUTED),
+                                );
+                                if pixel_chip_button(ui, "清空百科缓存", PixelBtnStyle::Red).clicked() {
+                                    clear_wiki_cache();
+                                    self.wiki.clear_memory_cache();
+                                    self.set_status("已清空本地百科离线缓存", false);
+                                }
+                                if pixel_chip_button(ui, "清除 CF 会话", PixelBtnStyle::Parchment).clicked() {
+                                    clear_cf_sessions();
+                                    self.set_status("已清除所有域名的 Cloudflare 验证会话", false);
+                                }
+                            });
+                        });
+                        ui.add_space(gap);
+
+                        uniform_card(ui, &mut |ui| {
+                            pixel_bold_label(ui, "星露谷百科 · 维基源与聚合模式", 15.5, INK_PRIMARY);
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(i18n::localize_str("默认开启聚合模式：搜索后同时检索所有启用的维基源，同名词条自动合并并支持在词条内自由切换不同维基版本。").as_ref())
+                                    .size(12.0)
+                                    .color(INK_MUTED),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(i18n::localize_str("展示模式：").as_ref()).size(12.5).color(INK_PRIMARY));
+                                for (mode, lbl) in [
+                                    (WikiDisplayMode::Aggregate, "聚合模式（合并多维基同名词条）"),
+                                    (WikiDisplayMode::Selected, "指定源模式（仅展示勾选源）"),
+                                ] {
+                                    let active = self.config.wiki_display_mode == mode;
+                                    if pixel_chip_button(
+                                        ui,
+                                        lbl,
+                                        if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                    )
+                                    .clicked()
+                                    {
+                                        self.config.wiki_display_mode = mode;
+                                        self.config.save();
+                                        self.wiki.sync_config(&self.config);
+                                    }
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(i18n::localize_str("内置维基源（点击勾选/取消）：").as_ref()).size(12.5).color(INK_PRIMARY));
+                            ui.add_space(4.0);
+                            let builtins = crate::wiki::builtin_wiki_sources();
+                            ui.horizontal_wrapped(|ui| {
+                                for src in &builtins {
+                                    let enabled = self.config.wiki_enabled_sources.iter().any(|id| id == &src.id);
+                                    let lbl = format!("{} {} ({})", if enabled { "✓" } else { "+" }, src.short_tag, src.lang.code().to_uppercase());
+                                    if pixel_chip_button(
+                                        ui,
+                                        &lbl,
+                                        if enabled { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                    )
+                                    .clicked()
+                                    {
+                                        if enabled {
+                                            if self.config.wiki_enabled_sources.len() > 1 || !self.config.wiki_custom_sources.is_empty() {
+                                                self.config.wiki_enabled_sources.retain(|id| id != &src.id);
+                                            }
+                                        } else {
+                                            self.config.wiki_enabled_sources.push(src.id.clone());
+                                        }
+                                        self.config.save();
+                                        self.wiki.sync_config(&self.config);
+                                    }
+                                }
+                            });
+
+                            ui.add_space(10.0);
+                            pixel_bold_label(ui, "自定义维基接入（标准 MediaWiki api.php）", 13.5, INK_PRIMARY);
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(i18n::localize_str("填入任意支持 MediaWiki API 的维基站点（如 https://example.com/api.php 或站点根域名），支持一键测试自动识别。").as_ref())
+                                    .size(11.5)
+                                    .color(INK_MUTED),
+                            );
+                            if !self.config.wiki_custom_sources.is_empty() {
+                                ui.add_space(6.0);
+                                let mut remove_idx: Option<usize> = None;
+                                let mut changed_custom = false;
+                                for (idx, cw) in self.config.wiki_custom_sources.iter_mut().enumerate() {
+                                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                        ui.horizontal(|ui| {
+                                            if toggle_switch(ui, cw.enabled).clicked() {
+                                                cw.enabled = !cw.enabled;
+                                                changed_custom = true;
+                                            }
+                                            ui.vertical(|ui| {
+                                                pixel_bold_label(ui, &cw.name, 13.0, INK_PRIMARY);
+                                                ui.label(RichText::new(&cw.api_url).size(11.0).color(INK_MUTED));
+                                            });
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if pixel_chip_button(ui, "删除", PixelBtnStyle::Red).clicked() {
+                                                    remove_idx = Some(idx);
+                                                }
+                                            });
+                                        });
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                                if let Some(idx) = remove_idx {
+                                    self.config.wiki_custom_sources.remove(idx);
+                                    changed_custom = true;
+                                }
+                                if changed_custom {
+                                    self.config.save();
+                                    self.wiki.sync_config(&self.config);
+                                }
+                            }
+                            ui.add_space(6.0);
+                            stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("名称：").size(12.0).color(INK_PRIMARY));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.custom_wiki_name)
+                                            .desired_width(130.0)
+                                            .hint_text("如：星露谷灰机维基"),
+                                    );
+                                    ui.label(RichText::new("API 地址：").size(12.0).color(INK_PRIMARY));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.custom_wiki_api)
+                                            .desired_width(240.0)
+                                            .hint_text("https://.../api.php"),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("词条前缀（可选）：").size(12.0).color(INK_PRIMARY));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.custom_wiki_base)
+                                            .desired_width(220.0)
+                                            .hint_text("留空自动推断，如 https://.../wiki"),
+                                    );
+                                    ui.label(RichText::new("语言：").size(12.0).color(INK_PRIMARY));
+                                    for code in ["zh", "en"] {
+                                        let active = self.custom_wiki_lang == code;
+                                        if pixel_chip_button(
+                                            ui,
+                                            if code == "zh" { "中文" } else { "EN" },
+                                            if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                        )
+                                        .clicked()
+                                        {
+                                            self.custom_wiki_lang = code.to_string();
+                                        }
+                                    }
+                                    let probing = self.custom_wiki_probe_rx.is_some();
+                                    if pixel_chip_button(
+                                        ui,
+                                        if probing { "测试中…" } else { "测试连接" },
+                                        PixelBtnStyle::Gold,
+                                    )
+                                    .clicked()
+                                        && !probing
+                                    {
+                                        let raw_api = self.custom_wiki_api.clone();
+                                        let fetch_cfg = WikiFetchConfig::from_app_config(&self.config);
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        self.custom_wiki_probe_rx = Some(rx);
+                                        self.custom_wiki_probe_msg = Some("正在探测 MediaWiki siteinfo…".to_string());
+                                        std::thread::spawn(move || {
+                                            let _ = tx.send(probe_custom_wiki_source(&raw_api, &fetch_cfg));
+                                        });
+                                    }
+                                    if pixel_chip_button(ui, "添加维基源", PixelBtnStyle::Green).clicked() {
+                                        let (api_url, base_url) = normalize_custom_wiki_urls(
+                                            &self.custom_wiki_api,
+                                            &self.custom_wiki_base,
+                                        );
+                                        let name = self.custom_wiki_name.trim().to_string();
+                                        if api_url.is_empty() || name.is_empty() {
+                                            self.custom_wiki_probe_msg = Some("请先填写维基名称与 MediaWiki api.php 地址".to_string());
+                                        } else {
+                                            let id = format!(
+                                                "custom_{}",
+                                                std::time::SystemTime::now()
+                                                    .duration_since(std::time::UNIX_EPOCH)
+                                                    .map(|d| d.as_secs())
+                                                    .unwrap_or(1)
+                                            );
+                                            self.config.wiki_custom_sources.push(CustomWikiSource {
+                                                id,
+                                                name: name.clone(),
+                                                api_url,
+                                                article_base_url: base_url,
+                                                lang: self.custom_wiki_lang.clone(),
+                                                enabled: true,
+                                            });
+                                            self.config.save();
+                                            self.wiki.sync_config(&self.config);
+                                            self.custom_wiki_name.clear();
+                                            self.custom_wiki_api.clear();
+                                            self.custom_wiki_base.clear();
+                                            self.custom_wiki_probe_msg = Some(format!("已添加自定义维基源「{name}」"));
+                                        }
+                                    }
+                                });
+                                if let Some(msg) = &self.custom_wiki_probe_msg {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(msg).size(11.5).color(WOOD_DARK));
+                                }
+                            });
+                        });
+                        ui.add_space(gap);
                         uniform_card(ui, &mut |ui| {
                             ui.horizontal(|ui| {
                                 pixel_bold_label(ui, "SMAPI 兼容性数据库", 15.5, INK_PRIMARY);
@@ -9823,7 +10144,11 @@ impl JunimoApp {
     /// Built-in lightweight Stardew Valley Wiki reader powered purely by MediaWiki API + local cache.
     fn render_wiki_view(&mut self, ui: &mut egui::Ui) {
         // Lazy-load default landing page on first visit to Wiki tab
-        if self.wiki.current_page.is_none() && !self.wiki.loading_page && self.wiki.last_error.is_none() {
+        if self.wiki.current_page.is_none()
+            && !self.wiki.loading_page
+            && !self.wiki.webview_verifying
+            && self.wiki.last_error.is_none()
+        {
             let lang = self.wiki.lang;
             let initial_title = if lang == WikiLang::Zh {
                 "铱锭".to_string()
@@ -9833,7 +10158,10 @@ impl JunimoApp {
             self.wiki.open_page(lang, initial_title, false, true);
         }
 
-        let lang_label = self.wiki.lang.label();
+        let mode_label = match self.config.wiki_display_mode {
+            WikiDisplayMode::Aggregate => format!("聚合模式 · {} 个维基源", self.wiki.active_sources().len()),
+            WikiDisplayMode::Selected => self.wiki.current_source().name,
+        };
         let opp_label = match self.wiki.lang {
             WikiLang::Zh => "切至 English",
             WikiLang::En => "切至 中文",
@@ -9842,14 +10170,18 @@ impl JunimoApp {
         let mut do_back = false;
         let mut do_forward = false;
         let mut do_refresh = false;
+        let mut open_wiki_settings = false;
         let mut open_ext_url: Option<String> = None;
 
         page_header_banner(
             ui,
             PixelIcon::Scroll,
-            &format!("星露谷百科 · {lang_label}"),
-            "MediaWiki API 原生直连 · 富文本/表格/图鉴本地缓存 · 零浏览器内核",
+            &format!("星露谷百科 · {mode_label}"),
+            "多维基源聚合检索 · 直连/代理切换 · 原生 WebView 防 403 闭环 · 本地离线缓存",
             |ui| {
+                if pixel_chip_button(ui, "百科设置 ⚙", PixelBtnStyle::Parchment).clicked() {
+                    open_wiki_settings = true;
+                }
                 if let Some(page) = &self.wiki.current_page {
                     if pixel_chip_button(ui, "浏览器打开", PixelBtnStyle::Parchment).clicked() {
                         open_ext_url = Some(page.source_url.clone());
@@ -9874,6 +10206,11 @@ impl JunimoApp {
             },
         );
 
+        if open_wiki_settings {
+            self.view = ActiveView::Guide;
+            self.settings_category = 4;
+            self.view_switched_at = Instant::now();
+        }
         if let Some(u) = open_ext_url {
             open_url_in_browser(&u);
         }
@@ -9890,7 +10227,7 @@ impl JunimoApp {
         }
         if do_refresh {
             if let Some(p) = self.wiki.current_page.clone() {
-                self.wiki.open_page(p.lang, p.title, true, false);
+                self.wiki.open_page_in_source(&p.source_id, p.title, true, false, None);
             }
         }
 
@@ -9905,7 +10242,7 @@ impl JunimoApp {
             ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::new(sz, family));
         }
 
-        // Row 1: Search bar + Quick Topics
+        // Row 1: Search bar + Source strip + Typography + Recent searches
         stardew_panel(ui, |ui| {
             let mut run_search = false;
             ui.horizontal(|ui| {
@@ -9913,7 +10250,7 @@ impl JunimoApp {
                 pixel_search_box(
                     ui,
                     &mut self.wiki.query,
-                    "输入词条搜索（如：铱锭、潘妮、姜岛、社区中心…）按回车检索",
+                    "输入词条搜索（如：铱锭、潘妮、姜岛、社区中心…）按回车多源检索",
                     search_w,
                 );
                 if ui.input(|i| i.key_pressed(Key::Enter)) && !self.wiki.query.trim().is_empty() {
@@ -9922,7 +10259,7 @@ impl JunimoApp {
                 if pixel_button(ui, "搜索", PixelBtnStyle::Green).clicked() {
                     run_search = true;
                 }
-                if self.wiki.searching {
+                if self.wiki.searching || self.wiki.webview_verifying {
                     junimo_spinner(ui, 22.0);
                 }
             });
@@ -9933,15 +10270,79 @@ impl JunimoApp {
                     self.config.wiki_recent_searches.insert(0, q.clone());
                     self.config.wiki_recent_searches.truncate(10);
                     self.config.save();
-                    let lang = self.wiki.lang;
-                    if self.wiki.has_cached_page(lang, &q) {
-                        self.wiki.search_hits.clear();
-                        self.wiki.open_page(lang, q, false, true);
+                    if self.config.wiki_display_mode == WikiDisplayMode::Selected {
+                        let lang = self.wiki.lang;
+                        if self.wiki.has_cached_page(lang, &q) {
+                            self.wiki.search_groups.clear();
+                            self.wiki.open_page(lang, q, false, true);
+                        } else {
+                            self.wiki.trigger_search();
+                        }
                     } else {
                         self.wiki.trigger_search();
                     }
                     ui.ctx().request_repaint();
                 }
+            }
+
+            // Quick Wiki Source & Network Mode strip
+            ui.add_space(4.0);
+            let mut quick_switch_source: Option<String> = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(i18n::localize_str("维基源：").as_ref()).size(11.5).color(INK_MUTED));
+                let agg_active = self.config.wiki_display_mode == WikiDisplayMode::Aggregate;
+                if pixel_chip_button(
+                    ui,
+                    if agg_active { "✓ 聚合模式" } else { "聚合模式" },
+                    if agg_active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                )
+                .clicked()
+                {
+                    self.config.wiki_display_mode = if agg_active {
+                        WikiDisplayMode::Selected
+                    } else {
+                        WikiDisplayMode::Aggregate
+                    };
+                    self.config.save();
+                    self.wiki.sync_config(&self.config);
+                }
+                let active_srcs = self.wiki.active_sources().to_vec();
+                for src in &active_srcs {
+                    let is_cur = self.wiki.active_source_id == src.id;
+                    if pixel_chip_button(
+                        ui,
+                        &src.short_tag,
+                        if is_cur { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
+                    )
+                    .clicked()
+                    {
+                        quick_switch_source = Some(src.id.clone());
+                    }
+                }
+                ui.add_space(6.0);
+                let net_lbl = match self.config.wiki_network_mode {
+                    WikiNetworkMode::Auto => "网络: 智能直连",
+                    WikiNetworkMode::Direct => "网络: 强制直连",
+                    WikiNetworkMode::Proxy => "网络: 代理通道",
+                };
+                if pixel_chip_button(ui, net_lbl, PixelBtnStyle::Parchment).clicked() {
+                    self.config.wiki_network_mode = match self.config.wiki_network_mode {
+                        WikiNetworkMode::Auto => WikiNetworkMode::Direct,
+                        WikiNetworkMode::Direct => WikiNetworkMode::Proxy,
+                        WikiNetworkMode::Proxy => WikiNetworkMode::Auto,
+                    };
+                    self.config.save();
+                    self.wiki.sync_config(&self.config);
+                }
+            });
+            if let Some(src_id) = quick_switch_source {
+                let target_title = self
+                    .wiki
+                    .current_page
+                    .as_ref()
+                    .map(|p| p.title.clone())
+                    .unwrap_or_else(|| "铱锭".to_string());
+                self.wiki.open_page_in_source(&src_id, target_title, false, true, None);
             }
 
             // Curated typography settings strip (preset font, font size, letter spacing)
@@ -10006,56 +10407,198 @@ impl JunimoApp {
                 self.config.save();
             }
             if let Some(t) = quick_pick {
-                // A recent search is a search term, not always a page title: open it straight
-                // from the cache when it was opened before, otherwise search for it again
-                // (searches are cached too, so this is instant for terms seen before).
-                let lang = self.wiki.lang;
-                if self.wiki.has_cached_page(lang, &t) {
-                    self.wiki.search_hits.clear();
-                    self.wiki.open_page(lang, t, false, true);
-                } else {
-                    self.wiki.query = t;
-                    self.wiki.trigger_search();
-                }
+                self.wiki.query = t;
+                self.wiki.trigger_search();
             }
 
-            // Search hits list
-            if !self.wiki.search_hits.is_empty() {
+            // Aggregated Search Results (merged by title, with per-source version chips)
+            if !self.wiki.search_groups.is_empty() || !self.wiki.search_cf_warnings.is_empty() {
                 ui.add_space(6.0);
-                let hits = self.wiki.search_hits.clone();
-                let mut picked_hit: Option<String> = None;
+                let groups = self.wiki.search_groups.clone();
+                let cf_warns = self.wiki.search_cf_warnings.clone();
+                let mut picked_variant: Option<(String, String, Vec<WikiPageVariant>)> = None;
+                let mut verify_cf_search: Option<crate::wiki::CfChallengeInfo> = None;
                 stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
                     ui.horizontal(|ui| {
-                        pixel_bold_label(ui, &format!("搜索结果（{} 条）", hits.len()), 13.5, INK_PRIMARY);
+                        pixel_bold_label(
+                            ui,
+                            &format!("聚合搜索结果（{} 个词条）", groups.len()),
+                            13.5,
+                            INK_PRIMARY,
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if pixel_chip_button(ui, "收起", PixelBtnStyle::Parchment).clicked() {
-                                self.wiki.search_hits.clear();
+                                self.wiki.search_groups.clear();
+                                self.wiki.search_cf_warnings.clear();
                             }
                         });
                     });
-                    ui.add_space(4.0);
-                    for hit in hits.iter().take(8) {
+                    if !cf_warns.is_empty() {
+                        ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            if pixel_chip_button(ui, &hit.title, PixelBtnStyle::Gold).clicked() {
-                                picked_hit = Some(hit.title.clone());
+                            ui.label(
+                                RichText::new("以下维基源触发 CF 防护：")
+                                    .size(11.5)
+                                    .color(BERRY_WARN),
+                            );
+                            for cf in &cf_warns {
+                                if pixel_chip_button(
+                                    ui,
+                                    &format!("WebView 验证「{}」", cf.source_name),
+                                    PixelBtnStyle::Gold,
+                                )
+                                .clicked()
+                                {
+                                    verify_cf_search = Some(cf.clone());
+                                }
                             }
-                            if !hit.snippet.is_empty() {
-                                ui.label(RichText::new(&hit.snippet).size(12.0).color(INK_MUTED));
+                        });
+                    }
+                    ui.add_space(4.0);
+                    for grp in groups.iter().take(10) {
+                        let variants: Vec<WikiPageVariant> = grp
+                            .variants
+                            .iter()
+                            .map(|v| WikiPageVariant {
+                                source_id: v.source_id.clone(),
+                                source_tag: v.source_tag.clone(),
+                                title: v.title.clone(),
+                            })
+                            .collect();
+                        ui.horizontal_wrapped(|ui| {
+                            if pixel_chip_button(ui, &grp.display_title, PixelBtnStyle::Gold).clicked() {
+                                if let Some(first) = grp.variants.first() {
+                                    picked_variant = Some((
+                                        first.source_id.clone(),
+                                        first.title.clone(),
+                                        variants.clone(),
+                                    ));
+                                }
+                            }
+                            for v in &grp.variants {
+                                if pixel_chip_button(ui, &v.source_tag, PixelBtnStyle::Parchment).clicked() {
+                                    picked_variant = Some((
+                                        v.source_id.clone(),
+                                        v.title.clone(),
+                                        variants.clone(),
+                                    ));
+                                }
+                            }
+                            if let Some(snip) = grp.variants.iter().find(|v| !v.snippet.is_empty()).map(|v| &v.snippet) {
+                                ui.label(RichText::new(snip).size(12.0).color(INK_MUTED));
                             }
                         });
                     }
                 });
-                if let Some(t) = picked_hit {
-                    self.wiki.search_hits.clear();
-                    let lang = self.wiki.lang;
-                    self.wiki.open_page(lang, t, false, true);
+                if let Some(cf) = verify_cf_search {
+                    self.wiki.start_webview_verify(cf, None, true);
+                }
+                if let Some((src_id, title, variants)) = picked_variant {
+                    self.wiki.open_page_in_source(&src_id, title, false, true, Some(variants));
                 }
             }
         });
 
         ui.add_space(8.0);
 
-        if let Some(err) = self.wiki.last_error.clone() {
+        // Dedicated Cloudflare 403 Native WebView Closed-Loop Verification Banner
+        if let Some(cf) = self.wiki.pending_cf.clone() {
+            stardew_card(ui, HONEY_SOFT, WOOD_DARK, |ui| {
+                ui.horizontal(|ui| {
+                    draw_pixel_icon(ui, PixelIcon::Sparkle, 2.0);
+                    pixel_bold_label(
+                        ui,
+                        &format!("「{}」触发了 Cloudflare 人机验证（403）", cf.source_name),
+                        14.5,
+                        INK_PRIMARY,
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} — 点击下方拉起系统原生 WebView 完成验证，通过后将自动在 WebView 内请求 API 并回传至此渲染，同时缓存会话凭证避免重复验证。",
+                        cf.detail
+                    ))
+                    .size(12.0)
+                    .color(INK_MUTED),
+                );
+                ui.add_space(6.0);
+                let mut do_webview = false;
+                let mut do_direct_retry = false;
+                let mut do_bwiki = false;
+                let mut do_browser = false;
+                ui.horizontal_wrapped(|ui| {
+                    if self.config.wiki_webview_fallback
+                        && pixel_button(
+                            ui,
+                            if self.wiki.webview_verifying {
+                                "等待原生 WebView 验证…"
+                            } else {
+                                "拉起原生 WebView 验证并渲染"
+                            },
+                            PixelBtnStyle::Green,
+                        )
+                        .clicked()
+                    {
+                        do_webview = true;
+                    }
+                    if pixel_chip_button(ui, "切换强制直连重试", PixelBtnStyle::Gold).clicked() {
+                        do_direct_retry = true;
+                    }
+                    if cf.source_id != "bwiki_zh"
+                        && pixel_chip_button(ui, "改用 BWIKI 中文百科", PixelBtnStyle::Parchment).clicked()
+                    {
+                        do_bwiki = true;
+                    }
+                    if pixel_chip_button(ui, "系统浏览器打开", PixelBtnStyle::Parchment).clicked() {
+                        do_browser = true;
+                    }
+                });
+                if do_webview {
+                    let cur_title = self
+                        .wiki
+                        .current_page
+                        .as_ref()
+                        .map(|p| p.title.clone())
+                        .or_else(|| {
+                            let q = self.wiki.query.trim();
+                            if q.is_empty() { None } else { Some(q.to_string()) }
+                        });
+                    self.wiki.start_webview_verify(cf.clone(), cur_title, false);
+                }
+                if do_direct_retry {
+                    self.config.wiki_network_mode = WikiNetworkMode::Direct;
+                    self.config.save();
+                    self.wiki.sync_config(&self.config);
+                    let target = self
+                        .wiki
+                        .current_page
+                        .as_ref()
+                        .map(|p| p.title.clone())
+                        .unwrap_or_else(|| {
+                            let q = self.wiki.query.trim();
+                            if q.is_empty() { "铱锭".to_string() } else { q.to_string() }
+                        });
+                    self.wiki.open_page_in_source(&cf.source_id, target, true, false, None);
+                }
+                if do_bwiki {
+                    let target = self
+                        .wiki
+                        .current_page
+                        .as_ref()
+                        .map(|p| p.title.clone())
+                        .unwrap_or_else(|| {
+                            let q = self.wiki.query.trim();
+                            if q.is_empty() { "铱锭".to_string() } else { q.to_string() }
+                        });
+                    self.wiki.open_page_in_source("bwiki_zh", target, false, true, None);
+                }
+                if do_browser {
+                    open_url_in_browser(&cf.page_url);
+                }
+            });
+            ui.add_space(6.0);
+        } else if let Some(err) = self.wiki.last_error.clone() {
             if let Some(sol) = match_bug_solution(&err) {
                 if let Some(act) = self.render_visual_bug_solution_card(ui, &sol) {
                     self.execute_bug_fix_action(act);
@@ -10075,9 +10618,16 @@ impl JunimoApp {
             ui.add_space(6.0);
         }
 
-        if self.wiki.loading_page {
+        if self.wiki.loading_page || self.wiki.webview_verifying {
             stardew_panel(ui, |ui| {
-                junimo_loader(ui, Some("祝尼魔正在翻百科"));
+                junimo_loader(
+                    ui,
+                    Some(if self.wiki.webview_verifying {
+                        "等待原生 WebView 完成人机验证并回传数据"
+                    } else {
+                        "祝尼魔正在翻百科"
+                    }),
+                );
             });
             return;
         }
@@ -10112,14 +10662,40 @@ impl JunimoApp {
                         Layout::top_down(Align::LEFT),
                         |ui| {
                             stardew_panel(ui, |ui| {
+                                let mut switch_variant: Option<(String, String)> = None;
                                 ui.horizontal_wrapped(|ui| {
                                     pixel_bold_label(ui, &page.display_title, 20.0, INK_PRIMARY);
-                                    if page.from_cache {
+                                    pixel_badge(ui, &page.source_tag, CREAM_CARD, WOOD_DARK);
+                                    if page.via_webview {
+                                        pixel_badge(ui, "WebView 闭环拉取", JUNIMO_SOFT, JUNIMO_GREEN);
+                                    } else if page.from_cache {
                                         pixel_badge(ui, "本地离线缓存", JUNIMO_SOFT, JUNIMO_GREEN);
                                     } else {
                                         pixel_badge(ui, "实时 API 拉取", HONEY_SOFT, WOOD_DARK);
                                     }
                                 });
+                                if self.wiki.current_variants.len() > 1 {
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new("切换维基版本：").size(12.0).color(INK_MUTED));
+                                        for v in &self.wiki.current_variants {
+                                            let is_cur = v.source_id == page.source_id;
+                                            if pixel_chip_button(
+                                                ui,
+                                                &v.source_tag,
+                                                if is_cur { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                            )
+                                            .clicked()
+                                                && !is_cur
+                                            {
+                                                switch_variant = Some((v.source_id.clone(), v.title.clone()));
+                                            }
+                                        }
+                                    });
+                                }
+                                if let Some((sid, stitle)) = switch_variant {
+                                    self.wiki.open_page_in_source(&sid, stitle, false, true, None);
+                                }
                                 ui.add_space(8.0);
 
                                 for block in &page.blocks {
