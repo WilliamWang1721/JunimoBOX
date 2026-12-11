@@ -237,6 +237,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub nexus_api_key: String,
     #[serde(default)]
+    pub nexus_is_premium: Option<bool>,
+    #[serde(default)]
+    pub nexus_username: String,
+    #[serde(default)]
     pub nexus_session_cookie: String,
     #[serde(default)]
     pub nexus_open_all_at_once: bool,

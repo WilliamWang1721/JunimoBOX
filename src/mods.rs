@@ -941,6 +941,92 @@ pub fn is_supported_archive(path: &Path) -> bool {
         || lower.ends_with(".tar")
 }
 
+#[derive(Debug, Clone)]
+pub enum ArchiveInstallOutcome {
+    Installed(Vec<String>),
+    NeedsFomod {
+        temp_extract_dir: PathBuf,
+        content_root: PathBuf,
+        fomod_xml: PathBuf,
+        fallback_name: String,
+    },
+}
+
+/// Extract any supported archive (.zip / .7z / .rar / .tar.*) into `dst_dir`.
+pub fn extract_archive_to_dir(archive_path: &Path, dst_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst_dir).map_err(|e| format!("创建解压目录失败: {e}"))?;
+    let lower = archive_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    if lower.ends_with(".zip") {
+        let file = File::open(archive_path).map_err(|e| format!("无法打开压缩包: {e}"))?;
+        let mut archive = ZipArchive::new(file).map_err(|e| format!("无效的 ZIP 文件: {e}"))?;
+        for i in 0..archive.len() {
+            let mut f = archive.by_index(i).map_err(|e| format!("读取条目失败: {e}"))?;
+            let Some(rel) = f.enclosed_name() else {
+                continue;
+            };
+            if let Some(Component::Normal(first)) = rel.components().next() {
+                let s = first.to_string_lossy();
+                if s == "__MACOSX" || s == ".DS_Store" {
+                    continue;
+                }
+            }
+            let out_path = dst_dir.join(&rel);
+            if f.is_dir() {
+                fs::create_dir_all(&out_path).map_err(|e| format!("创建目录失败: {e}"))?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
+                }
+                let mut out_file = File::create(&out_path).map_err(|e| format!("写入文件失败: {e}"))?;
+                io::copy(&mut f, &mut out_file).map_err(|e| format!("解压失败: {e}"))?;
+            }
+        }
+        return Ok(());
+    }
+    let ok = try_extract_external(archive_path, dst_dir)?;
+    if !ok {
+        return Err("解压失败：请确认系统已安装 7z / bsdtar / unar（macOS 可执行 brew install p7zip unar）".into());
+    }
+    Ok(())
+}
+
+/// Extract archive and check for `fomod/ModuleConfig.xml`; if FOMOD is present, returns `NeedsFomod`
+/// so the caller can either apply collection presets or open the interactive FOMOD wizard.
+pub fn install_archive_or_prepare_fomod(
+    archive_path: &Path,
+    dst_root: &Path,
+) -> Result<ArchiveInstallOutcome, String> {
+    let tmp_dir = crate::util::unique_temp_path("junimobox_fomod_chk", "");
+    let mut tmp_guard = crate::util::TempPathGuard::new(tmp_dir.clone());
+    extract_archive_to_dir(archive_path, &tmp_dir)?;
+
+    let fallback_name = archive_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ImportedMod")
+        .trim_end_matches(".tar")
+        .trim_start_matches('.')
+        .to_string();
+
+    if let Some((content_root, fomod_xml)) = crate::fomod::detect_fomod_root(&tmp_dir) {
+        tmp_guard.disarm();
+        return Ok(ArchiveInstallOutcome::NeedsFomod {
+            temp_extract_dir: tmp_dir,
+            content_root,
+            fomod_xml,
+            fallback_name,
+        });
+    }
+
+    drop(tmp_guard);
+    let installed = install_archive(archive_path, dst_root)?;
+    Ok(ArchiveInstallOutcome::Installed(vec![installed]))
+}
+
 /// Multi-format archive installer: native Rust zip + system bsdtar/7z/unar/unrar for .7z/.rar/.tar.*
 pub fn install_archive(archive_path: &Path, dst_root: &Path) -> Result<String, String> {
     let lower = archive_path

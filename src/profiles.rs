@@ -10,6 +10,17 @@ pub struct ModProfile {
     pub save_name: Option<String>,
     #[serde(default)]
     pub enabled_mods: Vec<String>,
+    /// Protected read-only profile managed by a Nexus Collection (prevents accidental edits).
+    #[serde(default)]
+    pub protected: bool,
+    #[serde(default)]
+    pub collection_id: Option<String>,
+    #[serde(default)]
+    pub collection_slug: Option<String>,
+    #[serde(default)]
+    pub collection_revision: Option<u32>,
+    #[serde(default)]
+    pub collection_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +38,11 @@ impl Default for ProfileStore {
                 name: "默认方案".into(),
                 save_name: None,
                 enabled_mods: Vec::new(),
+                protected: false,
+                collection_id: None,
+                collection_slug: None,
+                collection_revision: None,
+                collection_name: None,
             }],
         }
     }
@@ -112,13 +128,137 @@ impl ProfileStore {
             name,
             save_name,
             enabled_mods,
+            protected: false,
+            collection_id: None,
+            collection_slug: None,
+            collection_revision: None,
+            collection_name: None,
         });
         self.active_profile_id = id;
         self.save();
     }
 
+    pub fn is_active_protected(&self) -> bool {
+        self.active().protected
+    }
+
+    /// Create or update a protected read-only profile tied to a Nexus Collection.
+    pub fn create_or_update_collection_profile(
+        &mut self,
+        collection_id: &str,
+        slug: Option<String>,
+        revision: Option<u32>,
+        collection_name: String,
+        enabled_mods: Vec<String>,
+        activate: bool,
+    ) -> String {
+        let display_name = match revision {
+            Some(r) => format!("[合集] {} (r{})", collection_name, r),
+            None => format!("[合集] {}", collection_name),
+        };
+        if let Some(existing) = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.collection_id.as_deref() == Some(collection_id))
+        {
+            existing.name = display_name;
+            existing.collection_slug = slug;
+            existing.collection_revision = revision;
+            existing.collection_name = Some(collection_name);
+            existing.protected = true;
+            for m in enabled_mods {
+                if !existing.enabled_mods.iter().any(|x| x.eq_ignore_ascii_case(&m)) {
+                    existing.enabled_mods.push(m);
+                }
+            }
+            let id = existing.id.clone();
+            if activate {
+                self.active_profile_id = id.clone();
+            }
+            self.save();
+            return id;
+        }
+
+        let clean_cid: String = collection_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+            .collect();
+        let mut id = format!("col_{}", clean_cid.trim_matches('_'));
+        if id.len() < 6 {
+            id = format!("col_{}", self.profiles.len() + 1);
+        }
+        while self.profiles.iter().any(|p| p.id == id) {
+            id.push('x');
+        }
+        self.profiles.push(ModProfile {
+            id: id.clone(),
+            name: display_name,
+            save_name: None,
+            enabled_mods,
+            protected: true,
+            collection_id: Some(collection_id.to_string()),
+            collection_slug: slug,
+            collection_revision: revision,
+            collection_name: Some(collection_name),
+        });
+        if activate {
+            self.active_profile_id = id.clone();
+        }
+        self.save();
+        id
+    }
+
+    /// One-click clone any profile (especially a protected collection profile) into a free editable profile.
+    pub fn clone_profile(&mut self, source_id: &str, custom_name: Option<String>) -> Option<String> {
+        let src = self.profiles.iter().find(|p| p.id == source_id)?.clone();
+        let base_name = custom_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let raw = src
+                    .collection_name
+                    .as_deref()
+                    .unwrap_or(src.name.trim_start_matches("[合集]").trim());
+                format!("{raw} (自定义克隆)")
+            });
+        let base_id: String = base_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+            .collect();
+        let mut id = format!("p_clone_{}_{}", base_id.trim_matches('_'), self.profiles.len() + 1);
+        while self.profiles.iter().any(|p| p.id == id) {
+            id.push('x');
+        }
+        self.profiles.push(ModProfile {
+            id: id.clone(),
+            name: base_name,
+            save_name: src.save_name.clone(),
+            enabled_mods: src.enabled_mods.clone(),
+            protected: false,
+            collection_id: None,
+            collection_slug: None,
+            collection_revision: None,
+            collection_name: None,
+        });
+        self.active_profile_id = id.clone();
+        self.save();
+        Some(id)
+    }
+
+    pub fn set_enabled_in_profile(&mut self, profile_id: &str, dir_name: &str, enabled: bool) {
+        if let Some(prof) = self.profiles.iter_mut().find(|p| p.id == profile_id) {
+            prof.enabled_mods.retain(|m| !m.eq_ignore_ascii_case(dir_name));
+            if enabled {
+                prof.enabled_mods.push(dir_name.to_string());
+            }
+            self.save();
+        }
+    }
 
     pub fn set_enabled_in_active(&mut self, dir_name: &str, enabled: bool) {
+        if self.active().protected {
+            return;
+        }
         let list = &mut self.active_mut().enabled_mods;
         list.retain(|m| !m.eq_ignore_ascii_case(dir_name));
         if enabled {
@@ -324,5 +464,32 @@ mod tests {
         assert!(lib.join("ModTwo").is_dir());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn protected_collection_profile_blocks_edits_and_clones_cleanly() {
+        let mut store = ProfileStore::default();
+        let col_pid = store.create_or_update_collection_profile(
+            "stardewvalley:sve:12",
+            Some("sve".into()),
+            Some(12),
+            "SVE Pack".into(),
+            vec!["ContentPatcher".into(), "SVE".into()],
+            true,
+        );
+        assert!(store.is_active_protected());
+        // Direct user toggle on protected profile must be ignored
+        store.set_enabled_in_active("SVE", false);
+        assert_eq!(store.active().enabled_mods.len(), 2);
+
+        // One-click clone produces editable profile with identical mods
+        let cloned_id = store.clone_profile(&col_pid, None).expect("clone profile");
+        assert_eq!(store.active_profile_id, cloned_id);
+        assert!(!store.is_active_protected());
+        assert_eq!(store.active().enabled_mods, vec!["ContentPatcher", "SVE"]);
+
+        // Cloned profile can be freely edited
+        store.set_enabled_in_active("MyExtraMod", true);
+        assert_eq!(store.active().enabled_mods.len(), 3);
     }
 }

@@ -134,6 +134,7 @@ mod coop_hub_panel;
 mod bisect_panel;
 mod predictor_panel;
 mod sections;
+mod collections_panel;
 mod tracker_cards;
 use onboarding::{TourAnchor, TourState};
 
@@ -498,6 +499,16 @@ pub struct JunimoApp {
     show_bug_solutions_modal: bool,
     bug_solution_search: String,
     mods_sub_tab: usize,
+    collections: crate::collections::CollectionStore,
+    collection_url_input: String,
+    collection_filter: collections_panel::CollectionFilter,
+    collection_importing: bool,
+    collection_import_rx: Option<Receiver<crate::collections::CollectionImportEvent>>,
+    collection_worker_rx: Option<Receiver<crate::collections::CollectionWorkerEvent>>,
+    collection_worker_status: String,
+    collection_worker_progress: f32,
+    collection_cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fomod_modal: Option<collections_panel::FomodModalSession>,
     nxm_pending_queue: VecDeque<String>,
     external_import_modal: Option<ExternalImportDialog>,
     // Translation drawer
@@ -898,6 +909,16 @@ impl JunimoApp {
             show_bug_solutions_modal: false,
             bug_solution_search: String::new(),
             mods_sub_tab: 0,
+            collections: crate::collections::CollectionStore::load(),
+            collection_url_input: String::new(),
+            collection_filter: collections_panel::CollectionFilter::All,
+            collection_importing: false,
+            collection_import_rx: None,
+            collection_worker_rx: None,
+            collection_worker_status: String::new(),
+            collection_worker_progress: 0.0,
+            collection_cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fomod_modal: None,
             nxm_pending_queue: VecDeque::new(),
             external_import_modal: None,
             p2p_incoming_sync_req: None,
@@ -1931,10 +1952,19 @@ impl JunimoApp {
                 self.nxm_pending_queue.push_back(incoming);
             }
         }
+        self.poll_collection_events();
         if self.nexus_rx.is_none() && self.external_import_modal.is_none() {
             if let Some(next_nxm) = self.nxm_pending_queue.pop_front() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                self.open_nxm_import_modal(&next_nxm);
+                if crate::collections::is_collection_nxm_url(&next_nxm) {
+                    self.start_collection_import_from_url(&next_nxm);
+                } else if let Some(link) = parse_nxm_url(&next_nxm) {
+                    if !self.try_intercept_nxm_for_collection(&link) {
+                        self.open_nxm_import_modal(&next_nxm);
+                    }
+                } else {
+                    self.open_nxm_import_modal(&next_nxm);
+                }
             }
         }
 
@@ -2774,10 +2804,37 @@ impl JunimoApp {
                 self.set_status("仅支持 .zip/.7z/.rar/.tar.gz 或文件夹", true);
                 continue;
             }
-            match install_archive(path, &self.library_dir) {
-                Ok(name) => {
-                    self.profiles.set_enabled_in_active(&name, true);
-                    installed.push(name);
+            match crate::mods::install_archive_or_prepare_fomod(path, &self.library_dir) {
+                Ok(crate::mods::ArchiveInstallOutcome::Installed(names)) => {
+                    for name in names {
+                        self.profiles.set_enabled_in_active(&name, true);
+                        installed.push(name);
+                    }
+                }
+                Ok(crate::mods::ArchiveInstallOutcome::NeedsFomod {
+                    temp_extract_dir,
+                    content_root,
+                    fomod_xml,
+                    fallback_name,
+                }) => {
+                    match crate::fomod::parse_fomod_file(&fomod_xml) {
+                        Ok(cfg) => {
+                            self.fomod_modal = Some(collections_panel::FomodModalSession {
+                                temp_extract_dir,
+                                content_root,
+                                fallback_name,
+                                state: crate::fomod::FomodWizardState::new(cfg),
+                                collection_ctx: None,
+                                preview_tex: None,
+                                error_msg: None,
+                            });
+                            self.set_status("检测到 FOMOD 多分支组件包，请在向导中选择需要安装的选项", false);
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_dir_all(&temp_extract_dir);
+                            self.set_status(e, true);
+                        }
+                    }
                 }
                 Err(err) => {
                     self.set_status(err, true);
@@ -3429,6 +3486,14 @@ impl eframe::App for JunimoApp {
         });
         if !dropped.is_empty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if dropped.len() == 1
+                && dropped[0]
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("collection.json"))
+            {
+                self.import_collection_from_path(&dropped[0]);
+            } else {
             let names: Vec<String> = dropped
                 .iter()
                 .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -3444,6 +3509,7 @@ impl eframe::App for JunimoApp {
                 paths: dropped,
                 started: false,
             });
+            }
         }
 
         // Native in-window Top Menu Bar for Windows & Linux (macOS uses native system NSMenu instead!)
@@ -4102,6 +4168,9 @@ impl eframe::App for JunimoApp {
         if self.external_import_modal.is_some() {
             self.render_external_import_modal(ctx);
         }
+        if self.fomod_modal.is_some() {
+            self.render_fomod_wizard_modal(ctx);
+        }
 
         if self.show_god_mode_confirm_modal {
             self.render_god_mode_confirm_modal(ctx);
@@ -4283,6 +4352,15 @@ impl JunimoApp {
             if pixel_chip_button(ui, &bisect_lbl, bisect_btn_style).clicked() {
                 self.mods_sub_tab = 3;
             }
+            if pixel_chip_button(
+                ui,
+                &format!("N 网合集 ({})", self.collections.sessions.len()),
+                if self.mods_sub_tab == 4 { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+            )
+            .clicked()
+            {
+                self.mods_sub_tab = 4;
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let running_cnt = self.bg_tasks.iter().filter(|t| t.status == BgTaskStatus::Running).count();
                 let task_lbl = if running_cnt > 0 {
@@ -4321,6 +4399,10 @@ impl JunimoApp {
             self.render_bisect_subview(ui);
             return;
         }
+        if self.mods_sub_tab == 4 {
+            self.render_collections_subview(ui);
+            return;
+        }
         if let Some(sess) = self.bisect_session.clone() {
             let mut jump_bisect = false;
             let mut abort_bisect = false;
@@ -4352,6 +4434,37 @@ impl JunimoApp {
             }
             if abort_bisect {
                 self.finish_bisect_and_restore(None);
+            }
+        }
+
+        // Protected Collection Read-Only Profile Banner + One-Click Clone
+        if self.profiles.is_active_protected() {
+            let active_name = self.profiles.active().name.clone();
+            let active_id = self.profiles.active_profile_id.clone();
+            let mut do_clone = false;
+            stardew_card(ui, HONEY_SOFT, GOLD_COIN, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    pixel_badge(ui, "受保护只读配置", GOLD_COIN, WOOD_OUTLINE);
+                    ui.label(
+                        RichText::new(format!(
+                            "当前处于合集受保护配置「{active_name}」，已锁定防误改，方便后续无痛跟随合集作者更新。"
+                        ))
+                        .size(12.5)
+                        .color(INK_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if pixel_chip_button(ui, "一键克隆为自由配置", PixelBtnStyle::Green).clicked() {
+                            do_clone = true;
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+            if do_clone {
+                if self.profiles.clone_profile(&active_id, None).is_some() {
+                    self.reload_mods();
+                    self.set_status("已一键克隆出自由可编辑配置，现在可以随意增删个人 Mod！", false);
+                }
             }
         }
 
@@ -4501,16 +4614,25 @@ impl JunimoApp {
                     if pixel_chip_button(ui, "+ 新方案", PixelBtnStyle::Parchment).clicked() {
                         self.show_new_profile_bar = !self.show_new_profile_bar;
                     }
-                    if pixel_chip_button(ui, "全开", PixelBtnStyle::Green).clicked() {
-                        self.profiles.active_mut().enabled_mods =
-                            self.mods.iter().map(|m| m.dir_name.clone()).collect();
-                        self.profiles.save();
-                        need_reload = true;
+                    if pixel_chip_button(ui, "一键克隆", PixelBtnStyle::Gold).clicked() {
+                        let aid = self.profiles.active_profile_id.clone();
+                        if self.profiles.clone_profile(&aid, None).is_some() {
+                            need_reload = true;
+                            self.set_status("已一键克隆当前配置为自由可编辑方案", false);
+                        }
                     }
-                    if pixel_chip_button(ui, "全关", PixelBtnStyle::Parchment).clicked() {
-                        self.profiles.active_mut().enabled_mods.clear();
-                        self.profiles.save();
-                        need_reload = true;
+                    if !self.profiles.is_active_protected() {
+                        if pixel_chip_button(ui, "全开", PixelBtnStyle::Green).clicked() {
+                            self.profiles.active_mut().enabled_mods =
+                                self.mods.iter().map(|m| m.dir_name.clone()).collect();
+                            self.profiles.save();
+                            need_reload = true;
+                        }
+                        if pixel_chip_button(ui, "全关", PixelBtnStyle::Parchment).clicked() {
+                            self.profiles.active_mut().enabled_mods.clear();
+                            self.profiles.save();
+                            need_reload = true;
+                        }
                     }
                 });
 
@@ -5285,10 +5407,14 @@ impl JunimoApp {
             self.trigger_mod_update(name, nid);
         }
         if let Some(idx) = action_toggle {
-            let dir = self.mods[idx].dir_name.clone();
-            let next = !self.mods[idx].enabled;
-            self.profiles.set_enabled_in_active(&dir, next);
-            self.reload_mods();
+            if self.profiles.is_active_protected() {
+                self.set_status("当前为合集受保护只读配置，请点击上方「一键克隆为自由配置」后再增删 Mod", true);
+            } else {
+                let dir = self.mods[idx].dir_name.clone();
+                let next = !self.mods[idx].enabled;
+                self.profiles.set_enabled_in_active(&dir, next);
+                self.reload_mods();
+            }
         }
         if let Some(idx) = action_delete {
             let entry = &self.mods[idx];
@@ -8283,7 +8409,11 @@ impl JunimoApp {
                                     self.config.save();
                                     match validate_api_key(&self.config.nexus_api_key) {
                                         Ok(u) => {
-                                            self.set_status(format!("已登录 Nexus: {}", u.name), false);
+                                            self.config.nexus_is_premium = Some(u.is_premium);
+                                            self.config.nexus_username = u.name.clone();
+                                            self.config.save();
+                                            let tier = if u.is_premium { "Premium 会员" } else { "免费账号" };
+                                            self.set_status(format!("已登录 Nexus: {} ({tier})", u.name), false);
                                             self.nexus_user = Some(u);
                                         }
                                         Err(e) => self.set_status(e, true),

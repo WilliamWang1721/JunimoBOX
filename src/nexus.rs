@@ -28,11 +28,17 @@ pub enum NexusEvent {
 #[derive(Debug, Clone)]
 pub struct NexusUser {
     pub name: String,
+    pub is_premium: bool,
+    pub is_supporter: bool,
 }
 
 #[derive(Deserialize)]
 struct ApiUser {
     name: String,
+    #[serde(default)]
+    is_premium: bool,
+    #[serde(default)]
+    is_supporter: bool,
 }
 
 #[derive(Deserialize)]
@@ -174,11 +180,65 @@ pub fn validate_api_key(api_key: &str) -> Result<NexusUser, String> {
         .map_err(|e| format!("解析 Nexus 用户信息失败: {e}"))?;
     Ok(NexusUser {
         name: user.name,
+        is_premium: user.is_premium,
+        is_supporter: user.is_supporter,
     })
 }
 
 pub fn nexus_mod_files_url(mod_id: u64) -> String {
     format!("https://www.nexusmods.com/stardewvalley/mods/{mod_id}?tab=files")
+}
+
+pub fn nexus_mod_file_download_page(game_domain: &str, mod_id: u64, file_id: u64) -> String {
+    let domain = if game_domain.trim().is_empty() {
+        "stardewvalley"
+    } else {
+        game_domain.trim()
+    };
+    format!("https://www.nexusmods.com/{domain}/mods/{mod_id}?tab=files&file_id={file_id}&nmm=1")
+}
+
+/// Official Nexus Mods v1 download link endpoint (ToS-compliant: no scraping).
+/// Premium accounts can call without `key`/`expires`; free accounts supply `key` and `expires` from `nxm://`.
+pub fn fetch_official_nexus_download_url(
+    game_domain: &str,
+    mod_id: u64,
+    file_id: u64,
+    api_key: &str,
+    key: Option<&str>,
+    expires: Option<&str>,
+) -> Result<String, String> {
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
+        return Err("请先配置 Nexus API Key".into());
+    }
+    let domain = if game_domain.trim().is_empty() {
+        "stardewvalley"
+    } else {
+        game_domain.trim()
+    };
+    let mut url = format!(
+        "https://api.nexusmods.com/v1/games/{domain}/mods/{mod_id}/files/{file_id}/download_link.json"
+    );
+    if let (Some(k), Some(e)) = (key, expires) {
+        if !k.is_empty() && !e.is_empty() {
+            url.push_str(&format!("?key={k}&expires={e}"));
+        }
+    }
+    let resp = nexus_agent(20)
+        .get(&url)
+        .set("apikey", api_key)
+        .set("User-Agent", crate::util::APP_USER_AGENT)
+        .call()
+        .map_err(|e| format!("Nexus 官方下载接口请求失败: {e}"))?;
+    let links: Vec<ApiDownloadLink> = resp
+        .into_json()
+        .map_err(|e| format!("解析 Nexus 下载镜像失败: {e}"))?;
+    links
+        .into_iter()
+        .next()
+        .map(|l| l.uri)
+        .ok_or_else(|| "Nexus 未返回可用下载镜像".to_string())
 }
 
 pub fn lookup_known_prereq_nexus_id(name_or_id: &str) -> Option<u64> {

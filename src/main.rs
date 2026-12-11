@@ -33,6 +33,8 @@ mod gmcm;
 mod i18n;
 mod macos_menu;
 mod mods;
+mod collections;
+mod fomod;
 mod nexus;
 mod nexus_thumbs;
 mod coop_crypto;
