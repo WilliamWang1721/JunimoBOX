@@ -10,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::OnceLock;
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -190,11 +189,6 @@ fn cache_path() -> PathBuf {
 }
 
 impl GiftCatalog {
-    pub fn builtin_ref() -> &'static Self {
-        static BUILTIN: OnceLock<GiftCatalog> = OnceLock::new();
-        BUILTIN.get_or_init(Self::builtin)
-    }
-
     pub fn builtin() -> Self {
         let mut by_key = HashMap::new();
         let mut zh_to_key = HashMap::new();

@@ -16,7 +16,7 @@ use crate::cp_preview::load_cp_skin_previews;
 use crate::diagnostics::{all_preset_bug_solutions, export_full_error_report, match_bug_solution, BugFixAction, BugSolution};
 use crate::macos_menu::{drain_menu_actions, install_native_macos_menu, switch_to_english_ime, MenuAction};
 use crate::companion::{
-    companion_cache_dir, compute_derived, diagnose_companion, ensure_companion_in_profile, inspect_companion_status,
+    companion_cache_dir, diagnose_companion, ensure_companion_in_profile, inspect_companion_status,
     locate_companion_source_dir, CompanionDiagnosis, CompanionFacts, COMPANION_MOD_FOLDER,
     install_companion_to_game_dir, load_all_cached_states, save_cached_state,
     uninstall_companion_from_game_dir, STANDALONE_CONFIG_MENU_ID, STANDALONE_CONFIG_MENU_NEXUS_ID, CacheFreshness, CachedCompanionRecord, CompanionEvent,

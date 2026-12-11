@@ -591,10 +591,6 @@ pub fn quality_to_cn(q: i32) -> &'static str {
 }
 
 /// Pure-Rust analytics engine: transforms raw C# API telemetry into complete dashboard metrics.
-pub fn compute_derived(raw: &RawGameState) -> DerivedDashboard {
-    compute_derived_with_gifts(raw, crate::gift_guide::GiftCatalog::builtin_ref())
-}
-
 pub fn compute_derived_with_gifts(
     raw: &RawGameState,
     gifts: &crate::gift_guide::GiftCatalog,
@@ -2003,7 +1999,7 @@ mod tests {
             ..Default::default()
         };
 
-        let d = compute_derived(&raw);
+        let d = compute_derived_with_gifts(&raw, &crate::gift_guide::GiftCatalog::builtin());
         assert_eq!(d.time_label, "09:30");
         assert!(d.calendar_label.contains("第 2 年") && d.calendar_label.contains("春季 第 14 日"));
         assert_eq!(d.luck_tier, 4);

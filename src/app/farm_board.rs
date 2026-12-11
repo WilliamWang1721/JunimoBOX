@@ -4,7 +4,7 @@
 
 use super::home::{cell_bg, group_card, mini_bar, split_cols, text, tile_bg, weather_icon, GAP};
 use super::*;
-use crate::companion::{compute_derived_with_gifts, orphan_mod_item, BundleRoomSummary, DerivedDashboard, OrphanModItem, RawNpcInfo};
+use crate::companion::{orphan_mod_item, BundleRoomSummary, DerivedDashboard, OrphanModItem, RawNpcInfo};
 use crate::gift_guide::{can_gift_today, GiftDataSource, OwnedItemIndex, ResolvedGift, ResolvedNpcGifts};
 use crate::pixel_icons::{paint_pixel_icon_at, PixelIcon};
 use crate::theme::{mix, PixelShapes, GOLD_COIN, GOLD_LO, PARCHMENT_CARD, WOOD_MID};
