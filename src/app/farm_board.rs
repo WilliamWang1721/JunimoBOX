@@ -81,6 +81,19 @@ impl JunimoApp {
             self.farm_kpi_row(ui, w, &raw, &d, time);
             ui.add_space(GAP);
             self.farm_group_row(ui, w, &raw, &d);
+            ui.add_space(GAP);
+            if let Some(tracker_cards::TrackerCardAction::OpenGeodePredictor) =
+                tracker_cards::render_tool_geode_order_cards(ui, &d)
+            {
+                self.predictor_panel.sync_from_live(
+                    (raw.game_seed > 0).then_some(raw.game_seed as i64),
+                    (raw.days_played > 0).then_some(raw.days_played),
+                    Some(raw.geodes.total_cracked.max(0) as u32),
+                );
+                self.predictor_panel.active_tab = predictor_panel::PredictorSubTab::Geodes;
+                self.view = ActiveView::Predictor;
+                self.view_switched_at = Instant::now();
+            }
             ui.add_space(GAP + 2.0);
             self.farm_detail_tabs(ui, &raw, &d);
         });

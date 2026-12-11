@@ -13,22 +13,155 @@ impl JunimoApp {
     /// 「农场看板」: live companion dashboard + offline save checkup in one place.
     pub(super) fn render_farm_board(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let tabs = [
-            (PixelIcon::Calendar, "实时看板", "游戏开着时的实时数据"),
-            (PixelIcon::Heart, "存档体检", "完美度、爷爷评价、运势预测"),
+            (PixelIcon::Calendar, "实时看板", "工具升级、晶球、特殊订单与实时数据"),
+            (PixelIcon::Parsnip, "此刻可做", "此刻可钓鱼类与作物种植倒计时"),
+            (PixelIcon::Scroll, "购物清单", "献祭与完美度统一可勾选清单"),
+            (PixelIcon::Heart, "存档体检", "完美度、爷爷评价与收益精算"),
+            (PixelIcon::Sparkle, "种子预测", "运势、晶球序列、货车、夜间事件与垃圾桶"),
         ];
-        let active = if self.view == ActiveView::Checkup { 1 } else { 0 };
+        let active = match self.view {
+            ActiveView::RightNow => 1,
+            ActiveView::ShoppingList => 2,
+            ActiveView::Checkup => 3,
+            ActiveView::Predictor => 4,
+            _ => 0,
+        };
         if let Some(i) = folder_tabs(ui, &tabs, active) {
-            let v = if i == 0 { ActiveView::Dashboard } else { ActiveView::Checkup };
+            let v = [
+                ActiveView::Dashboard,
+                ActiveView::RightNow,
+                ActiveView::ShoppingList,
+                ActiveView::Checkup,
+                ActiveView::Predictor,
+            ][i];
             if v != self.view {
                 self.view = v;
                 self.view_switched_at = Instant::now();
             }
         }
-        if self.view == ActiveView::Checkup {
-            self.render_checkup_view(ui);
-        } else {
-            self.render_dashboard_view(ui, ctx);
+        match self.view {
+            ActiveView::RightNow => self.render_right_now_view(ui),
+            ActiveView::ShoppingList => self.render_shopping_list_view(ui),
+            ActiveView::Checkup => self.render_checkup_view(ui),
+            ActiveView::Predictor => self.render_predictor_view(ui),
+            _ => self.render_dashboard_view(ui, ctx),
         }
+    }
+
+    fn current_companion_raw(&self) -> (bool, Option<&crate::companion::RawGameState>) {
+        let is_live = self.companion.is_live_save_loaded();
+        if is_live {
+            (true, self.companion.live_state.as_ref())
+        } else {
+            let pick = self
+                .selected_dashboard_save
+                .as_ref()
+                .and_then(|sel| self.cached_dashboards.iter().find(|(r, _)| &r.save_folder == sel))
+                .or_else(|| self.cached_dashboards.first())
+                .map(|(rec, _)| &rec.state);
+            (false, pick)
+        }
+    }
+
+    fn render_right_now_view(&mut self, ui: &mut egui::Ui) {
+        let (is_live, raw_opt) = self.current_companion_raw();
+        let live_season = raw_opt.filter(|_| is_live).map(|r| r.season.clone());
+        let live_day = raw_opt.filter(|_| is_live).map(|r| r.day_of_month.max(1) as u32);
+        let live_time = raw_opt.filter(|_| is_live).map(|r| r.time_of_day.max(600) as u32);
+        let live_weather = raw_opt.filter(|_| is_live).map(|r| r.weather_today.clone());
+        let caught_fish_ids: Vec<String> = raw_opt
+            .map(|r| r.fish_caught_ids.clone())
+            .unwrap_or_default();
+        let missing_bundles: Vec<String> = raw_opt
+            .map(|r| {
+                r.bundles
+                    .iter()
+                    .filter(|b| !b.is_complete)
+                    .flat_map(|b| b.items.iter())
+                    .filter(|it| !it.submitted)
+                    .map(|it| it.display_name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        advisor_panel::render_right_now_panel(
+            ui,
+            &mut self.advisor,
+            live_season.as_deref(),
+            live_day,
+            live_time,
+            live_weather.as_deref(),
+            &caught_fish_ids,
+            &missing_bundles,
+        );
+    }
+
+    fn render_shopping_list_view(&mut self, ui: &mut egui::Ui) {
+        let (_, raw_opt) = self.current_companion_raw();
+        let current_season = raw_opt
+            .and_then(|r| crate::right_now::GameSeason::from_str_loose(&r.season))
+            .unwrap_or(self.advisor.season);
+        let caught_fish_ids: Vec<String> = raw_opt
+            .map(|r| r.fish_caught_ids.clone())
+            .unwrap_or_default();
+        let cfg_dir = AppConfig::data_root_dir();
+        let prev_checked = self.advisor.shopping.checked_keys.clone();
+        advisor_panel::render_shopping_list_panel(
+            ui,
+            &mut self.advisor,
+            self.checkup_report.as_ref(),
+            current_season,
+            &caught_fish_ids,
+            &cfg_dir,
+        );
+        if self.advisor.shopping.checked_keys != prev_checked {
+            if let Some(handle) = &self.p2p_handle {
+                let now = crate::coop_hub::now_ms();
+                for added in self.advisor.shopping.checked_keys.difference(&prev_checked) {
+                    let msg = crate::coop_hub::CoopHubMessage::ShoppingCheckSync {
+                        item_key: added.clone(),
+                        checked: true,
+                        by: self.coop_display_name.clone(),
+                        updated_at_ms: now,
+                    };
+                    if let Ok(bytes) = msg.encode() {
+                        handle.broadcast_hub_payload(bytes);
+                    }
+                }
+                for removed in prev_checked.difference(&self.advisor.shopping.checked_keys) {
+                    let msg = crate::coop_hub::CoopHubMessage::ShoppingCheckSync {
+                        item_key: removed.clone(),
+                        checked: false,
+                        by: self.coop_display_name.clone(),
+                        updated_at_ms: now,
+                    };
+                    if let Ok(bytes) = msg.encode() {
+                        handle.broadcast_hub_payload(bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_predictor_view(&mut self, ui: &mut egui::Ui) {
+        let (_, raw_opt) = self.current_companion_raw();
+        let live_seed = raw_opt
+            .and_then(|r| (r.game_seed > 0).then_some(r.game_seed as i64))
+            .or_else(|| self.predictor_report.as_ref().map(|p| p.game_seed as i64));
+        let live_days_played = raw_opt
+            .and_then(|r| (r.days_played > 0).then_some(r.days_played))
+            .or_else(|| {
+                self.predictor_report
+                    .as_ref()
+                    .map(|p| p.current_days_played.max(0) as u32)
+            });
+        let live_geodes = raw_opt.map(|r| r.geodes.total_cracked.max(0) as u32);
+        predictor_panel::render_predictor_panel(
+            ui,
+            &mut self.predictor_panel,
+            live_seed,
+            live_days_played,
+            live_geodes,
+        );
     }
 
     /// 「工具棚」: the small standalone tools gathered under one roof.
@@ -237,4 +370,8 @@ pub(super) fn folder_tabs(ui: &mut egui::Ui, tabs: &[(PixelIcon, &str, &str)], a
     }
     ui.add_space(6.0);
     clicked
+}
+
+pub(super) fn folder_tabs_pub(ui: &mut egui::Ui, tabs: &[(PixelIcon, &str, &str)], active: usize) -> Option<usize> {
+    folder_tabs(ui, tabs, active)
 }

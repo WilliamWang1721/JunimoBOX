@@ -48,6 +48,239 @@ impl EnvCheckReport {
     }
 }
 
+/// Returns `true` when running on Valve Steam Deck hardware or SteamOS.
+pub fn is_steam_deck() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let steam_deck_env = std::env::var("SteamDeck").ok();
+        let dmi_board = fs::read_to_string("/sys/devices/virtual/dmi/id/board_name").ok();
+        let dmi_product = fs::read_to_string("/sys/devices/virtual/dmi/id/product_name").ok();
+        let os_release = fs::read_to_string("/etc/os-release").ok();
+        detect_steam_deck_from_signals(
+            steam_deck_env.as_deref(),
+            dmi_board.as_deref(),
+            dmi_product.as_deref(),
+            os_release.as_deref(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Returns `true` when running inside SteamOS Gaming Mode (Gamescope session).
+pub fn is_steamos_gaming_mode() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let steam_gamepad_ui = std::env::var("SteamGamepadUI").ok();
+        let xdg_current_desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let gamescope_wayland = std::env::var("GAMESCOPE_WAYLAND_DISPLAY").ok();
+        let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+        detect_steamos_gaming_mode_from_env(
+            steam_gamepad_ui.as_deref(),
+            xdg_current_desktop.as_deref(),
+            gamescope_wayland.as_deref(),
+            wayland_display.as_deref(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Detects how JunimoBOX is packaged on Linux: `"AppImage"`, `"Flatpak"`, or `"Native"`.
+pub fn detect_linux_package_format() -> &'static str {
+    let appimage = std::env::var("APPIMAGE").ok();
+    let flatpak_id = std::env::var("FLATPAK_ID").ok();
+    detect_package_format_from_env(appimage.as_deref(), flatpak_id.as_deref())
+}
+
+/// Returns `true` if `systemd-inhibit` is available on Linux for AFK sleep prevention.
+pub fn has_systemd_inhibit() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if Path::new("/usr/bin/systemd-inhibit").is_file()
+            || Path::new("/bin/systemd-inhibit").is_file()
+        {
+            return true;
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                if dir.join("systemd-inhibit").is_file() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Scans standard Steam Deck microSD, SteamOS internal Steam, and Flatpak Steam locations
+/// for existing `Stardew Valley` installations.
+pub fn detect_steam_deck_stardew_paths() -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let user_home = std::env::var_os("HOME").map(PathBuf::from);
+        collect_steam_deck_stardew_paths(
+            Path::new("/run/media"),
+            Path::new("/home/deck"),
+            user_home.as_deref(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn detect_steam_deck_from_signals(
+    steam_deck_env: Option<&str>,
+    dmi_board: Option<&str>,
+    dmi_product: Option<&str>,
+    os_release: Option<&str>,
+) -> bool {
+    if let Some(v) = steam_deck_env {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    if let Some(board) = dmi_board {
+        let b = board.trim();
+        if b.eq_ignore_ascii_case("Jupiter") || b.eq_ignore_ascii_case("Galileo") {
+            return true;
+        }
+    }
+    if let Some(product) = dmi_product {
+        let p = product.trim().to_ascii_lowercase();
+        if p.contains("steam deck") || p == "jupiter" || p == "galileo" {
+            return true;
+        }
+    }
+    if let Some(osr) = os_release {
+        for line in osr.lines() {
+            let trimmed = line.trim();
+            if let Some(val) = trimmed.strip_prefix("ID=") {
+                let id = val.trim().trim_matches('"');
+                if id.eq_ignore_ascii_case("steamos") {
+                    return true;
+                }
+            } else if let Some(val) = trimmed.strip_prefix("VARIANT_ID=") {
+                let vid = val.trim().trim_matches('"');
+                if vid.eq_ignore_ascii_case("steamdeck") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn detect_steamos_gaming_mode_from_env(
+    steam_gamepad_ui: Option<&str>,
+    xdg_current_desktop: Option<&str>,
+    gamescope_wayland: Option<&str>,
+    wayland_display: Option<&str>,
+) -> bool {
+    if let Some(v) = steam_gamepad_ui {
+        let t = v.trim();
+        if t == "1" || t.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    if let Some(desk) = xdg_current_desktop {
+        if desk.to_ascii_lowercase().contains("gamescope") {
+            return true;
+        }
+    }
+    if let Some(gs) = gamescope_wayland {
+        if !gs.trim().is_empty() {
+            return true;
+        }
+    }
+    if let Some(wd) = wayland_display {
+        if wd.trim().to_ascii_lowercase().starts_with("gamescope") {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_package_format_from_env(
+    appimage: Option<&str>,
+    flatpak_id: Option<&str>,
+) -> &'static str {
+    if appimage.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        return "AppImage";
+    }
+    if flatpak_id.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        return "Flatpak";
+    }
+    "Native"
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn collect_steam_deck_stardew_paths(
+    run_media_root: &Path,
+    deck_home: &Path,
+    user_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    // 1. Legacy SteamOS microSD mount: /run/media/mmcblk0p1/steamapps/common/Stardew Valley
+    candidates.push(run_media_root.join("mmcblk0p1/steamapps/common/Stardew Valley"));
+
+    // 2. SteamOS 3.5+ per-user removable media mounts: /run/media/deck/*/steamapps/common/Stardew Valley
+    let deck_media = run_media_root.join("deck");
+    if let Ok(entries) = fs::read_dir(&deck_media) {
+        let mut mounts: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        mounts.sort();
+        for mount in mounts {
+            candidates.push(mount.join("steamapps/common/Stardew Valley"));
+            candidates.push(mount.join("SteamLibrary/steamapps/common/Stardew Valley"));
+        }
+    }
+
+    // 3. Default SteamOS internal Steam library: /home/deck/.local/share/Steam/steamapps/common/Stardew Valley
+    candidates.push(deck_home.join(".local/share/Steam/steamapps/common/Stardew Valley"));
+
+    // 4. Flatpak Steam library: ~/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Stardew Valley
+    if let Some(home) = user_home {
+        candidates.push(
+            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Stardew Valley"),
+        );
+    }
+    candidates.push(
+        deck_home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Stardew Valley"),
+    );
+
+    let mut found = Vec::new();
+    let mut seen_canon = Vec::new();
+    for path in candidates {
+        if !path.is_dir() {
+            continue;
+        }
+        let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !seen_canon.contains(&canon) {
+            seen_canon.push(canon);
+            found.push(path);
+        }
+    }
+    found
+}
+
 /// Spawn a silent background environment & external-drive link speed check (zero UI blocking).
 pub fn spawn_silent_env_check(
     game_dir: Option<PathBuf>,
@@ -124,7 +357,15 @@ pub fn run_env_check(game_dir: Option<&Path>, library_dir: &Path) -> EnvCheckRep
 
         // Use fsync-flushed physical write speed (immune to OS RAM page-cache inflation!)
         if let Some(write_mb) = st.write_mb_s {
-            if write_mb < 45.0 && !low_usb2 {
+            let is_sd_card = st.protocol == "SD/MMC";
+            if is_sd_card && write_mb < 55.0 {
+                bottlenecks.push(EnvBottleneck {
+                    severity: IssueSeverity::Warning,
+                    title: format!("microSD 存储卡落盘速率偏低（实测 {:.0} MB/s）", write_mb),
+                    detail: "当前游戏或 Mod 库位于 microSD 卡上，随机小文件读写速度较慢时，大型整合包启动与过图加载耗时可能偏长。".into(),
+                    suggestion: "建议使用 A2 / U3 规格高速 microSD 卡，或将大型整合包与星露谷迁移至内置 NVMe SSD。".into(),
+                });
+            } else if write_mb < 45.0 && !low_usb2 {
                 bottlenecks.push(EnvBottleneck {
                     severity: IssueSeverity::Warning,
                     title: format!("游戏所在磁盘实际落盘吞吐偏低（实测 {:.0} MB/s）", write_mb),
@@ -151,6 +392,28 @@ pub fn run_env_check(game_dir: Option<&Path>, library_dir: &Path) -> EnvCheckRep
                     suggestion: "建议至少预留 5–10 GB 可用空间，或在「系统设置」开启便携模式将数据存放至大容量磁盘。".into(),
                 });
             }
+        }
+    }
+
+    // 4. Steam Deck & Linux runtime checks (GameScope viewport + systemd-inhibit availability)
+    #[cfg(target_os = "linux")]
+    {
+        if is_steam_deck() && is_steamos_gaming_mode() {
+            bottlenecks.push(EnvBottleneck {
+                severity: IssueSeverity::Warning,
+                title: "检测到 Steam Deck 游戏模式（GameScope 1280×800）".into(),
+                detail: "当前运行在 SteamOS 游戏模式 1280×800 视口下，部分多栏面板可能偏紧凑，且文件选择器体验不如桌面模式完整。".into(),
+                suggestion: "建议在 Steam 属性中将分辨率设为「原生（Native）」并启用右触控板模拟鼠标；批量整理大型整合包时建议切回桌面模式。".into(),
+            });
+        }
+
+        if detect_linux_package_format() != "Flatpak" && !has_systemd_inhibit() {
+            bottlenecks.push(EnvBottleneck {
+                severity: IssueSeverity::Warning,
+                title: "未检测到 systemd-inhibit（挂机防休眠不可用）".into(),
+                detail: "Linux 端后台挂机（AFK）防休眠依赖 systemd-inhibit，当前环境未找到该命令，长时间挂机时系统可能自动息屏休眠。".into(),
+                suggestion: "请确认系统已安装 systemd，或在桌面电源管理中手动关闭挂机期间的自动休眠。".into(),
+            });
         }
     }
 
@@ -631,5 +894,88 @@ mod tests {
     fn linux_statvfs_reports_free_space() {
         let gb = linux_statvfs_free_gb(Path::new("/tmp")).expect("statvfs should succeed on /tmp");
         assert!(gb >= 0.0);
+    }
+
+    #[test]
+    fn steam_deck_detection_parses_hardware_and_os_signals() {
+        assert!(detect_steam_deck_from_signals(Some("1"), None, None, None));
+        assert!(detect_steam_deck_from_signals(None, Some("Jupiter\n"), None, None));
+        assert!(detect_steam_deck_from_signals(None, Some("Galileo"), None, None));
+        assert!(detect_steam_deck_from_signals(None, None, Some("Steam Deck OLED"), None));
+        assert!(detect_steam_deck_from_signals(
+            None,
+            None,
+            None,
+            Some("NAME=\"SteamOS\"\nID=steamos\nVARIANT_ID=steamdeck\n"),
+        ));
+        assert!(!detect_steam_deck_from_signals(
+            Some("0"),
+            Some("PRIME B550M-A"),
+            Some("System Product Name"),
+            Some("NAME=\"Ubuntu\"\nID=ubuntu\n"),
+        ));
+    }
+
+    #[test]
+    fn steamos_gaming_mode_detection_parses_env() {
+        assert!(detect_steamos_gaming_mode_from_env(Some("1"), None, None, None));
+        assert!(detect_steamos_gaming_mode_from_env(None, Some("gamescope"), None, None));
+        assert!(detect_steamos_gaming_mode_from_env(None, None, Some("gamescope-0"), None));
+        assert!(detect_steamos_gaming_mode_from_env(None, None, None, Some("gamescope-0")));
+        assert!(!detect_steamos_gaming_mode_from_env(
+            Some("0"),
+            Some("KDE"),
+            Some(""),
+            Some("wayland-0"),
+        ));
+    }
+
+    #[test]
+    fn linux_package_format_detection_handles_appimage_flatpak_and_native() {
+        assert_eq!(
+            detect_package_format_from_env(Some("/home/deck/JunimoBOX-x86_64.AppImage"), None),
+            "AppImage"
+        );
+        assert_eq!(
+            detect_package_format_from_env(None, Some("io.github.williamwang1721.JunimoBox")),
+            "Flatpak"
+        );
+        assert_eq!(detect_package_format_from_env(Some(""), Some("")), "Native");
+        assert_eq!(detect_package_format_from_env(None, None), "Native");
+    }
+
+    #[test]
+    fn steam_deck_stardew_paths_discovers_sd_internal_and_flatpak_libraries() {
+        let base = std::env::temp_dir().join(format!(
+            "junimobox_deck_paths_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let run_media = base.join("run_media");
+        let deck_home = base.join("home_deck");
+        let user_home = base.join("home_user");
+
+        let p_legacy_sd = run_media.join("mmcblk0p1/steamapps/common/Stardew Valley");
+        let p_deck_sd = run_media.join("deck/SDCard512/steamapps/common/Stardew Valley");
+        let p_internal = deck_home.join(".local/share/Steam/steamapps/common/Stardew Valley");
+        let p_flatpak = user_home
+            .join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/Stardew Valley");
+
+        for p in [&p_legacy_sd, &p_deck_sd, &p_internal, &p_flatpak] {
+            fs::create_dir_all(p).expect("create mock stardew dir");
+        }
+
+        let found = collect_steam_deck_stardew_paths(&run_media, &deck_home, Some(&user_home));
+        assert_eq!(found.len(), 4);
+        assert!(found.contains(&p_legacy_sd));
+        assert!(found.contains(&p_deck_sd));
+        assert!(found.contains(&p_internal));
+        assert!(found.contains(&p_flatpak));
+
+        // When user_home == deck_home, Flatpak path is deduplicated cleanly.
+        let dedup = collect_steam_deck_stardew_paths(&run_media, &deck_home, Some(&deck_home));
+        assert_eq!(dedup.len(), 3);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

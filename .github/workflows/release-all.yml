@@ -73,19 +73,28 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libxkbcommon-dev libxdo-dev pkg-config libfuse2
+            libxkbcommon-dev libxdo-dev pkg-config libfuse2 \
+            desktop-file-utils appstream python3-yaml
           curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x /tmp/appimagetool
           sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
+      - name: Validate Flatpak manifest, desktop entry & AppStream metainfo
+        run: |
+          desktop-file-validate packaging/flatpak/io.github.williamwang1721.JunimoBox.desktop
+          appstreamcli validate --no-net packaging/flatpak/io.github.williamwang1721.JunimoBox.metainfo.xml
+          python3 -c "import yaml; yaml.safe_load(open('packaging/flatpak/io.github.williamwang1721.JunimoBox.yml'))"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu
       - name: Generate bundled changelog from git commits
         run: python3 scripts/generate_changelog.py
       - name: Build Linux x86_64 tar.gz & AppImage
+        env:
+          REQUIRE_APPIMAGE: "1"
         run: |
           chmod +x scripts/package_linux.sh
           ./scripts/package_linux.sh
+          ls -lh dist/*.tar.gz dist/*.AppImage
       - uses: actions/upload-artifact@v4
         with:
           name: JunimoBOX-Linux-x86_64

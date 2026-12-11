@@ -12,10 +12,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const COOP_PROTO_VERSION: u16 = 2;
 pub const LAN_DISCOVERY_PORT: u16 = 24648;
+pub const COOP_INVITE_PORT: u16 = 24650;
+/// Magic prefix for Co-op Hub 2.0 control-plane frames multiplexed inside the encrypted AEAD tunnel.
+pub const HUB_FRAME_MAGIC: &[u8; 8] = b"JBOXHUB1";
+const MAX_HUB_FRAME_PAYLOAD: usize = 60_000;
+const PKT_INVITE_PING: &[u8; 8] = b"JBOXPING";
+const PKT_INVITE_PONG: &[u8; 8] = b"JBOXPONG";
+const PKT_INVITE_MSG: &[u8; 8] = b"JBOXINV1";
 
 const MAGIC_COOKIE: u32 = 0x2112_A442;
 const PKT_PUNCH: &[u8; 4] = b"JBPN";
@@ -222,6 +229,10 @@ pub enum P2pEvent {
         mod_name: String,
         zip_bytes: Vec<u8>,
     },
+    HubPayload {
+        peer_id: String,
+        payload: Vec<u8>,
+    },
     Failed(String),
 }
 
@@ -232,6 +243,11 @@ pub enum P2pCommand {
     RequestModSync(SocketAddr, Vec<String>),
     ApproveModSync(SocketAddr, Vec<(String, PathBuf)>),
     RejectModSync(SocketAddr),
+    BroadcastHubPayload(Vec<u8>),
+    SendHubPayload {
+        peer_id: String,
+        payload: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -384,6 +400,17 @@ impl P2pTunnelHandle {
         let _ = self.cmd_tx.send(P2pCommand::RejectModSync(peer));
     }
 
+    pub fn broadcast_hub_payload(&self, payload: Vec<u8>) {
+        let _ = self.cmd_tx.send(P2pCommand::BroadcastHubPayload(payload));
+    }
+
+    pub fn send_hub_payload(&self, peer_id: impl Into<String>, payload: Vec<u8>) {
+        let _ = self.cmd_tx.send(P2pCommand::SendHubPayload {
+            peer_id: peer_id.into(),
+            payload,
+        });
+    }
+
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
     }
@@ -469,6 +496,327 @@ impl LanRoomScanner {
         list
     }
 }
+
+fn p2p_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoopPresencePing {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub room_active: bool,
+    pub save_name: String,
+    #[serde(default)]
+    pub room_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoopPresencePong {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub room_active: bool,
+    pub save_name: String,
+    #[serde(default)]
+    pub room_name: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub seen_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoopInvitePacketKind {
+    Invite,
+    Accept,
+    Decline,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoopInvitePacket {
+    pub kind: CoopInvitePacketKind,
+    pub request_id: String,
+    pub from_peer_id: String,
+    pub from_peer_name: String,
+    pub from_endpoint: String,
+    pub room_name: String,
+    pub save_name: String,
+    pub transport_mode: String,
+    pub join_token: String,
+    pub mod_pack_hash: String,
+    pub message: String,
+    pub sent_at_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum CoopInviteEvent {
+    PeerOnline {
+        from: SocketAddr,
+        info: CoopPresencePong,
+    },
+    InviteReceived {
+        from: SocketAddr,
+        packet: CoopInvitePacket,
+    },
+    InviteReplied {
+        from: SocketAddr,
+        packet: CoopInvitePacket,
+    },
+}
+
+/// Resolves a user-entered target (IP, IP:port, Tailscale IP, or JunimoBOX peer code)
+/// into a UDP signaling SocketAddr (defaulting to `COOP_INVITE_PORT`).
+pub fn resolve_invite_target(target: &str) -> Option<SocketAddr> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+        return Some(sa);
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(SocketAddr::new(ip, COOP_INVITE_PORT));
+    }
+    if let Some(sa) = decode_peer_code(trimmed) {
+        return Some(SocketAddr::new(sa.ip(), COOP_INVITE_PORT));
+    }
+    format!("{trimmed}:{COOP_INVITE_PORT}")
+        .to_socket_addrs()
+        .ok()?
+        .find(|a| a.is_ipv4())
+}
+
+/// Lightweight non-blocking UDP signaling service on port `24650` supporting both
+/// LAN broadcast (`255.255.255.255:24650`) and direct IP / Tailscale unicast.
+pub struct CoopInviteService {
+    sock: Option<UdpSocket>,
+    bound_port: u16,
+    pub local_peer_id: String,
+    pub local_peer_name: String,
+    pub room_active: bool,
+    pub room_name: String,
+    pub save_name: String,
+    pub discovered_peers: HashMap<String, (CoopPresencePong, Instant)>,
+}
+
+impl CoopInviteService {
+    pub fn new(local_peer_id: String, local_peer_name: String) -> Self {
+        Self::bind_on(COOP_INVITE_PORT, local_peer_id, local_peer_name)
+    }
+
+    pub fn bind_on(port: u16, local_peer_id: String, local_peer_name: String) -> Self {
+        let sock = UdpSocket::bind(("0.0.0.0", port))
+            .or_else(|_| UdpSocket::bind("0.0.0.0:0"))
+            .ok();
+        let mut bound_port = 0;
+        if let Some(s) = &sock {
+            let _ = s.set_nonblocking(true);
+            let _ = s.set_broadcast(true);
+            bound_port = s.local_addr().map(|a| a.port()).unwrap_or(0);
+        }
+        Self {
+            sock,
+            bound_port,
+            local_peer_id,
+            local_peer_name,
+            room_active: false,
+            room_name: String::new(),
+            save_name: String::new(),
+            discovered_peers: HashMap::new(),
+        }
+    }
+
+    pub fn bound_port(&self) -> u16 {
+        self.bound_port
+    }
+
+    pub fn update_local_status(
+        &mut self,
+        peer_name: String,
+        room_active: bool,
+        room_name: String,
+        save_name: String,
+    ) {
+        self.local_peer_name = peer_name;
+        self.room_active = room_active;
+        self.room_name = room_name;
+        self.save_name = save_name;
+    }
+
+    fn build_ping_bytes(&self) -> Option<Vec<u8>> {
+        let ping = CoopPresencePing {
+            peer_id: self.local_peer_id.clone(),
+            peer_name: self.local_peer_name.clone(),
+            room_active: self.room_active,
+            save_name: self.save_name.clone(),
+            room_name: self.room_name.clone(),
+        };
+        let body = serde_json::to_vec(&ping).ok()?;
+        let mut pkt = Vec::with_capacity(PKT_INVITE_PING.len() + body.len());
+        pkt.extend_from_slice(PKT_INVITE_PING);
+        pkt.extend_from_slice(&body);
+        Some(pkt)
+    }
+
+    fn build_pong_bytes(&self) -> Option<Vec<u8>> {
+        let endpoint = detect_lan_ipv4()
+            .map(|ip| format!("{ip}:{}", self.bound_port))
+            .unwrap_or_default();
+        let pong = CoopPresencePong {
+            peer_id: self.local_peer_id.clone(),
+            peer_name: self.local_peer_name.clone(),
+            room_active: self.room_active,
+            save_name: self.save_name.clone(),
+            room_name: self.room_name.clone(),
+            endpoint,
+            seen_at_ms: p2p_now_ms(),
+        };
+        let body = serde_json::to_vec(&pong).ok()?;
+        let mut pkt = Vec::with_capacity(PKT_INVITE_PONG.len() + body.len());
+        pkt.extend_from_slice(PKT_INVITE_PONG);
+        pkt.extend_from_slice(&body);
+        Some(pkt)
+    }
+
+    /// Broadcasts a presence ping on LAN (`255.255.255.255:24650`).
+    pub fn ping_lan(&self) {
+        if let (Some(sock), Some(pkt)) = (&self.sock, self.build_ping_bytes()) {
+            let _ = sock.send_to(&pkt, ("255.255.255.255", COOP_INVITE_PORT));
+        }
+    }
+
+    /// Sends a direct unicast presence ping to a specific IP / Tailscale IP / `ip:port`.
+    pub fn ping_endpoint(&self, target: &str) -> Result<(), String> {
+        let sock = self
+            .sock
+            .as_ref()
+            .ok_or_else(|| "联机信令 UDP 端口未就绪".to_string())?;
+        let addr = resolve_invite_target(target)
+            .ok_or_else(|| format!("无法解析目标地址：{target}"))?;
+        let pkt = self
+            .build_ping_bytes()
+            .ok_or_else(|| "序列化在线探测包失败".to_string())?;
+        sock.send_to(&pkt, addr)
+            .map_err(|e| format!("发送在线探测失败: {e}"))?;
+        Ok(())
+    }
+
+    /// Sends a direct co-op invite or accept/decline reply packet (`JBOXINV1` + JSON).
+    pub fn send_invite_packet(
+        &self,
+        target: &str,
+        packet: &CoopInvitePacket,
+    ) -> Result<(), String> {
+        let sock = self
+            .sock
+            .as_ref()
+            .ok_or_else(|| "联机信令 UDP 端口未就绪".to_string())?;
+        let addr = resolve_invite_target(target)
+            .ok_or_else(|| format!("无法解析目标地址：{target}"))?;
+        let body = serde_json::to_vec(packet)
+            .map_err(|e| format!("序列化联机邀请包失败: {e}"))?;
+        let mut pkt = Vec::with_capacity(PKT_INVITE_MSG.len() + body.len());
+        pkt.extend_from_slice(PKT_INVITE_MSG);
+        pkt.extend_from_slice(&body);
+        sock.send_to(&pkt, addr)
+            .map_err(|e| format!("发送联机邀请失败: {e}"))?;
+        Ok(())
+    }
+
+    /// Drains all incoming pings, pongs, and invite packets without blocking.
+    pub fn poll(&mut self) -> Vec<CoopInviteEvent> {
+        let mut events = Vec::new();
+        let mut replies_to_send: Vec<SocketAddr> = Vec::new();
+        let now_ms = p2p_now_ms();
+
+        if let Some(sock) = &self.sock {
+            let mut buf = [0u8; 8192];
+            while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                if n <= 8 {
+                    continue;
+                }
+                let magic = &buf[..8];
+                let body = &buf[8..n];
+                if magic == PKT_INVITE_PING {
+                    if let Ok(ping) = serde_json::from_slice::<CoopPresencePing>(body) {
+                        if ping.peer_id == self.local_peer_id {
+                            continue;
+                        }
+                        replies_to_send.push(from);
+                        let info = CoopPresencePong {
+                            peer_id: ping.peer_id.clone(),
+                            peer_name: ping.peer_name,
+                            room_active: ping.room_active,
+                            save_name: ping.save_name,
+                            room_name: ping.room_name,
+                            endpoint: from.to_string(),
+                            seen_at_ms: now_ms,
+                        };
+                        self.discovered_peers
+                            .insert(info.peer_id.clone(), (info.clone(), Instant::now()));
+                        events.push(CoopInviteEvent::PeerOnline { from, info });
+                    }
+                } else if magic == PKT_INVITE_PONG {
+                    if let Ok(mut pong) = serde_json::from_slice::<CoopPresencePong>(body) {
+                        if pong.peer_id == self.local_peer_id {
+                            continue;
+                        }
+                        if pong.endpoint.trim().is_empty() {
+                            pong.endpoint = from.to_string();
+                        }
+                        pong.seen_at_ms = now_ms;
+                        self.discovered_peers
+                            .insert(pong.peer_id.clone(), (pong.clone(), Instant::now()));
+                        events.push(CoopInviteEvent::PeerOnline { from, info: pong });
+                    }
+                } else if magic == PKT_INVITE_MSG {
+                    if let Ok(mut packet) = serde_json::from_slice::<CoopInvitePacket>(body) {
+                        if packet.from_peer_id == self.local_peer_id {
+                            continue;
+                        }
+                        if packet.from_endpoint.trim().is_empty() {
+                            packet.from_endpoint = from.to_string();
+                        }
+                        match packet.kind {
+                            CoopInvitePacketKind::Invite => {
+                                events.push(CoopInviteEvent::InviteReceived { from, packet });
+                            }
+                            CoopInvitePacketKind::Accept | CoopInvitePacketKind::Decline => {
+                                events.push(CoopInviteEvent::InviteReplied { from, packet });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !replies_to_send.is_empty() {
+            if let (Some(sock), Some(pong_pkt)) = (&self.sock, self.build_pong_bytes()) {
+                for dest in replies_to_send {
+                    let _ = sock.send_to(&pong_pkt, dest);
+                }
+            }
+        }
+
+        self.discovered_peers
+            .retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(30));
+        events
+    }
+
+    pub fn online_peers(&self) -> Vec<CoopPresencePong> {
+        let mut list: Vec<CoopPresencePong> = self
+            .discovered_peers
+            .values()
+            .map(|(info, _)| info.clone())
+            .collect();
+        list.sort_by(|a, b| a.peer_name.cmp(&b.peer_name));
+        list
+    }
+}
+
 
 pub fn start_coop_session(cfg: CoopStartConfig) -> P2pTunnelHandle {
     let (ev_tx, ev_rx) = mpsc::channel();
@@ -1006,6 +1354,39 @@ fn run_coop_worker(
                         }
                     }
                 }
+                P2pCommand::BroadcastHubPayload(payload) => {
+                    if payload.len() <= MAX_HUB_FRAME_PAYLOAD {
+                        let mut framed = Vec::with_capacity(HUB_FRAME_MAGIC.len() + payload.len());
+                        framed.extend_from_slice(HUB_FRAME_MAGIC);
+                        framed.extend_from_slice(&payload);
+                        for (&addr, p) in peers.iter_mut() {
+                            if p.admitted && p.crypto_confirmed {
+                                let pkt = p.seal_or_plain(PKT_DATA, &framed);
+                                let _ = sock.send_to(&pkt, addr);
+                            }
+                        }
+                    }
+                }
+                P2pCommand::SendHubPayload { peer_id, payload } => {
+                    if payload.len() <= MAX_HUB_FRAME_PAYLOAD {
+                        let mut framed = Vec::with_capacity(HUB_FRAME_MAGIC.len() + payload.len());
+                        framed.extend_from_slice(HUB_FRAME_MAGIC);
+                        framed.extend_from_slice(&payload);
+                        let target_addr = peer_id.parse::<SocketAddr>().ok();
+                        for (&addr, p) in peers.iter_mut() {
+                            let matched = target_addr.is_some_and(|ta| ta == addr)
+                                || addr.to_string() == peer_id
+                                || p.remote_hello
+                                    .as_ref()
+                                    .is_some_and(|h| h.display_name == peer_id);
+                            if matched && p.admitted && p.crypto_confirmed {
+                                let pkt = p.seal_or_plain(PKT_DATA, &framed);
+                                let _ = sock.send_to(&pkt, addr);
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1490,14 +1871,21 @@ fn run_coop_worker(
                                 }
                             }
                         }
-                    } else if tag == PKT_DATA && p.admitted {
+                    } else if tag == PKT_DATA && p.admitted && p.crypto_confirmed {
                         if let Some(payload) = p.open_or_plain(PKT_DATA, &buf[4..n]) {
-                            if is_host {
-                                if let Some(ls) = &p.host_loopback_sock {
-                                    let _ = ls.send_to(&payload, host_stardew_addr);
+                            if payload.starts_with(HUB_FRAME_MAGIC) {
+                                let _ = tx.send(P2pEvent::HubPayload {
+                                    peer_id: from.to_string(),
+                                    payload: payload[HUB_FRAME_MAGIC.len()..].to_vec(),
+                                });
+                            } else if p.admitted {
+                                if is_host {
+                                    if let Some(ls) = &p.host_loopback_sock {
+                                        let _ = ls.send_to(&payload, host_stardew_addr);
+                                    }
+                                } else if let (Some(gs), Some(client)) = (&guest_local_sock, guest_game_client) {
+                                    let _ = gs.send_to(&payload, client);
                                 }
-                            } else if let (Some(gs), Some(client)) = (&guest_local_sock, guest_game_client) {
-                                let _ = gs.send_to(&payload, client);
                             }
                         }
                     }
@@ -1767,4 +2155,65 @@ mod tests {
         assert!(!diff.is_identical());
         assert_eq!(diff.content_mismatch.len(), 1);
     }
+
+    #[test]
+    fn resolves_invite_targets_for_ip_port_and_peer_code() {
+        assert_eq!(
+            resolve_invite_target("100.64.0.9"),
+            Some("100.64.0.9:24650".parse().unwrap())
+        );
+        assert_eq!(
+            resolve_invite_target("192.168.1.20:25000"),
+            Some("192.168.1.20:25000".parse().unwrap())
+        );
+        let code = encode_peer_code_for(
+            CoopTransportMode::Tailscale,
+            "100.64.5.8:54321".parse().unwrap(),
+        );
+        assert_eq!(
+            resolve_invite_target(&code),
+            Some("100.64.5.8:24650".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn invite_service_exchanges_ping_pong_and_invite_on_loopback() {
+        let mut a = CoopInviteService::bind_on(0, "peer-a".into(), "Alice".into());
+        let mut b = CoopInviteService::bind_on(0, "peer-b".into(), "Bob".into());
+        b.update_local_status("Bob".into(), true, "星露农场".into(), "StarFarm_123".into());
+
+        let b_target = format!("127.0.0.1:{}", b.bound_port());
+        a.ping_endpoint(&b_target).expect("ping should send");
+
+        std::thread::sleep(Duration::from_millis(20));
+        let b_events = b.poll();
+        assert!(b_events.iter().any(|e| matches!(e, CoopInviteEvent::PeerOnline { info, .. } if info.peer_id == "peer-a")));
+
+        std::thread::sleep(Duration::from_millis(20));
+        let a_events = a.poll();
+        assert!(a_events.iter().any(|e| matches!(e, CoopInviteEvent::PeerOnline { info, .. } if info.peer_id == "peer-b" && info.room_active)));
+
+        let invite = CoopInvitePacket {
+            kind: CoopInvitePacketKind::Invite,
+            request_id: "req-1".into(),
+            from_peer_id: "peer-a".into(),
+            from_peer_name: "Alice".into(),
+            from_endpoint: format!("127.0.0.1:{}", a.bound_port()),
+            room_name: "欢乐农场".into(),
+            save_name: "HappyFarm_1".into(),
+            transport_mode: "tailscale".into(),
+            join_token: "JBOXTS:abc".into(),
+            mod_pack_hash: "deadbeef".into(),
+            message: "来联机！".into(),
+            sent_at_ms: 123456,
+        };
+        a.send_invite_packet(&b_target, &invite).expect("invite should send");
+        std::thread::sleep(Duration::from_millis(20));
+        let b_inv_events = b.poll();
+        assert!(b_inv_events.iter().any(|e| matches!(
+            e,
+            CoopInviteEvent::InviteReceived { packet, .. } if packet.request_id == "req-1" && packet.room_name == "欢乐农场"
+        )));
+    }
 }
+

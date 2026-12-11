@@ -1,0 +1,61 @@
+id: io.github.williamwang1721.JunimoBox
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: junimobox
+
+finish-args:
+  # GUI rendering (Wayland native with X11/XWayland fallback + GPU acceleration for egui/glow)
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Audio feedback (pixel SFX)
+  - --socket=pulseaudio
+  # Nexus Mods API, SMAPI compatibility DB, Wiki, P2P & Tailscale co-op
+  - --share=network
+  # Sleep inhibition & "Reveal in File Manager" integration on Linux / SteamOS
+  - --talk-name=org.freedesktop.ScreenSaver
+  - --talk-name=org.freedesktop.FileManager1
+  # Native Steam, Steam Deck microSD / removable media, Flatpak Steam & Stardew saves
+  - --filesystem=xdg-data/Steam
+  - --filesystem=/run/media
+  - --filesystem=~/.var/app/com.valvesoftware.Steam
+  - --filesystem=~/.config/StardewValley
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/junimobox/cargo
+  # Local builds fetch crates directly; for Flathub offline submissions, remove
+  # build-args below, generate cargo-sources.json with flatpak-cargo-generator.py,
+  # and pass `--offline` to `cargo build`.
+  build-args:
+    - --share=network
+
+modules:
+  - name: junimobox
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --locked
+      - install -Dm755 target/release/junimobox /app/bin/junimobox
+      - |
+        if [ -f companion_mod/prebuilt/JunimoBox.Companion.dll ]; then
+          install -Dm644 companion_mod/prebuilt/JunimoBox.Companion.dll /app/bin/Companion/JunimoBox.Companion.dll
+          install -Dm644 companion_mod/manifest.json /app/bin/Companion/manifest.json
+          install -Dm644 companion_mod/THIRD_PARTY_NOTICES.md /app/bin/Companion/THIRD_PARTY_NOTICES.md
+        fi
+      - |
+        if [ -d themes/minimal-shadcn/dist ]; then
+          mkdir -p /app/bin/themes/minimal-shadcn
+          cp -R themes/minimal-shadcn/dist /app/bin/themes/minimal-shadcn/
+          install -Dm644 themes/minimal-shadcn/theme.json /app/bin/themes/minimal-shadcn/theme.json
+        fi
+      - install -Dm644 assets/AppIcon.png /app/share/icons/hicolor/256x256/apps/io.github.williamwang1721.JunimoBox.png
+      - install -Dm644 packaging/flatpak/io.github.williamwang1721.JunimoBox.desktop /app/share/applications/io.github.williamwang1721.JunimoBox.desktop
+      - install -Dm644 packaging/flatpak/io.github.williamwang1721.JunimoBox.metainfo.xml /app/share/metainfo/io.github.williamwang1721.JunimoBox.metainfo.xml
+    sources:
+      - type: dir
+        path: ../..

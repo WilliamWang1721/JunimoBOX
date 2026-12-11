@@ -22,6 +22,7 @@ using StardewValley.Buildings;
 using StardewValley.Locations;
 using StardewValley.Menus;
 using StardewValley.Objects;
+using StardewValley.SpecialOrders;
 using StardewValley.TerrainFeatures;
 
 namespace JunimoBox.Companion
@@ -82,6 +83,12 @@ namespace JunimoBox.Companion
         private int _frozenTimeOfDay = 600;
         private string? _pushUrl;
 
+        // God-Mode session audit tracking
+        private readonly object _godAuditLock = new();
+        private int _godModeActionCount;
+        private string _godModeLastAction = "";
+        private string _godModeLastUtc = "";
+
         // Lock-free atomic snapshot envelope (prevents Seq/Bytes tearing across threads)
         private sealed class SnapshotEnvelope
         {
@@ -133,7 +140,7 @@ namespace JunimoBox.Companion
         {
             helper.Events.GameLoop.UpdateTicked += OnUpdateTicked;
             helper.Events.GameLoop.OneSecondUpdateTicked += OnOneSecondUpdateTicked;
-            helper.Events.GameLoop.SaveLoaded += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _sleepStarted = false; _exitCountdownTicks = 0; MarkDirty(immediate: true); };
+            helper.Events.GameLoop.SaveLoaded += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _sleepStarted = false; _exitCountdownTicks = 0; ResetGodModeAudit(); MarkDirty(immediate: true); };
             helper.Events.GameLoop.DayStarted += (_, _) => MarkDirty(immediate: true);
             helper.Events.GameLoop.TimeChanged += (_, _) => MarkDirty(immediate: true);
             helper.Events.GameLoop.Saved += (_, _) =>
@@ -149,7 +156,7 @@ namespace JunimoBox.Companion
                     Monitor.Log("JunimoBox: Save completed, exiting Stardew Valley cleanly.", LogLevel.Info);
                 }
             };
-            helper.Events.GameLoop.ReturnedToTitle += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _sleepStarted = false; _exitCountdownTicks = 0; lock (_lpLock) { CancelLivePhotoLocked(); } MarkDirty(immediate: true); };
+            helper.Events.GameLoop.ReturnedToTitle += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _sleepStarted = false; _exitCountdownTicks = 0; ResetGodModeAudit(); lock (_lpLock) { CancelLivePhotoLocked(); } MarkDirty(immediate: true); };
             helper.Events.Player.InventoryChanged += (_, _) => MarkDirty(immediate: false);
             helper.Events.Input.ButtonPressed += OnButtonPressed;
             helper.Events.Display.RenderedWorld += OnRenderedWorld;
@@ -903,7 +910,8 @@ namespace JunimoBox.Companion
                         IsLoaded = false,
                         HudEnabled = _hudEnabled,
                         LoadedModCount = Helper.ModRegistry.GetAll().Count(),
-                        CapturedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+                        CapturedAtUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+                        GodModeAudit = SnapshotGodModeAudit()
                     };
                     PublishSnapshot(idle);
                     return;
@@ -925,6 +933,8 @@ namespace JunimoBox.Companion
                     PlayerName = p.Name ?? "",
                     FarmName = p.farmName.Value ?? "",
                     FarmType = Game1.whichFarm,
+                    GameSeed = Game1.uniqueIDForThisGame,
+                    DaysPlayed = Game1.stats?.DaysPlayed ?? 0,
                     Year = Game1.year,
                     Season = Game1.currentSeason ?? "spring",
                     DayOfMonth = Game1.dayOfMonth,
@@ -1038,6 +1048,14 @@ namespace JunimoBox.Companion
                         DaysLeft = q.daysLeft.Value
                     });
                 }
+
+                // Tool Upgrade, Geodes, Special Orders, Fish Caught, Farmhands & God-Mode Audit
+                state.ToolBeingUpgraded = CollectToolUpgrade(p);
+                state.Geodes = CollectGeodes(p);
+                CollectSpecialOrders(p, state);
+                CollectFishCaught(p, state);
+                CollectFarmhands(state);
+                state.GodModeAudit = SnapshotGodModeAudit();
 
                 // Update compact zero-alloc HUD text
                 var luckPct = (int)Math.Round(state.DailyLuck * 100.0);
@@ -1311,6 +1329,183 @@ namespace JunimoBox.Companion
             }
         }
 
+        private void ResetGodModeAudit()
+        {
+            lock (_godAuditLock)
+            {
+                _godModeActionCount = 0;
+                _godModeLastAction = "";
+                _godModeLastUtc = "";
+            }
+        }
+
+        private void RecordGodModeAction(string actionSummary)
+        {
+            lock (_godAuditLock)
+            {
+                _godModeActionCount++;
+                _godModeLastAction = actionSummary;
+                _godModeLastUtc = DateTime.UtcNow.ToString("O");
+            }
+        }
+
+        private RawGodModeAudit SnapshotGodModeAudit()
+        {
+            lock (_godAuditLock)
+            {
+                return new RawGodModeAudit
+                {
+                    Used = _godModeActionCount > 0,
+                    ActionCount = _godModeActionCount,
+                    LastAction = _godModeLastAction,
+                    LastUtc = _godModeLastUtc
+                };
+            }
+        }
+
+        private static RawToolUpgrade? CollectToolUpgrade(Farmer p)
+        {
+            try
+            {
+                var tool = p.toolBeingUpgraded.Value;
+                if (tool is null)
+                    return null;
+                int daysLeft = p.daysLeftForToolUpgrade.Value;
+                return new RawToolUpgrade
+                {
+                    ToolName = tool.Name ?? "",
+                    DisplayName = tool.DisplayName ?? tool.Name ?? "",
+                    UpgradeLevel = tool.UpgradeLevel,
+                    DaysLeft = daysLeft,
+                    ReadyToPickup = daysLeft <= 0
+                };
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static RawGeodeInventory CollectGeodes(Farmer p)
+        {
+            var inv = new RawGeodeInventory();
+            try
+            {
+                inv.TotalCracked = (int)Math.Min(Game1.stats?.GeodesCracked ?? 0u, int.MaxValue);
+                foreach (var item in p.Items)
+                {
+                    if (item is null || item.Stack <= 0) continue;
+                    string id = item.ItemId ?? "";
+                    switch (id)
+                    {
+                        case "535": inv.Geode += item.Stack; break;
+                        case "536": inv.FrozenGeode += item.Stack; break;
+                        case "537": inv.MagmaGeode += item.Stack; break;
+                        case "749": inv.OmniGeode += item.Stack; break;
+                        case "275": inv.ArtifactTrove += item.Stack; break;
+                        case "791": inv.GoldenCoconut += item.Stack; break;
+                        case "MysteryBox": inv.MysteryBox += item.Stack; break;
+                        case "GoldenMysteryBox": inv.GoldenMysteryBox += item.Stack; break;
+                    }
+                }
+                inv.TotalInInventory = inv.Geode + inv.FrozenGeode + inv.MagmaGeode + inv.OmniGeode
+                    + inv.ArtifactTrove + inv.GoldenCoconut + inv.MysteryBox + inv.GoldenMysteryBox;
+            }
+            catch { }
+            return inv;
+        }
+
+        private static void CollectSpecialOrders(Farmer p, RawGameState state)
+        {
+            try
+            {
+                var orders = p.team?.specialOrders;
+                if (orders is null) return;
+                foreach (var order in orders)
+                {
+                    if (order is null) continue;
+                    if (order.questState.Value == SpecialOrderStatus.Failed) continue;
+                    var rawOrder = new RawSpecialOrder
+                    {
+                        QuestKey = order.questKey.Value ?? "",
+                        Title = order.GetName() ?? order.questKey.Value ?? "",
+                        Requester = order.requester.Value ?? "",
+                        OrderType = string.Equals(order.orderType.Value, "Qi", StringComparison.OrdinalIgnoreCase) ? "Qi" : "Town",
+                        DaysLeft = order.GetDaysLeft(),
+                        IsComplete = order.questState.Value == SpecialOrderStatus.Complete
+                    };
+                    if (order.objectives is not null)
+                    {
+                        foreach (var obj in order.objectives)
+                        {
+                            if (obj is null) continue;
+                            try
+                            {
+                                rawOrder.Objectives.Add(new RawSpecialOrderObjective
+                                {
+                                    Description = obj.GetDescription() ?? "",
+                                    CurrentCount = obj.GetCount(),
+                                    MaxCount = obj.GetMaxCount()
+                                });
+                            }
+                            catch { }
+                        }
+                    }
+                    state.SpecialOrders.Add(rawOrder);
+                }
+            }
+            catch { }
+        }
+
+        private static void CollectFishCaught(Farmer p, RawGameState state)
+        {
+            try
+            {
+                if (p.fishCaught is null) return;
+                foreach (var key in p.fishCaught.Keys)
+                {
+                    if (!string.IsNullOrEmpty(key))
+                        state.FishCaughtIds.Add(key);
+                }
+            }
+            catch { }
+        }
+
+        private static void CollectFarmhands(RawGameState state)
+        {
+            try
+            {
+                var onlineIds = new HashSet<long>();
+                foreach (var online in Game1.getOnlineFarmers())
+                {
+                    if (online is not null)
+                        onlineIds.Add(online.UniqueMultiplayerID);
+                }
+                foreach (var f in Game1.getAllFarmers())
+                {
+                    if (f is null) continue;
+                    var upgrading = f.toolBeingUpgraded.Value;
+                    state.Farmhands.Add(new RawFarmhandInfo
+                    {
+                        Name = f.Name ?? "",
+                        IsMainPlayer = f.IsMainPlayer,
+                        IsOnline = onlineIds.Contains(f.UniqueMultiplayerID),
+                        Location = f.currentLocation?.DisplayName ?? f.currentLocation?.Name ?? "",
+                        Money = f.Money,
+                        Health = f.health,
+                        MaxHealth = f.maxHealth,
+                        Stamina = (int)Math.Round(f.Stamina),
+                        MaxStamina = f.MaxStamina,
+                        ToolUpgrading = upgrading is not null ? (upgrading.DisplayName ?? upgrading.Name ?? "") : "",
+                        ToolDaysLeft = upgrading is not null ? f.daysLeftForToolUpgrade.Value : 0,
+                        FishCaughtCount = f.fishCaught?.Count() ?? 0,
+                        QuestsCount = f.questLog?.Count(q => q is not null && !q.completed.Value) ?? 0
+                    });
+                }
+            }
+            catch { }
+        }
+
         private void ApplyGodEditOnMainThread(GodEditRequest req)
         {
             if (!Context.IsWorldReady || Game1.player is null) return;
@@ -1379,6 +1574,30 @@ namespace JunimoBox.Companion
             {
                 Game1.weatherForTomorrow = req.WeatherTomorrow.Trim();
             }
+
+            RecordGodModeAction(SummarizeGodEdit(req));
+        }
+
+        private static string SummarizeGodEdit(GodEditRequest req)
+        {
+            var parts = new List<string>();
+            if (req.Money.HasValue) parts.Add($"money={req.Money.Value}");
+            if (req.MoneyDelta.HasValue) parts.Add($"moneyDelta={req.MoneyDelta.Value}");
+            if (req.TotalMoneyEarned.HasValue) parts.Add("totalMoneyEarned");
+            if (req.QiGems.HasValue) parts.Add($"qiGems={req.QiGems.Value}");
+            if (req.ClubCoins.HasValue) parts.Add($"clubCoins={req.ClubCoins.Value}");
+            if (req.Stamina.HasValue || req.MaxStamina.HasValue) parts.Add("stamina");
+            if (req.Health.HasValue || req.MaxHealth.HasValue) parts.Add("health");
+            if (req.RefillVitals == true) parts.Add("refillVitals");
+            if (req.MaxItems.HasValue) parts.Add($"maxItems={req.MaxItems.Value}");
+            if (req.FarmingLevel.HasValue || req.MiningLevel.HasValue || req.ForagingLevel.HasValue || req.FishingLevel.HasValue || req.CombatLevel.HasValue)
+                parts.Add("skills");
+            if (!string.IsNullOrWhiteSpace(req.PlayerName)) parts.Add("playerName");
+            if (!string.IsNullOrWhiteSpace(req.FarmName)) parts.Add("farmName");
+            if (req.TimeOfDay.HasValue) parts.Add($"time={req.TimeOfDay.Value}");
+            if (req.FreezeTime.HasValue) parts.Add($"freezeTime={req.FreezeTime.Value}");
+            if (!string.IsNullOrWhiteSpace(req.WeatherTomorrow)) parts.Add($"weather={req.WeatherTomorrow.Trim()}");
+            return parts.Count > 0 ? "god_edit: " + string.Join(", ", parts) : "god_edit";
         }
 
         private static void SetSkillLevel(Farmer p, int skillIndex, int rawLevel)
@@ -1532,7 +1751,7 @@ namespace JunimoBox.Companion
                 }
 
                 // 4. Unified Real-Time God Editor (executes on GameLoop.UpdateTicked)
-                if (method == "POST" && path == "/v1/god/apply")
+                if (method == "POST" && (path == "/v1/god/apply" || path == "/v1/god_edit"))
                 {
                     if (!Context.IsWorldReady)
                     {
@@ -1552,7 +1771,7 @@ namespace JunimoBox.Companion
                 }
 
                 // 4b. God Mode Live Item Spawner (executes on GameLoop.UpdateTicked)
-                if (method == "POST" && path == "/v1/god/give")
+                if (method == "POST" && (path == "/v1/god/give" || path == "/v1/give_item"))
                 {
                     if (!Context.IsWorldReady || Game1.player is null)
                     {
@@ -1577,6 +1796,7 @@ namespace JunimoBox.Companion
                         {
                             Game1.player.addItemByMenuIfNecessary(item);
                             Game1.playSound("coin");
+                            RecordGodModeAction($"give_item: {itemId} x{count}");
                             MarkDirty(immediate: true);
                         }
                     });
@@ -1991,6 +2211,81 @@ namespace JunimoBox.Companion
         public List<RawNpcInfo> Npcs { get; set; } = new();
         public List<RawQuestInfo> Quests { get; set; } = new();
         public List<RawOwnedItem> OwnedItems { get; set; } = new();
+
+        public ulong GameSeed { get; set; }
+        public uint DaysPlayed { get; set; }
+        public RawToolUpgrade? ToolBeingUpgraded { get; set; }
+        public RawGeodeInventory Geodes { get; set; } = new();
+        public List<RawSpecialOrder> SpecialOrders { get; set; } = new();
+        public List<string> FishCaughtIds { get; set; } = new();
+        public List<RawFarmhandInfo> Farmhands { get; set; } = new();
+        public RawGodModeAudit GodModeAudit { get; set; } = new();
+    }
+
+    internal sealed class RawToolUpgrade
+    {
+        public string ToolName { get; set; } = "";
+        public string DisplayName { get; set; } = "";
+        public int UpgradeLevel { get; set; }
+        public int DaysLeft { get; set; }
+        public bool ReadyToPickup { get; set; }
+    }
+
+    internal sealed class RawGeodeInventory
+    {
+        public int Geode { get; set; }
+        public int FrozenGeode { get; set; }
+        public int MagmaGeode { get; set; }
+        public int OmniGeode { get; set; }
+        public int ArtifactTrove { get; set; }
+        public int GoldenCoconut { get; set; }
+        public int MysteryBox { get; set; }
+        public int GoldenMysteryBox { get; set; }
+        public int TotalInInventory { get; set; }
+        public int TotalCracked { get; set; }
+    }
+
+    internal sealed class RawSpecialOrderObjective
+    {
+        public string Description { get; set; } = "";
+        public int CurrentCount { get; set; }
+        public int MaxCount { get; set; }
+    }
+
+    internal sealed class RawSpecialOrder
+    {
+        public string QuestKey { get; set; } = "";
+        public string Title { get; set; } = "";
+        public string Requester { get; set; } = "";
+        public string OrderType { get; set; } = "Town";
+        public int DaysLeft { get; set; }
+        public bool IsComplete { get; set; }
+        public List<RawSpecialOrderObjective> Objectives { get; set; } = new();
+    }
+
+    internal sealed class RawFarmhandInfo
+    {
+        public string Name { get; set; } = "";
+        public bool IsMainPlayer { get; set; }
+        public bool IsOnline { get; set; }
+        public string Location { get; set; } = "";
+        public int Money { get; set; }
+        public int Health { get; set; }
+        public int MaxHealth { get; set; }
+        public int Stamina { get; set; }
+        public int MaxStamina { get; set; }
+        public string ToolUpgrading { get; set; } = "";
+        public int ToolDaysLeft { get; set; }
+        public int FishCaughtCount { get; set; }
+        public int QuestsCount { get; set; }
+    }
+
+    internal sealed class RawGodModeAudit
+    {
+        public bool Used { get; set; }
+        public int ActionCount { get; set; }
+        public string LastAction { get; set; } = "";
+        public string LastUtc { get; set; } = "";
     }
 
     internal sealed class RawOwnedItem

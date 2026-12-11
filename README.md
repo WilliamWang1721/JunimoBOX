@@ -9,14 +9,15 @@
 [![GitHub Release](https://img.shields.io/github/v/release/WilliamWang1721/JunimoBox?include_prereleases&style=for-the-badge&color=4C9E34&label=Release)](https://github.com/WilliamWang1721/JunimoBox/releases)
 [![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon%20DMG-5C3A21?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/WilliamWang1721/JunimoBox/releases)
 [![Windows x64](https://img.shields.io/badge/Windows-x64%20Portable%20ZIP-2B6CB0?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/WilliamWang1721/JunimoBox/releases)
+[![Linux & Steam Deck](https://img.shields.io/badge/Linux%20%2F%20Steam%20Deck-AppImage%20%7C%20Flatpak-1A9FFF?style=for-the-badge&logo=steamdeck&logoColor=white)](docs/STEAM_DECK_LINUX.md)
 [![Nexus Mods](https://img.shields.io/badge/Nexus%20Mods-%2356529-DA8E35?style=for-the-badge)](https://www.nexusmods.com/stardewvalley/mods/56529)
 [![Rust + egui](https://img.shields.io/badge/Built%20With-Rust%20%2B%20egui-B7410E?style=for-the-badge&logo=rust&logoColor=white)](Cargo.toml)
 
-[快速下载](#-下载安装与自动更新) • [核心亮点](#-核心亮点一览) • [MOD 宝库与版本管理](#-mod-宝库标签图标与多版本管理) • [加密多人联机](#-局域网--p2p--tailscale-加密多人联机) • [实时看板与快捷控制](#-实时农场看板与游戏快捷控制) • [常见问题](#-常见问题-faq)
+[快速下载](#-下载安装与自动更新) • [Steam Deck / Linux](docs/STEAM_DECK_LINUX.md) • [核心亮点](#-核心亮点一览) • [MOD 宝库与版本管理](#-mod-宝库标签图标与多版本管理) • [加密多人联机](#-局域网--p2p--tailscale-加密多人联机) • [实时看板与快捷控制](#-实时农场看板与游戏快捷控制) • [常见问题](#-常见问题-faq)
 
 </div>
 
-> **纯原生 Rust / egui 架构** · 零 Electron 内存膨胀 · 零 GPL 污染 · 为 500–2,000+ 大型整合包与 8GB 内存设备深度优化。
+> **纯原生 Rust / egui 架构** · 零 Electron 内存膨胀 · 零 GPL 污染 · 全面支持 **macOS / Windows / Linux & Steam Deck**，为 500–2,000+ 大型整合包与掌机/8GB 内存设备深度优化。
 
 ---
 
@@ -27,8 +28,8 @@
 | **MOD 宝库** | 彩色标签、自定义分类、12 款像素风图标、**多版本共存管理器**、依赖链流程图、Nexus `nxm://` 一键拉取 | 告别整合包混乱与更新踩坑，随时无损回退/切换本地历史版本 |
 | **加密多人联机** | **局域网自动发现 / P2P 打洞 / Tailscale 异地组网**、双人/最多 8 人联机、四重加密握手与 Mod 直连同步 | 穿透对称 NAT、杜绝串包与版本/Mod 不一致导致的联机崩溃 |
 | **实时农场看板** | 单通道 `JunimoBox.Companion` 伴侣网关、每日运气/天气/献祭/村民/任务离线秒看、**一键回床睡眠并保存退出** | 切出游戏即可查攻略与进度，临时有事一键安全存盘退出 |
-| **省电与效率** | 定时后台挂机、CPU 归零进程冻结、内置 MediaWiki 星露谷百科、SMAPI 日志中文翻译与一键修复 | 不开浏览器查百科，报错自动翻译并给出一键解决方案 |
-| **自动更新与 CI** | GitHub Release 自动检测与无损覆盖升级、**Stable / Preview 双渠道**、更新后自动弹出提交级更新日志 | macOS 便携模式与 Windows 数据全程保留，更新像系统应用一样省心 |
+| **省电与效率** | 定时后台挂机（macOS `caffeinate` / Linux `systemd-inhibit` / Windows API 防休眠）、CPU 归零进程冻结、内置 MediaWiki 星露谷百科、SMAPI 日志中文翻译与一键修复 | 不开浏览器查百科，报错自动翻译并给出一键解决方案 |
+| **自动更新与三平台 CI** | GitHub Release 自动检测与无损覆盖升级、**Stable / Preview 双渠道**、更新后自动弹出提交级更新日志 | macOS、Windows 与 Linux / Steam Deck 全平台原生打包，配置与数据全程保留 |
 
 ---
 
@@ -78,11 +79,21 @@
 ## 🚀 下载、安装与自动更新
 
 ### 1. 从 GitHub Releases 获取安装包
-前往 [**GitHub Releases**](https://github.com/WilliamWang1721/JunimoBox/releases) 下载对应平台产物（每次发布均由 GitHub Actions 双平台自动构建）：
+前往 [**GitHub Releases**](https://github.com/WilliamWang1721/JunimoBox/releases) 下载对应平台产物（每次发布均由 GitHub Actions 三平台自动构建）：
 - **macOS (Apple Silicon)**：`JunimoBox-arm64.dmg` — 拖入 `应用程序` 即可使用。
 - **Windows (x64)**：`JunimoBox-Windows-x64.zip` — 解压即可运行。
+- **Linux / Steam Deck (x86_64)**：
+  - `JunimoBOX-x86_64.AppImage`（**Steam Deck 推荐**）— 赋予执行权限后双击即用，完全兼容 SteamOS 只读根分区，内置 `JunimoBox.Companion`。
+  - **Flatpak** — 仓库内置完整 [`packaging/flatpak/`](packaging/flatpak/io.github.williamwang1721.JunimoBox.yml) 清单与 AppStream 元数据，支持 `flatpak-builder` 本地用户态构建安装。
+  - `JunimoBOX-Linux-x86_64.tar.gz` — 便携压缩包，解压后运行 `./install.sh` 即可安装至 `~/.local/bin` 并自动注册桌面图标与 `nxm://` 协议。
 
-### 2. 自动更新与 Preview 预览渠道
+### 2. Steam Deck 与 Linux 特性速览
+- **桌面模式 & 游戏模式双支持**：可在桌面模式直接运行 AppImage，也可将 AppImage 添加为非 Steam 游戏在 **游戏模式（GameScope 1280×800）** 中使用右触控板操作。
+- **自动扫描 SD 卡与 SteamOS 库**：内置探测 `/run/media/mmcblk0p1`、`/run/media/deck/*`、`/home/deck/.local/share/Steam` 与 Flatpak Steam 路径。
+- **原生系统集成**：AFK 后台挂机通过 `systemd-inhibit`（`SleepInhibitor`）自动防休眠；支持通过 `xdg-mime` 注册 `x-scheme-handler/nxm` 响应 Nexus Mods 浏览器一键下载。
+- 详细配置步骤、手柄映射建议、Flatpak 本地构建命令与 `fcitx5` 输入法说明请参阅 👉 [**Steam Deck & Linux 完整使用指南**](docs/STEAM_DECK_LINUX.md)。
+
+### 3. 自动更新与 Preview 预览渠道
 - JunimoBox 默认在启动时后台自动检测 GitHub Release 更新，发现新版本后弹窗展示更新日志并支持**一键下载与自动替换重启**。
 - 更新过程自动保护全部配置、Mod 与 macOS 便携模式内部 `JunimoBoxData`，绝不丢失数据。
 - 可在 **「系统设置 → Nexus 与更新」** 中随时切换 **正式版（Stable）** 与 **预览版（Preview）** 渠道。
@@ -98,11 +109,11 @@
 </details>
 
 <details>
-<summary><b>Q2：如何触发 GitHub Actions 双平台构建并自动生成更新日志？</b></summary>
+<summary><b>Q2：如何触发 GitHub Actions 三平台构建并自动生成更新日志？</b></summary>
 
 所有正式与预览安装包均通过 `.github/workflows/release-all.yml` 统一构建：
 - 推送版本标签（例如 `v4.2.0` 发布正式版，或 `v4.2.0-preview.1` 发布 Preview 预览版），或直接在 Actions 页面手动触发 `workflow_dispatch`。
-- 工作流会自动运行 `scripts/generate_changelog.py`，将上一标签至今的 commit 分类写入内置 `assets/changelog.json` 与 Release Notes，同时产出 macOS DMG 与 Windows x64 ZIP 并发布到同一个 GitHub Release。
+- 工作流会自动运行 `scripts/generate_changelog.py`，将上一标签至今的 commit 分类写入内置 `assets/changelog.json` 与 Release Notes，同时校验 Flatpak 清单并产出 macOS DMG、Windows x64 ZIP、Linux x86_64 `.AppImage` 与 `.tar.gz` 发布到同一个 GitHub Release。
 </details>
 
 <details>

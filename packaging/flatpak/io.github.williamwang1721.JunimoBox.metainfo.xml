@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.williamwang1721.JunimoBox</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>JunimoBOX</name>
+  <summary>Stardew Valley mod manager, live farm companion, and encrypted P2P co-op</summary>
+
+  <developer id="io.github.williamwang1721">
+    <name>William Wang</name>
+  </developer>
+
+  <launchable type="desktop-id">io.github.williamwang1721.JunimoBox.desktop</launchable>
+
+  <description>
+    <p>
+      JunimoBOX is a native Rust and egui Stardew Valley mod manager, perfection tracker,
+      live farm companion, and encrypted multiplayer helper built for smooth performance
+      on Steam Deck, Linux desktops, macOS, and Windows.
+    </p>
+    <ul>
+      <li>Manage large 500–2,000+ SMAPI modpacks with color tags, categories, multi-version rollback, and Nexus Mods nxm:// one-click installs.</li>
+      <li>Track daily luck, weather, Community Center bundles, villager gifts, and Perfection progress via the JunimoBox.Companion gateway.</li>
+      <li>Host or join encrypted 2–8 player co-op sessions over LAN, P2P UDP hole-punching, or userspace Tailscale mesh networking.</li>
+      <li>Auto-detect Steam Deck microSD, SteamOS internal, and Flatpak Steam Stardew Valley libraries.</li>
+    </ul>
+  </description>
+
+  <provides>
+    <binary>junimobox</binary>
+    <mediatype>x-scheme-handler/nxm</mediatype>
+  </provides>
+
+  <categories>
+    <category>Game</category>
+    <category>Utility</category>
+  </categories>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>gamepad</control>
+    <control>touch</control>
+  </supports>
+
+  <requires>
+    <display_length compare="ge">720</display_length>
+  </requires>
+
+  <url type="homepage">https://github.com/WilliamWang1721/JunimoBox</url>
+  <url type="bugtracker">https://github.com/WilliamWang1721/JunimoBox/issues</url>
+  <url type="vcs-browser">https://github.com/WilliamWang1721/JunimoBox</url>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="4.3.0-preview.3" date="2026-12-11">
+      <description>
+        <p>Added first-class Steam Deck and Linux packaging (AppImage, Flatpak manifest, SteamOS and microSD library detection).</p>
+      </description>
+    </release>
+  </releases>
+</component>

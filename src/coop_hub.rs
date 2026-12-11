@@ -1,0 +1,1308 @@
+//! Co-op Hub 2.0: shared farm task/bundle board (LWW CRDT), multi-player save progress &
+//! JunimoBOX panel sharing, god-mode/cheat mod integrity auditing, saved co-op presets,
+//! favorite online peers, and direct invite signaling state.
+
+use crate::config::{atomic_write, AppConfig};
+use crate::p2p::{CoopInviteEvent, CoopInvitePacket, CoopInvitePacketKind};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn make_unique_id(prefix: &str) -> String {
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{seq}", now_ms())
+}
+
+// ============================================================================
+// Wire Protocol (multiplexed over encrypted CoopSessionCipher AEAD tunnel)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CoopHubMessage {
+    TaskUpsert(FarmTaskItem),
+    TaskDelete {
+        id: String,
+        updated_at_ms: u64,
+        by: String,
+    },
+    TaskBoardSync(Vec<FarmTaskItem>),
+    PeerPanelUpdate(PeerSharedPanel),
+    IntegrityReport(PeerIntegrityReport),
+    ShoppingCheckSync {
+        item_key: String,
+        checked: bool,
+        by: String,
+        updated_at_ms: u64,
+    },
+    RequestFullSync,
+}
+
+impl CoopHubMessage {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(self).map_err(|e| format!("序列化联机协作消息失败: {e}"))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(bytes).map_err(|e| format!("解析联机协作消息失败: {e}"))
+    }
+}
+
+// ============================================================================
+// 1) Shared "Today's Chores & Bundle Assignments" (LWW CRDT)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TaskCategory {
+    DailyChore,
+    BundleTurnIn,
+    SpecialOrder,
+    ResourceRun,
+}
+
+impl TaskCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DailyChore => "今日日常",
+            Self::BundleTurnIn => "献祭分配",
+            Self::SpecialOrder => "特别任务",
+            Self::ResourceRun => "资源采集",
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::DailyChore,
+            Self::BundleTurnIn,
+            Self::SpecialOrder,
+            Self::ResourceRun,
+        ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FarmTaskItem {
+    pub id: String,
+    pub title: String,
+    pub category: TaskCategory,
+    pub assignee: Option<String>,
+    pub done: bool,
+    pub note: String,
+    pub updated_at_ms: u64,
+    pub updated_by: String,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FarmTaskBoard {
+    pub tasks: Vec<FarmTaskItem>,
+}
+
+impl FarmTaskBoard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns all non-deleted tasks sorted by undone-first, category, then title.
+    pub fn active_tasks(&self) -> Vec<&FarmTaskItem> {
+        let mut items: Vec<&FarmTaskItem> = self.tasks.iter().filter(|t| !t.deleted).collect();
+        items.sort_by(|a, b| {
+            a.done
+                .cmp(&b.done)
+                .then_with(|| (a.category as u8).cmp(&(b.category as u8)))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        items
+    }
+
+    pub fn active_counts(&self) -> (usize, usize) {
+        let mut done = 0usize;
+        let mut total = 0usize;
+        for t in &self.tasks {
+            if !t.deleted {
+                total += 1;
+                if t.done {
+                    done += 1;
+                }
+            }
+        }
+        (done, total)
+    }
+
+    /// Last-Write-Wins CRDT merge for a single task item.
+    /// Deterministic tie-breaker when timestamps match: lexicographically greater `updated_by`.
+    pub fn merge_task(&mut self, incoming: FarmTaskItem) -> bool {
+        if let Some(existing) = self.tasks.iter_mut().find(|t| t.id == incoming.id) {
+            let incoming_wins = incoming.updated_at_ms > existing.updated_at_ms
+                || (incoming.updated_at_ms == existing.updated_at_ms
+                    && incoming.updated_by > existing.updated_by);
+            if incoming_wins {
+                *existing = incoming;
+                return true;
+            }
+            false
+        } else {
+            self.tasks.push(incoming);
+            true
+        }
+    }
+
+    /// Last-Write-Wins CRDT merge for an entire task board snapshot.
+    pub fn merge_board(&mut self, incoming: Vec<FarmTaskItem>) -> usize {
+        let mut applied = 0usize;
+        for item in incoming {
+            if self.merge_task(item) {
+                applied += 1;
+            }
+        }
+        applied
+    }
+
+    /// Applies a tombstone delete with LWW conflict resolution.
+    pub fn apply_delete(&mut self, id: &str, updated_at_ms: u64, by: &str) -> bool {
+        if let Some(existing) = self.tasks.iter_mut().find(|t| t.id == id) {
+            let incoming_wins = updated_at_ms > existing.updated_at_ms
+                || (updated_at_ms == existing.updated_at_ms && by > existing.updated_by.as_str());
+            if incoming_wins {
+                existing.deleted = true;
+                existing.updated_at_ms = updated_at_ms;
+                existing.updated_by = by.to_string();
+                return true;
+            }
+            false
+        } else {
+            self.tasks.push(FarmTaskItem {
+                id: id.to_string(),
+                title: String::new(),
+                category: TaskCategory::DailyChore,
+                assignee: None,
+                done: false,
+                note: String::new(),
+                updated_at_ms,
+                updated_by: by.to_string(),
+                deleted: true,
+            });
+            true
+        }
+    }
+
+    pub fn create_task(
+        &mut self,
+        title: String,
+        category: TaskCategory,
+        assignee: Option<String>,
+        note: String,
+        by: &str,
+    ) -> FarmTaskItem {
+        let item = FarmTaskItem {
+            id: make_unique_id("task"),
+            title: title.trim().to_string(),
+            category,
+            assignee: assignee
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            done: false,
+            note: note.trim().to_string(),
+            updated_at_ms: now_ms(),
+            updated_by: by.to_string(),
+            deleted: false,
+        };
+        self.tasks.push(item.clone());
+        item
+    }
+
+    pub fn toggle_done(&mut self, id: &str, by: &str) -> Option<FarmTaskItem> {
+        let t = self.tasks.iter_mut().find(|t| t.id == id && !t.deleted)?;
+        t.done = !t.done;
+        t.updated_at_ms = now_ms().max(t.updated_at_ms.saturating_add(1));
+        t.updated_by = by.to_string();
+        Some(t.clone())
+    }
+
+    pub fn set_assignee(
+        &mut self,
+        id: &str,
+        assignee: Option<String>,
+        by: &str,
+    ) -> Option<FarmTaskItem> {
+        let t = self.tasks.iter_mut().find(|t| t.id == id && !t.deleted)?;
+        t.assignee = assignee
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        t.updated_at_ms = now_ms().max(t.updated_at_ms.saturating_add(1));
+        t.updated_by = by.to_string();
+        Some(t.clone())
+    }
+
+    pub fn delete_task(&mut self, id: &str, by: &str) -> Option<(String, u64, String)> {
+        let t = self.tasks.iter_mut().find(|t| t.id == id && !t.deleted)?;
+        let ts = now_ms().max(t.updated_at_ms.saturating_add(1));
+        t.deleted = true;
+        t.updated_at_ms = ts;
+        t.updated_by = by.to_string();
+        Some((t.id.clone(), ts, by.to_string()))
+    }
+
+    /// Starter template: "今日日常模板"
+    pub fn template_daily_chores() -> Vec<(String, TaskCategory, String)> {
+        vec![
+            (
+                "浇水与收获成熟作物".into(),
+                TaskCategory::DailyChore,
+                "检查农田与温室，顺手补种".into(),
+            ),
+            (
+                "畜棚与鸡舍摸动物、收蛋奶".into(),
+                TaskCategory::DailyChore,
+                "确认干草筒余量并关门".into(),
+            ),
+            (
+                "收放酒桶 / 罐头瓶 / 烘干机".into(),
+                TaskCategory::DailyChore,
+                "优先处理高价值果酒与陈酿".into(),
+            ),
+            (
+                "看电视运势 + 周五/日逛旅行货车".into(),
+                TaskCategory::DailyChore,
+                "记录稀有献祭品和食谱".into(),
+            ),
+            (
+                "补充木材 / 石头 / 煤炭库存".into(),
+                TaskCategory::ResourceRun,
+                "避免建筑升级和机器制作断料".into(),
+            ),
+        ]
+    }
+
+    /// Starter template: "社区中心冲刺模板"
+    pub fn template_community_center_rush() -> Vec<(String, TaskCategory, String)> {
+        vec![
+            (
+                "提交当季品质作物与普通作物收集包".into(),
+                TaskCategory::BundleTurnIn,
+                "优先留出 5 个金星作物再出售".into(),
+            ),
+            (
+                "鱼缸季节/天气限定鱼垂钓分工".into(),
+                TaskCategory::BundleTurnIn,
+                "雨天优先去河流/海洋蹲限定鱼".into(),
+            ),
+            (
+                "茶水间动物产物与工匠物品补齐".into(),
+                TaskCategory::BundleTurnIn,
+                "大瓶奶、大鸡蛋、松露油、布料".into(),
+            ),
+            (
+                "布告栏稀有献祭品跟进（红叶卷心菜/兔脚等）".into(),
+                TaskCategory::BundleTurnIn,
+                "每人留意旅行货车与猪车刷新".into(),
+            ),
+            (
+                "接取并推进本周特别任务板".into(),
+                TaskCategory::SpecialOrder,
+                "避免多人重复采集同一种任务材料".into(),
+            ),
+        ]
+    }
+
+    /// Applies a list of `(title, category, note)` items, skipping any active task with the same title.
+    pub fn apply_template(
+        &mut self,
+        items: &[(String, TaskCategory, String)],
+        by: &str,
+    ) -> Vec<FarmTaskItem> {
+        let existing_titles: HashSet<String> = self
+            .tasks
+            .iter()
+            .filter(|t| !t.deleted)
+            .map(|t| t.title.to_lowercase())
+            .collect();
+        let mut created = Vec::new();
+        for (title, cat, note) in items {
+            if existing_titles.contains(&title.to_lowercase()) {
+                continue;
+            }
+            created.push(self.create_task(title.clone(), *cat, None, note.clone(), by));
+        }
+        created
+    }
+}
+
+// ============================================================================
+// 2) Shared Multi-Player Save Progress & JunimoBOX Intelligence Panel
+// ============================================================================
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeerProgressSnapshot {
+    pub farmer_name: String,
+    pub location: String,
+    pub season_day_label: String,
+    pub money: i64,
+    pub health: i32,
+    pub max_health: i32,
+    pub stamina: i32,
+    pub max_stamina: i32,
+    pub tool_upgrading: Option<String>,
+    pub tool_days_left: u32,
+    pub geodes_in_bag: u32,
+    pub active_orders_count: usize,
+    pub fish_caught_count: usize,
+    pub shipped_count: usize,
+    pub bundles_done: usize,
+    pub bundles_total: usize,
+    pub perfection_pct: f32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedJunimoPanelData {
+    pub shopping_checked_keys: Vec<String>,
+    pub upcoming_cart_highlights: Vec<String>,
+    pub upcoming_night_events: Vec<String>,
+    pub next_rare_geode_hint: Option<String>,
+    pub fish_right_now_highlights: Vec<String>,
+    pub crop_urgent_warnings: Vec<String>,
+    pub active_special_orders: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerShareSettings {
+    pub share_player_progress: bool,
+    pub share_junimobox_panel: bool,
+    pub share_shopping_checks: bool,
+    pub share_mod_integrity: bool,
+}
+
+impl Default for PeerShareSettings {
+    fn default() -> Self {
+        Self {
+            share_player_progress: true,
+            share_junimobox_panel: true,
+            share_shopping_checks: true,
+            share_mod_integrity: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeerSharedPanel {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub save_name: String,
+    pub progress: Option<PeerProgressSnapshot>,
+    pub panel: Option<SharedJunimoPanelData>,
+    pub updated_at_ms: u64,
+}
+
+// ============================================================================
+// 3) God Mode / Cheat & Mod Integrity Auditing
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ModRiskLevel {
+    Clean,
+    AssistUtility,
+    CheatOrGodMode,
+}
+
+impl ModRiskLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clean => "纯净",
+            Self::AssistUtility => "辅助便利",
+            Self::CheatOrGodMode => "上帝模式 / 作弊",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlaggedMod {
+    pub unique_id: String,
+    pub name: String,
+    pub level: ModRiskLevel,
+    pub reason_zh: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerIntegrityReport {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub junimobox_god_mode_used: bool,
+    pub god_mode_action_count: u32,
+    pub god_mode_last_action: Option<String>,
+    pub mod_pack_hash: String,
+    pub total_mods: usize,
+    pub flagged_mods: Vec<FlaggedMod>,
+    pub overall_level: ModRiskLevel,
+    pub reported_at_ms: u64,
+}
+
+struct ModAuditRule {
+    needle: &'static str,
+    level: ModRiskLevel,
+    reason_zh: &'static str,
+}
+
+const MOD_AUDIT_RULES: &[ModAuditRule] = &[
+    // High-risk cheat / god-mode mods
+    ModAuditRule {
+        needle: "cjbcheatsmenu",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "CJB 作弊菜单（可修改金钱、瞬移、无敌、冻结时间等）",
+    },
+    ModAuditRule {
+        needle: "cjb cheats menu",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "CJB 作弊菜单（可修改金钱、瞬移、无敌、冻结时间等）",
+    },
+    ModAuditRule {
+        needle: "cjbitemspawner",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "CJB 物品生成器（可直接刷出任意物品与献祭品）",
+    },
+    ModAuditRule {
+        needle: "cjb item spawner",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "CJB 物品生成器（可直接刷出任意物品与献祭品）",
+    },
+    ModAuditRule {
+        needle: "debugmode",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "DebugMode 调试模式（允许调试快捷键与控制台作弊指令）",
+    },
+    ModAuditRule {
+        needle: "timespeed",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "TimeSpeed 时间变速/暂停（可暂停或大幅延长游戏时间）",
+    },
+    ModAuditRule {
+        needle: "freezeinside",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "FreezeInside 室内时间冻结",
+    },
+    ModAuditRule {
+        needle: "skullcavernelevator",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "骷髅洞穴电梯（跳过深层下矿挑战）",
+    },
+    ModAuditRule {
+        needle: "skull cavern elevator",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "骷髅洞穴电梯（跳过深层下矿挑战）",
+    },
+    ModAuditRule {
+        needle: "instantgrow",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "作物/树木瞬间成熟作弊 Mod",
+    },
+    ModAuditRule {
+        needle: "infinitestamina",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "无限体力 / 无敌类 Mod",
+    },
+    ModAuditRule {
+        needle: "unlimitedstamina",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "无限体力 / 无敌类 Mod",
+    },
+    ModAuditRule {
+        needle: "godmode",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "上帝模式 / 无敌类 Mod",
+    },
+    ModAuditRule {
+        needle: "noclip",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "穿墙模式（NoClip）",
+    },
+    ModAuditRule {
+        needle: "itemspawner",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "物品刷取类 Mod",
+    },
+    ModAuditRule {
+        needle: "skipfishingminigame",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "跳过钓鱼小游戏 Mod",
+    },
+    ModAuditRule {
+        needle: "easyfishing",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "钓鱼难度大幅降低/自动钓鱼 Mod",
+    },
+    ModAuditRule {
+        needle: "infinitemoney",
+        level: ModRiskLevel::CheatOrGodMode,
+        reason_zh: "金钱修改作弊 Mod",
+    },
+    // Assist / gameplay-altering utility mods
+    ModAuditRule {
+        needle: "tractormod",
+        level: ModRiskLevel::AssistUtility,
+        reason_zh: "拖拉机 Mod（大范围一键农活辅助）",
+    },
+    ModAuditRule {
+        needle: "tractor mod",
+        level: ModRiskLevel::AssistUtility,
+        reason_zh: "拖拉机 Mod（大范围一键农活辅助）",
+    },
+    ModAuditRule {
+        needle: "pathoschild.automate",
+        level: ModRiskLevel::AssistUtility,
+        reason_zh: "Automate 自动化加工（箱子与机器自动流转）",
+    },
+    ModAuditRule {
+        needle: "automate",
+        level: ModRiskLevel::AssistUtility,
+        reason_zh: "自动化加工类辅助 Mod",
+    },
+    ModAuditRule {
+        needle: "chestsanywhere",
+        level: ModRiskLevel::AssistUtility,
+        reason_zh: "ChestsAnywhere 随身箱子（任意地点远程存取）",
+    },
+    ModAuditRule {
+        needle: "chests anywhere",
+        level: ModRiskLevel::AssistUtility,
+        reason_zh: "ChestsAnywhere 随身箱子（任意地点远程存取）",
+    },
+    ModAuditRule {
+        needle: "wearmorerings",
+        level: ModRiskLevel::AssistUtility,
+        reason_zh: "WearMoreRings 多戒指槽位扩展",
+    },
+    ModAuditRule {
+        needle: "wear more rings",
+        level: ModRiskLevel::AssistUtility,
+        reason_zh: "WearMoreRings 多戒指槽位扩展",
+    },
+    ModAuditRule {
+        needle: "biggerbackpack",
+        level: ModRiskLevel::AssistUtility,
+        reason_zh: "BiggerBackpack 超大背包扩展",
+    },
+    ModAuditRule {
+        needle: "fastanimations",
+        level: ModRiskLevel::AssistUtility,
+        reason_zh: "FastAnimations 动作加速辅助",
+    },
+];
+
+/// Pure audit function scanning `(unique_id, display_name)` pairs against known cheat/god-mode
+/// and assist utility mods, combined with JunimoBOX built-in God Mode telemetry.
+pub fn audit_installed_mods(
+    mods: &[(String, String)],
+    god_mode_used: bool,
+    god_mode_count: u32,
+    god_mode_last: Option<String>,
+    mod_pack_hash: String,
+    peer_id: String,
+    peer_name: String,
+) -> PeerIntegrityReport {
+    let mut flagged_mods = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    for (uid, name) in mods {
+        let uid_low = uid.to_lowercase();
+        let name_low = name.to_lowercase();
+        let compact_uid = uid_low.replace(['_', '-', ' '], "");
+        let compact_name = name_low.replace(['_', '-', ' '], "");
+
+        let mut matched: Option<&ModAuditRule> = None;
+        for rule in MOD_AUDIT_RULES {
+            let needle_compact = rule.needle.replace(' ', "");
+            let hit = uid_low.contains(rule.needle)
+                || name_low.contains(rule.needle)
+                || compact_uid.contains(&needle_compact)
+                || compact_name.contains(&needle_compact);
+            if hit {
+                match matched {
+                    Some(prev) if prev.level >= rule.level => {}
+                    _ => matched = Some(rule),
+                }
+            }
+        }
+
+        if let Some(rule) = matched {
+            let dedup_key = if uid_low.is_empty() {
+                name_low
+            } else {
+                uid_low
+            };
+            if seen_ids.insert(dedup_key) {
+                flagged_mods.push(FlaggedMod {
+                    unique_id: uid.clone(),
+                    name: if name.trim().is_empty() {
+                        uid.clone()
+                    } else {
+                        name.clone()
+                    },
+                    level: rule.level,
+                    reason_zh: rule.reason_zh.to_string(),
+                });
+            }
+        }
+    }
+
+    flagged_mods.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.name.cmp(&b.name)));
+
+    let mut overall_level = flagged_mods
+        .iter()
+        .map(|f| f.level)
+        .max()
+        .unwrap_or(ModRiskLevel::Clean);
+
+    let effective_god_mode = god_mode_used || god_mode_count > 0;
+    if effective_god_mode {
+        overall_level = ModRiskLevel::CheatOrGodMode;
+    }
+
+    PeerIntegrityReport {
+        peer_id,
+        peer_name,
+        junimobox_god_mode_used: effective_god_mode,
+        god_mode_action_count: god_mode_count,
+        god_mode_last_action: god_mode_last,
+        mod_pack_hash,
+        total_mods: mods.len(),
+        flagged_mods,
+        overall_level,
+        reported_at_ms: now_ms(),
+    }
+}
+
+// ============================================================================
+// 4) Saved Co-op Presets, Favorite Online Peers, & Direct Invite Requests
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedCoopPreset {
+    pub id: String,
+    pub name: String,
+    pub room_name: String,
+    pub save_name: String,
+    /// "lan" | "p2p" | "tailscale"
+    pub transport_mode: String,
+    /// "one_v_one" | "multiplayer"
+    pub session_mode: String,
+    pub target_address: String,
+    pub mod_profile_name: String,
+    pub strict_anti_cheat: bool,
+    pub auto_share_panel: bool,
+    #[serde(default)]
+    pub default_tasks: Vec<(String, TaskCategory)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedCoopPeer {
+    pub id: String,
+    pub nickname: String,
+    pub endpoint: String,
+    pub last_seen_ms: u64,
+    #[serde(default)]
+    pub online: bool,
+    pub last_room_name: Option<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InviteStatus {
+    Pending,
+    Accepted,
+    Declined,
+}
+
+impl InviteStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "等待回应",
+            Self::Accepted => "已接受",
+            Self::Declined => "已婉拒",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoopInviteRequest {
+    pub request_id: String,
+    pub from_peer_name: String,
+    pub from_endpoint: String,
+    pub room_name: String,
+    pub save_name: String,
+    pub transport_mode: String,
+    pub join_token: String,
+    pub mod_pack_hash: String,
+    pub message: String,
+    pub sent_at_ms: u64,
+    pub status: InviteStatus,
+}
+
+impl CoopInviteRequest {
+    pub fn to_packet(&self, from_peer_id: &str, kind: CoopInvitePacketKind) -> CoopInvitePacket {
+        CoopInvitePacket {
+            kind,
+            request_id: self.request_id.clone(),
+            from_peer_id: from_peer_id.to_string(),
+            from_peer_name: self.from_peer_name.clone(),
+            from_endpoint: self.from_endpoint.clone(),
+            room_name: self.room_name.clone(),
+            save_name: self.save_name.clone(),
+            transport_mode: self.transport_mode.clone(),
+            join_token: self.join_token.clone(),
+            mod_pack_hash: self.mod_pack_hash.clone(),
+            message: self.message.clone(),
+            sent_at_ms: self.sent_at_ms,
+        }
+    }
+
+    pub fn from_packet(pkt: CoopInvitePacket) -> Self {
+        let status = match pkt.kind {
+            CoopInvitePacketKind::Invite => InviteStatus::Pending,
+            CoopInvitePacketKind::Accept => InviteStatus::Accepted,
+            CoopInvitePacketKind::Decline => InviteStatus::Declined,
+        };
+        Self {
+            request_id: pkt.request_id,
+            from_peer_name: pkt.from_peer_name,
+            from_endpoint: pkt.from_endpoint,
+            room_name: pkt.room_name,
+            save_name: pkt.save_name,
+            transport_mode: pkt.transport_mode,
+            join_token: pkt.join_token,
+            mod_pack_hash: pkt.mod_pack_hash,
+            message: pkt.message,
+            sent_at_ms: pkt.sent_at_ms,
+            status,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CoopHubStore {
+    #[serde(default)]
+    pub presets: Vec<SavedCoopPreset>,
+    #[serde(default)]
+    pub saved_peers: Vec<SavedCoopPeer>,
+    #[serde(default)]
+    pub share_settings: PeerShareSettings,
+}
+
+pub fn coop_hub_store_path() -> PathBuf {
+    AppConfig::data_root_dir().join("coop_hub.json")
+}
+
+pub fn load_coop_hub_store_from(path: &Path) -> CoopHubStore {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => return CoopHubStore::default(),
+    };
+    let mut store: CoopHubStore = serde_json::from_str(&raw).unwrap_or_default();
+    // Online state is ephemeral and should be rediscovered on startup.
+    for peer in &mut store.saved_peers {
+        peer.online = false;
+    }
+    store
+}
+
+pub fn save_coop_hub_store_to(path: &Path, store: &CoopHubStore) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建联机档案目录失败: {e}"))?;
+    }
+    let bytes = serde_json::to_vec_pretty(store)
+        .map_err(|e| format!("序列化联机档案失败: {e}"))?;
+    atomic_write(path, bytes).map_err(|e| format!("保存联机档案失败: {e}"))
+}
+
+pub fn load_coop_hub_store() -> CoopHubStore {
+    load_coop_hub_store_from(&coop_hub_store_path())
+}
+
+pub fn save_coop_hub_store(store: &CoopHubStore) -> Result<(), String> {
+    save_coop_hub_store_to(&coop_hub_store_path(), store)
+}
+
+// ============================================================================
+// Runtime Aggregator (consumed by JunimoApp & CoopHubPanel)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct CoopHubRuntime {
+    pub task_board: FarmTaskBoard,
+    pub peer_panels: HashMap<String, PeerSharedPanel>,
+    pub integrity_reports: HashMap<String, PeerIntegrityReport>,
+    /// LWW map of `item_key -> (checked, updated_by, updated_at_ms)`
+    pub shared_shopping_checks: HashMap<String, (bool, String, u64)>,
+    pub incoming_invites: Vec<CoopInviteRequest>,
+    pub outgoing_invites: Vec<CoopInviteRequest>,
+    pub store: CoopHubStore,
+}
+
+impl Default for CoopHubRuntime {
+    fn default() -> Self {
+        Self {
+            task_board: FarmTaskBoard::new(),
+            peer_panels: HashMap::new(),
+            integrity_reports: HashMap::new(),
+            shared_shopping_checks: HashMap::new(),
+            incoming_invites: Vec::new(),
+            outgoing_invites: Vec::new(),
+            store: CoopHubStore::default(),
+        }
+    }
+}
+
+impl CoopHubRuntime {
+    pub fn load() -> Self {
+        Self {
+            store: load_coop_hub_store(),
+            ..Self::default()
+        }
+    }
+
+    pub fn save_store(&self) -> Result<(), String> {
+        save_coop_hub_store(&self.store)
+    }
+
+    /// Applies an incoming decrypted `CoopHubMessage` from `from_peer_id`.
+    /// Returns an optional response message (e.g., `TaskBoardSync` on `RequestFullSync`).
+    pub fn apply_message(
+        &mut self,
+        from_peer_id: &str,
+        msg: CoopHubMessage,
+    ) -> Option<CoopHubMessage> {
+        match msg {
+            CoopHubMessage::TaskUpsert(item) => {
+                self.task_board.merge_task(item);
+                None
+            }
+            CoopHubMessage::TaskDelete {
+                id,
+                updated_at_ms,
+                by,
+            } => {
+                self.task_board.apply_delete(&id, updated_at_ms, &by);
+                None
+            }
+            CoopHubMessage::TaskBoardSync(items) => {
+                self.task_board.merge_board(items);
+                None
+            }
+            CoopHubMessage::PeerPanelUpdate(mut panel) => {
+                if panel.peer_id.trim().is_empty() {
+                    panel.peer_id = from_peer_id.to_string();
+                }
+                if let Some(ref pdata) = panel.panel {
+                    for key in &pdata.shopping_checked_keys {
+                        self.merge_shopping_check(
+                            key.clone(),
+                            true,
+                            panel.peer_name.clone(),
+                            panel.updated_at_ms,
+                        );
+                    }
+                }
+                self.peer_panels.insert(panel.peer_id.clone(), panel);
+                None
+            }
+            CoopHubMessage::IntegrityReport(mut report) => {
+                if report.peer_id.trim().is_empty() {
+                    report.peer_id = from_peer_id.to_string();
+                }
+                self.integrity_reports
+                    .insert(report.peer_id.clone(), report);
+                None
+            }
+            CoopHubMessage::ShoppingCheckSync {
+                item_key,
+                checked,
+                by,
+                updated_at_ms,
+            } => {
+                self.merge_shopping_check(item_key, checked, by, updated_at_ms);
+                None
+            }
+            CoopHubMessage::RequestFullSync => {
+                Some(CoopHubMessage::TaskBoardSync(self.task_board.tasks.clone()))
+            }
+        }
+    }
+
+    pub fn merge_shopping_check(
+        &mut self,
+        item_key: String,
+        checked: bool,
+        by: String,
+        updated_at_ms: u64,
+    ) -> bool {
+        match self.shared_shopping_checks.get(&item_key) {
+            Some((_, prev_by, prev_ts))
+                if updated_at_ms < *prev_ts
+                    || (updated_at_ms == *prev_ts && by <= *prev_by) =>
+            {
+                false
+            }
+            _ => {
+                self.shared_shopping_checks
+                    .insert(item_key, (checked, by, updated_at_ms));
+                true
+            }
+        }
+    }
+
+    /// Integrates a UDP `CoopInviteEvent` into online saved peers and incoming/outgoing invite lists.
+    pub fn apply_invite_event(&mut self, ev: CoopInviteEvent) {
+        match ev {
+            CoopInviteEvent::PeerOnline { from, info } => {
+                let endpoint_ip = from.ip().to_string();
+                let mut found = false;
+                for peer in &mut self.store.saved_peers {
+                    let peer_ip = peer
+                        .endpoint
+                        .split(':')
+                        .next()
+                        .unwrap_or(peer.endpoint.as_str());
+                    if peer.id == info.peer_id
+                        || peer_ip == endpoint_ip
+                        || peer.endpoint == info.endpoint
+                    {
+                        peer.online = true;
+                        peer.last_seen_ms = info.seen_at_ms;
+                        if !info.room_name.trim().is_empty() {
+                            peer.last_room_name = Some(info.room_name.clone());
+                        } else if !info.save_name.trim().is_empty() {
+                            peer.last_room_name = Some(info.save_name.clone());
+                        }
+                        found = true;
+                    }
+                }
+                if !found {
+                    self.store.saved_peers.push(SavedCoopPeer {
+                        id: info.peer_id,
+                        nickname: if info.peer_name.trim().is_empty() {
+                            endpoint_ip.clone()
+                        } else {
+                            info.peer_name
+                        },
+                        endpoint: if info.endpoint.trim().is_empty() {
+                            from.to_string()
+                        } else {
+                            info.endpoint
+                        },
+                        last_seen_ms: info.seen_at_ms,
+                        online: true,
+                        last_room_name: if !info.room_name.trim().is_empty() {
+                            Some(info.room_name)
+                        } else if !info.save_name.trim().is_empty() {
+                            Some(info.save_name)
+                        } else {
+                            None
+                        },
+                        note: "自动发现的在线 JunimoBOX".into(),
+                    });
+                }
+            }
+            CoopInviteEvent::InviteReceived { from, mut packet } => {
+                // Always trust the real UDP source address rather than sender-claimed endpoint.
+                packet.from_endpoint = from.to_string();
+                let req = CoopInviteRequest::from_packet(packet);
+                if let Some(existing) = self
+                    .incoming_invites
+                    .iter_mut()
+                    .find(|r| r.request_id == req.request_id)
+                {
+                    *existing = req;
+                } else {
+                    self.incoming_invites.insert(0, req);
+                    if self.incoming_invites.len() > 32 {
+                        self.incoming_invites.truncate(32);
+                    }
+                }
+            }
+            CoopInviteEvent::InviteReplied { packet, .. } => {
+                let new_status = match packet.kind {
+                    CoopInvitePacketKind::Accept => InviteStatus::Accepted,
+                    CoopInvitePacketKind::Decline => InviteStatus::Declined,
+                    CoopInvitePacketKind::Invite => InviteStatus::Pending,
+                };
+                if let Some(out) = self
+                    .outgoing_invites
+                    .iter_mut()
+                    .find(|r| r.request_id == packet.request_id)
+                {
+                    out.status = new_status;
+                }
+            }
+        }
+    }
+
+    pub fn pending_incoming_count(&self) -> usize {
+        self.incoming_invites
+            .iter()
+            .filter(|r| r.status == InviteStatus::Pending)
+            .count()
+    }
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crdt_lww_merge_and_tombstone_prevent_resurrection() {
+        let mut board_a = FarmTaskBoard::new();
+        let mut board_b = FarmTaskBoard::new();
+
+        let t1 = FarmTaskItem {
+            id: "task-1".into(),
+            title: "浇水".into(),
+            category: TaskCategory::DailyChore,
+            assignee: Some("Alice".into()),
+            done: false,
+            note: "温室优先".into(),
+            updated_at_ms: 1000,
+            updated_by: "Alice".into(),
+            deleted: false,
+        };
+        assert!(board_a.merge_task(t1.clone()));
+        assert!(board_b.merge_task(t1.clone()));
+
+        // Concurrent edit at same timestamp: tie-breaker picks lexicographically higher updated_by ("Bob" > "Alice")
+        let mut t1_bob = t1.clone();
+        t1_bob.done = true;
+        t1_bob.updated_by = "Bob".into();
+        assert!(board_a.merge_task(t1_bob.clone()));
+        assert!(board_a.tasks[0].done);
+
+        // Older update must be rejected
+        let mut t1_stale = t1.clone();
+        t1_stale.updated_at_ms = 900;
+        t1_stale.done = false;
+        assert!(!board_a.merge_task(t1_stale));
+        assert!(board_a.tasks[0].done);
+
+        // Delete tombstone at t=2000 prevents stale upsert at t=1500 from resurrecting
+        assert!(board_b.apply_delete("task-1", 2000, "Alice"));
+        let mut t1_mid = t1.clone();
+        t1_mid.updated_at_ms = 1500;
+        assert!(!board_b.merge_task(t1_mid));
+        assert!(board_b.active_tasks().is_empty());
+
+        // Board sync converges both boards
+        board_a.merge_board(board_b.tasks.clone());
+        assert!(board_a.active_tasks().is_empty());
+    }
+
+    #[test]
+    fn audit_installed_mods_classifies_clean_assist_cheat_and_god_mode() {
+        let clean_mods = vec![
+            ("Pathoschild.ContentPatcher".into(), "Content Patcher".into()),
+            ("Pathoschild.LookupAnything".into(), "Lookup Anything".into()),
+        ];
+        let clean_rep = audit_installed_mods(
+            &clean_mods,
+            false,
+            0,
+            None,
+            "hash123".into(),
+            "p1".into(),
+            "Alice".into(),
+        );
+        assert_eq!(clean_rep.overall_level, ModRiskLevel::Clean);
+        assert!(clean_rep.flagged_mods.is_empty());
+
+        let assist_mods = vec![
+            ("Pathoschild.Automate".into(), "Automate".into()),
+            ("Pathoschild.TractorMod".into(), "Tractor Mod".into()),
+        ];
+        let assist_rep = audit_installed_mods(
+            &assist_mods,
+            false,
+            0,
+            None,
+            "hash123".into(),
+            "p2".into(),
+            "Bob".into(),
+        );
+        assert_eq!(assist_rep.overall_level, ModRiskLevel::AssistUtility);
+        assert_eq!(assist_rep.flagged_mods.len(), 2);
+
+        let cheat_mods = vec![
+            ("CJBok.CheatsMenu".into(), "CJB Cheats Menu".into()),
+            ("cantorsdust.TimeSpeed".into(), "TimeSpeed".into()),
+            ("Pathoschild.ChestsAnywhere".into(), "Chests Anywhere".into()),
+        ];
+        let cheat_rep = audit_installed_mods(
+            &cheat_mods,
+            false,
+            0,
+            None,
+            "hash999".into(),
+            "p3".into(),
+            "Charlie".into(),
+        );
+        assert_eq!(cheat_rep.overall_level, ModRiskLevel::CheatOrGodMode);
+        assert_eq!(cheat_rep.flagged_mods.len(), 3);
+        assert_eq!(cheat_rep.flagged_mods[0].level, ModRiskLevel::CheatOrGodMode);
+
+        // Clean mods + JunimoBOX built-in God Mode used => CheatOrGodMode
+        let god_rep = audit_installed_mods(
+            &clean_mods,
+            true,
+            2,
+            Some("一键补满体力".into()),
+            "hash123".into(),
+            "p4".into(),
+            "Dana".into(),
+        );
+        assert_eq!(god_rep.overall_level, ModRiskLevel::CheatOrGodMode);
+        assert!(god_rep.junimobox_god_mode_used);
+        assert_eq!(god_rep.god_mode_action_count, 2);
+    }
+
+    #[test]
+    fn preset_and_peer_store_persists_round_trip() {
+        let dir = std::env::temp_dir().join(format!("junimobox_coop_hub_test_{}", now_ms()));
+        let file = dir.join("coop_hub.json");
+
+        let store = CoopHubStore {
+            presets: vec![SavedCoopPreset {
+                id: "preset-1".into(),
+                name: "周五四人星露谷".into(),
+                room_name: "星露夜话".into(),
+                save_name: "FridayFarm_999".into(),
+                transport_mode: "tailscale".into(),
+                session_mode: "multiplayer".into(),
+                target_address: "100.64.0.12".into(),
+                mod_profile_name: "SVE联机包".into(),
+                strict_anti_cheat: true,
+                auto_share_panel: true,
+                default_tasks: vec![("浇水".into(), TaskCategory::DailyChore)],
+            }],
+            saved_peers: vec![SavedCoopPeer {
+                id: "peer-1".into(),
+                nickname: "小王".into(),
+                endpoint: "100.64.0.12:24650".into(),
+                last_seen_ms: 42_000,
+                online: true,
+                last_room_name: Some("星露夜话".into()),
+                note: "主力矿工".into(),
+            }],
+            share_settings: PeerShareSettings {
+                share_player_progress: true,
+                share_junimobox_panel: true,
+                share_shopping_checks: false,
+                share_mod_integrity: true,
+            },
+        };
+
+        save_coop_hub_store_to(&file, &store).expect("save should succeed");
+        let loaded = load_coop_hub_store_from(&file);
+        assert_eq!(loaded.presets.len(), 1);
+        assert_eq!(loaded.presets[0].name, "周五四人星露谷");
+        assert_eq!(loaded.saved_peers.len(), 1);
+        assert_eq!(loaded.saved_peers[0].nickname, "小王");
+        assert!(!loaded.saved_peers[0].online); // ephemeral flag reset on load
+        assert!(!loaded.share_settings.share_shopping_checks);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coop_hub_message_serde_round_trip_all_variants() {
+        let task = FarmTaskItem {
+            id: "t-1".into(),
+            title: "交秋季节作物".into(),
+            category: TaskCategory::BundleTurnIn,
+            assignee: Some("Alice".into()),
+            done: false,
+            note: "还差南瓜".into(),
+            updated_at_ms: 12345,
+            updated_by: "Alice".into(),
+            deleted: false,
+        };
+        let panel = PeerSharedPanel {
+            peer_id: "100.64.0.2:55555".into(),
+            peer_name: "Alice".into(),
+            save_name: "StarFarm".into(),
+            progress: Some(PeerProgressSnapshot {
+                farmer_name: "Alice".into(),
+                location: "Farm".into(),
+                season_day_label: "第 1 年 秋 第 14 天".into(),
+                money: 28_500,
+                health: 115,
+                max_health: 120,
+                stamina: 210,
+                max_stamina: 270,
+                tool_upgrading: Some("金水壶".into()),
+                tool_days_left: 1,
+                geodes_in_bag: 9,
+                active_orders_count: 2,
+                fish_caught_count: 34,
+                shipped_count: 58,
+                bundles_done: 18,
+                bundles_total: 30,
+                perfection_pct: 42.5,
+            }),
+            panel: Some(SharedJunimoPanelData {
+                shopping_checked_keys: vec!["seed:cranberry".into()],
+                upcoming_cart_highlights: vec!["周五：红叶卷心菜种子 1000g".into()],
+                upcoming_night_events: vec!["秋18 仙女事件".into()],
+                next_rare_geode_hint: Some("第 4 颗万象晶球：五彩碎片".into()),
+                fish_right_now_highlights: vec!["大眼鱼（雨夜·河流）".into()],
+                crop_urgent_warnings: vec!["南瓜最晚今日种下".into()],
+                active_special_orders: vec!["罗宾的硬木收集 45/80".into()],
+            }),
+            updated_at_ms: 55555,
+        };
+        let report = audit_installed_mods(
+            &[("CJBok.CheatsMenu".into(), "CJB Cheats Menu".into())],
+            false,
+            0,
+            None,
+            "abcd1234".into(),
+            "100.64.0.2:55555".into(),
+            "Alice".into(),
+        );
+
+        let samples = vec![
+            CoopHubMessage::TaskUpsert(task.clone()),
+            CoopHubMessage::TaskDelete {
+                id: "t-1".into(),
+                updated_at_ms: 12346,
+                by: "Alice".into(),
+            },
+            CoopHubMessage::TaskBoardSync(vec![task]),
+            CoopHubMessage::PeerPanelUpdate(panel),
+            CoopHubMessage::IntegrityReport(report),
+            CoopHubMessage::ShoppingCheckSync {
+                item_key: "seed:cranberry".into(),
+                checked: true,
+                by: "Alice".into(),
+                updated_at_ms: 12347,
+            },
+            CoopHubMessage::RequestFullSync,
+        ];
+
+        for msg in samples {
+            let encoded = msg.encode().expect("encode should succeed");
+            let decoded = CoopHubMessage::decode(&encoded).expect("decode should succeed");
+            assert_eq!(decoded, msg);
+        }
+    }
+}

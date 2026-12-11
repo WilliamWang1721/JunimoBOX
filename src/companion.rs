@@ -166,6 +166,23 @@ pub struct RawGameState {
     pub quests: Vec<RawQuestInfo>,
     #[serde(default)]
     pub owned_items: Vec<RawOwnedItem>,
+
+    #[serde(default)]
+    pub game_seed: u64,
+    #[serde(default)]
+    pub days_played: u32,
+    #[serde(default)]
+    pub tool_being_upgraded: Option<RawToolUpgrade>,
+    #[serde(default)]
+    pub geodes: RawGeodeInventory,
+    #[serde(default)]
+    pub special_orders: Vec<RawSpecialOrder>,
+    #[serde(default)]
+    pub fish_caught_ids: Vec<String>,
+    #[serde(default)]
+    pub farmhands: Vec<RawFarmhandInfo>,
+    #[serde(default)]
+    pub god_mode_audit: RawGodModeAudit,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -268,6 +285,120 @@ pub struct RawQuestInfo {
     pub objective: String,
     #[serde(default)]
     pub days_left: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawToolUpgrade {
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub upgrade_level: i32,
+    #[serde(default)]
+    pub days_left: i32,
+    #[serde(default)]
+    pub ready_to_pickup: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawGeodeInventory {
+    #[serde(default)]
+    pub geode: i32,
+    #[serde(default)]
+    pub frozen_geode: i32,
+    #[serde(default)]
+    pub magma_geode: i32,
+    #[serde(default)]
+    pub omni_geode: i32,
+    #[serde(default)]
+    pub artifact_trove: i32,
+    #[serde(default)]
+    pub golden_coconut: i32,
+    #[serde(default)]
+    pub mystery_box: i32,
+    #[serde(default)]
+    pub golden_mystery_box: i32,
+    #[serde(default)]
+    pub total_in_inventory: i32,
+    #[serde(default)]
+    pub total_cracked: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawSpecialOrderObjective {
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub current_count: i32,
+    #[serde(default)]
+    pub max_count: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawSpecialOrder {
+    #[serde(default)]
+    pub quest_key: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub requester: String,
+    #[serde(default)]
+    pub order_type: String,
+    #[serde(default)]
+    pub days_left: i32,
+    #[serde(default)]
+    pub is_complete: bool,
+    #[serde(default)]
+    pub objectives: Vec<RawSpecialOrderObjective>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawFarmhandInfo {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub is_main_player: bool,
+    #[serde(default)]
+    pub is_online: bool,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub money: i64,
+    #[serde(default)]
+    pub health: i32,
+    #[serde(default)]
+    pub max_health: i32,
+    #[serde(default)]
+    pub stamina: i32,
+    #[serde(default)]
+    pub max_stamina: i32,
+    #[serde(default)]
+    pub tool_upgrading: String,
+    #[serde(default)]
+    pub tool_days_left: i32,
+    #[serde(default)]
+    pub fish_caught_count: i32,
+    #[serde(default)]
+    pub quests_count: i32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawGodModeAudit {
+    #[serde(default)]
+    pub used: bool,
+    #[serde(default)]
+    pub action_count: i32,
+    #[serde(default)]
+    pub last_action: String,
+    #[serde(default)]
+    pub last_utc: String,
 }
 
 // ==================== God Edit & Command Payloads ====================
@@ -436,6 +567,32 @@ pub struct DerivedDashboard {
     pub npc_talked_today: usize,
     pub npc_gifted_today: usize,
     pub npc_maxed_hearts: usize,
+
+    pub tool_upgrade: Option<RawToolUpgrade>,
+    pub tool_upgrade_tier_label: String,
+    pub tool_upgrade_status_label: String,
+    pub tool_upgrade_pickup_hint: String,
+    pub tool_upgrade_urgent: bool,
+
+    pub geodes: RawGeodeInventory,
+    pub geodes_total_inventory: i32,
+    pub geodes_total_cracked: i32,
+
+    pub town_special_orders: Vec<RawSpecialOrder>,
+    pub qi_special_orders: Vec<RawSpecialOrder>,
+    pub special_orders_active_count: usize,
+    pub special_orders_urgent_count: usize,
+    pub special_orders_summary: String,
+
+    pub god_mode_used: bool,
+    pub god_mode_audit: RawGodModeAudit,
+
+    pub farmhands: Vec<RawFarmhandInfo>,
+    pub farmhands_online_count: usize,
+    pub farmhands_summary: String,
+
+    pub fish_caught_ids: Vec<String>,
+    pub fish_caught_count: usize,
 }
 
 pub fn format_stardew_time(time_of_day: i32) -> String {
@@ -590,6 +747,27 @@ pub fn quality_to_cn(q: i32) -> &'static str {
     }
 }
 
+pub fn upgrade_level_to_cn(level: i32) -> &'static str {
+    use crate::i18n::tr;
+    match level {
+        1 => tr("铜质", "銅質", "Copper"),
+        2 => tr("钢质", "鋼質", "Steel"),
+        3 => tr("金质", "金質", "Gold"),
+        4 => tr("铱质", "銥質", "Iridium"),
+        _ => tr("升级中", "升級中", "Upgrading"),
+    }
+}
+
+fn next_season_key(season: &str) -> &'static str {
+    match season.to_lowercase().as_str() {
+        "spring" | "0" => "summer",
+        "summer" | "1" => "fall",
+        "fall" | "autumn" | "2" => "winter",
+        "winter" | "3" => "spring",
+        _ => "summer",
+    }
+}
+
 /// Pure-Rust analytics engine: transforms raw C# API telemetry into complete dashboard metrics.
 pub fn compute_derived_with_gifts(
     raw: &RawGameState,
@@ -671,6 +849,16 @@ pub fn compute_derived_with_gifts(
     if raw.is_green_rain_tomorrow {
         today_reminders.push(crate::i18n::tr("明日将迎来特殊天气：绿雨", "明日將迎來特殊天氣：綠雨", "Special weather tomorrow: Green Rain").into());
     }
+    if let Some(ref tu) = raw.tool_being_upgraded {
+        if tu.ready_to_pickup || tu.days_left <= 0 {
+            let name = if tu.display_name.is_empty() { &tu.tool_name } else { &tu.display_name };
+            today_reminders.push(if crate::i18n::active_lang().is_chinese() {
+                format!("克林特铁匠铺：{name} 升级已完工，可前往领取")
+            } else {
+                format!("Clint's Blacksmith: {name} upgrade is ready for pickup")
+            });
+        }
+    }
 
     let farm_todo_count = raw.farm_crops_ready
         + raw.farm_crops_need_water
@@ -727,6 +915,124 @@ pub fn compute_derived_with_gifts(
         .filter(|n| n.max_hearts > 0 && n.hearts >= n.max_hearts)
         .count();
 
+    let is_zh = crate::i18n::active_lang().is_chinese();
+
+    // Tool upgrade summary
+    let (tool_upgrade, tool_upgrade_tier_label, tool_upgrade_status_label, tool_upgrade_pickup_hint, tool_upgrade_urgent) =
+        if let Some(tu) = raw.tool_being_upgraded.clone() {
+            let tier = upgrade_level_to_cn(tu.upgrade_level).to_string();
+            let ready = tu.ready_to_pickup || tu.days_left <= 0;
+            let name = if tu.display_name.is_empty() { tu.tool_name.clone() } else { tu.display_name.clone() };
+            if ready {
+                let status = if is_zh {
+                    format!("{name}（{tier}）已完工！可前往克林特铁匠铺领取")
+                } else {
+                    format!("{name} ({tier}) is ready at Clint's!")
+                };
+                let hint = crate::i18n::tr(
+                    "今日 09:00–16:00 可在铁匠铺领取（社区中心完工后周五休业）",
+                    "今日 09:00–16:00 可在鐵匠鋪領取（社區中心完工後週五休業）",
+                    "Pick up at Blacksmith 09:00–16:00 (closed Fri after CC)",
+                )
+                .to_string();
+                (Some(tu), tier, status, hint, true)
+            } else {
+                let rem = tu.days_left.max(1);
+                let target_total = day + rem;
+                let (pick_season, pick_day) = if target_total <= 28 {
+                    (season_lbl, target_total)
+                } else {
+                    (season_to_cn(next_season_key(&raw.season)), ((target_total - 1) % 28) + 1)
+                };
+                let pick_wk = weekday_to_cn(pick_day);
+                let status = if is_zh {
+                    format!("{name}（{tier}）升级中 · 剩余 {rem} 天")
+                } else {
+                    format!("{name} ({tier}) upgrading · {rem}d left")
+                };
+                let hint = if is_zh {
+                    format!("预计 {pick_season} 第 {pick_day} 日（{pick_wk}）可取")
+                } else {
+                    format!("Est. pickup: {pick_season} {pick_day} ({pick_wk})")
+                };
+                (Some(tu), tier, status, hint, false)
+            }
+        } else {
+            (
+                None,
+                String::new(),
+                crate::i18n::tr("当前无升级中工具", "目前無升級中工具", "No tool upgrading").to_string(),
+                String::new(),
+                false,
+            )
+        };
+
+    // Geode inventory summary
+    let geodes = raw.geodes.clone();
+    let geodes_sum = geodes.geode
+        + geodes.frozen_geode
+        + geodes.magma_geode
+        + geodes.omni_geode
+        + geodes.artifact_trove
+        + geodes.golden_coconut
+        + geodes.mystery_box
+        + geodes.golden_mystery_box;
+    let geodes_total_inventory = geodes.total_in_inventory.max(geodes_sum);
+    let geodes_total_cracked = geodes.total_cracked;
+
+    // Special orders (Town vs Qi)
+    let mut town_special_orders = Vec::new();
+    let mut qi_special_orders = Vec::new();
+    for order in &raw.special_orders {
+        if order.order_type.eq_ignore_ascii_case("qi") {
+            qi_special_orders.push(order.clone());
+        } else {
+            town_special_orders.push(order.clone());
+        }
+    }
+    town_special_orders.sort_by_key(|o| (o.is_complete, o.days_left));
+    qi_special_orders.sort_by_key(|o| (o.is_complete, o.days_left));
+    let special_orders_active_count = town_special_orders.len() + qi_special_orders.len();
+    let special_orders_urgent_count = town_special_orders
+        .iter()
+        .chain(qi_special_orders.iter())
+        .filter(|o| !o.is_complete && o.days_left <= 2)
+        .count();
+    let special_orders_summary = if special_orders_active_count == 0 {
+        crate::i18n::tr("当前无进行中的特殊订单", "目前無進行中的特殊訂單", "No active special orders").to_string()
+    } else if is_zh {
+        let mut s = format!("城镇 {} · 齐先生 {}", town_special_orders.len(), qi_special_orders.len());
+        if special_orders_urgent_count > 0 {
+            s.push_str(&format!("（{special_orders_urgent_count} 项即将到期）"));
+        }
+        s
+    } else {
+        let mut s = format!("Town {} · Qi {}", town_special_orders.len(), qi_special_orders.len());
+        if special_orders_urgent_count > 0 {
+            s.push_str(&format!(" ({special_orders_urgent_count} urgent)"));
+        }
+        s
+    };
+
+    // God-mode audit
+    let god_mode_audit = raw.god_mode_audit.clone();
+    let god_mode_used = god_mode_audit.used || god_mode_audit.action_count > 0;
+
+    // Farmhands summary
+    let farmhands = raw.farmhands.clone();
+    let farmhands_online_count = farmhands.iter().filter(|f| f.is_online).count();
+    let farmhands_summary = if farmhands.is_empty() {
+        String::new()
+    } else if is_zh {
+        format!("共 {} 位农夫 · {} 人在线", farmhands.len(), farmhands_online_count)
+    } else {
+        format!("{} farmers · {} online", farmhands.len(), farmhands_online_count)
+    };
+
+    // Caught fish
+    let fish_caught_ids = raw.fish_caught_ids.clone();
+    let fish_caught_count = fish_caught_ids.len();
+
     DerivedDashboard {
         calendar_label,
         time_label,
@@ -746,6 +1052,26 @@ pub fn compute_derived_with_gifts(
         npc_talked_today,
         npc_gifted_today,
         npc_maxed_hearts,
+        tool_upgrade,
+        tool_upgrade_tier_label,
+        tool_upgrade_status_label,
+        tool_upgrade_pickup_hint,
+        tool_upgrade_urgent,
+        geodes,
+        geodes_total_inventory,
+        geodes_total_cracked,
+        town_special_orders,
+        qi_special_orders,
+        special_orders_active_count,
+        special_orders_urgent_count,
+        special_orders_summary,
+        god_mode_used,
+        god_mode_audit,
+        farmhands,
+        farmhands_online_count,
+        farmhands_summary,
+        fish_caught_ids,
+        fish_caught_count,
     }
 }
 
@@ -2034,6 +2360,82 @@ mod tests {
         assert_eq!(d.missing_bundle_count, 1);
         // Birthday NPC sorted first
         assert_eq!(d.npcs_sorted[0].name, "Haley");
+    }
+
+    #[test]
+    fn deserializes_tracker_and_audit_telemetry_backward_compatibly() {
+        // Legacy JSON missing all new fields must still deserialize cleanly.
+        let legacy: RawGameState = serde_json::from_str(r#"{"isLoaded":true,"farmName":"OldFarm"}"#).unwrap();
+        assert!(legacy.tool_being_upgraded.is_none());
+        assert_eq!(legacy.geodes.total_in_inventory, 0);
+        assert!(legacy.special_orders.is_empty());
+        assert!(!legacy.god_mode_audit.used);
+
+        let full: RawGameState = serde_json::from_str(
+            r#"{
+                "isLoaded": true,
+                "year": 2,
+                "season": "spring",
+                "dayOfMonth": 14,
+                "gameSeed": 424242,
+                "daysPlayed": 126,
+                "toolBeingUpgraded": {
+                    "toolName": "Iridium Pickaxe",
+                    "displayName": "铱镐",
+                    "upgradeLevel": 4,
+                    "daysLeft": 0,
+                    "readyToPickup": true
+                },
+                "geodes": {
+                    "geode": 2,
+                    "omniGeode": 5,
+                    "mysteryBox": 3,
+                    "totalInInventory": 10,
+                    "totalCracked": 48
+                },
+                "specialOrders": [
+                    {
+                        "questKey": "Clint",
+                        "title": "洞穴巡逻",
+                        "requester": "Clint",
+                        "orderType": "Town",
+                        "daysLeft": 2,
+                        "isComplete": false,
+                        "objectives": [{"description": "击杀蝙蝠", "currentCount": 30, "maxCount": 50}]
+                    },
+                    {
+                        "questKey": "QiChallenge2",
+                        "title": "齐先生的作物",
+                        "requester": "Qi",
+                        "orderType": "Qi",
+                        "daysLeft": 10,
+                        "isComplete": false,
+                        "objectives": [{"description": "出货齐瓜", "currentCount": 120, "maxCount": 500}]
+                    }
+                ],
+                "fishCaughtIds": ["(O)128", "(O)163"],
+                "farmhands": [
+                    {"name": "Host", "isMainPlayer": true, "isOnline": true, "money": 50000}
+                ],
+                "godModeAudit": {
+                    "used": true,
+                    "actionCount": 2,
+                    "lastAction": "give_item: (O)74 x1",
+                    "lastUtc": "2026-12-11T00:00:00Z"
+                }
+            }"#,
+        )
+        .unwrap();
+        let d = compute_derived_with_gifts(&full, &crate::gift_guide::GiftCatalog::builtin());
+        assert!(d.tool_upgrade_urgent);
+        assert_eq!(d.geodes_total_inventory, 10);
+        assert_eq!(d.geodes_total_cracked, 48);
+        assert_eq!(d.town_special_orders.len(), 1);
+        assert_eq!(d.qi_special_orders.len(), 1);
+        assert_eq!(d.special_orders_urgent_count, 1);
+        assert!(d.god_mode_used);
+        assert_eq!(d.farmhands_online_count, 1);
+        assert_eq!(d.fish_caught_count, 2);
     }
 
     #[test]

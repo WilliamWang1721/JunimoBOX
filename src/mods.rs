@@ -191,6 +191,7 @@ impl GamePaths {
                 game_dirs.push(home.join("Games/Heroic/Stardew Valley/game"));
                 game_dirs.push(home.join("Games/stardew-valley"));
                 game_dirs.push(PathBuf::from("/opt/Stardew Valley"));
+                game_dirs.extend(crate::env_check::detect_steam_deck_stardew_paths());
 
                 for mount_root in ["/run/media", "/media", "/mnt"] {
                     if let Ok(entries) = fs::read_dir(mount_root) {

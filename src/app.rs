@@ -129,7 +129,11 @@ mod farm_board;
 mod home;
 mod live_photo_view;
 mod onboarding;
+mod advisor_panel;
+mod coop_hub_panel;
+mod predictor_panel;
 mod sections;
+mod tracker_cards;
 use onboarding::{TourAnchor, TourState};
 
 const JUNIMOBOX_NEXUS_MOD_URL: &str = "https://www.nexusmods.com/stardewvalley/mods/56529";
@@ -138,7 +142,7 @@ impl ActiveView {
     /// The sidebar tab that owns this view (merged sections share one tab).
     fn section(self) -> Self {
         match self {
-            Self::Checkup => Self::Dashboard,
+            Self::Checkup | Self::RightNow | Self::ShoppingList | Self::Predictor => Self::Dashboard,
             Self::Keybinds | Self::Tools => Self::Studio,
             v => v,
         }
@@ -193,6 +197,9 @@ enum ActiveView {
     Backup,
     Editor,
     Checkup,
+    RightNow,
+    ShoppingList,
+    Predictor,
     Studio,
     LivePhoto,
     Keybinds,
@@ -517,6 +524,16 @@ pub struct JunimoApp {
     checkup_selected_save: Option<(PathBuf, String)>,
     checkup_sub_tab: usize,
     checkup_last_watch: Instant,
+    advisor: advisor_panel::AdvisorPanelState,
+    predictor_panel: predictor_panel::PredictorPanelState,
+    coop_hub: crate::coop_hub::CoopHubRuntime,
+    coop_hub_panel: coop_hub_panel::CoopHubPanelState,
+    coop_invite_service: crate::p2p::CoopInviteService,
+    coop_view_tab: usize,
+    local_coop_integrity: Option<crate::coop_hub::PeerIntegrityReport>,
+    coop_local_peer_id: String,
+    coop_last_panel_broadcast: Instant,
+    coop_last_broadcast_seq: u64,
     calc_lightning_rods: u32,
     calc_solar_panels: u32,
     calc_storm_days: u32,
@@ -664,6 +681,7 @@ impl JunimoApp {
         };
         let show_changelog_on_start = config.onboarding_dismissed
             && config.last_seen_changelog_version != env!("CARGO_PKG_VERSION");
+        let coop_local_peer_id = format!("peer-{}", crate::coop_hub::now_ms() % 1_000_000);
         let mut app = Self {
             config,
             paths,
@@ -898,6 +916,21 @@ impl JunimoApp {
             checkup_selected_save: None,
             checkup_sub_tab: 0,
             checkup_last_watch: Instant::now() - Duration::from_secs(5),
+            advisor: advisor_panel::AdvisorPanelState::default(),
+            predictor_panel: predictor_panel::PredictorPanelState::default(),
+            coop_hub: crate::coop_hub::CoopHubRuntime::load(),
+            coop_hub_panel: coop_hub_panel::CoopHubPanelState::default(),
+            coop_invite_service: crate::p2p::CoopInviteService::new(
+                coop_local_peer_id.clone(),
+                std::env::var("USER")
+                    .or_else(|_| std::env::var("USERNAME"))
+                    .unwrap_or_else(|_| "Farmer".into()),
+            ),
+            coop_view_tab: 0,
+            local_coop_integrity: None,
+            coop_local_peer_id,
+            coop_last_panel_broadcast: Instant::now() - Duration::from_secs(10),
+            coop_last_broadcast_seq: 0,
             calc_lightning_rods: 15,
             calc_solar_panels: 10,
             calc_storm_days: 4,
@@ -2208,8 +2241,35 @@ impl JunimoApp {
             }
         }
 
-        if let Some(handle) = &self.p2p_handle {
-            let events: Vec<P2pEvent> = std::iter::from_fn(|| handle.rx.try_recv().ok()).collect();
+        let active_save_name = self
+            .companion
+            .live_state
+            .as_ref()
+            .map(|r| r.farm_name.clone())
+            .unwrap_or_default();
+        self.coop_invite_service.update_local_status(
+            self.coop_display_name.clone(),
+            self.p2p_handle.is_some(),
+            self.coop_room_name.clone(),
+            active_save_name,
+        );
+        for inv_ev in self.coop_invite_service.poll() {
+            if let crate::p2p::CoopInviteEvent::InviteReceived { packet: ref pkt, .. } = inv_ev {
+                self.set_status(
+                    format!("收到来自 {}（{}）的联机请求（{}），请前往「联机 · 协作中心」查看", pkt.from_peer_name, pkt.from_endpoint, pkt.room_name),
+                    false,
+                );
+            }
+            self.coop_hub.apply_invite_event(inv_ev);
+        }
+        if self.p2p_handle.is_some() {
+            let events: Vec<P2pEvent> = self
+                .p2p_handle
+                .as_ref()
+                .map(|h| std::iter::from_fn(|| h.rx.try_recv().ok()).collect())
+                .unwrap_or_default();
+            let mut hub_broadcasts: Vec<Vec<u8>> = Vec::new();
+            let mut hub_sends: Vec<(String, Vec<u8>)> = Vec::new();
             let mut failed = false;
             for ev in events {
                 match ev {
@@ -2267,6 +2327,11 @@ impl JunimoApp {
                         play_sfx(Sfx::CoopConnect);
                         self.p2p_status = format!("✓ 握手通过，加密隧道已放行 · {peer} ({rtt_ms} ms)");
                         self.p2p_connected_hint = Some(local_join_hint);
+                        if let Ok(bytes) = crate::coop_hub::CoopHubMessage::RequestFullSync.encode() {
+                            hub_broadcasts.push(bytes);
+                        }
+                        self.coop_last_panel_broadcast = Instant::now() - Duration::from_secs(10);
+                        self.coop_last_broadcast_seq = 0;
                     }
                     P2pEvent::PeerModsReceived { peer, mods } => {
                         let cnt = mods.len();
@@ -2307,11 +2372,44 @@ impl JunimoApp {
                             let _ = fs::remove_file(&tmp_zip);
                         }
                     }
+                    P2pEvent::HubPayload { peer_id, payload } => {
+                        if let Ok(msg) = crate::coop_hub::CoopHubMessage::decode(&payload) {
+                            if let crate::coop_hub::CoopHubMessage::ShoppingCheckSync {
+                                ref item_key,
+                                checked,
+                                ..
+                            } = msg
+                            {
+                                if checked {
+                                    self.advisor.shopping.checked_keys.insert(item_key.clone());
+                                } else {
+                                    self.advisor.shopping.checked_keys.remove(item_key);
+                                }
+                                crate::shopping_list::save_checked_keys(
+                                    &AppConfig::data_root_dir(),
+                                    &self.advisor.shopping.checked_keys,
+                                );
+                            }
+                            if let Some(reply) = self.coop_hub.apply_message(&peer_id, msg) {
+                                if let Ok(bytes) = reply.encode() {
+                                    hub_sends.push((peer_id, bytes));
+                                }
+                            }
+                        }
+                    }
                     P2pEvent::Failed(err) => {
                         self.p2p_status = format!("✕ {err}");
                         self.p2p_connected_hint = None;
                         failed = true;
                     }
+                }
+            }
+            if let Some(h) = &self.p2p_handle {
+                for b in hub_broadcasts {
+                    h.broadcast_hub_payload(b);
+                }
+                for (p, b) in hub_sends {
+                    h.send_hub_payload(p, b);
                 }
             }
             if failed {
@@ -2323,6 +2421,42 @@ impl JunimoApp {
 
         // Unified Single-Channel Companion Gateway: state telemetry, push receiver, GMCM, screenshots & live commands
         self.companion.poll_if_due(self.smapi_proc.is_some());
+        if self.p2p_handle.is_some() && !self.coop_peers.is_empty() {
+            let cur_seq = self
+                .companion
+                .live_state
+                .as_ref()
+                .map(|r| r.snapshot_seq)
+                .unwrap_or(1);
+            let due = self.coop_last_panel_broadcast.elapsed() >= Duration::from_secs(5)
+                && (cur_seq != self.coop_last_broadcast_seq || self.coop_last_broadcast_seq == 0);
+            if due {
+                self.coop_last_panel_broadcast = Instant::now();
+                self.coop_last_broadcast_seq = cur_seq;
+                if self.coop_hub.store.share_settings.share_player_progress
+                    || self.coop_hub.store.share_settings.share_junimobox_panel
+                {
+                    let panel = self.build_local_coop_panel();
+                    if let (Some(handle), Ok(bytes)) = (
+                        &self.p2p_handle,
+                        crate::coop_hub::CoopHubMessage::PeerPanelUpdate(panel).encode(),
+                    ) {
+                        handle.broadcast_hub_payload(bytes);
+                    }
+                }
+                if self.coop_hub.store.share_settings.share_mod_integrity {
+                    self.refresh_local_coop_integrity();
+                    if let Some(rep) = &self.local_coop_integrity {
+                        if let (Some(handle), Ok(bytes)) = (
+                            &self.p2p_handle,
+                            crate::coop_hub::CoopHubMessage::IntegrityReport(rep.clone()).encode(),
+                        ) {
+                            handle.broadcast_hub_payload(bytes);
+                        }
+                    }
+                }
+            }
+        }
         self.companion_watchdog();
 
         // Synchronize Live Photo config on connect & poll countdown/recording/ready status
@@ -3578,7 +3712,7 @@ impl eframe::App for JunimoApp {
                 }
                 match self.view {
                     ActiveView::Home => self.render_home_bento_view(ui),
-                    ActiveView::Dashboard | ActiveView::Checkup => {
+                    ActiveView::Dashboard | ActiveView::Checkup | ActiveView::RightNow | ActiveView::ShoppingList | ActiveView::Predictor => {
                         let key = if self.view == ActiveView::Checkup { "checkup" } else { "farm" };
                         let has_data = self.companion.connected || self.checkup_report.is_some();
                         self.render_view_first_time_guide(ui, key, has_data);
@@ -5924,8 +6058,328 @@ impl JunimoApp {
         }));
     }
 
+    fn build_local_coop_panel(&self) -> crate::coop_hub::PeerSharedPanel {
+        let raw_opt = if self.companion.is_live_save_loaded() {
+            self.companion.live_state.as_ref()
+        } else {
+            self.cached_dashboards.first().map(|(r, _)| &r.state)
+        };
+        let mut progress = crate::coop_hub::PeerProgressSnapshot::default();
+        let mut panel_data = crate::coop_hub::SharedJunimoPanelData::default();
+        let mut save_name = String::new();
+        if let Some(raw) = raw_opt {
+            let dash = crate::companion::compute_derived_with_gifts(raw, &self.gift_guide.catalog);
+            save_name = raw.farm_name.clone();
+            progress.farmer_name = if raw.player_name.is_empty() {
+                self.coop_display_name.clone()
+            } else {
+                raw.player_name.clone()
+            };
+            progress.location = raw.current_location.clone();
+            progress.season_day_label = format!(
+                "第{}年 {} 第{}天",
+                raw.year.max(1),
+                crate::companion::season_to_cn(&raw.season),
+                raw.day_of_month.max(1)
+            );
+            progress.money = raw.money;
+            progress.health = raw.health as i32;
+            progress.max_health = raw.max_health as i32;
+            progress.stamina = raw.stamina as i32;
+            progress.max_stamina = raw.max_stamina as i32;
+            if let Some(tu) = &raw.tool_being_upgraded {
+                progress.tool_upgrading = Some(if tu.display_name.is_empty() {
+                    tu.tool_name.clone()
+                } else {
+                    tu.display_name.clone()
+                });
+                progress.tool_days_left = tu.days_left.max(0) as u32;
+            }
+            progress.geodes_in_bag = raw.geodes.total_in_inventory.max(0) as u32;
+            progress.active_orders_count = raw.special_orders.len();
+            progress.fish_caught_count = raw.fish_caught_ids.len();
+            progress.bundles_done = dash.completed_bundles;
+            progress.bundles_total = dash.total_bundles;
+            for so in &raw.special_orders {
+                panel_data
+                    .active_special_orders
+                    .push(format!("{} (剩{}天)", so.title, so.days_left));
+            }
+        } else {
+            progress.farmer_name = self.coop_display_name.clone();
+        }
+        if let Some(rep) = &self.checkup_report {
+            progress.perfection_pct = rep.perfection_pct;
+        }
+        if self.coop_hub.store.share_settings.share_shopping_checks {
+            panel_data.shopping_checked_keys = self
+                .advisor
+                .shopping
+                .checked_keys
+                .iter()
+                .cloned()
+                .collect();
+        }
+        crate::coop_hub::PeerSharedPanel {
+            peer_id: self.coop_local_peer_id.clone(),
+            peer_name: self.coop_display_name.clone(),
+            save_name,
+            progress: self
+                .coop_hub
+                .store.share_settings
+                .share_player_progress
+                .then_some(progress),
+            panel: self
+                .coop_hub
+                .store.share_settings
+                .share_junimobox_panel
+                .then_some(panel_data),
+            updated_at_ms: crate::coop_hub::now_ms(),
+        }
+    }
+
+    fn refresh_local_coop_integrity(&mut self) {
+        let mut enabled_mods: Vec<(String, String, String)> = self
+            .mods
+            .iter()
+            .filter(|m| m.enabled)
+            .map(|m| {
+                let uid = m
+                    .unique_ids
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| m.dir_name.clone());
+                let content_hash = compute_mod_content_hash(&m.path);
+                (uid, m.name.clone(), content_hash)
+            })
+            .collect();
+        enabled_mods.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+
+        let mut hasher = crate::coop_crypto::Sha256::new();
+        for (uid, _, h) in &enabled_mods {
+            hasher.update(uid.to_ascii_lowercase().as_bytes());
+            hasher.update(b":");
+            hasher.update(h.as_bytes());
+            hasher.update(b"
+");
+        }
+        let digest = hasher.finalize();
+        let mod_hash: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+
+        let mods_list: Vec<(String, String)> = enabled_mods
+            .into_iter()
+            .map(|(uid, name, _)| (uid, name))
+            .collect();
+        let (god_used, god_cnt, god_last) = self
+            .companion
+            .live_state
+            .as_ref()
+            .map(|r| {
+                (
+                    r.god_mode_audit.used,
+                    r.god_mode_audit.action_count,
+                    if r.god_mode_audit.last_action.is_empty() {
+                        None
+                    } else {
+                        Some(r.god_mode_audit.last_action.clone())
+                    },
+                )
+            })
+            .unwrap_or((false, 0, None));
+        let report = crate::coop_hub::audit_installed_mods(
+            &mods_list,
+            god_used,
+            god_cnt.max(0) as u32,
+            god_last,
+            mod_hash,
+            self.coop_local_peer_id.clone(),
+            self.coop_display_name.clone(),
+        );
+        self.local_coop_integrity = Some(report);
+    }
+
+    fn dispatch_coop_hub_actions(&mut self, actions: Vec<coop_hub_panel::CoopHubUiAction>) {
+        use coop_hub_panel::CoopHubUiAction;
+        for act in actions {
+            match act {
+                CoopHubUiAction::BroadcastMessage(msg) => {
+                    if let (Some(handle), Ok(bytes)) = (&self.p2p_handle, msg.encode()) {
+                        handle.broadcast_hub_payload(bytes);
+                    }
+                }
+                CoopHubUiAction::SendInvite { target_endpoint, request } => {
+                    let pkt = request.to_packet(&self.coop_local_peer_id, crate::p2p::CoopInvitePacketKind::Invite);
+                    match self.coop_invite_service.send_invite_packet(&target_endpoint, &pkt) {
+                        Ok(()) => self.set_status(format!("✓ 已向 {} 发送联机请求", target_endpoint), false),
+                        Err(e) => self.set_status(format!("发送联机请求失败：{e}"), true),
+                    }
+                }
+                CoopHubUiAction::AcceptInvite(req) => {
+                    let pkt = req.to_packet(&self.coop_local_peer_id, crate::p2p::CoopInvitePacketKind::Accept);
+                    let _ = self.coop_invite_service.send_invite_packet(&req.from_endpoint, &pkt);
+                    if !req.join_token.is_empty() {
+                        self.p2p_peer_input = req.join_token.clone();
+                    }
+                    self.coop_room_name = req.room_name.clone();
+                    self.coop_transport = match req.transport_mode.as_str() {
+                        "tailscale" => CoopTransportMode::Tailscale,
+                        "p2p" => CoopTransportMode::StunP2p,
+                        _ => CoopTransportMode::Lan,
+                    };
+                    self.coop_view_tab = 0;
+                    self.set_status(format!("✓ 已接受 {} 的联机请求，已自动填入房间信息", req.from_peer_name), false);
+                }
+                CoopHubUiAction::DeclineInvite(req_id) => {
+                    if let Some(req) = self.coop_hub.incoming_invites.iter().find(|r| r.request_id == req_id).cloned() {
+                        let pkt = req.to_packet(&self.coop_local_peer_id, crate::p2p::CoopInvitePacketKind::Decline);
+                        let _ = self.coop_invite_service.send_invite_packet(&req.from_endpoint, &pkt);
+                    }
+                    self.set_status("已婉拒该联机请求", false);
+                }
+                CoopHubUiAction::LaunchPreset(preset) => {
+                    self.coop_room_name = preset.room_name.clone();
+                    self.coop_transport = match preset.transport_mode.as_str() {
+                        "tailscale" => CoopTransportMode::Tailscale,
+                        "p2p" => CoopTransportMode::StunP2p,
+                        _ => CoopTransportMode::Lan,
+                    };
+                    self.coop_session_mode = if preset.session_mode == "multiplayer" {
+                        CoopSessionMode::Multiplayer { max_players: self.coop_max_players.clamp(2, 8) }
+                    } else {
+                        CoopSessionMode::Duo
+                    };
+                    if !preset.target_address.is_empty() {
+                        self.p2p_peer_input = preset.target_address.clone();
+                    }
+                    self.coop_hub.store.share_settings.share_junimobox_panel = preset.auto_share_panel;
+                    for (title, cat) in &preset.default_tasks {
+                        self.coop_hub.task_board.create_task(title.clone(), *cat, None, String::new(), &self.coop_display_name);
+                    }
+                    self.coop_view_tab = 0;
+                    self.set_status(format!("✓ 已载入固定联机档案「{}」", preset.name), false);
+                }
+                CoopHubUiAction::ToggleSharedShoppingKey(key, checked) => {
+                    if checked {
+                        self.advisor.shopping.checked_keys.insert(key.clone());
+                    } else {
+                        self.advisor.shopping.checked_keys.remove(&key);
+                    }
+                    crate::shopping_list::save_checked_keys(
+                        &AppConfig::data_root_dir(),
+                        &self.advisor.shopping.checked_keys,
+                    );
+                    let msg = crate::coop_hub::CoopHubMessage::ShoppingCheckSync {
+                        item_key: key,
+                        checked,
+                        by: self.coop_display_name.clone(),
+                        updated_at_ms: crate::coop_hub::now_ms(),
+                    };
+                    if let (Some(handle), Ok(bytes)) = (&self.p2p_handle, msg.encode()) {
+                        handle.broadcast_hub_payload(bytes);
+                    }
+                }
+                CoopHubUiAction::PingLanPeers => {
+                    self.coop_invite_service.ping_lan();
+                    self.set_status("已向局域网发送在线 JunimoBOX 探测", false);
+                }
+                CoopHubUiAction::PingPeerEndpoint(ep) => {
+                    self.coop_invite_service.ping_endpoint(&ep);
+                }
+                CoopHubUiAction::SaveStore => {
+                    let _ = self.coop_hub.save_store();
+                }
+                CoopHubUiAction::RefreshLocalAudit => {
+                    self.refresh_local_coop_integrity();
+                    if let Some(rep) = &self.local_coop_integrity {
+                        let msg = crate::coop_hub::CoopHubMessage::IntegrityReport(rep.clone());
+                        if let (Some(handle), Ok(bytes)) = (&self.p2p_handle, msg.encode()) {
+                            handle.broadcast_hub_payload(bytes);
+                        }
+                    }
+                }
+                CoopHubUiAction::BroadcastLocalPanelNow => {
+                    let panel = self.build_local_coop_panel();
+                    let msg = crate::coop_hub::CoopHubMessage::PeerPanelUpdate(panel);
+                    if let (Some(handle), Ok(bytes)) = (&self.p2p_handle, msg.encode()) {
+                        handle.broadcast_hub_payload(bytes);
+                    }
+                    self.set_status("✓ 已向联机房间同步本机进度与 JunimoBOX 面板", false);
+                }
+            }
+        }
+    }
+
     fn render_p2p_view(&mut self, ui: &mut egui::Ui) {
         self.render_view_first_time_guide(ui, "p2p", self.p2p_connected_hint.is_some());
+        let pending_inv = self.coop_hub.pending_incoming_count();
+        let hub_desc = if pending_inv > 0 {
+            format!("今日分工 · 共享进度与面板 · 防作弊审计 · {} 条新请求", pending_inv)
+        } else {
+            "今日分工 · 共享进度与面板 · 上帝模式审计 · 固定联机与请求".to_string()
+        };
+        let coop_tabs = [
+            (PixelIcon::Coop, "联机房间与组网", "局域网 / P2P 打洞 / Tailscale 8人加密联机"),
+            (PixelIcon::Scroll, "联机协作中心 2.0", hub_desc.as_str()),
+        ];
+        if let Some(i) = sections::folder_tabs_pub(ui, &coop_tabs, self.coop_view_tab) {
+            self.coop_view_tab = i;
+        }
+        if self.coop_view_tab == 1 {
+            if self.local_coop_integrity.is_none() {
+                self.refresh_local_coop_integrity();
+            }
+            let local_panel = self.build_local_coop_panel();
+            let peer_names: Vec<String> = self
+                .coop_peers
+                .iter()
+                .map(|p| {
+                    if p.display_name.is_empty() {
+                        p.peer_addr.to_string()
+                    } else {
+                        p.display_name.clone()
+                    }
+                })
+                .collect();
+            let transport_str = match self.coop_transport {
+                CoopTransportMode::Lan => "lan",
+                CoopTransportMode::StunP2p => "p2p",
+                CoopTransportMode::Tailscale => "tailscale",
+            };
+            let current_save = self
+                .companion
+                .live_state
+                .as_ref()
+                .map(|r| r.farm_name.clone())
+                .unwrap_or_default();
+            let mod_hash = self
+                .local_coop_integrity
+                .as_ref()
+                .map(|r| r.mod_pack_hash.clone())
+                .unwrap_or_default();
+            let actions = {
+                let render_ctx = coop_hub_panel::CoopHubRenderCtx {
+                    local_peer_id: &self.coop_local_peer_id,
+                    local_peer_name: &self.coop_display_name,
+                    current_room_name: &self.coop_room_name,
+                    current_save_name: &current_save,
+                    current_transport_mode: transport_str,
+                    current_join_token: &self.p2p_my_code,
+                    local_mod_pack_hash: &mod_hash,
+                    is_tunnel_connected: self.p2p_handle.is_some() && !self.coop_peers.is_empty(),
+                    connected_peer_names: &peer_names,
+                    local_panel: Some(&local_panel),
+                    local_integrity: self.local_coop_integrity.as_ref(),
+                };
+                coop_hub_panel::render_coop_hub_panel(
+                    ui,
+                    &mut self.coop_hub_panel,
+                    &mut self.coop_hub,
+                    &render_ctx,
+                )
+            };
+            self.dispatch_coop_hub_actions(actions);
+            return;
+        }
         page_header_banner(
             ui,
             PixelIcon::Coop,

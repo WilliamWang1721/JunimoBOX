@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=JunimoBOX
+GenericName=Stardew Valley Mod Manager
+Comment=Stardew Valley Mod Manager, Perfection Tracker, Live Companion & P2P Co-op
+Exec=junimobox %u
+Icon=io.github.williamwang1721.JunimoBox
+Terminal=false
+Categories=Game;Utility;
+Keywords=Stardew Valley;SMAPI;Mod Manager;Nexus;Steam Deck;
+MimeType=x-scheme-handler/nxm;
+StartupNotify=true
+StartupWMClass=JunimoBOX
