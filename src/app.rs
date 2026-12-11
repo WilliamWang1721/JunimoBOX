@@ -12,7 +12,7 @@ use crate::farm_planner::{FarmPlannerGrid, PlannerTool, PLANNER_H, PLANNER_W};
 use crate::i18n_audit::{scan_all_mods_i18n, ModI18nAuditReport};
 use crate::predictor::{predict_from_save_xml, SeedPredictionReport};
 use crate::config::{AppConfig, BackupTier, ConfigBridgeMode, GameKind, UpdateChannel};
-use crate::cp_preview::{load_cp_skin_previews, mod_has_previewable_skins};
+use crate::cp_preview::load_cp_skin_previews;
 use crate::diagnostics::{all_preset_bug_solutions, export_full_error_report, match_bug_solution, BugFixAction, BugSolution};
 use crate::macos_menu::{drain_menu_actions, install_native_macos_menu, switch_to_english_ime, MenuAction};
 use crate::companion::{
@@ -326,6 +326,9 @@ pub struct JunimoApp {
     last_nxm_poll: Instant,
     thumb_mgr: ThumbManager,
     thumb_textures: HashMap<u64, egui::TextureHandle>,
+    thumb_texture_order: VecDeque<u64>,
+    cached_mod_load_weights: Vec<(String, f64)>,
+    cached_derived_dashboard: Option<(u64, String, crate::companion::DerivedDashboard)>,
 
     // Skin preview modal
     skin_preview_title: Option<String>,
@@ -738,6 +741,9 @@ impl JunimoApp {
             last_nxm_poll: Instant::now() - Duration::from_secs(5),
             thumb_mgr: ThumbManager::new(),
             thumb_textures: HashMap::new(),
+            thumb_texture_order: VecDeque::new(),
+            cached_mod_load_weights: Vec::new(),
+            cached_derived_dashboard: None,
             skin_preview_title: None,
             skin_preview_textures: Vec::new(),
             preset_store: PresetStore::load(),
@@ -1015,10 +1021,22 @@ impl JunimoApp {
         }
     }
 
+    pub(super) fn derived_dashboard_for(&mut self, state: &RawGameState) -> crate::companion::DerivedDashboard {
+        if let Some((seq, ref folder, ref derived)) = self.cached_derived_dashboard {
+            if seq == state.snapshot_seq && folder == &state.save_folder {
+                return derived.clone();
+            }
+        }
+        let d = compute_derived(state);
+        self.cached_derived_dashboard = Some((state.snapshot_seq, state.save_folder.clone(), d.clone()));
+        d
+    }
+
     fn reload_mods(&mut self) {
         self.paths.refresh();
         self.library_dir = self.config.active_library_path();
         self.mods = scan_library_mods(&self.library_dir, &self.profiles.active().enabled_mods);
+        self.cached_mod_load_weights = estimate_mod_load_weights(&self.mods, 8);
         self.conflicts = detect_mod_conflicts(&self.mods);
         let _ = self.profiles.materialize_active_profile(&self.library_dir);
         self.confirm_delete = None;
@@ -1663,7 +1681,7 @@ impl JunimoApp {
                 MenuAction::CheckUpdates => self.start_silent_batch_update_check(),
                 MenuAction::SwitchHome => { self.view = ActiveView::Home; self.view_switched_at = Instant::now(); }
                 MenuAction::SwitchMods => { self.view = ActiveView::Mods; self.view_switched_at = Instant::now(); }
-                MenuAction::SwitchPresets => { self.view = ActiveView::Presets; self.view_switched_at = Instant::now(); }
+                MenuAction::SwitchPresets => { self.view = ActiveView::Mods; self.mods_sub_tab = 1; self.view_switched_at = Instant::now(); }
                 MenuAction::SwitchCoop => { self.view = ActiveView::P2p; self.view_switched_at = Instant::now(); }
                 MenuAction::SwitchBackup => { self.refresh_backups(); self.view = ActiveView::Backup; self.view_switched_at = Instant::now(); }
                 MenuAction::SwitchEditor => { self.refresh_backups(); self.view = ActiveView::Editor; self.view_switched_at = Instant::now(); }
@@ -1694,10 +1712,15 @@ impl JunimoApp {
         }
         // Upload any fetched Nexus cover thumbnails to GPU textures
         while let Ok(fetched) = self.thumb_mgr.rx.try_recv() {
-            if self.thumb_textures.len() >= 96 {
-                if let Some(&evict_id) = self.thumb_textures.keys().next() {
-                    self.thumb_textures.remove(&evict_id);
+            if !self.thumb_textures.contains_key(&fetched.nexus_id) {
+                while self.thumb_textures.len() >= 96 {
+                    if let Some(evict_id) = self.thumb_texture_order.pop_front() {
+                        self.thumb_textures.remove(&evict_id);
+                    } else {
+                        break;
+                    }
                 }
+                self.thumb_texture_order.push_back(fetched.nexus_id);
             }
             let tex = ctx.load_texture(
                 format!("nexus_thumb_{}", fetched.nexus_id),
@@ -1708,10 +1731,16 @@ impl JunimoApp {
         }
 
         if let Some(rx) = &self.env_check_rx {
-            if let Ok(report) = rx.try_recv() {
-                self.env_check_rx = None;
-                self.env_report = Some(report);
-                ctx.request_repaint();
+            match rx.try_recv() {
+                Ok(report) => {
+                    self.env_check_rx = None;
+                    self.env_report = Some(report);
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.env_check_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -1730,53 +1759,68 @@ impl JunimoApp {
         }
 
         if let Some(rx) = &self.compat_sync_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.compat_sync_rx = None;
-                match res {
-                    Ok(db) => {
-                        let cnt = db.fetched_count;
-                        self.compat_db = db;
-                        self.config.last_compat_sync_epoch = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        self.config.save();
-                        self.finish_bg_task_by_kind("compat_sync", BgTaskStatus::Completed, "SMAPI 兼容性数据库同步完成".into());
-                        self.set_status(format!("已同步 SMAPI 官方兼容性数据库（收录 {cnt} 条预警）"), false);
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.compat_sync_rx = None;
+                    match res {
+                        Ok(db) => {
+                            let cnt = db.fetched_count;
+                            self.compat_db = db;
+                            self.config.last_compat_sync_epoch = crate::util::now_unix_secs();
+                            self.config.save();
+                            self.finish_bg_task_by_kind("compat_sync", BgTaskStatus::Completed, "SMAPI 兼容性数据库同步完成".into());
+                            self.set_status(format!("已同步 SMAPI 官方兼容性数据库（收录 {cnt} 条预警）"), false);
+                        }
+                        Err(e) => self.set_status(e, true),
                     }
-                    Err(e) => self.set_status(e, true),
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.compat_sync_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.web_log_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.web_log_rx = None;
-                match res {
-                    Ok(parsed) => {
-                        self.web_log_error = None;
-                        self.web_log_result = Some(parsed);
-                    }
-                    Err(e) => {
-                        self.web_log_error = Some(e);
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.web_log_rx = None;
+                    match res {
+                        Ok(parsed) => {
+                            self.web_log_error = None;
+                            self.web_log_result = Some(parsed);
+                        }
+                        Err(e) => {
+                            self.web_log_error = Some(e);
+                        }
                     }
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.web_log_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         if let Some(rx) = &self.shortlink_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.shortlink_rx = None;
-                match res {
-                    Ok(sl) => {
-                        ctx.copy_text(sl.url.clone());
-                        self.set_status(
-                            format!("已生成 SMAPI 日志短链并自动复制：{}", sl.url),
-                            false,
-                        );
-                        self.last_shortlink = Some(sl);
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.shortlink_rx = None;
+                    match res {
+                        Ok(sl) => {
+                            ctx.copy_text(sl.url.clone());
+                            self.set_status(
+                                format!("已生成 SMAPI 日志短链并自动复制：{}", sl.url),
+                                false,
+                            );
+                            self.last_shortlink = Some(sl);
+                        }
+                        Err(e) => self.set_status(e, true),
                     }
-                    Err(e) => self.set_status(e, true),
+                    ctx.request_repaint();
                 }
-                ctx.request_repaint();
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.shortlink_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -1790,20 +1834,26 @@ impl JunimoApp {
 
         // Poll Cloud Sync background task
         if let Some(rx) = &self.cloud_sync_rx {
-            if let Ok(res) = rx.try_recv() {
-                match res {
-                    Ok(msg) => {
-                        self.cloud_sync_status = msg.clone();
-                        self.reload_mods();
-                        self.refresh_backups();
-                        self.set_status(msg, false);
+            match rx.try_recv() {
+                Ok(res) => {
+                    match res {
+                        Ok(msg) => {
+                            self.cloud_sync_status = msg.clone();
+                            self.reload_mods();
+                            self.refresh_backups();
+                            self.set_status(msg, false);
+                        }
+                        Err(err) => {
+                            self.cloud_sync_status = format!("✕ {err}");
+                            self.set_status(err, true);
+                        }
                     }
-                    Err(err) => {
-                        self.cloud_sync_status = format!("✕ {err}");
-                        self.set_status(err, true);
-                    }
+                    self.cloud_sync_rx = None;
                 }
-                self.cloud_sync_rx = None;
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.cloud_sync_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -1843,27 +1893,39 @@ impl JunimoApp {
         }
 
         if let Some(rx) = &self.release_rx {
-            if let Ok(res) = rx.try_recv() {
-                if let Ok(rel) = res {
-                    self.latest_smapi = Some(rel);
+            match rx.try_recv() {
+                Ok(res) => {
+                    if let Ok(rel) = res {
+                        self.latest_smapi = Some(rel);
+                    }
+                    self.release_rx = None;
                 }
-                self.release_rx = None;
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.release_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
 
         if let Some(rx) = &self.update_check_rx {
-            if let Ok(res) = rx.try_recv() {
-                match res {
-                    Ok(map) => {
-                        let cnt = map.len();
-                        self.available_updates = map;
-                        if cnt > 0 {
-                            self.set_status(format!("发现 {cnt} 个 Mod 可更新"), false);
+            match rx.try_recv() {
+                Ok(res) => {
+                    match res {
+                        Ok(map) => {
+                            let cnt = map.len();
+                            self.available_updates = map;
+                            if cnt > 0 {
+                                self.set_status(format!("发现 {cnt} 个 Mod 可更新"), false);
+                            }
                         }
+                        Err(e) => self.set_status(e, true),
                     }
-                    Err(e) => self.set_status(e, true),
+                    self.update_check_rx = None;
                 }
-                self.update_check_rx = None;
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_check_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
 
@@ -2287,38 +2349,44 @@ impl JunimoApp {
 
         // Drain background Live Photo export result
         if let Some(rx) = &self.live_photo_export_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.live_photo_export_rx = None;
-                match res {
-                    Ok(exported) => {
-                        if let Ok(img) = image::open(&exported.preview_path) {
-                            let rgba = img.to_rgba8();
-                            let sz = [rgba.width() as usize, rgba.height() as usize];
-                            let ci = egui::ColorImage::from_rgba_unmultiplied(sz, rgba.as_raw());
-                            self.live_photo_preview_tex = Some(ctx.load_texture(
-                                format!("lp_preview_{}", exported.job.job_id),
-                                ci,
-                                egui::TextureOptions::LINEAR,
-                            ));
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.live_photo_export_rx = None;
+                    match res {
+                        Ok(exported) => {
+                            if let Ok(img) = image::open(&exported.preview_path) {
+                                let rgba = img.to_rgba8();
+                                let sz = [rgba.width() as usize, rgba.height() as usize];
+                                let ci = egui::ColorImage::from_rgba_unmultiplied(sz, rgba.as_raw());
+                                self.live_photo_preview_tex = Some(ctx.load_texture(
+                                    format!("lp_preview_{}", exported.job.job_id),
+                                    ci,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                            let cnt = exported.outputs.len();
+                            let first_path = exported.outputs.first().map(|o| o.path.clone());
+                            self.live_photo_last_msg = format!(
+                                "✓ Live Photo 导出完成，共生成 {cnt} 个文件（{}×{} · {} 帧）",
+                                exported.job.width, exported.job.height, exported.job.frame_count
+                            );
+                            self.set_status(self.live_photo_last_msg.clone(), false);
+                            self.live_photo_last_result = Some(exported);
+                            if let Some(p) = first_path {
+                                Self::open_in_finder(&p);
+                            }
                         }
-                        let cnt = exported.outputs.len();
-                        let first_path = exported.outputs.first().map(|o| o.path.clone());
-                        self.live_photo_last_msg = format!(
-                            "✓ Live Photo 导出完成，共生成 {cnt} 个文件（{}×{} · {} 帧）",
-                            exported.job.width, exported.job.height, exported.job.frame_count
-                        );
-                        self.set_status(self.live_photo_last_msg.clone(), false);
-                        self.live_photo_last_result = Some(exported);
-                        if let Some(p) = first_path {
-                            Self::open_in_finder(&p);
+                        Err(e) => {
+                            self.live_photo_last_msg = format!("导出失败：{e}");
+                            self.set_status(e, true);
                         }
                     }
-                    Err(e) => {
-                        self.live_photo_last_msg = format!("导出失败：{e}");
-                        self.set_status(e, true);
-                    }
+                    ctx.request_repaint();
                 }
-                ctx.request_repaint();
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.live_photo_export_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         let comp_events = self.companion.drain_events();
@@ -2330,7 +2398,22 @@ impl JunimoApp {
                             self.companion.last_cached_seq = state.snapshot_seq;
                             let roots = self.config.all_save_roots();
                             let _ = save_cached_state(&companion_cache_dir(), &roots, &state);
-                            self.cached_dashboards = load_all_cached_states(&companion_cache_dir(), &roots);
+                            let rec = CachedCompanionRecord {
+                                save_folder: state.save_folder.clone(),
+                                save_mtime_secs: 0,
+                                cached_at_unix: crate::util::now_unix_secs(),
+                                state: (*state).clone(),
+                            };
+                            if let Some(existing) = self
+                                .cached_dashboards
+                                .iter_mut()
+                                .find(|(r, _)| r.save_folder == state.save_folder)
+                            {
+                                existing.0 = rec;
+                                existing.1 = CacheFreshness::Live;
+                            } else {
+                                self.cached_dashboards.insert(0, (rec, CacheFreshness::Live));
+                            }
                         }
                         if !self.live_god_synced_once {
                             self.sync_god_fields_from_live(&state);
@@ -2474,11 +2557,17 @@ impl JunimoApp {
             running_pids.push(p2.pid());
         }
         if let Some(rx) = &self.perf_rx {
-            if let Ok(sample) = rx.try_recv() {
-                if !running_pids.is_empty() {
-                    self.perf_history.push(sample);
+            match rx.try_recv() {
+                Ok(sample) => {
+                    if !running_pids.is_empty() {
+                        self.perf_history.push(sample);
+                    }
+                    self.perf_rx = None;
                 }
-                self.perf_rx = None;
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.perf_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         } else if !running_pids.is_empty()
             && self.perf_last_poll.elapsed() >= Duration::from_millis(1200)
@@ -2591,15 +2680,35 @@ impl JunimoApp {
 
     fn open_in_finder(path: &Path) {
         #[cfg(target_os = "macos")]
-        let _ = Command::new("open").arg(path).spawn();
+        {
+            let mut cmd = Command::new("open");
+            if path.is_file() {
+                cmd.arg("-R");
+            }
+            let _ = cmd.arg(path).spawn();
+        }
         #[cfg(target_os = "windows")]
-        let _ = Command::new("explorer").arg(path).spawn();
+        {
+            if path.is_file() {
+                let _ = Command::new("explorer")
+                    .arg(format!("/select,{}", path.display()))
+                    .spawn();
+            } else {
+                let _ = Command::new("explorer").arg(path).spawn();
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             if path.is_file() {
                 let p = path.to_path_buf();
                 std::thread::spawn(move || {
-                    let uri = format!("file://{}", p.to_string_lossy().replace(' ', "%20"));
+                    let encoded_path = p
+                        .to_string_lossy()
+                        .split('/')
+                        .map(crate::util::url_encode)
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    let uri = format!("file://{encoded_path}");
                     let ok = Command::new("dbus-send")
                         .args([
                             "--session",
@@ -2701,6 +2810,8 @@ impl JunimoApp {
                 attached_translations: Vec::new(),
                 is_unmatched_translation: false,
                 search_haystack: String::new(),
+                has_config_json: true,
+                has_previewable_skins: false,
             }
         } else {
             self.mod_settings_dir = None;
@@ -2967,7 +3078,7 @@ impl JunimoApp {
                             .id_salt("modal_cfg_sc")
                             .max_height(400.0)
                             .show(ui, |ui| {
-                                render_json_visual_fields_translated(ui, &mut val, "", &mut self.translator, auto_tr);
+                                render_json_visual_fields_translated(ui, &mut val, "", Some(&mut self.translator), auto_tr);
                             });
                         self.mod_settings_cfg_val = Some(val);
                         ui.add_space(10.0);
@@ -3113,23 +3224,29 @@ impl eframe::App for JunimoApp {
         self.poll_background_tasks(ctx);
         self.wiki.poll(ctx);
         if let Some(rx) = &self.custom_wiki_probe_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.custom_wiki_probe_rx = None;
-                match res {
-                    Ok((sitename, base_url)) => {
-                        if self.custom_wiki_name.trim().is_empty() {
-                            self.custom_wiki_name = sitename.clone();
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.custom_wiki_probe_rx = None;
+                    match res {
+                        Ok((sitename, base_url)) => {
+                            if self.custom_wiki_name.trim().is_empty() {
+                                self.custom_wiki_name = sitename.clone();
+                            }
+                            if self.custom_wiki_base.trim().is_empty() {
+                                self.custom_wiki_base = base_url.clone();
+                            }
+                            self.custom_wiki_probe_msg = Some(format!("连接成功：{sitename}（{base_url}）"));
                         }
-                        if self.custom_wiki_base.trim().is_empty() {
-                            self.custom_wiki_base = base_url.clone();
+                        Err(e) => {
+                            self.custom_wiki_probe_msg = Some(format!("连接测试失败：{e}"));
                         }
-                        self.custom_wiki_probe_msg = Some(format!("连接成功：{sitename}（{base_url}）"));
                     }
-                    Err(e) => {
-                        self.custom_wiki_probe_msg = Some(format!("连接测试失败：{e}"));
-                    }
+                    ctx.request_repaint();
                 }
-                ctx.request_repaint();
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.custom_wiki_probe_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         self.poll_theme_bridge(ctx);
@@ -3223,7 +3340,10 @@ impl eframe::App for JunimoApp {
                             (ActiveView::Studio, "工具棚"),
                             (ActiveView::Guide, "系统设置 (Ctrl+8)"),
                         ] {
-                            if ui.button(lbl).clicked() {
+                            if ui.button(i18n::localize_str(lbl).as_ref()).clicked() {
+                                if matches!(v, ActiveView::Backup | ActiveView::Editor) {
+                                    self.refresh_backups();
+                                }
                                 self.view = v;
                                 self.view_switched_at = Instant::now();
                                 ui.close_menu();
@@ -3442,7 +3562,7 @@ impl eframe::App for JunimoApp {
                         self.render_farm_board(ui, ctx);
                     }
                     ActiveView::Mods => self.render_mods_view(ui),
-                    ActiveView::Presets => { self.mods_sub_tab = 1; self.render_mods_view(ui); }
+                    ActiveView::Presets => { self.view = ActiveView::Mods; self.mods_sub_tab = 1; self.render_mods_view(ui); }
                     ActiveView::P2p => self.render_p2p_view(ui),
                     ActiveView::Backup => self.render_backup_view(ui),
                     ActiveView::Editor => self.render_editor_view(ui),
@@ -3822,6 +3942,10 @@ impl eframe::App for JunimoApp {
 
         if self.conflict_gallery_idx.is_some() {
             self.render_conflict_gallery_modal(ctx);
+        }
+
+        if self.skin_preview_title.is_some() {
+            self.render_skin_preview_modal(ctx);
         }
 
         if self.show_essentials_modal {
@@ -4384,10 +4508,8 @@ impl JunimoApp {
         let mut action_delete: Option<usize> = None;
         let mut action_update: Option<(String, Option<u64>)> = None;
         let mut action_skin: Option<(String, PathBuf)> = None;
-        let action_config: Option<String> = None;
         let mut action_mod_settings: Option<String> = None;
         let mut action_edit_org: Option<(String, String)> = None;
-        let action_open_versions: Option<(String, String, String, PathBuf)> = None;
         let mut chain_enable_dir: Option<String> = None;
         let mut chain_install_dep: Option<(String, Option<u64>)> = None;
 
@@ -4637,7 +4759,7 @@ impl JunimoApp {
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
-                                        if mod_has_previewable_skins(&m.path)
+                                        if m.has_previewable_skins
                                             && pixel_chip_button(ui, "皮肤", PixelBtnStyle::Gold).clicked()
                                         {
                                             action_skin = Some((m.name.clone(), m.path.clone()));
@@ -4780,7 +4902,7 @@ impl JunimoApp {
                                         let mkey = m.unique_ids.first().cloned().unwrap_or_else(|| m.dir_name.clone());
                                         action_edit_org = Some((mkey, m.name.clone()));
                                     }
-                                    if mod_has_previewable_skins(&m.path)
+                                    if m.has_previewable_skins
                                         && pixel_chip_button(ui, "皮肤", PixelBtnStyle::Gold).clicked()
                                     {
                                         action_skin = Some((m.name.clone(), m.path.clone()));
@@ -4937,15 +5059,8 @@ impl JunimoApp {
         if let Some((mk, mn)) = action_edit_org {
             self.editing_mod_org = Some((mk, mn));
         }
-        if let Some((mk, mn, ver, path)) = action_open_versions {
-            self.version_mgr_list = list_stored_versions(&mk);
-            self.version_mgr_mod = Some((mk, mn, ver, path));
-        }
         if let Some(dir) = action_mod_settings {
             self.open_unified_mod_settings(&dir);
-        }
-        if let Some(dir) = action_config {
-            self.open_mod_in_editor(&dir);
         }
         if let Some((name, nid)) = action_update {
             self.trigger_mod_update(name, nid);
@@ -5684,7 +5799,7 @@ impl JunimoApp {
             ui.add_space(8.0);
             if let (Some(path), Some(mut val)) = (self.mod_config_path.clone(), self.mod_config_val.clone()) {
                 egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    render_json_visual_fields(ui, &mut val, "");
+                    render_json_visual_fields_translated(ui, &mut val, "", None, false);
                 });
                 ui.add_space(8.0);
                 if pixel_button(ui, "保存配置", PixelBtnStyle::Green).clicked()
@@ -9885,45 +10000,11 @@ fn render_inline_flowchart(
     });
 }
 
-fn render_json_visual_fields(ui: &mut egui::Ui, val: &mut Value, prefix: &str) {
-    if let Value::Object(map) = val {
-        for (k, v) in map.iter_mut() {
-            let label = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
-            match v {
-                Value::Bool(b) => {
-                    pixel_checkbox(ui, b, &label);
-                }
-                Value::Number(n) => {
-                    ui.horizontal(|ui| {
-                        ui.label(&label);
-                        if let Some(i) = n.as_i64() {
-                            let mut tmp = i;
-                            if ui.add(egui::DragValue::new(&mut tmp)).changed() {
-                                *n = serde_json::Number::from(tmp);
-                            }
-                        }
-                    });
-                }
-                Value::String(s) => {
-                    ui.horizontal(|ui| {
-                        ui.label(&label);
-                        ui.text_edit_singleline(s);
-                    });
-                }
-                Value::Object(_) => {
-                    ui.collapsing(&label, |ui| render_json_visual_fields(ui, v, &label));
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
 fn render_json_visual_fields_translated(
     ui: &mut egui::Ui,
     val: &mut Value,
     prefix: &str,
-    translator: &mut TranslateManager,
+    mut translator: Option<&mut TranslateManager>,
     auto_tr: bool,
 ) {
     if let Value::Object(map) = val {
@@ -9933,7 +10014,10 @@ fn render_json_visual_fields_translated(
             } else {
                 format!("{prefix}.{k}")
             };
-            let display = translator.get_or_request(k, auto_tr).to_string();
+            let display = match translator.as_deref_mut() {
+                Some(tr) => tr.get_or_request(k, auto_tr).to_string(),
+                None => full_key.clone(),
+            };
             match v {
                 Value::Bool(b) => {
                     ui.horizontal(|ui| {
@@ -9969,7 +10053,13 @@ fn render_json_visual_fields_translated(
                 }
                 Value::Object(_) => {
                     ui.collapsing(&display, |ui| {
-                        render_json_visual_fields_translated(ui, v, &full_key, translator, auto_tr);
+                        render_json_visual_fields_translated(
+                            ui,
+                            v,
+                            &full_key,
+                            translator.as_deref_mut(),
+                            auto_tr,
+                        );
                     });
                 }
                 _ => {}
@@ -10381,13 +10471,16 @@ impl JunimoApp {
             let mut run_search = false;
             ui.horizontal(|ui| {
                 let search_w = (ui.available_width() - 110.0).max(240.0);
-                pixel_search_box(
+                let search_resp = pixel_search_box(
                     ui,
                     &mut self.wiki.query,
                     "输入词条搜索（如：铱锭、潘妮、姜岛、社区中心…）按回车多源检索",
                     search_w,
                 );
-                if ui.input(|i| i.key_pressed(Key::Enter)) && !self.wiki.query.trim().is_empty() {
+                if search_resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(Key::Enter))
+                    && !self.wiki.query.trim().is_empty()
+                {
                     run_search = true;
                 }
                 if pixel_button(ui, "搜索", PixelBtnStyle::Green).clicked() {
@@ -13189,6 +13282,8 @@ impl JunimoApp {
 
         if close {
             self.conflict_gallery_idx = None;
+            self.conflict_gallery_a_textures.clear();
+            self.conflict_gallery_b_textures.clear();
         } else if let Some(ni) = next_idx {
             self.open_conflict_gallery(ni, ctx);
         }
@@ -13197,6 +13292,69 @@ impl JunimoApp {
                 self.set_status(msg, false);
             }
             self.conflict_gallery_idx = None;
+            self.conflict_gallery_a_textures.clear();
+            self.conflict_gallery_b_textures.clear();
+        }
+    }
+
+    fn render_skin_preview_modal(&mut self, ctx: &egui::Context) {
+        let Some(title) = self.skin_preview_title.clone() else {
+            return;
+        };
+        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        egui::Area::new(egui::Id::new("skin_preview_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::Pos2::ZERO)
+            .show(ctx, |ui| {
+                let screen = ctx.screen_rect();
+                let resp = ui.allocate_rect(screen, egui::Sense::click());
+                ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+        egui::Window::new(format!("皮肤预览 · {title}"))
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_width(640.0)
+            .max_height(520.0)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    pixel_bold_label(ui, &format!("{title}（共 {} 张贴图）", self.skin_preview_textures.len()), 15.0, INK_PRIMARY);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                if self.skin_preview_textures.is_empty() {
+                    ui.label(RichText::new("该 Mod 中未找到可解码的 PNG/XNB 贴图。").color(INK_MUTED));
+                } else {
+                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                            for (label, target, tex) in &self.skin_preview_textures {
+                                stardew_panel(ui, |ui| {
+                                    ui.set_max_width(180.0);
+                                    let sz = tex.size_vec2();
+                                    let scale = (160.0 / sz.x.max(1.0)).min(160.0 / sz.y.max(1.0)).min(2.0);
+                                    ui.image(egui::load::SizedTexture::new(tex.id(), sz * scale));
+                                    ui.label(RichText::new(crate::theme::truncate_ellipsis(label, 24)).size(11.5).color(INK_PRIMARY));
+                                    if !target.is_empty() {
+                                        ui.label(RichText::new(crate::theme::truncate_ellipsis(target, 24)).size(10.5).color(INK_MUTED));
+                                    }
+                                });
+                            }
+                        });
+                    });
+                }
+            });
+        if close {
+            self.skin_preview_title = None;
+            self.skin_preview_textures.clear();
         }
     }
 

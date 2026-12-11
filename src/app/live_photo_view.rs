@@ -532,7 +532,7 @@ impl JunimoApp {
                         .step_by(1.0)
                         .suffix(" 秒"),
                 );
-                if resp.changed() {
+                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                     config_changed = true;
                 }
             });
@@ -566,7 +566,7 @@ impl JunimoApp {
                         .step_by(0.5)
                         .suffix(" 秒"),
                 );
-                if resp.changed() {
+                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                     config_changed = true;
                 }
             });

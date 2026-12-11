@@ -170,6 +170,8 @@ mod tests {
             attached_translations: vec![],
             is_unmatched_translation: false,
             search_haystack: String::new(),
+            has_config_json: false,
+            has_previewable_skins: false,
         };
         let map = scan_all_keybinds(&[entry]);
         assert!(map.get("P").map(|v| v.len()).unwrap_or(0) >= 1);

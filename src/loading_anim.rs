@@ -2,7 +2,7 @@
 //! "loading…" text. Everything is painted with the same pixel-grid sprites as the
 //! rest of the app, so it costs a few rects per frame and needs no assets.
 
-use crate::pixel_icons::paint_pixel_grid;
+use crate::pixel_icons::pixel_palette_color;
 use crate::theme::{INK_MUTED, PARCHMENT_CARD, PARCHMENT_SHADOW};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use std::time::Duration;
@@ -46,23 +46,35 @@ const JUNIMO_HOP: [&str; 10] = [
     "..........",
 ];
 
-fn tinted(frame: &[&str; 10], tint: (char, char, char), blink: bool) -> Vec<String> {
-    frame
-        .iter()
-        .enumerate()
-        .map(|(row, line)| {
-            line.chars()
-                .map(|c| match c {
-                    'G' => tint.0,
-                    'H' => tint.1,
-                    'A' => tint.2,
-                    // Eyes shut for a moment now and then.
-                    'K' if blink && row == 5 => tint.0,
-                    other => other,
-                })
-                .collect()
-        })
-        .collect()
+fn paint_tinted_grid(
+    painter: &egui::Painter,
+    origin: Pos2,
+    px: f32,
+    frame: &[&str; 10],
+    tint: (char, char, char),
+    blink: bool,
+) {
+    let mut shapes = Vec::with_capacity(64);
+    for (row, line) in frame.iter().enumerate() {
+        for (col, raw_ch) in line.chars().enumerate() {
+            let ch = match raw_ch {
+                'G' => tint.0,
+                'H' => tint.1,
+                'A' => tint.2,
+                'K' if blink && row == 5 => tint.0,
+                other => other,
+            };
+            let Some(color) = pixel_palette_color(ch) else {
+                continue;
+            };
+            let cell = Rect::from_min_size(
+                Pos2::new(origin.x + col as f32 * px, origin.y + row as f32 * px),
+                Vec2::splat(px),
+            );
+            shapes.push(egui::Shape::rect_filled(cell, 0.0, color));
+        }
+    }
+    painter.add(egui::Shape::Vec(shapes));
 }
 
 /// Paints one Junimo whose feet rest at `ground` (centre x, ground y).
@@ -97,17 +109,12 @@ fn paint_junimo(
         Color32::from_rgba_unmultiplied(74, 34, 14, 46),
     );
 
-    let rows = tinted(
-        if airborne { &JUNIMO_HOP } else { &JUNIMO_STAND },
-        tint,
-        blink,
-    );
-    let grid: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let frame = if airborne { &JUNIMO_HOP } else { &JUNIMO_STAND };
     let origin = Pos2::new(
         (ground.x - px * 5.0).round(),
         (ground.y - px * 10.0 - height).round(),
     );
-    paint_pixel_grid(painter, origin, px, &grid);
+    paint_tinted_grid(painter, origin, px, frame, tint, blink);
 }
 
 /// The big loader: a row of three Junimos hopping in a wave, with an optional

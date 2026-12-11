@@ -288,38 +288,37 @@ fn icon_grid(icon: PixelIcon) -> &'static [&'static str] {
 }
 
 /// Paints a palette-letter sprite grid. Unknown letters are transparent.
+pub(crate) fn pixel_palette_color(ch: char) -> Option<Color32> {
+    Some(match ch {
+        'G' => JUNIMO_GREEN,
+        'H' => JUNIMO_HI,
+        'A' => JUNIMO_LO,
+        'B' => WOOD_OUTLINE,
+        'K' => INK_PRIMARY,
+        'R' => BERRY_WARN,
+        'Y' => GOLD_COIN,
+        'W' => PARCHMENT_HI,
+        'L' => WOOD_LIGHT,
+        'M' => WOOD_MID,
+        'P' => Color32::from_rgb(168, 84, 198),
+        'C' => Color32::from_rgb(76, 152, 214),
+        'r' => BERRY_HI,
+        'h' => GOLD_HI,
+        'O' => Color32::from_rgb(232, 124, 40),
+        'o' => Color32::from_rgb(168, 74, 22),
+        'k' => Color32::from_rgb(246, 140, 176),
+        'I' => Color32::from_rgb(172, 214, 244),
+        'c' => Color32::from_rgb(250, 230, 168),
+        _ => return None,
+    })
+}
+
 pub fn paint_pixel_grid(p: &egui::Painter, origin: Pos2, px: f32, grid: &[&str]) {
-    let purple = Color32::from_rgb(168, 84, 198);
-    let sky = Color32::from_rgb(76, 152, 214);
-    let orange = Color32::from_rgb(232, 124, 40);
-    let orange_lo = Color32::from_rgb(168, 74, 22);
-    let pink = Color32::from_rgb(246, 140, 176);
-    let ice = Color32::from_rgb(172, 214, 244);
-    let cream = Color32::from_rgb(250, 230, 168);
     let mut shapes = Vec::with_capacity(64);
     for (row, line) in grid.iter().enumerate() {
         for (col, ch) in line.chars().enumerate() {
-            let color = match ch {
-                'G' => JUNIMO_GREEN,
-                'H' => JUNIMO_HI,
-                'A' => JUNIMO_LO,
-                'B' => WOOD_OUTLINE,
-                'K' => INK_PRIMARY,
-                'R' => BERRY_WARN,
-                'Y' => GOLD_COIN,
-                'W' => PARCHMENT_HI,
-                'L' => WOOD_LIGHT,
-                'M' => WOOD_MID,
-                'P' => purple,
-                'C' => sky,
-                'r' => BERRY_HI,
-                'h' => GOLD_HI,
-                'O' => orange,
-                'o' => orange_lo,
-                'k' => pink,
-                'I' => ice,
-                'c' => cream,
-                _ => continue,
+            let Some(color) = pixel_palette_color(ch) else {
+                continue;
             };
             let cell = Rect::from_min_size(
                 Pos2::new(origin.x + col as f32 * px, origin.y + row as f32 * px),

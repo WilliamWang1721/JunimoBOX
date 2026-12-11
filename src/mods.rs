@@ -82,6 +82,8 @@ pub struct ModEntry {
     pub attached_translations: Vec<AttachedTranslation>,
     pub is_unmatched_translation: bool,
     pub search_haystack: String,
+    pub has_config_json: bool,
+    pub has_previewable_skins: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -377,6 +379,8 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
 
         if manifests.is_empty() {
             let search_haystack = format!("{display_fallback}\0{dir_name}").to_lowercase();
+            let has_config_json = path.join("config.json").is_file();
+            let has_previewable_skins = crate::cp_preview::mod_has_previewable_skins(&path);
             mods.push(ModEntry {
                 dir_name,
                 path,
@@ -394,6 +398,8 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
                 attached_translations: Vec::new(),
                 search_haystack,
                 is_unmatched_translation: false,
+                has_config_json,
+                has_previewable_skins,
             });
             continue;
         }
@@ -439,6 +445,8 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
         let author = primary.author.clone().unwrap_or_default();
         let category = classify_mod(&name, &desc, &path, &required_deps);
         let search_haystack = format!("{name}\0{author}\0{dir_name}").to_lowercase();
+        let has_config_json = path.join("config.json").is_file();
+        let has_previewable_skins = crate::cp_preview::mod_has_previewable_skins(&path);
         mods.push(ModEntry {
             dir_name,
             path,
@@ -456,6 +464,8 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
             attached_translations: Vec::new(),
             search_haystack,
             is_unmatched_translation: false,
+            has_config_json,
+            has_previewable_skins,
         });
     }
 
@@ -1341,6 +1351,8 @@ mod tests {
             attached_translations: Vec::new(),
             is_unmatched_translation: false,
             search_haystack: String::new(),
+            has_config_json: false,
+            has_previewable_skins: false,
         }];
         recompute_missing_deps(&mut mods);
         assert_eq!(mods[0].missing_deps, vec!["Pathoschild.ContentPatcher"]);

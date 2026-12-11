@@ -1253,7 +1253,7 @@ pub fn paint_pixel_flag(painter: &egui::Painter, rect: Rect, lang: crate::i18n::
 
 
 /// Custom Stardew pixel-framed search box with exact 28px height matching pixel_chip_button!
-pub fn pixel_search_box(ui: &mut Ui, query: &mut String, hint: &str, width: f32) {
+pub fn pixel_search_box(ui: &mut Ui, query: &mut String, hint: &str, width: f32) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
     let mut sh = PixelShapes::new();
     pixel_box(&mut sh, rect, PARCHMENT_INPUT, WOOD_OUTLINE, 2.0, 2.0);
@@ -1272,7 +1272,7 @@ pub fn pixel_search_box(ui: &mut Ui, query: &mut String, hint: &str, width: f32)
     let has_query = !query.is_empty();
     let clear_reserve = if has_query { 23.0 } else { 0.0 };
     let edit_w = (inner.width() - 21.0 - clear_reserve).max(40.0);
-    child.add_sized(
+    let edit_resp = child.add_sized(
         Vec2::new(edit_w, 20.0),
         egui::TextEdit::singleline(query)
             .desired_width(edit_w)
@@ -1321,18 +1321,25 @@ pub fn pixel_search_box(ui: &mut Ui, query: &mut String, hint: &str, width: f32)
             query.clear();
         }
     }
+    edit_resp
 }
 
 /// Truncates a UTF-8 string cleanly by character count with an ellipsis (`…`).
 pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars || max_chars < 2 {
-        s.to_string()
-    } else {
-        let mut out: String = chars[..max_chars - 1].iter().collect();
-        out.push('…');
-        out
+    if max_chars < 2 {
+        return s.to_string();
     }
+    let mut it = s.char_indices();
+    let Some((cut_byte, _)) = it.nth(max_chars - 1) else {
+        return s.to_string();
+    };
+    if it.next().is_none() {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(cut_byte + '…'.len_utf8());
+    out.push_str(&s[..cut_byte]);
+    out.push('…');
+    out
 }
 
 /// Formats Stardew gold amounts compactly so huge numbers (e.g. 999,999,999 G) never overflow badges.
@@ -1344,16 +1351,7 @@ pub fn format_gold_compact(money: i64) -> String {
     } else if abs >= 10_000_000 {
         format!("{sign}{:.1}万 G", (abs as f64) / 10_000.0)
     } else {
-        let raw = abs.to_string();
-        let mut out = String::with_capacity(raw.len() + 4);
-        for (i, ch) in raw.chars().rev().enumerate() {
-            if i > 0 && i % 3 == 0 {
-                out.push(',');
-            }
-            out.push(ch);
-        }
-        let grouped: String = out.chars().rev().collect();
-        format!("{sign}{grouped} G")
+        format!("{} G", format_money_commas(money))
     }
 }
 
@@ -1376,16 +1374,22 @@ pub fn pixel_pie_chart(
     p.circle_filled(center, radius, free_color);
 
     let clamped = ratio.clamp(0.02, 0.99);
-    let steps = 48usize;
-    let max_angle = std::f32::consts::TAU * clamped;
+    let total_angle = std::f32::consts::TAU * clamped;
     let start_angle = -std::f32::consts::FRAC_PI_2;
-    let mut pts = Vec::with_capacity(steps + 2);
-    pts.push(center);
-    for i in 0..=steps {
-        let a = start_angle + max_angle * (i as f32 / steps as f32);
-        pts.push(Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin()));
+    // Split wedges > PI into convex halves so convex_polygon never draws a concave chord.
+    let mut drawn = 0.0_f32;
+    while drawn < total_angle {
+        let span = (total_angle - drawn).min(std::f32::consts::PI);
+        let segs = ((span / std::f32::consts::TAU * 48.0).ceil() as usize).max(4);
+        let mut pts = Vec::with_capacity(segs + 2);
+        pts.push(center);
+        for i in 0..=segs {
+            let a = start_angle + drawn + span * (i as f32 / segs as f32);
+            pts.push(Pos2::new(center.x + radius * a.cos(), center.y + radius * a.sin()));
+        }
+        p.add(egui::Shape::convex_polygon(pts, used_color, Stroke::NONE));
+        drawn += span;
     }
-    p.add(egui::Shape::convex_polygon(pts, used_color, Stroke::NONE));
     p.circle_stroke(center, radius, Stroke::new(2.5_f32, WOOD_OUTLINE));
 
     // Inner parchment hole (donut-pie look for crisp label)
@@ -1454,8 +1458,8 @@ pub fn stardew_gold_coin_bar(ui: &mut Ui, money: i64) {
 }
 
 fn format_money_commas(v: i64) -> String {
-    let s = v.abs().to_string();
-    let mut out = String::new();
+    let s = v.unsigned_abs().to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3 + 1);
     for (i, ch) in s.chars().rev().enumerate() {
         if i > 0 && i % 3 == 0 {
             out.push(',');
@@ -1779,8 +1783,10 @@ pub fn stardew_stage_flowchart(
         let (rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, height - 18.0), Sense::hover());
         let p = ui.painter();
         let time = ui.ctx().input(|i| i.time);
-        // Request gentle ~12fps retro pixel animation cadence
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(85));
+        // Request gentle ~12fps retro pixel animation cadence only when focused or running
+        if is_running || ui.ctx().input(|i| i.focused) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(85));
+        }
 
         // 1. Layered Pixel-Stepped Stardew Sky Backdrop
         let sky_rect = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.bottom() - 24.0));

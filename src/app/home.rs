@@ -1460,7 +1460,7 @@ impl JunimoApp {
             }
             return;
         };
-        let d = compute_derived(&st);
+        let d = self.derived_dashboard_for(&st);
 
         // Live badge
         let (bt, bf, bfg) = if live { ("● 实时", JUNIMO_GREEN, Color32::WHITE) } else { ("离线缓存", HONEY_SOFT, WOOD_DARK) };
@@ -1735,7 +1735,9 @@ impl JunimoApp {
         let (rows, weight_mode, badge) = if !live_rows.is_empty() {
             (live_rows, false, src_tag)
         } else {
-            (estimate_mod_load_weights(&self.mods, max_rows), true, "负载权重分析")
+            let mut cached = self.cached_mod_load_weights.clone();
+            cached.truncate(max_rows);
+            (cached, true, "负载权重分析")
         };
         c.horizontal(|ui| {
             draw_pixel_icon(ui, PixelIcon::Scroll, 1.8);
@@ -1804,7 +1806,7 @@ impl JunimoApp {
             let cfg: Vec<(String, String)> = self
                 .mods
                 .iter()
-                .filter(|m| m.enabled && !is_smapi_builtin_mod(m) && m.path.join("config.json").is_file())
+                .filter(|m| m.enabled && !is_smapi_builtin_mod(m) && m.has_config_json)
                 .take(16)
                 .map(|m| (m.dir_name.clone(), m.name.clone()))
                 .collect();

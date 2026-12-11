@@ -1337,54 +1337,6 @@ fn simp_to_trad_char(c: char) -> char {
         .unwrap_or(c)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn switches_between_zh_hans_zh_hant_and_english() {
-        set_active_lang(AppLang::En);
-        assert_eq!(localize_str("首页"), "Home");
-        assert_eq!(localize_str("实时看板"), "Live HUD");
-        assert_eq!(localize_str("MOD 库 (42)"), "Mods (42)");
-        assert_eq!(tr("保存", "儲存", "Save"), "Save");
-
-        set_active_lang(AppLang::ZhHant);
-        assert_eq!(localize_str("系统设置"), "系統設置");
-        assert_eq!(localize_str("实时看板"), "實時看板");
-        assert_eq!(tr("保存", "儲存", "Save"), "儲存");
-
-        set_active_lang(AppLang::ZhHans);
-        assert_eq!(localize_str("系统设置"), "系统设置");
-
-        // Verify all 10 languages & zero-alloc ZhHant ASCII fast path
-        set_active_lang(AppLang::ZhHant);
-        assert!(matches!(localize_str("v4.3.0-preview.2"), Cow::Borrowed("v4.3.0-preview.2")));
-        assert_eq!(localize_str("打开目录"), "打開目錄");
-        assert_eq!(localize_str("重新打开开机引导"), "重新打開開機引導");
-
-        set_active_lang(AppLang::En);
-        assert_eq!(localize_str("后台任务 (3)"), "Background Tasks (3)");
-        assert_eq!(localize_str("应用"), "Apply");
-        assert_eq!(localize_str("文件"), "File");
-
-        for (lang, expected_file) in [
-            (AppLang::Fr, "Fichier"),
-            (AppLang::Ru, "Файл"),
-            (AppLang::Es, "Archivo"),
-            (AppLang::Ja, "ファイル"),
-            (AppLang::Ko, "파일"),
-            (AppLang::De, "Datei"),
-            (AppLang::PtBr, "Arquivo"),
-        ] {
-            set_active_lang(lang);
-            assert_eq!(localize_str("文件"), expected_file);
-        }
-        set_active_lang(AppLang::ZhHans);
-    }
-
-}
-
 fn lookup_regional_exact(lang: AppLang, s: &str) -> Option<&'static str> {
     match lang {
         AppLang::Fr => lookup_fr_exact(s),
@@ -2173,3 +2125,52 @@ fn lookup_pt_br_exact(s: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switches_between_zh_hans_zh_hant_and_english() {
+        set_active_lang(AppLang::En);
+        assert_eq!(localize_str("首页"), "Home");
+        assert_eq!(localize_str("实时看板"), "Live HUD");
+        assert_eq!(localize_str("MOD 库 (42)"), "Mods (42)");
+        assert_eq!(tr("保存", "儲存", "Save"), "Save");
+
+        set_active_lang(AppLang::ZhHant);
+        assert_eq!(localize_str("系统设置"), "系統設置");
+        assert_eq!(localize_str("实时看板"), "實時看板");
+        assert_eq!(tr("保存", "儲存", "Save"), "儲存");
+
+        set_active_lang(AppLang::ZhHans);
+        assert_eq!(localize_str("系统设置"), "系统设置");
+
+        // Verify all 10 languages & zero-alloc ZhHant ASCII fast path
+        set_active_lang(AppLang::ZhHant);
+        assert!(matches!(localize_str("v4.3.0-preview.2"), Cow::Borrowed("v4.3.0-preview.2")));
+        assert_eq!(localize_str("打开目录"), "打開目錄");
+        assert_eq!(localize_str("重新打开开机引导"), "重新打開開機引導");
+
+        set_active_lang(AppLang::En);
+        assert_eq!(localize_str("后台任务 (3)"), "Background Tasks (3)");
+        assert_eq!(localize_str("应用"), "Apply");
+        assert_eq!(localize_str("文件"), "File");
+
+        for (lang, expected_file) in [
+            (AppLang::Fr, "Fichier"),
+            (AppLang::Ru, "Файл"),
+            (AppLang::Es, "Archivo"),
+            (AppLang::Ja, "ファイル"),
+            (AppLang::Ko, "파일"),
+            (AppLang::De, "Datei"),
+            (AppLang::PtBr, "Arquivo"),
+        ] {
+            set_active_lang(lang);
+            assert_eq!(localize_str("文件"), expected_file);
+        }
+        set_active_lang(AppLang::ZhHans);
+    }
+
+}
+

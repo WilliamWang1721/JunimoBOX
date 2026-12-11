@@ -66,7 +66,7 @@ impl JunimoApp {
             return;
         };
 
-        let d = compute_derived(&raw);
+        let d = self.derived_dashboard_for(&raw);
         let time = ui.input(|i| i.time) as f32;
         egui::ScrollArea::vertical().id_salt("companion_dashboard_scroll").show(ui, |ui| {
             let w = ui.available_width();
