@@ -184,7 +184,15 @@ pub fn validate_manifest(manifest: &ThemeManifest, theme_root: Option<&Path>) ->
             .entry
             .as_deref()
             .ok_or_else(|| "web-bridge 类型主题必须声明 entry 字段（如 dist/index.html）".to_string())?;
-        if entry.contains("..") {
+        let entry_path = Path::new(entry);
+        let mut has_component = false;
+        for comp in entry_path.components() {
+            if !matches!(comp, std::path::Component::Normal(_)) {
+                return Err("主题 entry 路径不合法".to_string());
+            }
+            has_component = true;
+        }
+        if !has_component {
             return Err("主题 entry 路径不合法".to_string());
         }
         if let Some(root) = theme_root {
@@ -231,7 +239,7 @@ fn install_theme_from_folder(folder: &Path) -> Result<ThemeManifest, String> {
     if dest.exists() {
         let _ = fs::remove_dir_all(&dest);
     }
-    copy_dir_recursive(folder, &dest)?;
+    crate::util::copy_dir_recursive(folder, &dest)?;
     Ok(manifest)
 }
 
@@ -239,13 +247,8 @@ fn install_theme_from_zip(zip_path: &Path) -> Result<ThemeManifest, String> {
     let file = fs::File::open(zip_path).map_err(|e| format!("打开主题包失败: {e}"))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("解析 zip 主题包失败: {e}"))?;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "junimobox_theme_import_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
+    let tmp_dir = crate::util::unique_temp_path("junimobox_theme_import", "tmp");
+    let _guard = crate::util::TempPathGuard::new(tmp_dir.clone());
     let _ = fs::create_dir_all(&tmp_dir);
 
     for i in 0..archive.len() {
@@ -281,50 +284,22 @@ fn install_theme_from_zip(zip_path: &Path) -> Result<ThemeManifest, String> {
                     }
                 })
             })
-            .ok_or_else(|| {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                "主题压缩包内未找到 theme.json".to_string()
-            })?
+            .ok_or_else(|| "主题压缩包内未找到 theme.json".to_string())?
     };
 
-    let res = install_theme_from_folder(&theme_root);
-    let _ = fs::remove_dir_all(&tmp_dir);
-    res
+    install_theme_from_folder(&theme_root)
 }
 
 pub fn uninstall_user_theme(id: &str) -> Result<(), String> {
     if id == DEFAULT_THEME_ID || id == MINIMAL_SHADCN_THEME_ID {
         return Err("系统内置主题不可卸载".to_string());
     }
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("主题 id 不合法".to_string());
+    }
     let dir = user_themes_dir().join(id);
     if dir.is_dir() {
         fs::remove_dir_all(&dir).map_err(|e| format!("删除主题目录失败: {e}"))?;
-    }
-    Ok(())
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    copy_dir_recursive_depth(src, dst, 0)
-}
-
-fn copy_dir_recursive_depth(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
-    if depth > 64 {
-        return Ok(());
-    }
-    fs::create_dir_all(dst).map_err(|e| format!("创建目录失败: {e}"))?;
-    for entry in fs::read_dir(src).map_err(|e| format!("读取目录失败: {e}"))? {
-        let entry = entry.map_err(|e| format!("遍历目录失败: {e}"))?;
-        let ft = entry.file_type().map_err(|e| format!("读取文件类型失败: {e}"))?;
-        if ft.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        let target = dst.join(entry.file_name());
-        if ft.is_dir() {
-            copy_dir_recursive_depth(&path, &target, depth + 1)?;
-        } else if ft.is_file() {
-            fs::copy(&path, &target).map_err(|e| format!("复制文件失败: {e}"))?;
-        }
     }
     Ok(())
 }

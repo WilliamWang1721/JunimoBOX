@@ -43,16 +43,21 @@ mod win_native {
         pub fn CloseHandle(h_object: HANDLE) -> BOOL;
     }
 
+    const GW_OWNER: u32 = 4;
+
     #[link(name = "user32")]
     extern "system" {
         pub fn EnumWindows(lp_enum_func: extern "system" fn(HWND, LPARAM) -> BOOL, l_param: LPARAM) -> BOOL;
         pub fn GetWindowThreadProcessId(h_wnd: HWND, lpdw_process_id: *mut DWORD) -> DWORD;
+        pub fn IsWindowVisible(h_wnd: HWND) -> BOOL;
+        pub fn GetWindow(h_wnd: HWND, u_cmd: u32) -> HWND;
         pub fn ShowWindow(h_wnd: HWND, n_cmd_show: i32) -> BOOL;
     }
 
     struct EnumCtx {
         target_pid: DWORD,
         cmd_show: i32,
+        only_visible: bool,
     }
 
     extern "system" fn enum_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -60,7 +65,10 @@ mod win_native {
             let ctx = &*(lparam as *const EnumCtx);
             let mut pid: DWORD = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == ctx.target_pid {
+            if pid == ctx.target_pid
+                && GetWindow(hwnd, GW_OWNER).is_null()
+                && (!ctx.only_visible || IsWindowVisible(hwnd) != 0)
+            {
                 ShowWindow(hwnd, ctx.cmd_show);
             }
         }
@@ -102,6 +110,7 @@ mod win_native {
         let ctx = EnumCtx {
             target_pid,
             cmd_show: if visible { SW_RESTORE } else { SW_MINIMIZE },
+            only_visible: !visible,
         };
         unsafe {
             EnumWindows(enum_window_cb, (&ctx as *const EnumCtx) as LPARAM);
@@ -213,11 +222,13 @@ pub fn resume_game_process(pid: u32, show_window: bool) -> Result<(), String> {
 pub fn set_game_window_visible(visible: bool) {
     #[cfg(target_os = "macos")]
     {
-        let v = if visible { "true" } else { "false" };
-        let script = format!(
-            "tell application \"System Events\" to repeat with p in (every process whose name contains \"Stardew\")\nset visible of p to {v}\nend repeat"
-        );
-        let _ = Command::new("osascript").args(["-e", &script]).status();
+        std::thread::spawn(move || {
+            let v = if visible { "true" } else { "false" };
+            let script = format!(
+                "tell application \"System Events\" to repeat with p in (every process whose name contains \"Stardew\")\nset visible of p to {v}\nend repeat"
+            );
+            let _ = Command::new("osascript").args(["-e", &script]).status();
+        });
     }
     #[cfg(target_os = "linux")]
     {
@@ -288,7 +299,7 @@ impl SleepInhibitor {
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             let child = Command::new("systemd-inhibit")
-                .args(["--what=idle:sleep", "--who=JunimoBOX", "--why=Stardew AFK", "sleep", "86400"])
+                .args(["--what=idle:sleep", "--who=JunimoBOX", "--why=Stardew AFK", "sleep", "infinity"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

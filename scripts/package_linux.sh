@@ -43,6 +43,12 @@ if [ -n "$COMPANION_DLL_SRC" ]; then
   cp companion_mod/THIRD_PARTY_NOTICES.md "$STAGE_DIR/Companion/"
 fi
 
+if [ -d "themes/minimal-shadcn/dist" ]; then
+  mkdir -p "$STAGE_DIR/themes/minimal-shadcn"
+  cp -R themes/minimal-shadcn/dist "$STAGE_DIR/themes/minimal-shadcn/"
+  cp themes/minimal-shadcn/theme.json "$STAGE_DIR/themes/minimal-shadcn/"
+fi
+
 cat > "$STAGE_DIR/junimobox.desktop" << 'DESKTOP'
 [Desktop Entry]
 Type=Application
@@ -67,7 +73,7 @@ install -m 755 "$DIR/JunimoBOX" "$BIN_DIR/JunimoBOX"
 [ -f "$DIR/junimobox-tsnet" ] && install -m 755 "$DIR/junimobox-tsnet" "$BIN_DIR/junimobox-tsnet"
 [ -d "$DIR/Companion" ] && mkdir -p "$DATA_HOME/junimobox/Companion" && cp -R "$DIR/Companion/." "$DATA_HOME/junimobox/Companion/"
 [ -f "$DIR/AppIcon.png" ] && install -m 644 "$DIR/AppIcon.png" "$DATA_HOME/icons/hicolor/256x256/apps/junimobox.png"
-sed "s|^Exec=.*|Exec=\"$BIN_DIR/JunimoBOX\" %u|" "$DIR/junimobox.desktop" > "$DATA_HOME/applications/junimobox.desktop"
+awk -v exec_line="Exec=\"$BIN_DIR/JunimoBOX\" %u" '/^Exec=/{print exec_line; next} {print}' "$DIR/junimobox.desktop" > "$DATA_HOME/applications/junimobox.desktop"
 xdg-mime default junimobox.desktop x-scheme-handler/nxm 2>/dev/null || true
 update-desktop-database "$DATA_HOME/applications" 2>/dev/null || true
 echo "Installed JunimoBOX to $BIN_DIR/JunimoBOX"

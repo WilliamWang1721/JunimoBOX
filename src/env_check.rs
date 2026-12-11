@@ -301,12 +301,7 @@ fn detect_drive_transport(target: &Path) -> (bool, String, String, bool) {
 
     #[cfg(target_os = "windows")]
     {
-        let drive_letter = target
-            .to_string_lossy()
-            .chars()
-            .next()
-            .filter(|c| c.is_ascii_alphabetic())
-            .unwrap_or('C');
+        let drive_letter = windows_drive_letter(target);
         #[link(name = "kernel32")]
         extern "system" {
             fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
@@ -325,13 +320,33 @@ fn detect_drive_transport(target: &Path) -> (bool, String, String, bool) {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn windows_drive_letter(path: &Path) -> char {
+    if let Some(std::path::Component::Prefix(p)) = path.components().next() {
+        match p.kind() {
+            std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => {
+                return (d as char).to_ascii_uppercase();
+            }
+            _ => {}
+        }
+    }
+    let s = path.to_string_lossy();
+    let stripped = s.strip_prefix(r"\?\").unwrap_or(&s);
+    stripped
+        .chars()
+        .next()
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('C')
+}
+
 #[cfg(target_os = "macos")]
 fn parse_macos_usb_speed_for_volume(
     profiler_text: &str,
     vol_root: &Path,
     bsd_id: &str,
 ) -> Option<String> {
-    let vol_name = vol_root.file_name()?.to_string_lossy();
+    let vol_root_s = vol_root.to_string_lossy();
     let base_disk = bsd_id.split('s').next().unwrap_or(bsd_id);
     let mut last_speed: Option<String> = None;
     for line in profiler_text.lines() {
@@ -339,10 +354,18 @@ fn parse_macos_usb_speed_for_volume(
         if let Some(spd) = trimmed.strip_prefix("Speed:") {
             last_speed = Some(spd.trim().to_string());
         }
-        if (trimmed.contains("Mount Point:") && trimmed.contains(vol_name.as_ref()))
-            || (!bsd_id.is_empty() && trimmed.contains("BSD Name:") && (trimmed.contains(bsd_id) || (!base_disk.is_empty() && trimmed.contains(base_disk))))
-        {
-            return last_speed;
+        if let Some(mp) = trimmed.strip_prefix("Mount Point:") {
+            if mp.trim() == vol_root_s.as_ref() {
+                return last_speed;
+            }
+        }
+        if !bsd_id.is_empty() {
+            if let Some(bn) = trimmed.strip_prefix("BSD Name:") {
+                let bn = bn.trim();
+                if bn == bsd_id || (!base_disk.is_empty() && bn == base_disk) {
+                    return last_speed;
+                }
+            }
         }
     }
     None
@@ -516,12 +539,7 @@ fn detect_free_space_gb(target: &Path) -> Option<f64> {
     }
     #[cfg(target_os = "windows")]
     {
-        let drive_letter = target
-            .to_string_lossy()
-            .chars()
-            .next()
-            .filter(|c| c.is_ascii_alphabetic())
-            .unwrap_or('C');
+        let drive_letter = windows_drive_letter(target);
         #[link(name = "kernel32")]
         extern "system" {
             fn GetDiskFreeSpaceExW(
@@ -550,7 +568,8 @@ fn benchmark_dir_io_speed(target: &Path) -> (Option<f64>, Option<f64>) {
         return (None, None);
     };
 
-    let probe_file = dir.join(".junimobox_io_probe.tmp");
+    let probe_file = dir.join(format!(".junimobox_io_probe_{}_{}.tmp", std::process::id(), crate::util::next_unique_seq()));
+    let _probe_guard = crate::util::TempPathGuard::new(probe_file.clone());
     const PROBE_BYTES: usize = 4 * 1024 * 1024; // 4 MB
     let payload = vec![0x5Au8; 256 * 1024];
 

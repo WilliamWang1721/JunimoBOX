@@ -92,13 +92,11 @@ pub fn local_now() -> LocalStamp {
     }
 
     extern "C" {
-        fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+        fn localtime_r(t: *const c_long, out: *mut Tm) -> *mut Tm;
     }
 
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let secs_i64 = crate::util::now_unix_secs() as i64;
+    let secs = secs_i64 as c_long;
     let mut tm = Tm {
         tm_sec: 0,
         tm_min: 0,
@@ -115,7 +113,7 @@ pub fn local_now() -> LocalStamp {
     // SAFETY: `secs` and `tm` are valid for the duration of the call; localtime_r is re-entrant.
     let ok = unsafe { !localtime_r(&secs, &mut tm).is_null() };
     if !ok {
-        return utc_fallback(secs);
+        return utc_fallback(secs_i64);
     }
     LocalStamp {
         year: tm.tm_year + 1900,

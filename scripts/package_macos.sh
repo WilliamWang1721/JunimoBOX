@@ -14,7 +14,7 @@ ARCH="$(uname -m)"
 DMG_RW="$DIST_DIR/${APP_NAME}-${ARCH}-rw.dmg"
 DMG_PATH="$DIST_DIR/${APP_NAME}-${ARCH}.dmg"
 
-cargo build --release
+cargo build --release --locked
 
 rm -rf "$APP_BUNDLE" "$DMG_STAGING" "$DMG_RW" "$DMG_PATH"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/Helpers"
@@ -112,18 +112,18 @@ else
   echo "WARNING: JunimoBox.Companion.dll was NOT bundled! Run 'dotnet build companion_mod/JunimoBox.Companion.csproj -c Release' on a machine with Stardew Valley and commit companion_mod/prebuilt/JunimoBox.Companion.dll." >&2
 fi
 
-if command -v dotnet >/dev/null && [ -f "embedded_mods/Profiler/Profiler.csproj" ]; then
+if [ -n "$DOTNET_BIN" ] && [ -f "embedded_mods/Profiler/Profiler.csproj" ]; then
   echo "Building embedded MIT Profiler..."
-  if dotnet build embedded_mods/Profiler/Profiler.csproj -c Release; then
+  if "$DOTNET_BIN" build embedded_mods/Profiler/Profiler.csproj -c Release; then
     mkdir -p "$APP_BUNDLE/Contents/Resources/Profiler"
     cp -R embedded_mods/Profiler/bin/Release/net6.0/* "$APP_BUNDLE/Contents/Resources/Profiler/" 2>/dev/null || true
     cp embedded_mods/Profiler/manifest.json "$APP_BUNDLE/Contents/Resources/Profiler/"
   fi
 fi
 
-if command -v dotnet >/dev/null && [ -f "embedded_mods/DebugMode/DebugMode.csproj" ]; then
+if [ -n "$DOTNET_BIN" ] && [ -f "embedded_mods/DebugMode/DebugMode.csproj" ]; then
   echo "Building embedded MIT DebugMode..."
-  if dotnet build embedded_mods/DebugMode/DebugMode.csproj -c Release; then
+  if "$DOTNET_BIN" build embedded_mods/DebugMode/DebugMode.csproj -c Release; then
     mkdir -p "$APP_BUNDLE/Contents/Resources/DebugMode"
     cp -R embedded_mods/DebugMode/bin/Release/net6.0/* "$APP_BUNDLE/Contents/Resources/DebugMode/" 2>/dev/null || true
     cp embedded_mods/DebugMode/manifest.json "$APP_BUNDLE/Contents/Resources/DebugMode/"
@@ -185,6 +185,17 @@ hdiutil create \
   -size "${DMG_SIZE_MB}m" \
   "$DMG_RW" >/dev/null
 
+MOUNT_DEV=""
+MOUNT_DIR=""
+cleanup_dmg_mount() {
+  if [ -n "$MOUNT_DEV" ]; then
+    hdiutil detach "$MOUNT_DEV" -quiet 2>/dev/null || hdiutil detach "$MOUNT_DEV" -force -quiet 2>/dev/null || true
+  elif [ -n "$MOUNT_DIR" ] && [ -d "$MOUNT_DIR" ]; then
+    hdiutil detach "$MOUNT_DIR" -quiet 2>/dev/null || hdiutil detach "$MOUNT_DIR" -force -quiet 2>/dev/null || true
+  fi
+}
+trap cleanup_dmg_mount EXIT
+
 ATTACH_OUT="$(hdiutil attach -readwrite -noverify -noautoopen "$DMG_RW")"
 MOUNT_DEV="$(echo "$ATTACH_OUT" | awk '/Apple_HFS/ {print $1; exit}')"
 MOUNT_DIR="$(echo "$ATTACH_OUT" | awk -F'\t' '/\/Volumes\// {print $NF; exit}')"
@@ -202,10 +213,11 @@ if [ -n "$MOUNT_DIR" ] && [ -d "$MOUNT_DIR" ]; then
   fi
 
   # Configure Finder window geometry, pixel-art background, and icon positions
+  VOL_NAME="$(basename "$MOUNT_DIR")"
   if command -v osascript >/dev/null; then
     osascript <<APPLESCRIPT || true
 tell application "Finder"
-  tell disk "$APP_NAME"
+  tell disk "$VOL_NAME"
     open
     set current view of container window to icon view
     set toolbar visible of container window to false

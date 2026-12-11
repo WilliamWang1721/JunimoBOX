@@ -155,8 +155,7 @@ fn ensure_embedded_mod(
     let Some(src) = locate_embedded_mod_dir(resource_subdir, expected_dll) else {
         return Ok(());
     };
-    fs::create_dir_all(&dest).map_err(|e| format!("创建内置模块目录失败: {e}"))?;
-    copy_dir_recursive(&src, &dest)?;
+    crate::util::copy_dir_recursive(&src, &dest)?;
     Ok(())
 }
 
@@ -175,32 +174,6 @@ fn locate_embedded_mod_dir(resource_subdir: &str, expected_dll: &str) -> Option<
     candidates
         .into_iter()
         .find(|p| p.join("manifest.json").is_file() && p.join(expected_dll).is_file())
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    copy_dir_recursive_depth(src, dst, 0)
-}
-
-fn copy_dir_recursive_depth(src: &Path, dst: &Path, depth: usize) -> Result<(), String> {
-    if depth > 64 {
-        return Ok(());
-    }
-    let entries = fs::read_dir(src).map_err(|e| format!("读取内置模块失败: {e}"))?;
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_symlink() {
-            continue;
-        }
-        let p = entry.path();
-        let out = dst.join(entry.file_name());
-        if ft.is_dir() {
-            fs::create_dir_all(&out).map_err(|e| format!("创建子目录失败: {e}"))?;
-            copy_dir_recursive_depth(&p, &out, depth + 1)?;
-        } else if ft.is_file() {
-            let _ = fs::copy(&p, &out);
-        }
-    }
-    Ok(())
 }
 
 fn parse_hms_seconds(hms: &str) -> Option<f64> {

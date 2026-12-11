@@ -106,9 +106,35 @@ pub fn load_cp_skin_previews(mod_dir: &Path) -> Vec<SkinPreviewItem> {
 }
 
 pub fn mod_has_previewable_skins(mod_dir: &Path) -> bool {
-    let mut found = Vec::new();
-    collect_preview_assets(mod_dir, mod_dir, 0, &mut found);
-    !found.is_empty()
+    has_preview_asset(mod_dir, 0)
+}
+
+fn has_preview_asset(dir: &Path, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if has_preview_asset(&p, depth + 1) {
+                return true;
+            }
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("xnb"))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_preview_assets(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react"
+import React, { useEffect, useMemo, useRef, useState } from "react"
 import {
   Archive,
   ArrowLeft,
@@ -93,6 +93,9 @@ export default function App() {
   const [wikiError, setWikiError] = useState<string | null>(null)
   const [wikiHistory, setWikiHistory] = useState<{ lang: "zh" | "en"; title: string }[]>([])
   const [wikiHistIdx, setWikiHistIdx] = useState(-1)
+  const wikiReqIdRef = useRef(0)
+
+  const safeExternalUrl = (url?: string) => (url && /^https?:\/\//i.test(url) ? url : undefined)
 
   const syncState = async () => {
     const res = await fetchBridgeState()
@@ -112,11 +115,13 @@ export default function App() {
     refresh = false,
     pushHistory = true
   ) => {
+    const reqId = ++wikiReqIdRef.current
     setWikiLang(lang)
     setWikiLoading(true)
     setWikiError(null)
     try {
       const page = await fetchWikiPageApi(lang, title, refresh)
+      if (reqId !== wikiReqIdRef.current) return
       setWikiPage(page)
       if (pushHistory) {
         const nextHist = [...wikiHistory.slice(0, wikiHistIdx + 1), { lang, title: page.title }]
@@ -124,9 +129,12 @@ export default function App() {
         setWikiHistIdx(nextHist.length - 1)
       }
     } catch (e) {
+      if (reqId !== wikiReqIdRef.current) return
       setWikiError(e instanceof Error ? e.message : "Wiki 加载失败（请确认 Rust 核心正在运行）")
     } finally {
-      setWikiLoading(false)
+      if (reqId === wikiReqIdRef.current) {
+        setWikiLoading(false)
+      }
     }
   }
 
@@ -227,15 +235,19 @@ export default function App() {
           )
         case "link":
           return inl.external ? (
-            <a
-              key={idx}
-              href={inl.target}
-              target="_blank"
-              rel="noreferrer"
-              className="font-medium text-primary underline underline-offset-4"
-            >
-              {inl.text}
-            </a>
+            safeExternalUrl(inl.target) ? (
+              <a
+                key={idx}
+                href={safeExternalUrl(inl.target)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-primary underline underline-offset-4"
+              >
+                {inl.text}
+              </a>
+            ) : (
+              <span key={idx}>{inl.text}</span>
+            )
           ) : (
             <button
               key={idx}
@@ -627,12 +639,18 @@ export default function App() {
                           <RefreshCw className="h-4 w-4" />
                           刷新
                         </Button>
-                        <Button variant="outline" size="sm" asChild>
-                          <a href={wikiPage.source_url} target="_blank" rel="noreferrer">
-                            <ExternalLink className="h-4 w-4" />
-                            原文
-                          </a>
-                        </Button>
+                        {safeExternalUrl(wikiPage.source_url) && (
+                          <Button variant="outline" size="sm" asChild>
+                            <a
+                              href={safeExternalUrl(wikiPage.source_url)}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              <ExternalLink className="h-4 w-4" />
+                              原文
+                            </a>
+                          </Button>
+                        )}
                       </>
                     )}
                   </div>
@@ -747,7 +765,13 @@ export default function App() {
                                 </p>
                               )
                             case "list":
-                              return (
+                              return block.ordered ? (
+                                <ol key={idx} className="list-decimal space-y-1 pl-5">
+                                  {block.items.map((item, j) => (
+                                    <li key={j}>{renderInlines(item)}</li>
+                                  ))}
+                                </ol>
+                              ) : (
                                 <ul key={idx} className="list-disc space-y-1 pl-5">
                                   {block.items.map((item, j) => (
                                     <li key={j}>{renderInlines(item)}</li>

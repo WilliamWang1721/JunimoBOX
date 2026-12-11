@@ -11,13 +11,16 @@ $SingleExe = Join-Path $DistRoot "JunimoBox.exe"
 Copy-Item (Join-Path $PSScriptRoot "..\target\release\junimobox.exe") $SingleExe -Force
 
 # Build unified Companion Mod DLL if .NET SDK is available (placed in companion_mod/bin/Release/net6.0 for auto-install into Stardew Valley Mods/)
+$CompBuildOk = $false
 if (Get-Command dotnet -ErrorAction SilentlyContinue) {
     $CompProj = Join-Path $PSScriptRoot "..\companion_mod\JunimoBox.Companion.csproj"
     if (Test-Path $CompProj) {
         Write-Host "Building unified JunimoBox.Companion.dll..." -ForegroundColor Cyan
         dotnet build $CompProj -c Release
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "Companion mod build skipped (Stardew Valley game folder not found); packaging the app without it."
+        if ($LASTEXITCODE -eq 0) {
+            $CompBuildOk = $true
+        } else {
+            Write-Warning "Companion mod build skipped (Stardew Valley game folder not found); checking prebuilt DLL..."
         }
     }
 }
@@ -25,21 +28,30 @@ if (Get-Command dotnet -ErrorAction SilentlyContinue) {
 $ZipPath = Join-Path $DistRoot "JunimoBox-Windows-x64.zip"
 if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
 $ZipItems = @($SingleExe)
+$CompStage = Join-Path $DistRoot "Companion"
+if (Test-Path $CompStage) { Remove-Item $CompStage -Recurse -Force }
 $CompDll = Join-Path $PSScriptRoot "..\companion_mod\bin\Release\net6.0\JunimoBox.Companion.dll"
 $PrebuiltDll = Join-Path $PSScriptRoot "..\companion_mod\prebuilt\JunimoBox.Companion.dll"
-if (Test-Path $CompDll) {
-    $CompStage = Join-Path $DistRoot "Companion"
+if ($CompBuildOk -and (Test-Path $CompDll)) {
     New-Item -ItemType Directory -Path $CompStage -Force | Out-Null
     Copy-Item (Join-Path $PSScriptRoot "..\companion_mod\bin\Release\net6.0\*") $CompStage -Recurse -Force
     $ZipItems += $CompStage
 } elseif (Test-Path $PrebuiltDll) {
     Write-Host "Using checked-in prebuilt JunimoBox.Companion.dll" -ForegroundColor Cyan
-    $CompStage = Join-Path $DistRoot "Companion"
     New-Item -ItemType Directory -Path $CompStage -Force | Out-Null
     Copy-Item $PrebuiltDll (Join-Path $CompStage "JunimoBox.Companion.dll") -Force
     Copy-Item (Join-Path $PSScriptRoot "..\companion_mod\manifest.json") $CompStage -Force
     Copy-Item (Join-Path $PSScriptRoot "..\companion_mod\THIRD_PARTY_NOTICES.md") $CompStage -Force
     $ZipItems += $CompStage
+}
+$ThemeDist = Join-Path $PSScriptRoot "..\themes\minimal-shadcn\dist"
+if (Test-Path $ThemeDist) {
+    $ThemeStage = Join-Path $DistRoot "themes\minimal-shadcn"
+    if (Test-Path $ThemeStage) { Remove-Item $ThemeStage -Recurse -Force }
+    New-Item -ItemType Directory -Path $ThemeStage -Force | Out-Null
+    Copy-Item $ThemeDist $ThemeStage -Recurse -Force
+    Copy-Item (Join-Path $PSScriptRoot "..\themes\minimal-shadcn\theme.json") $ThemeStage -Force
+    $ZipItems += (Join-Path $DistRoot "themes")
 }
 Compress-Archive -Path $ZipItems -DestinationPath $ZipPath -Force
 

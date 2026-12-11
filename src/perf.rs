@@ -1,5 +1,4 @@
 use std::collections::VecDeque;
-#[cfg(not(target_os = "linux"))]
 #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
@@ -397,11 +396,12 @@ fn sample_process_tree(root_pids: &[u32]) -> PerfSample {
         (total_100ns, total_bytes as f64 / 1_048_576.0, alive)
     };
 
+    let started = std::time::Instant::now();
     let (t1, _, _) = read_cpu_and_mem(&all);
     std::thread::sleep(std::time::Duration::from_millis(250));
     let (t2, mem_mb, cnt) = read_cpu_and_mem(&all);
-    // 100ns units over 250ms = 2_500_000 ticks per 100% of 1 core
-    let cpu_percent = ((t2.saturating_sub(t1)) as f64 / 2_500_000.0 * 100.0).max(0.0) as f32;
+    let elapsed_100ns = (started.elapsed().as_secs_f64() * 10_000_000.0).max(1.0);
+    let cpu_percent = ((t2.saturating_sub(t1)) as f64 / elapsed_100ns * 100.0).max(0.0) as f32;
 
     PerfSample {
         cpu_percent,
@@ -412,35 +412,13 @@ fn sample_process_tree(root_pids: &[u32]) -> PerfSample {
 
 #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
 fn sample_process_tree(root_pids: &[u32]) -> PerfSample {
+    use std::collections::{HashMap, HashSet};
+
     if root_pids.is_empty() {
         return PerfSample::default();
     }
-    let mut all_pids: Vec<u32> = root_pids.to_vec();
-    let mut i = 0;
-    while i < all_pids.len() {
-        let p = all_pids[i];
-        i += 1;
-        if let Ok(out) = Command::new("pgrep").args(["-P", &p.to_string()]).output() {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    if let Ok(child) = line.trim().parse::<u32>() {
-                        if !all_pids.contains(&child) {
-                            all_pids.push(child);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let pid_list = all_pids
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-
     let Ok(out) = Command::new("ps")
-        .args(["-o", "%cpu=,rss=", "-p", &pid_list])
+        .args(["-axo", "pid=,ppid=,%cpu=,rss="])
         .output()
     else {
         return PerfSample::default();
@@ -449,23 +427,57 @@ fn sample_process_tree(root_pids: &[u32]) -> PerfSample {
         return PerfSample::default();
     }
 
-    let mut total_cpu = 0.0_f32;
-    let mut total_rss_kb = 0.0_f32;
-    let mut count = 0usize;
+    let mut stats: HashMap<u32, (f32, f32)> = HashMap::new();
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut parts = line.split_whitespace();
-        if let (Some(cpu_s), Some(rss_s)) = (parts.next(), parts.next()) {
-            if let (Ok(cpu), Ok(rss)) = (cpu_s.parse::<f32>(), rss_s.parse::<f32>()) {
-                total_cpu += cpu;
-                total_rss_kb += rss;
-                count += 1;
+        if let (Some(pid_s), Some(ppid_s), Some(cpu_s), Some(rss_s)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            if let (Ok(pid), Ok(ppid), Ok(cpu), Ok(rss)) = (
+                pid_s.parse::<u32>(),
+                ppid_s.parse::<u32>(),
+                cpu_s.parse::<f32>(),
+                rss_s.parse::<f32>(),
+            ) {
+                stats.insert(pid, (cpu, rss));
+                children.entry(ppid).or_default().push(pid);
             }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut queue = Vec::new();
+    for &r in root_pids {
+        if stats.contains_key(&r) && seen.insert(r) {
+            queue.push(r);
+        }
+    }
+    let mut i = 0;
+    while i < queue.len() {
+        let p = queue[i];
+        i += 1;
+        if let Some(kids) = children.get(&p) {
+            for &k in kids {
+                if seen.insert(k) {
+                    queue.push(k);
+                }
+            }
+        }
+    }
+
+    let mut total_cpu = 0.0_f32;
+    let mut total_rss_kb = 0.0_f32;
+    for &pid in &queue {
+        if let Some(&(cpu, rss)) = stats.get(&pid) {
+            total_cpu += cpu;
+            total_rss_kb += rss;
         }
     }
 
     PerfSample {
         cpu_percent: total_cpu,
         mem_mb: total_rss_kb / 1024.0,
-        process_count: count,
+        process_count: queue.len(),
     }
 }

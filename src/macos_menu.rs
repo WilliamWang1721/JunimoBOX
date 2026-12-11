@@ -66,30 +66,48 @@ pub fn install_native_macos_menu() {
             fn sel_registerName(name: *const c_char) -> Sel;
             fn objc_allocateClassPair(superclass: Class, name: *const c_char, extra_bytes: usize) -> Class;
             fn objc_registerClassPair(cls: Class);
-            fn class_addMethod(cls: Class, name: Sel, imp: *const c_void, types: *const c_char) -> bool;
+            fn class_addMethod(cls: Class, name: Sel, imp: *const c_void, types: *const c_char) -> c_char;
             fn objc_msgSend();
         }
 
         const NSEVENT_MODIFIER_FLAG_COMMAND: usize = 1 << 20;
 
         unsafe fn sel(name: &str) -> Sel {
-            let c = CString::new(name).unwrap();
+            let Ok(c) = CString::new(name) else {
+                return std::ptr::null_mut();
+            };
             sel_registerName(c.as_ptr())
         }
 
         unsafe fn cls(name: &str) -> Class {
-            let c = CString::new(name).unwrap();
+            let Ok(c) = CString::new(name) else {
+                return std::ptr::null_mut();
+            };
             objc_getClass(c.as_ptr())
         }
 
         unsafe fn msg0(obj: Id, s: Sel) -> Id {
+            if obj.is_null() || s.is_null() {
+                return std::ptr::null_mut();
+            }
             let f: extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
             f(obj, s)
         }
 
         unsafe fn msg1_id(obj: Id, s: Sel, a: Id) -> Id {
+            if obj.is_null() || s.is_null() {
+                return std::ptr::null_mut();
+            }
             let f: extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
             f(obj, s, a)
+        }
+
+        unsafe fn msg1_void(obj: Id, s: Sel, a: Id) {
+            if obj.is_null() || s.is_null() {
+                return;
+            }
+            let f: extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc_msgSend as *const ());
+            f(obj, s, a);
         }
 
         unsafe fn msg1_isize(obj: Id, s: Sel, a: isize) {
@@ -131,16 +149,26 @@ pub fn install_native_macos_menu() {
             let alloc = msg0(img_cls, sel("alloc"));
             let ns_img = msg1_id(alloc, sel("initWithData:"), ns_data);
             if !ns_img.is_null() {
-                let _ = msg1_id(ns_app, sel("setApplicationIconImage:"), ns_img);
+                msg1_void(ns_app, sel("setApplicationIconImage:"), ns_img);
             }
         }
 
         unsafe fn nsstring(text: &str) -> Id {
             let ns_str_cls = cls("NSString");
-            let c = CString::new(text).unwrap_or_else(|_| CString::new("").unwrap());
+            if ns_str_cls.is_null() {
+                return std::ptr::null_mut();
+            }
+            let clean;
+            let ptr = match CString::new(text) {
+                Ok(c) => {
+                    clean = c;
+                    clean.as_ptr()
+                }
+                Err(_) => b"\0".as_ptr() as *const c_char,
+            };
             let f: extern "C" fn(Class, Sel, *const c_char) -> Id =
                 std::mem::transmute(objc_msgSend as *const ());
-            f(ns_str_cls, sel("stringWithUTF8String:"), c.as_ptr())
+            f(ns_str_cls, sel("stringWithUTF8String:"), ptr)
         }
 
         extern "C" fn on_menu_item(_this: Id, _cmd: Sel, sender: Id) {
@@ -178,10 +206,20 @@ pub fn install_native_macos_menu() {
                 existing
             } else {
                 let ns_obj = cls("NSObject");
-                let name = CString::new("JunimoBoxMenuTarget").unwrap();
+                if ns_obj.is_null() {
+                    return std::ptr::null_mut();
+                }
+                let Ok(name) = CString::new("JunimoBoxMenuTarget") else {
+                    return std::ptr::null_mut();
+                };
                 let new_cls = objc_allocateClassPair(ns_obj, name.as_ptr(), 0);
-                let types = CString::new("v@:@").unwrap();
-                class_addMethod(
+                if new_cls.is_null() {
+                    return std::ptr::null_mut();
+                }
+                let Ok(types) = CString::new("v@:@") else {
+                    return std::ptr::null_mut();
+                };
+                let _ = class_addMethod(
                     new_cls,
                     sel("onMenuAction:"),
                     on_menu_item as *const c_void,
@@ -195,8 +233,14 @@ pub fn install_native_macos_menu() {
         }
 
         unsafe fn add_item(menu: Id, target: Id, title: &str, key: &str, tag: isize) {
+            if menu.is_null() || target.is_null() {
+                return;
+            }
             let item_cls = cls("NSMenuItem");
             let alloc = msg0(item_cls, sel("alloc"));
+            if alloc.is_null() {
+                return;
+            }
             let f: extern "C" fn(Id, Sel, Id, Sel, Id) -> Id =
                 std::mem::transmute(objc_msgSend as *const ());
             let item = f(
@@ -206,26 +250,44 @@ pub fn install_native_macos_menu() {
                 sel("onMenuAction:"),
                 nsstring(key),
             );
-            msg1_id(item, sel("setTarget:"), target);
+            if item.is_null() {
+                return;
+            }
+            msg1_void(item, sel("setTarget:"), target);
             msg1_isize(item, sel("setTag:"), tag);
             if !key.is_empty() {
                 msg1_usize(item, sel("setKeyEquivalentModifierMask:"), NSEVENT_MODIFIER_FLAG_COMMAND);
             }
-            msg1_id(menu, sel("addItem:"), item);
+            msg1_void(menu, sel("addItem:"), item);
         }
 
         unsafe fn add_sep(menu: Id) {
+            if menu.is_null() {
+                return;
+            }
             let sep = msg0(cls("NSMenuItem"), sel("separatorItem"));
-            msg1_id(menu, sel("addItem:"), sep);
+            if !sep.is_null() {
+                msg1_void(menu, sel("addItem:"), sep);
+            }
         }
 
         unsafe fn add_submenu(main_menu: Id, title: &str) -> Id {
+            if main_menu.is_null() {
+                return std::ptr::null_mut();
+            }
             let item_cls = cls("NSMenuItem");
             let holder = msg0(msg0(item_cls, sel("alloc")), sel("init"));
             let menu_cls = cls("NSMenu");
-            let sub = msg1_id(msg0(menu_cls, sel("alloc")), sel("initWithTitle:"), nsstring(&crate::i18n::localize_str(title)));
-            msg1_id(holder, sel("setSubmenu:"), sub);
-            msg1_id(main_menu, sel("addItem:"), holder);
+            let sub = msg1_id(
+                msg0(menu_cls, sel("alloc")),
+                sel("initWithTitle:"),
+                nsstring(&crate::i18n::localize_str(title)),
+            );
+            if holder.is_null() || sub.is_null() {
+                return std::ptr::null_mut();
+            }
+            msg1_void(holder, sel("setSubmenu:"), sub);
+            msg1_void(main_menu, sel("addItem:"), holder);
             sub
         }
 
@@ -365,11 +427,16 @@ pub fn linux_single_instance_handoff(nxm_urls: &[String]) -> bool {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
 
-    let sock_path = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("junimobox.sock");
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    let sock_path = match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir).join("junimobox.sock"),
+        None => {
+            let uid = unsafe { geteuid() };
+            std::env::temp_dir().join(format!("junimobox-{uid}.sock"))
+        }
+    };
 
     if let Ok(mut stream) = UnixStream::connect(&sock_path) {
         let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
@@ -385,6 +452,7 @@ pub fn linux_single_instance_handoff(nxm_urls: &[String]) -> bool {
     if let Ok(listener) = UnixListener::bind(&sock_path) {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
                 let reader = BufReader::new(stream);
                 for line in reader.lines().map_while(Result::ok) {
                     let trimmed = line.trim();

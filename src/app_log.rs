@@ -6,7 +6,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_IN_MEMORY_LOGS: usize = 500;
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MB auto-rotate
@@ -37,6 +36,7 @@ pub struct AppLogEntry {
 }
 
 static LOG_BUFFER: OnceLock<Mutex<VecDeque<AppLogEntry>>> = OnceLock::new();
+static LOG_FILE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn buffer() -> &'static Mutex<VecDeque<AppLogEntry>> {
     LOG_BUFFER.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_IN_MEMORY_LOGS)))
@@ -48,16 +48,9 @@ pub fn app_log_file_path() -> PathBuf {
     dir.join("junimobox.log")
 }
 
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 pub fn record(level: AppLogLevel, category: &str, message: impl Into<String>) {
     let msg = message.into();
-    let ts = now_unix();
+    let ts = crate::util::now_unix_secs();
     let entry = AppLogEntry {
         timestamp_unix: ts,
         level,
@@ -72,6 +65,7 @@ pub fn record(level: AppLogLevel, category: &str, message: impl Into<String>) {
         guard.push_back(entry);
     }
 
+    let _file_guard = LOG_FILE_LOCK.get_or_init(|| Mutex::new(())).lock();
     let path = app_log_file_path();
     if let Ok(meta) = fs::metadata(&path) {
         if meta.len() > MAX_LOG_FILE_BYTES {
@@ -124,11 +118,8 @@ pub fn export_developer_log_bundle(
     mods: &[ModEntry],
     smapi_logs: &[LogLine],
 ) -> Result<PathBuf, String> {
-    let ts = now_unix();
-    let out_dir = crate::config::user_home_dir()
-        .map(|h| h.join("Desktop"))
-        .filter(|d| d.is_dir())
-        .unwrap_or_else(std::env::temp_dir);
+    let ts = crate::util::now_unix_secs();
+    let out_dir = crate::util::desktop_or_temp_dir();
 
     let out_path = out_dir.join(format!("JunimoBox-DevLog-{ts}.md"));
     let mut md = String::new();

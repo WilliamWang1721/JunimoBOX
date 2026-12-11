@@ -4,8 +4,14 @@
 //! - Linux: caches WAVs once in RAM-backed `$XDG_RUNTIME_DIR` and plays via PipeWire (`pw-play`), PulseAudio (`paplay`), or ALSA (`aplay`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::sync::atomic::AtomicUsize;
 
 static SFX_ENABLED: AtomicBool = AtomicBool::new(true);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+static ACTIVE_PLAYERS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const MAX_CONCURRENT_SFX: usize = 4;
 
 pub fn set_sfx_enabled(enabled: bool) {
     SFX_ENABLED.store(enabled, Ordering::Relaxed);
@@ -64,12 +70,22 @@ pub fn play_sfx(sfx: Sfx) {
 
     #[cfg(target_os = "macos")]
     {
+        if ACTIVE_PLAYERS.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_SFX {
+            ACTIVE_PLAYERS.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
         std::thread::spawn(move || {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    ACTIVE_PLAYERS.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _g = Guard;
             let dir = std::env::temp_dir().join("junimobox_sfx_cache");
-            let _ = std::fs::create_dir_all(&dir);
             let p = dir.join(sfx.filename());
             if !p.is_file() {
-                let _ = std::fs::write(&p, sfx.bytes());
+                let _ = crate::config::atomic_write(&p, sfx.bytes());
             }
             let _ = std::process::Command::new("/usr/bin/afplay")
                 .args(["-v", "0.65"])
@@ -100,16 +116,26 @@ pub fn play_sfx(sfx: Sfx) {
         let Some(player) = detect_linux_audio_player() else {
             return;
         };
+        if ACTIVE_PLAYERS.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_SFX {
+            ACTIVE_PLAYERS.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
         std::thread::spawn(move || {
+            struct Guard;
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    ACTIVE_PLAYERS.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _g = Guard;
             let base = std::env::var_os("XDG_RUNTIME_DIR")
                 .filter(|v| !v.is_empty())
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir);
             let dir = base.join("junimobox_sfx_cache");
-            let _ = std::fs::create_dir_all(&dir);
             let p = dir.join(sfx.filename());
             if !p.is_file() {
-                let _ = std::fs::write(&p, sfx.bytes());
+                let _ = crate::config::atomic_write(&p, sfx.bytes());
             }
             let mut cmd = std::process::Command::new(player);
             if player == "pw-play" {

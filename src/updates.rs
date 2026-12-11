@@ -86,7 +86,7 @@ fn check_updates_blocking(mods: &[ModEntry]) -> Result<HashMap<String, ModUpdate
         .timeout_read(std::time::Duration::from_secs(15))
         .build();
     let resp = agent.post("https://smapi.io/api/v3.0/mods")
-        .set("User-Agent", "JunimoBox/1.0")
+        .set("User-Agent", crate::util::APP_USER_AGENT)
         .set("Content-Type", "application/json")
         .send_json(serde_json::to_value(&req).map_err(|e| format!("序列化更新请求失败: {e}"))?)
         .map_err(|e| format!("连接 SMAPI 官方更新接口失败: {e}"))?;

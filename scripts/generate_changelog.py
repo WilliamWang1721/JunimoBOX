@@ -29,18 +29,13 @@ def git_output(args: list[str]) -> str:
 
 
 def collect_commits() -> tuple[str, list[str]]:
-    tags_raw = git_output(["tag", "--sort=-v:refname"])
+    tags_raw = git_output(["tag", "--sort=-v:refname", "--merged", "HEAD"])
     tags = [t.strip() for t in tags_raw.splitlines() if t.strip()]
     head_tag = git_output(["describe", "--tags", "--exact-match"])
-    prev_tag = ""
-    for t in tags:
-        if t != head_tag:
-            prev_tag = t
-            break
-    rev_range = f"{prev_tag}..HEAD" if prev_tag else "-n25"
+    prev_tag = next((t for t in tags if t != head_tag), "")
     log_args = ["log", "--no-merges", "--pretty=format:%s"]
     if prev_tag:
-        log_args.append(rev_range)
+        log_args.append(f"{prev_tag}..HEAD")
     else:
         log_args.extend(["-n", "25"])
     raw = git_output(log_args)
