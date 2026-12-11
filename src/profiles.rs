@@ -148,6 +148,13 @@ impl ProfileStore {
             .join("Overwrite")
     }
 
+    pub fn profile_bisect_mods_dir(profile_id: &str) -> PathBuf {
+        Self::root_dir()
+            .join("profiles")
+            .join(profile_id)
+            .join("BisectMods")
+    }
+
     /// Materialize the active profile's isolated Mods directory using zero-copy symlinks/junctions into the central library.
     pub fn materialize_active_profile(&self, library_dir: &Path) -> Result<PathBuf, String> {
         let profile = self.active();
@@ -156,16 +163,23 @@ impl ProfileStore {
         Ok(mods_dir)
     }
 
-    /// Materialize the active profile using either Classic Folder Isolation or File-Level VFS (Beta).
+    /// Materialize the active profile using either Classic Folder Isolation or Production File-Level VFS.
     pub fn materialize_active_profile_with_mode(
         &self,
         library_dir: &Path,
-        use_vfs_beta: bool,
+        use_vfs: bool,
     ) -> Result<(PathBuf, Option<crate::vfs::VfsSummary>), String> {
         let profile = self.active();
         let mods_dir = Self::profile_mods_dir(&profile.id);
-        if use_vfs_beta {
-            let summary = crate::vfs::materialize_vfs(library_dir, &mods_dir, &profile.enabled_mods)?;
+        if use_vfs {
+            let overwrite_dir = Self::profile_overwrite_dir(&profile.id);
+            let summary = crate::vfs::materialize_vfs_with_options(
+                library_dir,
+                &mods_dir,
+                &profile.enabled_mods,
+                Some(&overwrite_dir),
+                true,
+            )?;
             Ok((mods_dir, Some(summary)))
         } else {
             materialize_profile_links(library_dir, &mods_dir, &profile.enabled_mods)?;
@@ -223,7 +237,7 @@ pub fn materialize_profile_links(
             if crate::util::is_symlink_or_reparse_point(&meta) {
                 continue;
             }
-            // Stale real directory/file left behind (e.g. switching back from VFS Beta)
+            // Stale real directory/file left behind (e.g. switching back from File-Level VFS)
             if meta.is_dir() {
                 let _ = crate::vfs::clean_dir_entries_safely(&dst);
                 let _ = fs::remove_dir(&dst);

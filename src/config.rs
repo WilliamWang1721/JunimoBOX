@@ -263,8 +263,8 @@ pub struct AppConfig {
     pub active_theme_id: String,
     #[serde(default = "default_wiki_lang")]
     pub wiki_lang: String,
-    #[serde(default)]
-    pub enable_vfs_beta: bool,
+    #[serde(default = "default_true", alias = "enable_vfs_beta")]
+    pub enable_vfs: bool,
     #[serde(default = "default_true")]
     pub enable_companion_mod: bool,
     #[serde(default = "default_true")]

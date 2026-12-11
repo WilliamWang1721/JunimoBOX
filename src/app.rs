@@ -88,7 +88,7 @@ use crate::smapi_log::{
 };
 use crate::smapi_shortlink::{spawn_generate_smapi_shortlink, ShortlinkResult};
 use crate::env_check::{spawn_silent_env_check, EnvCheckReport, IssueSeverity};
-use crate::vfs::{sync_vfs_overwrite_on_exit, VfsSummary};
+use crate::vfs::{sync_vfs_overwrite_on_exit, verify_vfs_health, VfsHealthReport, VfsSummary};
 use crate::theme::{
     draw_pixel_junimo, metro_tile, metro_tile_interactive, stardew_mod_card_interactive, PARCHMENT_INPUT, page_header_banner, paint_desk_pattern, paint_sidebar_wood_grain,
     paint_pixel_check, paint_pixel_flag, pixel_badge, pixel_bold_label, pixel_button, pixel_button_sized, pixel_checkbox, pixel_chip_button,
@@ -465,8 +465,9 @@ pub struct JunimoApp {
     shortlink_rx: Option<Receiver<Result<ShortlinkResult, String>>>,
     last_shortlink: Option<ShortlinkResult>,
 
-    // File-Level Virtual File Tree (VFS Beta)
+    // File-Level Virtual File Tree (VFS Production)
     last_vfs_summary: Option<VfsSummary>,
+    last_vfs_health: Option<VfsHealthReport>,
 
     // Silent Onboarding Environment & External Drive Speed Check
     env_check_rx: Option<Receiver<EnvCheckReport>>,
@@ -867,6 +868,7 @@ impl JunimoApp {
             shortlink_rx: None,
             last_shortlink: None,
             last_vfs_summary: None,
+            last_vfs_health: None,
             env_check_rx: None,
             env_report: None,
             companion: CompanionGatewayClient::start(),
@@ -1239,7 +1241,7 @@ impl JunimoApp {
             self.run_save_backup("启动前备份");
         }
 
-        let isolated_mods_dir = match self.profiles.materialize_active_profile_with_mode(&self.library_dir, self.config.enable_vfs_beta).map(|(dir, sum)| { self.last_vfs_summary = sum; dir }) {
+        let isolated_mods_dir = match self.profiles.materialize_active_profile_with_mode(&self.library_dir, self.config.enable_vfs).map(|(dir, sum)| { self.last_vfs_summary = sum; dir }) {
             Ok(dir) => dir,
             Err(err) => {
                 self.set_status(err, true);
@@ -2113,7 +2115,7 @@ impl JunimoApp {
                 self.afk_active = false;
                 self.afk_started_at = None;
             }
-            if self.config.enable_vfs_beta {
+            if self.config.enable_vfs {
                 let prof_id = self.profiles.active().id.clone();
                 let mods_dir = ProfileStore::profile_mods_dir(&prof_id);
                 let ov_dir = ProfileStore::profile_overwrite_dir(&prof_id);
@@ -11715,35 +11717,67 @@ impl JunimoApp {
     fn render_vfs_and_shortlink_panel(&mut self, ui: &mut egui::Ui) {
         stardew_panel(ui, |ui| {
             ui.horizontal(|ui| {
-                pixel_bold_label(ui, "文件级虚拟文件树 VFS（Beta）", 15.5, INK_PRIMARY);
-                pixel_badge(ui, "Beta · 无 GPL · 跨平台", HONEY_SOFT, WOOD_DARK);
+                pixel_bold_label(ui, "文件级虚拟文件树 VFS", 15.5, INK_PRIMARY);
+                pixel_badge(ui, "Production · 增量零拷贝 · 跨平台", JUNIMO_SOFT, JUNIMO_GREEN);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if toggle_switch(ui, self.config.enable_vfs_beta).clicked() {
-                        self.config.enable_vfs_beta = !self.config.enable_vfs_beta;
+                    if toggle_switch(ui, self.config.enable_vfs).clicked() {
+                        self.config.enable_vfs = !self.config.enable_vfs;
                         self.config.save();
                         self.set_status(
-                            if self.config.enable_vfs_beta {
-                                "已开启文件级虚拟文件树 VFS (Beta)，下次启动游戏将按优先级逐文件零拷贝投影"
+                            if self.config.enable_vfs {
+                                "已开启生产级文件级虚拟文件树 VFS，下次启动将增量零拷贝投影"
                             } else {
                                 "已切回经典文件夹级隔离模式"
                             },
                             false,
                         );
                     }
+                    if pixel_chip_button(ui, "健康检查", PixelBtnStyle::Green).clicked() {
+                        let prof = self.profiles.active().clone();
+                        let mods_dir = ProfileStore::profile_mods_dir(&prof.id);
+                        let ov_dir = ProfileStore::profile_overwrite_dir(&prof.id);
+                        let report = verify_vfs_health(
+                            &self.library_dir,
+                            &mods_dir,
+                            &prof.enabled_mods,
+                            Some(&ov_dir),
+                        );
+                        let msg = if report.healthy {
+                            format!(
+                                "VFS 健康检查通过：{}/{} 个投影文件完整，Overwrite {} 个文件",
+                                report.verified_files, report.expected_files, report.overwrite_files
+                            )
+                        } else {
+                            format!(
+                                "VFS 发现异常：缺失 {} 个文件，失效链接 {} 个（下次启动将自动增量修复）",
+                                report.missing_files, report.broken_symlinks
+                            )
+                        };
+                        self.last_vfs_health = Some(report);
+                        self.set_status(msg, false);
+                    }
                     if pixel_chip_button(ui, "立即预演文件树", PixelBtnStyle::Gold).clicked() {
-                        let enabled = self.profiles.active().enabled_mods.clone();
+                        let prof = self.profiles.active().clone();
+                        let ov_dir = ProfileStore::profile_overwrite_dir(&prof.id);
                         let (entries, conflicts) =
-                            crate::vfs::build_virtual_file_tree(&self.library_dir, &enabled);
+                            crate::vfs::build_virtual_file_tree_with_overwrite(
+                                &self.library_dir,
+                                &prof.enabled_mods,
+                                Some(&ov_dir),
+                            );
+                        let overwrite_files = entries
+                            .iter()
+                            .filter(|e| e.owner_mod == crate::vfs::VFS_OVERWRITE_OWNER)
+                            .count();
                         self.last_vfs_summary = Some(VfsSummary {
-                            total_mods: enabled.len(),
+                            total_mods: prof.enabled_mods.len(),
                             total_files: entries.len(),
-                            hardlinked_files: 0,
-                            symlinked_files: 0,
-                            copied_files: 0,
+                            overwrite_files,
                             conflicts,
+                            ..Default::default()
                         });
                         self.set_status(
-                            format!("VFS 预演完成：共索引 {} 个虚拟文件", entries.len()),
+                            format!("VFS 预演完成：共索引 {} 个虚拟文件（含 Overwrite {} 个）", entries.len(), overwrite_files),
                             false,
                         );
                     }
@@ -11756,7 +11790,7 @@ impl JunimoApp {
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new(i18n::localize_str("参考 Mod Organizer 2 优先级虚拟文件树理念纯自研实现：启动时按模组优先级通过硬链接/文件符号链接零拷贝投影到隔离 Mods 目录，退出游戏后自动将修改过的 config.json 回写至所属模组，并将运行期新生成文件统一收纳到 Overwrite 目录。").as_ref())
+                RichText::new(i18n::localize_str("纯自研跨平台增量虚拟文件系统（零 GPL）：仅对变更文件执行差量零拷贝投影（500–2,000+ Mod 秒级切换），支持 Overwrite 最高优先级叠层、异常崩溃自动恢复与退出原子回写 config.json。").as_ref())
                 .size(12.0)
                 .color(INK_MUTED),
             );
@@ -11765,17 +11799,29 @@ impl JunimoApp {
                 stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
                     ui.label(
                         RichText::new(format!(
-                            "最近 VFS 索引：{} 个模组 · {} 个虚拟文件 · {} 处文件级覆写（硬链接 {} / 符号链接 {} / 独立配置 {}）",
+                            "最近 VFS 索引：{} 个模组 · {} 个虚拟文件 · {} 处覆写 · 复用 {} / 更新 {} / 移除 {} · Overwrite {}（硬链接 {} / 符号链接 {} / 独立配置 {} · 耗时 {}ms）",
                             sum.total_mods,
                             sum.total_files,
                             sum.conflicts.len(),
+                            sum.reused_files,
+                            sum.added_or_updated_files,
+                            sum.removed_files,
+                            sum.overwrite_files,
                             sum.hardlinked_files,
                             sum.symlinked_files,
-                            sum.copied_files
+                            sum.copied_files,
+                            sum.elapsed_ms,
                         ))
-                        .size(12.5)
+                        .size(12.2)
                         .color(INK_PRIMARY),
                     );
+                    if sum.recovered_dirty_session {
+                        ui.label(
+                            RichText::new("已自动从上次异常退出会话中恢复配置并完成安全回写")
+                                .size(11.5)
+                                .color(JUNIMO_GREEN),
+                        );
+                    }
                     for c in sum.conflicts.iter().take(6) {
                         ui.label(
                             RichText::new(format!(
@@ -11787,6 +11833,32 @@ impl JunimoApp {
                             .size(11.5)
                             .color(INK_MUTED),
                         );
+                    }
+                });
+            }
+            if let Some(health) = &self.last_vfs_health {
+                ui.add_space(4.0);
+                let (bg, border) = if health.healthy {
+                    (JUNIMO_SOFT, JUNIMO_GREEN)
+                } else {
+                    (BERRY_SOFT, BERRY_WARN)
+                };
+                stardew_card(ui, bg, border, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "VFS 健康状态：{} · 已校验 {}/{} · 缺失 {} · 失效链接 {} · Overwrite {}",
+                            if health.healthy { "正常" } else { "需修复" },
+                            health.verified_files,
+                            health.expected_files,
+                            health.missing_files,
+                            health.broken_symlinks,
+                            health.overwrite_files,
+                        ))
+                        .size(12.0)
+                        .color(INK_PRIMARY),
+                    );
+                    for note in &health.notes {
+                        ui.label(RichText::new(format!("• {note}")).size(11.5).color(INK_MUTED));
                     }
                 });
             }
@@ -12655,10 +12727,10 @@ impl JunimoApp {
                     }
                 }
                 if pixel_chip_button(ui, "回退标准映射 (关闭 VFS)", PixelBtnStyle::Parchment).clicked() {
-                    self.config.enable_vfs_beta = false;
+                    self.config.enable_vfs = false;
                     self.config.save();
-                    app_log::log_recovery("VFS", "已关闭 VFS Beta 并回退至标准符号链接模式");
-                    self.set_status("已关闭 VFS Beta，回退至标准稳定隔离模式", false);
+                    app_log::log_recovery("VFS", "已关闭文件级 VFS 并回退至经典目录隔离模式");
+                    self.set_status("已关闭文件级 VFS，回退至经典目录隔离模式", false);
                 }
                 if pixel_chip_button(ui, "回退默认星露谷主题", PixelBtnStyle::Parchment).clicked() {
                     self.config.active_theme_id = DEFAULT_THEME_ID.to_string();
