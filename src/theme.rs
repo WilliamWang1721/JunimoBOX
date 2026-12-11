@@ -781,7 +781,22 @@ pub fn toggle_switch(ui: &mut Ui, on: bool) -> Response {
 }
 
 /// Sharp pixel badge tag with crisp dark outline.
+/// Upgrades known low-contrast light-background badge/button pairs to WCAG AA (>= 4.5:1).
+#[inline]
+pub fn accessible_fg_for_bg(fill: Color32, fg: Color32) -> Color32 {
+    if fill == JUNIMO_SOFT && fg == JUNIMO_GREEN {
+        JUNIMO_LO
+    } else if fill == BERRY_SOFT && fg == BERRY_WARN {
+        BERRY_LO
+    } else if (fill == GOLD_COIN || fill == GOLD_HI || fill == HONEY_SOFT) && fg == Color32::WHITE {
+        INK_PRIMARY
+    } else {
+        fg
+    }
+}
+
 pub fn pixel_badge(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) -> Response {
+    let fg = accessible_fg_for_bg(fill, fg);
     let loc = crate::i18n::localize_str(text);
     let raw = loc.as_ref();
     let has_check = raw.starts_with("✓ ") || raw.ends_with(" ✓") || raw == "✓";
@@ -1961,9 +1976,9 @@ pub fn stardew_stage_flowchart(
             let has_err = i == 2 && (err_cnt > 0 || skipped_cnt > 0);
 
             let (box_fill, gem_col, icon_txt) = if has_err {
-                (BERRY_SOFT, BERRY_WARN, "!")
+                (BERRY_SOFT, BERRY_LO, "!")
             } else if done {
-                (JUNIMO_SOFT, JUNIMO_GREEN, "✓")
+                (JUNIMO_SOFT, JUNIMO_LO, "✓")
             } else if active {
                 (HONEY_SOFT, GOLD_COIN, "▶")
             } else {
@@ -2369,4 +2384,33 @@ pub fn apply_native_theme_tokens(ctx: &egui::Context, tokens: Option<&crate::the
         style.visuals.widgets.active.corner_radius = cr;
     }
     ctx.set_style(style);
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::*;
+
+    fn rel_luminance(c: Color32) -> f64 {
+        let ch = |v: u8| {
+            let s = v as f64 / 255.0;
+            if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let (la, lb) = (rel_luminance(a), rel_luminance(b));
+        let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn wcag_aa_light_badges_and_gold_buttons() {
+        assert!(contrast_ratio(JUNIMO_LO, JUNIMO_SOFT) >= 4.5);
+        assert!(contrast_ratio(BERRY_LO, BERRY_SOFT) >= 4.5);
+        assert!(contrast_ratio(INK_PRIMARY, GOLD_COIN) >= 4.5);
+        assert_eq!(accessible_fg_for_bg(JUNIMO_SOFT, JUNIMO_GREEN), JUNIMO_LO);
+        assert_eq!(accessible_fg_for_bg(BERRY_SOFT, BERRY_WARN), BERRY_LO);
+        assert_eq!(accessible_fg_for_bg(GOLD_COIN, Color32::WHITE), INK_PRIMARY);
+    }
 }

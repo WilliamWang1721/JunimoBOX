@@ -260,11 +260,13 @@ impl JunimoApp {
                         paint_pixel_icon_at(p, icon, Pos2::new(body.left() + 20.0, body.top() + 18.0), 3.2);
                     }
                     let tx = body.left() + 66.0;
+                    let title_loc = i18n::localize_str(title);
+                    let desc_loc = i18n::localize_str(desc);
                     let f = FontId::new(17.0, FontFamily::Proportional);
-                    p.text(Pos2::new(tx, body.top() + 30.0), Align2::LEFT_CENTER, title, f.clone(), INK_PRIMARY);
-                    p.text(Pos2::new(tx + 0.9, body.top() + 30.0), Align2::LEFT_CENTER, title, f, INK_PRIMARY);
+                    p.text(Pos2::new(tx, body.top() + 30.0), Align2::LEFT_CENTER, title_loc.as_ref(), f.clone(), INK_PRIMARY);
+                    p.text(Pos2::new(tx + 0.9, body.top() + 30.0), Align2::LEFT_CENTER, title_loc.as_ref(), f, INK_PRIMARY);
                     let g = p.layout(
-                        desc.to_string(),
+                        desc_loc.into_owned(),
                         FontId::new(12.5, FontFamily::Proportional),
                         INK_MUTED,
                         body.right() - tx - 34.0,
@@ -324,7 +326,7 @@ pub(super) fn folder_tabs(ui: &mut egui::Ui, tabs: &[(PixelIcon, &str, &str)], a
         let resp = ui
             .interact(r, ui.id().with(("folder_tab", i)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(*hint);
+            .on_hover_text(i18n::localize_str(hint).as_ref());
         let hovered = resp.hovered();
         let fill = if is_active {
             PARCHMENT_BG

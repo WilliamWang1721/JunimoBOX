@@ -1245,18 +1245,72 @@ impl JunimoApp {
             }
         }
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(t("Nexus API Key（可不填）", "Nexus API Key (optional)")).size(12.5).color(INK_MUTED));
-            ui.add_sized(
-                Vec2::new(230.0, 28.0),
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(t(
+                    "Nexus API Key（nxm:// 一键下载必填）",
+                    "Nexus API Key (required for nxm://)",
+                ))
+                .size(12.5)
+                .color(INK_PRIMARY),
+            );
+            let key_resp = ui.add_sized(
+                Vec2::new(220.0, 28.0),
                 egui::TextEdit::singleline(&mut self.config.nexus_api_key)
                     .password(true)
-                    .hint_text(t("不填也能用", "Works without it")),
+                    .hint_text(t("粘贴 Personal API Key…", "Paste Personal API Key…")),
             );
+            if key_resp.lost_focus() {
+                let trimmed = self.config.nexus_api_key.trim().to_string();
+                if trimmed != self.config.nexus_api_key {
+                    self.config.nexus_api_key = trimmed;
+                }
+                self.config.save();
+            }
+            if pixel_chip_button(ui, &t("验证并保存", "Verify & Save"), PixelBtnStyle::Green).clicked() {
+                self.config.nexus_api_key = self.config.nexus_api_key.trim().to_string();
+                self.config.save();
+                if self.config.nexus_api_key.is_empty() {
+                    self.set_status(
+                        t("请先粘贴 Nexus Personal API Key", "Please paste your Nexus Personal API Key first"),
+                        true,
+                    );
+                } else {
+                    match validate_api_key(&self.config.nexus_api_key) {
+                        Ok(u) => {
+                            let msg = format!(
+                                "{}{}",
+                                t("已验证并保存 Nexus 账号：", "Verified & saved Nexus account: "),
+                                u.name
+                            );
+                            self.nexus_user = Some(u);
+                            self.set_status(msg, false);
+                        }
+                        Err(e) => self.set_status(e, true),
+                    }
+                }
+            }
             if pixel_chip_button(ui, &t("获取 Key ↗", "Get a key ↗"), PixelBtnStyle::Gold).clicked() {
                 open_url_in_browser("https://www.nexusmods.com/users/myaccount?tab=api");
             }
+            if let Some(u) = &self.nexus_user {
+                pixel_badge(
+                    ui,
+                    &format!("✓ {}", u.name),
+                    JUNIMO_SOFT,
+                    JUNIMO_LO,
+                );
+            }
         });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(t(
+                "仅手动拖入/导入本地 .zip 时可跳过；使用浏览器「Mod Manager Download」(nxm://) 与查更新需要填写此 Key（失焦自动保存）。",
+                "Optional only for local .zip imports; required for browser 'Mod Manager Download' (nxm://) and update checks (auto-saved on blur).",
+            ))
+            .size(11.5)
+            .color(INK_MUTED),
+        );
     }
 
     fn ob_step_env(&mut self, ui: &mut egui::Ui, time: f32) {

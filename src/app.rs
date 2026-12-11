@@ -95,7 +95,7 @@ use crate::theme::{
     pixel_perf_bars, pixel_pie_chart, pixel_progress_bar, format_gold_compact, pixel_search_box, truncate_ellipsis,
     show_pixel_toast_at, notched_fill, pixel_box, wood_frame, PixelShapes, GOLD_COIN, WOOD_OUTLINE, sidebar_calendar_hud, sidebar_garden_strip, sidebar_pixel_tab_with_icon, stardew_card, stardew_gold_coin_bar,
     stardew_hero_button, stardew_panel, stardew_stage_flowchart, toggle_switch, PixelBtnStyle, BERRY_SOFT, BERRY_WARN,
-    DESK_BG, GOLD_COIN as HONEY_GOLD, HONEY_SOFT, INK_MUTED, INK_PRIMARY, JUNIMO_GREEN,
+    DESK_BG, GOLD_COIN as HONEY_GOLD, HONEY_SOFT, INK_MUTED, INK_PRIMARY, JUNIMO_GREEN, JUNIMO_LO, BERRY_LO,
     JUNIMO_SOFT, PARCHMENT_BG, PARCHMENT_CARD as CREAM_CARD, PARCHMENT_DIM, PARCHMENT_HI,
     PARCHMENT_OUTER as WARM_SURFACE, TERM_BG, TERM_DIM, TERM_GOLD, TERM_GREEN, TERM_RED,
     TERM_TEXT, WOOD_BAR_BG, WOOD_MID as WOOD_DARK, WOOD_OUTLINE as WOOD_BORDER, WOOD_SHADOW,
@@ -421,6 +421,12 @@ pub struct JunimoApp {
     custom_cat_filter: Option<String>,
     tag_filter: Option<String>,
     show_tag_manager_modal: bool,
+    /// Pending batch delete confirmation: (list of (dir_name, display_name), cancel_focus_initialized)
+    pending_batch_delete: Option<(Vec<(String, String)>, bool)>,
+    /// 10-second single-step undo snapshot after clicking "全关": (profile_id, prev_enabled_mods, captured_at)
+    disable_all_undo: Option<(String, Vec<String>, Instant)>,
+    /// Pending backup rollback confirmation: (snapshot_path, file_name, is_mod, cancel_focus_initialized)
+    pending_rollback: Option<(PathBuf, String, bool, bool)>,
     new_tag_name: String,
     new_tag_color: [u8; 3],
     new_cat_name: String,
@@ -883,6 +889,9 @@ impl JunimoApp {
             custom_cat_filter: None,
             tag_filter: None,
             show_tag_manager_modal: false,
+            pending_batch_delete: None,
+            disable_all_undo: None,
+            pending_rollback: None,
             new_tag_name: String::new(),
             new_tag_color: PRESET_TAG_COLORS[0].1,
             new_cat_name: String::new(),
@@ -1226,6 +1235,218 @@ impl JunimoApp {
             app_log::log_info("NOTICE", format!("{t}: {b}"));
         }
         self.important_modal = Some((t, b, is_err));
+    }
+
+    fn is_game_running_any(&self) -> bool {
+        self.smapi_proc.is_some()
+            || self.smapi_proc_second.is_some()
+            || crate::process_ctrl::is_stardew_process_running()
+    }
+
+    fn render_destructive_confirm_modals(&mut self, ctx: &egui::Context) {
+        // 1. Batch Delete Confirmation Modal
+        if let Some((targets, focus_init)) = self.pending_batch_delete.clone() {
+            let screen = ctx.screen_rect();
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("batch_del_dim")))
+                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 185));
+
+            let mut do_cancel = ctx.input(|i| i.key_pressed(Key::Escape));
+            let mut do_confirm = false;
+            let total = targets.len();
+            egui::Area::new(egui::Id::new("batch_del_confirm_modal"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(480.0);
+                    stardew_panel(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            pixel_badge(ui, "危险操作", BERRY_WARN, Color32::WHITE);
+                            pixel_bold_label(
+                                ui,
+                                &format!("{} ({total})", i18n::localize_str("确认批量删除 Mod")),
+                                17.5,
+                                INK_PRIMARY,
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                i18n::localize_str("以下选中的 Mod 文件夹将被移入系统回收站（若不支持回收站则直接删除）：").as_ref(),
+                            )
+                            .size(13.0)
+                            .color(INK_PRIMARY),
+                        );
+                        ui.add_space(6.0);
+                        stardew_card(ui, PARCHMENT_INPUT, WOOD_BORDER, |ui| {
+                            for (_, name) in targets.iter().take(5) {
+                                ui.label(RichText::new(format!("• {name}")).size(12.5).color(INK_PRIMARY));
+                            }
+                            if total > 5 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "… {} {}",
+                                        i18n::localize_str("以及其余"),
+                                        total - 5
+                                    ))
+                                    .size(12.0)
+                                    .color(INK_MUTED),
+                                );
+                            }
+                        });
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            let cancel_resp = pixel_button(ui, "取消", PixelBtnStyle::Parchment);
+                            if !focus_init {
+                                cancel_resp.request_focus();
+                            }
+                            if cancel_resp.clicked() {
+                                do_cancel = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if pixel_button(ui, "确认移入回收站", PixelBtnStyle::Red).clicked() {
+                                    do_confirm = true;
+                                }
+                            });
+                        });
+                    });
+                });
+
+            if let Some((_, ref mut inited)) = self.pending_batch_delete {
+                *inited = true;
+            }
+            if do_cancel {
+                self.pending_batch_delete = None;
+            } else if do_confirm {
+                self.pending_batch_delete = None;
+                self.maybe_backup_on_action("批量删除Mod前");
+                let mut removed = 0usize;
+                let mut failed: Vec<String> = Vec::new();
+                for (dir, name) in targets {
+                    if let Some(m) = self.mods.iter().find(|x| x.dir_name == dir).cloned() {
+                        match delete_mod(&m) {
+                            Ok(()) => {
+                                self.profiles.remove_mod_from_all_profiles(&m.dir_name);
+                                removed += 1;
+                            }
+                            Err(e) => failed.push(format!("{name}: {e}")),
+                        }
+                    }
+                }
+                self.selected_mod_dirs.clear();
+                self.reload_mods();
+                if failed.is_empty() {
+                    self.set_status(format!("已将 {removed} 个 Mod 移入回收站"), false);
+                } else {
+                    self.show_important_notice(
+                        "部分 Mod 删除失败",
+                        format!("成功移除 {removed} 个，失败 {} 个：\n{}", failed.len(), failed.join("\n")),
+                        true,
+                    );
+                }
+            }
+        }
+
+        // 2. Backup Rollback Confirmation Modal
+        if let Some((path, fname, is_mod, focus_init)) = self.pending_rollback.clone() {
+            let screen = ctx.screen_rect();
+            ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("rollback_dim")))
+                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 185));
+
+            let mut do_cancel = ctx.input(|i| i.key_pressed(Key::Escape));
+            let mut do_confirm = false;
+            egui::Area::new(egui::Id::new("rollback_confirm_modal"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(480.0);
+                    stardew_panel(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            pixel_badge(ui, "回滚确认", BERRY_WARN, Color32::WHITE);
+                            pixel_bold_label(
+                                ui,
+                                i18n::localize_str("确认覆盖并回滚到此备份？").as_ref(),
+                                17.5,
+                                INK_PRIMARY,
+                            );
+                        });
+                        ui.add_space(8.0);
+                        stardew_card(ui, PARCHMENT_INPUT, WOOD_BORDER, |ui| {
+                            ui.label(RichText::new(&fname).size(13.0).strong().color(INK_PRIMARY));
+                            ui.add_space(4.0);
+                            let desc_key = if is_mod {
+                                "回滚前将自动备份当前 Mod 配置与数据，随后用此快照覆盖对应文件。"
+                            } else {
+                                "回滚前将自动为当前存档创建保护快照，随后用此快照覆盖当前存档目录。"
+                            };
+                            ui.label(
+                                RichText::new(i18n::localize_str(desc_key).as_ref())
+                                    .size(12.5)
+                                    .color(INK_MUTED),
+                            );
+                        });
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            let cancel_resp = pixel_button(ui, "取消", PixelBtnStyle::Parchment);
+                            if !focus_init {
+                                cancel_resp.request_focus();
+                            }
+                            if cancel_resp.clicked() {
+                                do_cancel = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if pixel_button(ui, "确认回滚", PixelBtnStyle::Red).clicked() {
+                                    do_confirm = true;
+                                }
+                            });
+                        });
+                    });
+                });
+
+            if let Some((_, _, _, ref mut inited)) = self.pending_rollback {
+                *inited = true;
+            }
+            if do_cancel {
+                self.pending_rollback = None;
+            } else if do_confirm {
+                self.pending_rollback = None;
+                if self.is_game_running_any() {
+                    self.show_important_notice(
+                        "回滚已中止",
+                        "检测到星露谷物语或 SMAPI 正在运行，请先关闭游戏后再执行回滚。",
+                        true,
+                    );
+                } else if is_mod {
+                    let r = self.config.backup_root_dir();
+                    if let Err(e) = create_mod_data_backup(&self.library_dir, &r, false) {
+                        self.show_important_notice(
+                            "回滚已中止",
+                            format!("回滚前自动保护当前 Mod 数据失败：{e}"),
+                            true,
+                        );
+                    } else {
+                        match restore_mod_data_backup(&path, &self.library_dir) {
+                            Ok(cnt) => {
+                                self.reload_mods();
+                                self.refresh_backups();
+                                self.set_status(format!("已还原 {cnt} 个 Mod 文件"), false);
+                            }
+                            Err(e) => self.show_important_notice("Mod 数据回滚失败", e, true),
+                        }
+                    }
+                } else if let Some(saves_dir) = stardew_saves_dir() {
+                    let r = self.config.backup_root_dir();
+                    match restore_save_backup(&path, &saves_dir, &r, &self.config.backup) {
+                        Ok(()) => {
+                            self.refresh_backups();
+                            self.set_status("存档已回滚（已自动保护原存档）", false);
+                        }
+                        Err(e) => self.show_important_notice("存档回滚失败", e, true),
+                    }
+                } else {
+                    self.show_important_notice("存档回滚失败", "未找到星露谷存档目录，无法执行回滚。", true);
+                }
+            }
+        }
     }
 
     fn open_add_mod_entry(&mut self) {
@@ -3158,7 +3379,7 @@ impl JunimoApp {
                         draw_pixel_icon(ui, PixelIcon::Gear, 2.4);
                         pixel_bold_label(ui, &format!("{} · {title_zh}", crate::i18n::localize_str("模组详情")), 17.5, INK_PRIMARY);
                         if live_gmcm_idx.is_some() {
-                            pixel_badge(ui, "● 游戏运行中 · 实时生效", JUNIMO_SOFT, JUNIMO_GREEN);
+                            pixel_badge(ui, "● 游戏运行中 · 实时生效", JUNIMO_SOFT, JUNIMO_LO);
                         } else if self.mod_settings_cfg_path.is_some() {
                             pixel_badge(ui, "config.json 本地配置", HONEY_SOFT, WOOD_DARK);
                         }
@@ -3247,7 +3468,7 @@ impl JunimoApp {
                                             ui,
                                             dep,
                                             if is_missing { BERRY_SOFT } else { JUNIMO_SOFT },
-                                            if is_missing { BERRY_WARN } else { JUNIMO_GREEN },
+                                            if is_missing { BERRY_LO } else { JUNIMO_LO },
                                         );
                                     }
                                 });
@@ -3433,56 +3654,35 @@ impl JunimoApp {
         if self.show_onboarding || self.tour.is_some() {
             return;
         }
-        let mut wiki_back = false;
-        let mut wiki_forward = false;
-        ctx.input(|i| {
-            if self.view == ActiveView::Wiki {
-                let ime_back = i.modifiers.command
-                    && i.events.iter().any(|ev| matches!(ev, egui::Event::Text(t) if t == "【" || t == "["));
-                let ime_fwd = i.modifiers.command
-                    && i.events.iter().any(|ev| matches!(ev, egui::Event::Text(t) if t == "】" || t == "]"));
-                if (i.modifiers.command && i.key_pressed(Key::OpenBracket))
-                    || (i.modifiers.alt && i.key_pressed(Key::ArrowLeft))
-                    || ime_back
-                {
-                    wiki_back = true;
-                }
-                if (i.modifiers.command && i.key_pressed(Key::CloseBracket))
-                    || (i.modifiers.alt && i.key_pressed(Key::ArrowRight))
-                    || ime_fwd
-                {
-                    wiki_forward = true;
-                }
-            }
-            if i.modifiers.command {
-                if i.key_pressed(Key::Num1) {
-                    self.view = ActiveView::Home;
-                } else if i.key_pressed(Key::Num2) {
-                    self.view = ActiveView::Mods;
-                } else if i.key_pressed(Key::Num3) {
-                    self.view = ActiveView::Dashboard;
-                } else if i.key_pressed(Key::Num4) {
-                    self.view = ActiveView::P2p;
-                } else if i.key_pressed(Key::Num5) {
-                    self.view = ActiveView::Backup;
-                } else if i.key_pressed(Key::Num6) {
-                    self.view = ActiveView::Editor;
-                } else if i.key_pressed(Key::Num7) {
-                    self.view = ActiveView::Studio;
-                } else if i.key_pressed(Key::Num8) {
-                    self.view = ActiveView::Wiki;
-                } else if i.key_pressed(Key::Num9) {
-                    self.view = ActiveView::Guide;
-                }
-            }
-        });
-
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
             self.command_palette.toggle();
             return;
         }
         if self.command_palette.open {
             return;
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let mut switched_view: Option<ActiveView> = None;
+        ctx.input(|i| {
+            if i.modifiers.command {
+                for spec in NAV_SHORTCUTS {
+                    if i.key_pressed(spec.key) {
+                        switched_view = Some(spec.view);
+                        break;
+                    }
+                }
+            }
+        });
+        if let Some(target) = switched_view {
+            if matches!(target, ActiveView::Backup | ActiveView::Editor) {
+                self.refresh_backups();
+            }
+            if self.view.section() != target {
+                self.view = target;
+                self.view_switched_at = Instant::now();
+            }
         }
         let (cmd_i, cmd_r, cmd_b, cmd_enter) = ctx.input(|i| {
             let cmd = i.modifiers.command;
@@ -3508,6 +3708,41 @@ impl JunimoApp {
             self.start_embedded_smapi();
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct NavShortcutSpec {
+    view: ActiveView,
+    icon: PixelIcon,
+    key: Key,
+    key_digit: &'static str,
+    sidebar_label: &'static str,
+    menu_label: &'static str,
+}
+
+const NAV_SHORTCUTS: &[NavShortcutSpec] = &[
+    NavShortcutSpec { view: ActiveView::Home,      icon: PixelIcon::Home,     key: Key::Num1, key_digit: "1", sidebar_label: "首页",     menu_label: "首页" },
+    NavShortcutSpec { view: ActiveView::Wiki,      icon: PixelIcon::Book,     key: Key::Num2, key_digit: "2", sidebar_label: "百科",     menu_label: "星露谷百科" },
+    NavShortcutSpec { view: ActiveView::Dashboard, icon: PixelIcon::Calendar, key: Key::Num3, key_digit: "3", sidebar_label: "农场看板", menu_label: "农场看板 · 实时看板" },
+    NavShortcutSpec { view: ActiveView::Mods,      icon: PixelIcon::Chest,    key: Key::Num4, key_digit: "4", sidebar_label: "MOD 库",   menu_label: "MOD 库" },
+    NavShortcutSpec { view: ActiveView::P2p,       icon: PixelIcon::Coop,     key: Key::Num5, key_digit: "5", sidebar_label: "联机",     menu_label: "联机" },
+    NavShortcutSpec { view: ActiveView::Backup,    icon: PixelIcon::SaveBox,  key: Key::Num6, key_digit: "6", sidebar_label: "存档备份", menu_label: "存档备份" },
+    NavShortcutSpec { view: ActiveView::Editor,    icon: PixelIcon::Coin,     key: Key::Num7, key_digit: "7", sidebar_label: "上帝编辑", menu_label: "上帝编辑" },
+    NavShortcutSpec { view: ActiveView::Studio,    icon: PixelIcon::Camera,   key: Key::Num8, key_digit: "8", sidebar_label: "工具棚",   menu_label: "工具棚" },
+    NavShortcutSpec { view: ActiveView::Guide,     icon: PixelIcon::Gear,     key: Key::Num9, key_digit: "9", sidebar_label: "系统设置", menu_label: "系统设置" },
+];
+
+fn shortcut_hint(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        let k = if key == "Enter" { "↩" } else { key };
+        format!("⌘{k}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+fn menu_label_with_shortcut(zh_label: &str, key: &str) -> String {
+    format!("{} ({})", i18n::localize_str(zh_label), shortcut_hint(key))
 }
 
 impl eframe::App for JunimoApp {
@@ -3598,7 +3833,7 @@ impl eframe::App for JunimoApp {
                     ui.visuals_mut().override_text_color = Some(PARCHMENT_HI);
                     ui.menu_button(i18n::localize_str("文件").as_ref(), |ui| {
                         ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
-                        if ui.button(i18n::localize_str("添加 Mod 压缩包… (Ctrl+I)").as_ref()).clicked() {
+                        if ui.button(menu_label_with_shortcut("添加 Mod 压缩包…", "I")).clicked() {
                             self.pick_and_install_archive();
                             ui.close_menu();
                         }
@@ -3607,7 +3842,7 @@ impl eframe::App for JunimoApp {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button(i18n::localize_str("立即备份存档 (Ctrl+B)").as_ref()).clicked() {
+                        if ui.button(menu_label_with_shortcut("立即备份存档", "B")).clicked() {
                             self.run_save_backup("菜单备份");
                             ui.close_menu();
                         }
@@ -3618,7 +3853,7 @@ impl eframe::App for JunimoApp {
                     });
                     ui.menu_button(i18n::localize_str("操作").as_ref(), |ui| {
                         ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
-                        if ui.button(i18n::localize_str("启动星露谷 (Ctrl+Enter)").as_ref()).clicked() {
+                        if ui.button(menu_label_with_shortcut("启动星露谷", "Enter")).clicked() {
                             self.start_embedded_smapi();
                             ui.close_menu();
                         }
@@ -3627,32 +3862,28 @@ impl eframe::App for JunimoApp {
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button(i18n::localize_str("后台查更新 (Ctrl+R)").as_ref()).clicked() {
+                        if ui.button(menu_label_with_shortcut("后台查更新", "R")).clicked() {
                             self.start_silent_batch_update_check();
                             ui.close_menu();
                         }
                     });
                     ui.menu_button(i18n::localize_str("视图").as_ref(), |ui| {
                         ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
-                        for (v, lbl) in [
-                            (ActiveView::Home, "首页 (Ctrl+1)"),
-                            (ActiveView::Wiki, "星露谷百科 (Ctrl+7)"),
-                            (ActiveView::Dashboard, "农场看板 · 实时看板"),
-                            (ActiveView::Checkup, "农场看板 · 存档体检"),
-                            (ActiveView::Mods, "MOD 库 (Ctrl+2)"),
-                            (ActiveView::P2p, "联机 (Ctrl+4)"),
-                            (ActiveView::Backup, "存档备份 (Ctrl+5)"),
-                            (ActiveView::Editor, "上帝编辑 (Ctrl+6)"),
-                            (ActiveView::Studio, "工具棚"),
-                            (ActiveView::Guide, "系统设置 (Ctrl+8)"),
-                        ] {
-                            if ui.button(i18n::localize_str(lbl).as_ref()).clicked() {
-                                if matches!(v, ActiveView::Backup | ActiveView::Editor) {
+                        for spec in NAV_SHORTCUTS {
+                            if ui.button(menu_label_with_shortcut(spec.menu_label, spec.key_digit)).clicked() {
+                                if matches!(spec.view, ActiveView::Backup | ActiveView::Editor) {
                                     self.refresh_backups();
                                 }
-                                self.view = v;
+                                self.view = spec.view;
                                 self.view_switched_at = Instant::now();
                                 ui.close_menu();
+                            }
+                            if spec.view == ActiveView::Dashboard {
+                                if ui.button(i18n::localize_str("农场看板 · 存档体检").as_ref()).clicked() {
+                                    self.view = ActiveView::Checkup;
+                                    self.view_switched_at = Instant::now();
+                                    ui.close_menu();
+                                }
                             }
                         }
                     });
@@ -3810,39 +4041,47 @@ impl eframe::App for JunimoApp {
                             .filter(|a| !a.resolved && a.severity != AlertSeverity::Info)
                             .count();
 
-                        let home_lbl = if self.smapi_proc.is_some() {
-                            if unresolved_cnt > 0 {
-                                format!("● 首页 ({unresolved_cnt})")
-                            } else {
-                                "● 首页".into()
-                            }
-                        } else {
-                            "首页".into()
-                        };
-                        self.nav_tab(ui, ActiveView::Home, PixelIcon::Home, home_lbl);
-                        ui.add_space(3.0);
-                        self.nav_tab(ui, ActiveView::Wiki, PixelIcon::Book, "百科".into());
-                        ui.add_space(3.0);
-                        let farm_lbl = if self.companion.is_live_save_loaded() { "● 农场看板" } else { "农场看板" };
-                        self.nav_tab(ui, ActiveView::Dashboard, PixelIcon::Calendar, farm_lbl.into());
-                        ui.add_space(3.0);
                         let main_mod_cnt = self.mods.iter().filter(|m| !is_smapi_builtin_mod(m) && m.category != ModCategory::Framework).count();
-                        self.nav_tab(ui, ActiveView::Mods, PixelIcon::Chest, format!("MOD 库 ({main_mod_cnt})"));
-                        ui.add_space(3.0);
-                        let p2p_lbl = if self.p2p_connected_hint.is_some() {
-                            "● 联机"
-                        } else {
-                            "联机"
-                        };
-                        self.nav_tab(ui, ActiveView::P2p, PixelIcon::Coop, p2p_lbl.into());
-                        ui.add_space(3.0);
-                        self.nav_tab(ui, ActiveView::Backup, PixelIcon::SaveBox, "存档备份".into());
-                        ui.add_space(3.0);
-                        self.nav_tab(ui, ActiveView::Editor, PixelIcon::Coin, "上帝编辑".into());
-                        ui.add_space(3.0);
-                        self.nav_tab(ui, ActiveView::Studio, PixelIcon::Camera, "工具棚".into());
-                        ui.add_space(3.0);
-                        self.nav_tab(ui, ActiveView::Guide, PixelIcon::Gear, "系统设置".into());
+                        for (idx, spec) in NAV_SHORTCUTS.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(3.0);
+                            }
+                            let lbl = match spec.view {
+                                ActiveView::Home => {
+                                    let base = i18n::localize_str(spec.sidebar_label);
+                                    if self.smapi_proc.is_some() {
+                                        if unresolved_cnt > 0 {
+                                            format!("● {base} ({unresolved_cnt})")
+                                        } else {
+                                            format!("● {base}")
+                                        }
+                                    } else {
+                                        base.into_owned()
+                                    }
+                                }
+                                ActiveView::Dashboard => {
+                                    let base = i18n::localize_str(spec.sidebar_label);
+                                    if self.companion.is_live_save_loaded() {
+                                        format!("● {base}")
+                                    } else {
+                                        base.into_owned()
+                                    }
+                                }
+                                ActiveView::Mods => {
+                                    format!("{} ({main_mod_cnt})", i18n::localize_str(spec.sidebar_label))
+                                }
+                                ActiveView::P2p => {
+                                    let base = i18n::localize_str(spec.sidebar_label);
+                                    if self.p2p_connected_hint.is_some() {
+                                        format!("● {base}")
+                                    } else {
+                                        base.into_owned()
+                                    }
+                                }
+                                _ => i18n::localize_str(spec.sidebar_label).into_owned(),
+                            };
+                            self.nav_tab(ui, spec.view, spec.icon, lbl, spec.key_digit);
+                        }
                             });
                     });
             });
@@ -4058,6 +4297,8 @@ impl eframe::App for JunimoApp {
                     });
                 });
         }
+
+        self.render_destructive_confirm_modals(ctx);
 
         // Important Dimmed-Backdrop Big Notice Modal (for Portable Mode, missing Nexus API Key, NXM registration!)
         if let Some((title, body, is_err)) = self.important_modal.clone() {
@@ -4324,10 +4565,11 @@ impl eframe::App for JunimoApp {
 }
 
 impl JunimoApp {
-    fn nav_tab(&mut self, ui: &mut egui::Ui, target: ActiveView, icon: PixelIcon, label: String) {
+    fn nav_tab(&mut self, ui: &mut egui::Ui, target: ActiveView, icon: PixelIcon, label: String, shortcut_digit: &str) {
         // Merged sections: one sidebar tab stays lit for every sub-page it owns.
         let active = self.view.section() == target;
-        let resp = sidebar_pixel_tab_with_icon(ui, icon, &label, active);
+        let resp = sidebar_pixel_tab_with_icon(ui, icon, &label, active)
+            .on_hover_text(shortcut_hint(shortcut_digit));
         self.tour_anchors.insert(TourAnchor::Nav(target), resp.rect);
         // Keep the tab the feature tour is pointing at scrolled into view.
         if self.tour_focus == Some(TourAnchor::Nav(target)) && !ui.clip_rect().contains_rect(resp.rect) {
@@ -4354,7 +4596,14 @@ impl JunimoApp {
                 ui.ctx().request_repaint_after(Duration::from_millis(400));
             }
         }
-        let (mut total, mut enabled_cnt, mut issue_cnt, mut upd_cnt) = (0usize, 0usize, 0usize, 0usize);
+        let conflict_mod_names: std::collections::HashSet<&str> = self
+            .conflicts
+            .iter()
+            .flat_map(|c| [c.mod_a.as_str(), c.mod_b.as_str()])
+            .collect();
+        let mut issue_mod_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        let (mut total, mut enabled_cnt, mut upd_cnt) = (0usize, 0usize, 0usize);
         for m in &self.mods {
             if is_smapi_builtin_mod(m) {
                 continue;
@@ -4365,13 +4614,17 @@ impl JunimoApp {
                     enabled_cnt += 1;
                 }
             }
-            if !m.missing_deps.is_empty() {
-                issue_cnt += 1;
+            if !m.missing_deps.is_empty()
+                || conflict_mod_names.contains(m.name.as_str())
+                || self.compat_db.lookup_any(&m.unique_ids).is_some()
+            {
+                issue_mod_dirs.insert(m.dir_name.clone());
             }
             if self.available_updates.contains_key(&m.dir_name) {
                 upd_cnt += 1;
             }
         }
+        let issue_cnt = issue_mod_dirs.len();
 
         let _gap = 8.0;
 
@@ -4647,7 +4900,7 @@ impl JunimoApp {
                                     self.conflicts[0].mod_a, self.conflicts[0].mod_b
                                 ))
                                 .size(12.0)
-                                .color(BERRY_WARN),
+                                .color(BERRY_LO),
                             );
                         });
                     }
@@ -4766,9 +5019,15 @@ impl JunimoApp {
                             need_reload = true;
                         }
                         if pixel_chip_button(ui, "全关", PixelBtnStyle::Parchment).clicked() {
-                            self.profiles.active_mut().enabled_mods.clear();
-                            self.profiles.save();
-                            need_reload = true;
+                            let prev = self.profiles.active().enabled_mods.clone();
+                            if !prev.is_empty() {
+                                let prof_id = self.profiles.active_profile_id.clone();
+                                self.disable_all_undo = Some((prof_id, prev, Instant::now()));
+                                self.profiles.active_mut().enabled_mods.clear();
+                                self.profiles.save();
+                                need_reload = true;
+                                self.set_status("已关闭当前方案全部 Mod（10 秒内可撤销）", false);
+                            }
                         }
                     }
                 });
@@ -4798,12 +5057,58 @@ impl JunimoApp {
             self.reload_mods();
         }
 
+        if let Some((prof_id, prev_mods, at)) = self.disable_all_undo.clone() {
+            let elapsed = at.elapsed().as_secs_f32();
+            if elapsed >= 10.0 {
+                self.disable_all_undo = None;
+            } else {
+                let remain = (10.0 - elapsed).ceil() as u32;
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+                ui.add_space(6.0);
+                let mut do_undo = false;
+                let mut do_dismiss = false;
+                stardew_card(ui, HONEY_SOFT, GOLD_COIN, |ui| {
+                    ui.horizontal(|ui| {
+                        pixel_badge(ui, &format!("{remain}s"), GOLD_COIN, INK_PRIMARY);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} ({})",
+                                i18n::localize_str("已清空当前方案启用列表，误点可立即恢复"),
+                                prev_mods.len()
+                            ))
+                            .size(12.5)
+                            .color(INK_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
+                                do_dismiss = true;
+                            }
+                            let undo_lbl = format!("{} ({})", i18n::localize_str("撤销全关"), prev_mods.len());
+                            if pixel_chip_button(ui, &undo_lbl, PixelBtnStyle::Green).clicked() {
+                                do_undo = true;
+                            }
+                        });
+                    });
+                });
+                if do_undo {
+                    if let Some(p) = self.profiles.profiles.iter_mut().find(|p| p.id == prof_id) {
+                        p.enabled_mods = prev_mods;
+                        self.profiles.save();
+                        self.reload_mods();
+                        self.set_status("已撤销全关并恢复先前的 Mod 启用状态", false);
+                    }
+                    self.disable_all_undo = None;
+                } else if do_dismiss {
+                    self.disable_all_undo = None;
+                }
+            }
+        }
+
         ui.add_space(5.0);
 
         // Compact stat filter capsules (replaces 4 tall KPI cards to maximize first-screen list height)
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-            let issues_total = issue_cnt + self.conflicts.len();
             if pixel_chip_button(
                 ui,
                 &format!("全部 {total}"),
@@ -4824,10 +5129,10 @@ impl JunimoApp {
             }
             if pixel_chip_button(
                 ui,
-                &format!("异常/冲突 {issues_total}"),
+                &format!("异常/冲突 {issue_cnt}"),
                 if self.filter == FilterTab::Issues {
                     PixelBtnStyle::Red
-                } else if issues_total > 0 {
+                } else if issue_cnt > 0 {
                     PixelBtnStyle::Gold
                 } else {
                     PixelBtnStyle::Parchment
@@ -4967,7 +5272,7 @@ impl JunimoApp {
                 let tab_ok = match self.filter {
                     FilterTab::All => true,
                     FilterTab::Enabled => m.enabled,
-                    FilterTab::Issues => !m.missing_deps.is_empty(),
+                    FilterTab::Issues => issue_mod_dirs.contains(&m.dir_name),
                     FilterTab::Updatable => self.available_updates.contains_key(&m.dir_name),
                 };
                 let cat_ok = self.category_filter.map(|c| m.category == c).unwrap_or(true);
@@ -5022,6 +5327,7 @@ impl JunimoApp {
             .filter(|(_, m)| {
                 !is_smapi_builtin_mod(m)
                     && m.category == ModCategory::Framework
+                    && (self.filter != FilterTab::Issues || issue_mod_dirs.contains(&m.dir_name))
                     && (query.is_empty() || m.search_haystack.contains(&query))
             })
             .map(|(i, _)| i)
@@ -5041,9 +5347,9 @@ impl JunimoApp {
             let mut batch_disable = false;
             let mut batch_delete = false;
             stardew_card(ui, HONEY_SOFT, JUNIMO_GREEN, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
                     let sel_cnt = self.selected_mod_dirs.len();
-                    pixel_badge(ui, &format!("已选 {sel_cnt} 个 Mod"), JUNIMO_SOFT, JUNIMO_GREEN);
+                    pixel_badge(ui, &format!("已选 {sel_cnt} 个 Mod"), JUNIMO_SOFT, JUNIMO_LO);
                     if pixel_chip_button(ui, "全选", PixelBtnStyle::Parchment).clicked() {
                         for &i in &filtered {
                             self.selected_mod_dirs.insert(self.mods[i].dir_name.clone());
@@ -5059,9 +5365,11 @@ impl JunimoApp {
                         if pixel_chip_button(ui, "批量禁用", PixelBtnStyle::Gold).clicked() {
                             batch_disable = true;
                         }
-                        if pixel_chip_button(ui, "批量删除", PixelBtnStyle::Red).clicked() {
-                            batch_delete = true;
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pixel_chip_button(ui, "批量删除", PixelBtnStyle::Red).clicked() {
+                                batch_delete = true;
+                            }
+                        });
                     }
                 });
             });
@@ -5081,20 +5389,19 @@ impl JunimoApp {
                     false,
                 );
             } else if batch_delete {
-                self.maybe_backup_on_action("批量删除Mod前");
-                let dirs: Vec<String> = self.selected_mod_dirs.iter().cloned().collect();
-                let mut removed = 0usize;
-                for d in &dirs {
-                    if let Some(m) = self.mods.iter().find(|x| &x.dir_name == d).cloned() {
-                        if delete_mod(&m).is_ok() {
-                            self.profiles.remove_mod_from_all_profiles(&m.dir_name);
-                            removed += 1;
-                        }
-                    }
+                let targets: Vec<(String, String)> = self
+                    .selected_mod_dirs
+                    .iter()
+                    .filter_map(|d| {
+                        self.mods
+                            .iter()
+                            .find(|x| &x.dir_name == d)
+                            .map(|m| (m.dir_name.clone(), m.name.clone()))
+                    })
+                    .collect();
+                if !targets.is_empty() {
+                    self.pending_batch_delete = Some((targets, false));
                 }
-                self.selected_mod_dirs.clear();
-                self.reload_mods();
-                self.set_status(format!("已批量删除 {removed} 个 Mod"), false);
             }
         }
 
@@ -5193,20 +5500,20 @@ impl JunimoApp {
                                         }
                                         pixel_badge(ui, m.category.label(), cat_color, Color32::WHITE);
                                         if !m.translations.is_empty() {
-                                            pixel_badge(ui, "含多语言", JUNIMO_SOFT, JUNIMO_GREEN);
+                                            pixel_badge(ui, "含多语言", JUNIMO_SOFT, JUNIMO_LO);
                                         }
                                         if has_upd {
                                             pixel_badge(ui, "可更新", HONEY_SOFT, WOOD_DARK);
                                         }
                                         if !m.missing_deps.is_empty() {
-                                            pixel_badge(ui, "缺前置", BERRY_SOFT, BERRY_WARN);
+                                            pixel_badge(ui, "缺前置", BERRY_SOFT, BERRY_LO);
                                         }
                                         if let Some(ce) = self.compat_db.lookup_any(&m.unique_ids) {
                                             let (bg, fg) = match ce.status {
                                                 CompatStatus::Broken => (BERRY_WARN, Color32::WHITE),
                                                 CompatStatus::Obsolete => (HONEY_SOFT, WOOD_DARK),
                                                 CompatStatus::UnofficialUpdate => (Color32::from_rgb(218, 232, 250), Color32::from_rgb(28, 72, 148)),
-                                                CompatStatus::Ok => (JUNIMO_SOFT, JUNIMO_GREEN),
+                                                CompatStatus::Ok => (JUNIMO_SOFT, JUNIMO_LO),
                                             };
                                             pixel_badge(ui, ce.status.label_cn(), bg, fg)
                                                 .on_hover_text(format!("{}
@@ -5403,10 +5710,10 @@ impl JunimoApp {
                                         }
                                         pixel_badge(ui, m.category.label(), cat_color, Color32::WHITE);
                                         if !m.translations.is_empty() {
-                                            pixel_badge(ui, "含多语言", JUNIMO_SOFT, JUNIMO_GREEN);
+                                            pixel_badge(ui, "含多语言", JUNIMO_SOFT, JUNIMO_LO);
                                         }
                                         if !m.missing_deps.is_empty() {
-                                            pixel_badge(ui, "缺前置", BERRY_SOFT, BERRY_WARN);
+                                            pixel_badge(ui, "缺前置", BERRY_SOFT, BERRY_LO);
                                         }
                                     });
                                     ui.label(RichText::new(format!("v{} · {}", m.version, m.author)).size(12.0).color(INK_MUTED));
@@ -5641,7 +5948,7 @@ impl JunimoApp {
                 stardew_panel(ui, |ui| {
                     ui.horizontal(|ui| {
                         pixel_bold_label(ui, "一键回档 · 返回昨天", 16.0, INK_PRIMARY);
-                        pixel_badge(ui, "自动保护今日存档", JUNIMO_SOFT, JUNIMO_GREEN);
+                        pixel_badge(ui, "自动保护今日存档", JUNIMO_SOFT, JUNIMO_LO);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if pixel_chip_button(ui, "刷新检测", PixelBtnStyle::Parchment).clicked() {
                                 self.refresh_backups();
@@ -5692,7 +5999,7 @@ impl JunimoApp {
                 stardew_panel(ui, |ui| {
                     ui.horizontal(|ui| {
                         pixel_bold_label(ui, "存档瘦身（清理残留数据与无效物品 ID）", 15.5, INK_PRIMARY);
-                        pixel_badge(ui, "瘦身前自动备份", JUNIMO_SOFT, JUNIMO_GREEN);
+                        pixel_badge(ui, "瘦身前自动备份", JUNIMO_SOFT, JUNIMO_LO);
                     });
                     ui.add_space(6.0);
                     let mut slim_req: Option<(PathBuf, String)> = None;
@@ -5895,18 +6202,20 @@ impl JunimoApp {
                 });
 
                 if let Some(p) = rollback_path {
-                    let is_mod = p.file_name().and_then(|s| s.to_str()).map(|n| n.starts_with("ModData_")).unwrap_or(false);
-                    if is_mod {
-                        if let Ok(cnt) = restore_mod_data_backup(&p, &self.library_dir) {
-                            self.reload_mods();
-                            self.set_status(format!("已还原 {cnt} 个 Mod 文件"), false);
-                        }
-                    } else if let Some(saves_dir) = stardew_saves_dir() {
-                        let r = self.config.backup_root_dir();
-                        if restore_save_backup(&p, &saves_dir, &r, &self.config.backup).is_ok() {
-                            self.refresh_backups();
-                            self.set_status("存档已回滚", false);
-                        }
+                    if self.is_game_running_any() {
+                        self.show_important_notice(
+                            "请先关闭星露谷游戏",
+                            "检测到星露谷物语或 SMAPI 正在运行，此时回滚可能因文件被占用而失败或损坏存档。请先关闭游戏后再执行回滚。",
+                            true,
+                        );
+                    } else {
+                        let fname = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("backup.zip")
+                            .to_string();
+                        let is_mod = fname.starts_with("ModData_");
+                        self.pending_rollback = Some((p, fname, is_mod, false));
                     }
                 }
             });
@@ -6266,7 +6575,7 @@ impl JunimoApp {
                                 if pixel_button(ui, "保存修改到存档", PixelBtnStyle::Green).clicked() {
                                     do_save_offline = true;
                                 }
-                                pixel_badge(ui, "自动备份", JUNIMO_SOFT, JUNIMO_GREEN);
+                                pixel_badge(ui, "自动备份", JUNIMO_SOFT, JUNIMO_LO);
                             }
                         });
                     });
@@ -6959,19 +7268,19 @@ impl JunimoApp {
                                     .self_ip
                                     .map(|ip| format!("已在线 · {ip}"))
                                     .unwrap_or_else(|| "已在线".into());
-                                pixel_badge(ui, &ip_txt, JUNIMO_SOFT, JUNIMO_GREEN);
+                                pixel_badge(ui, &ip_txt, JUNIMO_SOFT, JUNIMO_LO);
                             }
                             TailscaleState::WaitingForSignIn { .. } => {
                                 pixel_badge(ui, "等待浏览器授权…", HONEY_SOFT, WOOD_DARK);
                             }
                             TailscaleState::LoggedOut => {
-                                pixel_badge(ui, "未登录", BERRY_SOFT, BERRY_WARN);
+                                pixel_badge(ui, "未登录", BERRY_SOFT, BERRY_LO);
                             }
                             TailscaleState::NotInstalled => {
-                                pixel_badge(ui, "需安装或打包内嵌 tsnet", BERRY_SOFT, BERRY_WARN);
+                                pixel_badge(ui, "需安装或打包内嵌 tsnet", BERRY_SOFT, BERRY_LO);
                             }
                             TailscaleState::Error(e) => {
-                                pixel_badge(ui, e, BERRY_SOFT, BERRY_WARN);
+                                pixel_badge(ui, e, BERRY_SOFT, BERRY_LO);
                             }
                             TailscaleState::Unknown => {
                                 pixel_badge(ui, "检测中…", PARCHMENT_DIM, INK_MUTED);
@@ -7419,7 +7728,7 @@ impl JunimoApp {
                         pixel_bold_label(ui, "双方 Mod 内容与一致性校验", 16.0, INK_PRIMARY);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if diff.is_identical() {
-                                pixel_badge(ui, &format!("✓ 完全一致 ({} 个)", local_mods.len()), JUNIMO_SOFT, JUNIMO_GREEN);
+                                pixel_badge(ui, &format!("✓ 完全一致 ({} 个)", local_mods.len()), JUNIMO_SOFT, JUNIMO_LO);
                             } else {
                                 if pixel_chip_button(ui, "一键对齐本地开关", PixelBtnStyle::Gold).clicked() {
                                     self.align_local_profile_to_remote(&remote_mods);
@@ -7795,6 +8104,7 @@ impl JunimoApp {
                 let gap = 10.0;
 
                 // ================================================================
+
                 // 2. SCROLLABLE CATEGORIZED SETTINGS (Uniform 100% Width Cards)
                 // ================================================================
                 let categories: [(usize, &str, &str); 7] = [
@@ -8216,7 +8526,7 @@ impl JunimoApp {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let cf_cnt = active_cf_sessions();
                                     if cf_cnt > 0 {
-                                        pixel_badge(ui, &format!("已缓存 {cf_cnt} 个 CF 会话"), JUNIMO_SOFT, JUNIMO_GREEN);
+                                        pixel_badge(ui, &format!("已缓存 {cf_cnt} 个 CF 会话"), JUNIMO_SOFT, JUNIMO_LO);
                                     }
                                 });
                             });
@@ -8812,7 +9122,7 @@ impl JunimoApp {
                                 ui.horizontal(|ui| {
                                     let pad = ((ui.available_width() - badge_row_w) * 0.5).max(0.0);
                                     ui.add_space(pad);
-                                    pixel_badge(ui, &ver_badge, JUNIMO_SOFT, JUNIMO_GREEN);
+                                    pixel_badge(ui, &ver_badge, JUNIMO_SOFT, JUNIMO_LO);
                                     pixel_badge(ui, b2, HONEY_SOFT, WOOD_DARK);
                                     pixel_badge(ui, b3, CREAM_CARD, INK_PRIMARY);
                                 });
@@ -9247,7 +9557,7 @@ impl JunimoApp {
                     ui.add_space(4.0);
                     for (si, step) in steps.iter().enumerate() {
                         ui.horizontal_wrapped(|ui| {
-                            pixel_badge(ui, &format!("{}", si + 1), JUNIMO_SOFT, JUNIMO_GREEN);
+                            pixel_badge(ui, &format!("{}", si + 1), JUNIMO_SOFT, JUNIMO_LO);
                             ui.label(RichText::new(step).size(12.5).color(INK_PRIMARY));
                         });
                         ui.add_space(2.0);
@@ -9571,7 +9881,7 @@ impl JunimoApp {
                                                 });
                                             }
                                             DepNodeState::Missing => {
-                                                pixel_badge(ui, "未安装", BERRY_SOFT, BERRY_WARN);
+                                                pixel_badge(ui, "未安装", BERRY_SOFT, BERRY_LO);
                                                 ui.label(RichText::new(&node.id_or_name).size(13.0).strong().color(BERRY_WARN));
                                                 if let Some(ce) = self.compat_db.lookup_any(std::slice::from_ref(&node.id_or_name)) {
                                                     pixel_badge(ui, ce.status.label_cn(), HONEY_SOFT, WOOD_DARK);
@@ -9688,8 +9998,8 @@ impl JunimoApp {
                                     ui.horizontal(|ui| {
                                         let (bg, fg) = match task.status {
                                             BgTaskStatus::Running => (Color32::from_rgb(218, 236, 250), Color32::from_rgb(28, 72, 148)),
-                                            BgTaskStatus::Completed => (JUNIMO_SOFT, JUNIMO_GREEN),
-                                            BgTaskStatus::Error => (BERRY_SOFT, BERRY_WARN),
+                                            BgTaskStatus::Completed => (JUNIMO_SOFT, JUNIMO_LO),
+                                            BgTaskStatus::Error => (BERRY_SOFT, BERRY_LO),
                                             BgTaskStatus::Paused => (HONEY_SOFT, WOOD_DARK),
                                             BgTaskStatus::Terminated => (PARCHMENT_DIM, INK_MUTED),
                                         };
@@ -9999,7 +10309,7 @@ impl JunimoApp {
                             });
                         });
                         ui.add_space(6.0);
-                        pixel_badge(ui, &onboarding::t(st_zh, st_en), JUNIMO_SOFT, JUNIMO_GREEN);
+                        pixel_badge(ui, &onboarding::t(st_zh, st_en), JUNIMO_SOFT, JUNIMO_LO);
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(onboarding::t(body_zh, body_en))
@@ -10224,7 +10534,7 @@ impl JunimoApp {
                         if rel.prerelease {
                             pixel_badge(ui, "Preview 预览版", HONEY_SOFT, WOOD_DARK);
                         } else {
-                            pixel_badge(ui, "Stable 正式版", JUNIMO_SOFT, JUNIMO_GREEN);
+                            pixel_badge(ui, "Stable 正式版", JUNIMO_SOFT, JUNIMO_LO);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if !self.self_update_downloading
@@ -10741,7 +11051,7 @@ impl JunimoApp {
                                             let kb = (ver.size_bytes / 1024).max(1);
                                             pixel_badge(ui, &format!("{kb} KB"), HONEY_SOFT, WOOD_DARK);
                                             if is_cur {
-                                                pixel_badge(ui, "与当前一致", JUNIMO_SOFT, JUNIMO_GREEN);
+                                                pixel_badge(ui, "与当前一致", JUNIMO_SOFT, JUNIMO_LO);
                                             }
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                 if pixel_chip_button(ui, "删除", PixelBtnStyle::Red).clicked()
@@ -10822,7 +11132,7 @@ impl JunimoApp {
                                     ui.horizontal(|ui| {
                                         pixel_bold_label(ui, name, 13.5, INK_PRIMARY);
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            pixel_badge(ui, lic, JUNIMO_SOFT, JUNIMO_GREEN);
+                                            pixel_badge(ui, lic, JUNIMO_SOFT, JUNIMO_LO);
                                         });
                                     });
                                     ui.label(RichText::new(desc).size(12.0).color(INK_MUTED));
@@ -10874,7 +11184,7 @@ impl JunimoApp {
                     stardew_card(ui, PARCHMENT_BG, WOOD_BORDER, |ui| {
                         ui.horizontal(|ui| {
                             if installed {
-                                pixel_badge(ui, &onboarding::t("已安装 ✓", "Installed ✓"), JUNIMO_SOFT, JUNIMO_GREEN);
+                                pixel_badge(ui, &onboarding::t("已安装 ✓", "Installed ✓"), JUNIMO_SOFT, JUNIMO_LO);
                             } else {
                                 let mut checked = self.essential_selected.contains(&def.nexus_id);
                                 if pixel_checkbox(ui, &mut checked, "").changed() {
@@ -11005,9 +11315,9 @@ fn render_inline_flowchart(
             } else {
                 for node in &chain.upstream {
                     let (bg, fg) = match node.state {
-                        DepNodeState::Enabled => (JUNIMO_SOFT, JUNIMO_GREEN),
+                        DepNodeState::Enabled => (JUNIMO_SOFT, JUNIMO_LO),
                         DepNodeState::DisabledInLibrary => (HONEY_SOFT, WOOD_DARK),
-                        DepNodeState::Missing => (BERRY_SOFT, BERRY_WARN),
+                        DepNodeState::Missing => (BERRY_SOFT, BERRY_LO),
                     };
                     pixel_badge(ui, &node.id_or_name, bg, fg);
                     if node.state == DepNodeState::DisabledInLibrary {
@@ -11271,7 +11581,7 @@ impl JunimoApp {
         stardew_panel(ui, |ui| {
             ui.horizontal(|ui| {
                 pixel_bold_label(ui, "外观与主题系统", 16.0, INK_PRIMARY);
-                pixel_badge(ui, "支持自定义主题包", JUNIMO_SOFT, JUNIMO_GREEN);
+                pixel_badge(ui, "支持自定义主题包", JUNIMO_SOFT, JUNIMO_LO);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if pixel_chip_button(ui, "刷新列表", PixelBtnStyle::Parchment).clicked() {
                         self.installed_themes = list_all_themes();
@@ -11932,9 +12242,9 @@ impl JunimoApp {
                                     pixel_bold_label(ui, &page.display_title, 20.0, INK_PRIMARY);
                                     pixel_badge(ui, &page.source_tag, CREAM_CARD, WOOD_DARK);
                                     if page.via_webview {
-                                        pixel_badge(ui, "WebView 闭环拉取", JUNIMO_SOFT, JUNIMO_GREEN);
+                                        pixel_badge(ui, "WebView 闭环拉取", JUNIMO_SOFT, JUNIMO_LO);
                                     } else if page.from_cache {
-                                        pixel_badge(ui, "本地离线缓存", JUNIMO_SOFT, JUNIMO_GREEN);
+                                        pixel_badge(ui, "本地离线缓存", JUNIMO_SOFT, JUNIMO_LO);
                                     } else {
                                         pixel_badge(ui, "实时 API 拉取", HONEY_SOFT, WOOD_DARK);
                                     }
@@ -12772,7 +13082,7 @@ impl JunimoApp {
                         JUNIMO_GREEN,
                     );
                 } else if self.smapi_proc.is_some() {
-                    pixel_badge(ui, "游戏运行中 · 网关未连通", BERRY_SOFT, BERRY_WARN);
+                    pixel_badge(ui, "游戏运行中 · 网关未连通", BERRY_SOFT, BERRY_LO);
                 } else {
                     pixel_badge(ui, "网关待机（游戏未运行）", PARCHMENT_DIM, INK_MUTED);
                 }
@@ -13639,7 +13949,7 @@ impl JunimoApp {
         // Save selector + Auto-watch indicator
         stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
             ui.horizontal_wrapped(|ui| {
-                pixel_badge(ui, "● 自动监听本地存档", JUNIMO_SOFT, JUNIMO_GREEN);
+                pixel_badge(ui, "● 自动监听本地存档", JUNIMO_SOFT, JUNIMO_LO);
                 for card in self.save_previews.clone() {
                     let sel = self
                         .checkup_selected_save
@@ -13802,7 +14112,7 @@ impl JunimoApp {
                             if let Some(pred) = &self.predictor_report {
                                 stardew_card(ui, CREAM_CARD, JUNIMO_GREEN, |ui| {
                                     ui.horizontal_wrapped(|ui| {
-                                        pixel_badge(ui, &format!("游戏种子 Seed: {}", pred.game_seed), JUNIMO_SOFT, JUNIMO_GREEN);
+                                        pixel_badge(ui, &format!("游戏种子 Seed: {}", pred.game_seed), JUNIMO_SOFT, JUNIMO_LO);
                                         pixel_badge(ui, &format!("已游玩 {} 天", pred.current_days_played), HONEY_SOFT, WOOD_DARK);
                                         ui.label(RichText::new(i18n::localize_str("基于存档 uniqueIDForThisGame 的确定性未来 14 天预报").as_ref()).size(12.0).color(INK_MUTED));
                                     });
@@ -13832,11 +14142,11 @@ impl JunimoApp {
                                             );
                                             if !day.mushroom_floors.is_empty() {
                                                 let mf: Vec<String> = day.mushroom_floors.iter().map(|l| format!("{l}层")).collect();
-                                                pixel_badge(ui, &format!("蘑菇层: {}", mf.join("/")), JUNIMO_SOFT, JUNIMO_GREEN);
+                                                pixel_badge(ui, &format!("蘑菇层: {}", mf.join("/")), JUNIMO_SOFT, JUNIMO_LO);
                                             }
                                             if !day.infested_floors.is_empty() {
                                                 let inf: Vec<String> = day.infested_floors.iter().map(|l| format!("{l}层")).collect();
-                                                pixel_badge(ui, &format!("怪物层: {}", inf.join("/")), BERRY_SOFT, BERRY_WARN);
+                                                pixel_badge(ui, &format!("怪物层: {}", inf.join("/")), BERRY_SOFT, BERRY_LO);
                                             }
                                             if !day.special_note.is_empty() {
                                                 ui.label(RichText::new(&day.special_note).size(11.5).color(INK_MUTED));
@@ -13963,7 +14273,7 @@ impl JunimoApp {
                                 });
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    pixel_badge(ui, &format!("每周预计产出：{:.1} 块电池", bat.batteries_per_week), JUNIMO_SOFT, JUNIMO_GREEN);
+                                    pixel_badge(ui, &format!("每周预计产出：{:.1} 块电池", bat.batteries_per_week), JUNIMO_SOFT, JUNIMO_LO);
                                     pixel_badge(ui, &format!("达成目标约需：{} 天", bat.days_to_target), HONEY_SOFT, WOOD_DARK);
                                     pixel_badge(ui, &format!("目标总产值：{}", format_gold_compact(bat.total_value_gold)), CREAM_CARD, INK_PRIMARY);
                                 });
@@ -13999,13 +14309,13 @@ impl JunimoApp {
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     pixel_badge(ui, &format!("单瓶果酒：{} G", keg.wine_unit_price), HONEY_SOFT, WOOD_DARK);
-                                    pixel_badge(ui, &format!("每周总收益：{}", format_gold_compact(keg.weekly_revenue)), JUNIMO_SOFT, JUNIMO_GREEN);
+                                    pixel_badge(ui, &format!("每周总收益：{}", format_gold_compact(keg.weekly_revenue)), JUNIMO_SOFT, JUNIMO_LO);
                                     let clock_lbl = if rep.has_gold_clock || keg.weeks_to_gold_clock == 0 {
                                         "黄金时钟资金已达标 ✓".to_string()
                                     } else {
                                         format!("距黄金时钟(1000万)还需 {} 周", keg.weeks_to_gold_clock)
                                     };
-                                    pixel_badge(ui, &clock_lbl, BERRY_SOFT, BERRY_WARN);
+                                    pixel_badge(ui, &clock_lbl, BERRY_SOFT, BERRY_LO);
                                 });
                             });
                         }
@@ -14381,7 +14691,7 @@ impl JunimoApp {
                     let frames = list_timelapse_frames(&folder);
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        pixel_badge(ui, &format!("已累计 {} 帧带边框农场快照", frames.len()), JUNIMO_SOFT, JUNIMO_GREEN);
+                        pixel_badge(ui, &format!("已累计 {} 帧带边框农场快照", frames.len()), JUNIMO_SOFT, JUNIMO_LO);
                         if pixel_button(ui, "📷 立即解析并拍摄当前农场", PixelBtnStyle::Green).clicked() {
                             match parse_farm_layout_from_xml(&root, &folder) {
                                 Ok(snap) => {
@@ -14499,7 +14809,7 @@ impl JunimoApp {
                 ui.horizontal_wrapped(|ui| {
                     pixel_badge(ui, "空闲", PARCHMENT_BG, INK_MUTED);
                     pixel_badge(ui, "系统/原版占用", HONEY_SOFT, WOOD_DARK);
-                    pixel_badge(ui, "单 Mod 占用", JUNIMO_SOFT, JUNIMO_GREEN);
+                    pixel_badge(ui, "单 Mod 占用", JUNIMO_SOFT, JUNIMO_LO);
                     pixel_badge(ui, "🔥 多重冲突热区 (2+)", BERRY_WARN, Color32::WHITE);
                 });
                 ui.add_space(10.0);
@@ -14572,7 +14882,7 @@ impl JunimoApp {
                             let (tag, bg, fg) = match e.kind {
                                 KeybindOwnerKind::System => ("系统", HONEY_SOFT, WOOD_DARK),
                                 KeybindOwnerKind::Vanilla => ("原版", PARCHMENT_DIM, INK_PRIMARY),
-                                KeybindOwnerKind::Mod => ("Mod", JUNIMO_SOFT, JUNIMO_GREEN),
+                                KeybindOwnerKind::Mod => ("Mod", JUNIMO_SOFT, JUNIMO_LO),
                             };
                             stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
                                 ui.horizontal_wrapped(|ui| {
@@ -15016,8 +15326,8 @@ impl JunimoApp {
                     stardew_card(ui, CREAM_CARD, score_col, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             pixel_bold_label(ui, &format!("健康评分：{} 分", res.summary.health_score), 16.0, score_col);
-                            pixel_badge(ui, &format!("已加载 {} Mod", res.summary.active_count), JUNIMO_SOFT, JUNIMO_GREEN);
-                            pixel_badge(ui, &format!("异常/跳过 {} 项", res.summary.error_or_skipped_count), BERRY_SOFT, BERRY_WARN);
+                            pixel_badge(ui, &format!("已加载 {} Mod", res.summary.active_count), JUNIMO_SOFT, JUNIMO_LO);
+                            pixel_badge(ui, &format!("异常/跳过 {} 项", res.summary.error_or_skipped_count), BERRY_SOFT, BERRY_LO);
                             pixel_badge(ui, &format!("共 {} 行", res.total_lines), PARCHMENT_BG, INK_MUTED);
                         });
                         ui.label(RichText::new(&res.summary.headline).size(12.5).color(INK_PRIMARY));
@@ -15148,7 +15458,7 @@ impl JunimoApp {
                             if pct >= 99.9 { JUNIMO_GREEN } else { WOOD_DARK },
                         );
                         if !rep.missing_keys.is_empty() {
-                            pixel_badge(ui, &format!("缺 {} 词条", rep.missing_keys.len()), BERRY_SOFT, BERRY_WARN);
+                            pixel_badge(ui, &format!("缺 {} 词条", rep.missing_keys.len()), BERRY_SOFT, BERRY_LO);
                         }
                         if !rep.broken_token_keys.is_empty() {
                             pixel_badge(ui, &format!("占位符异常 {} 处", rep.broken_token_keys.len()), BERRY_WARN, Color32::WHITE);
@@ -15200,7 +15510,7 @@ impl JunimoApp {
                 pixel_checkbox(ui, &mut self.farm_planner.show_scarecrow_overlay, "显示稻草人防护区");
                 pixel_checkbox(ui, &mut self.farm_planner.show_junimo_overlay, "显示祝尼魔收获区");
                 ui.separator();
-                pixel_badge(ui, &format!("农田 {crops}（已灌溉 {watered}）"), JUNIMO_SOFT, JUNIMO_GREEN);
+                pixel_badge(ui, &format!("农田 {crops}（已灌溉 {watered}）"), JUNIMO_SOFT, JUNIMO_LO);
                 pixel_badge(ui, &format!("洒水器 {sprinklers} · 建筑 {buildings}"), HONEY_SOFT, WOOD_DARK);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if pixel_chip_button(ui, "导出蓝图 PNG", PixelBtnStyle::Gold).clicked() {

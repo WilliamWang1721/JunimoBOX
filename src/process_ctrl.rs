@@ -348,3 +348,112 @@ impl Drop for SleepInhibitor {
         self.release();
     }
 }
+
+/// Returns true if a Stardew Valley or SMAPI process is currently running anywhere on the system.
+pub fn is_stardew_process_running() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("pgrep")
+            .args(["-f", "-i", "StardewModdingAPI|Stardew Valley"])
+            .output()
+        {
+            if out.status.success() {
+                let my_pid = std::process::id().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                return stdout.lines().any(|l| {
+                    let t = l.trim();
+                    !t.is_empty() && t != my_pid
+                });
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let my_pid = std::process::id();
+        let Ok(rd) = std::fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in rd.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid == my_pid {
+                continue;
+            }
+            let p = entry.path();
+            if let Ok(comm) = std::fs::read_to_string(p.join("comm")) {
+                let c = comm.to_lowercase();
+                if c.contains("stardewmoddinga") || c.contains("stardew valley") || c.contains("stardewvalley") {
+                    return true;
+                }
+            }
+            if let Ok(cmd) = std::fs::read(p.join("cmdline")) {
+                let s = String::from_utf8_lossy(&cmd).to_lowercase();
+                if s.contains("stardewmoddingapi") || s.contains("stardew valley") || s.contains("stardewvalley") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        type HANDLE = *mut c_void;
+        type DWORD = u32;
+        type BOOL = i32;
+        const TH32CS_SNAPPROCESS: DWORD = 0x0000_0002;
+        #[repr(C)]
+        struct PROCESSENTRY32W {
+            dw_size: DWORD,
+            cnt_usage: DWORD,
+            th32_process_id: DWORD,
+            th32_default_heap_id: usize,
+            th32_module_id: DWORD,
+            cnt_threads: DWORD,
+            th32_parent_process_id: DWORD,
+            pc_pri_class_base: i32,
+            dw_flags: DWORD,
+            sz_exe_file: [u16; 260],
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateToolhelp32Snapshot(dw_flags: DWORD, th32_process_id: DWORD) -> HANDLE;
+            fn Process32FirstW(h_snapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+            fn Process32NextW(h_snapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+            fn CloseHandle(h_object: HANDLE) -> BOOL;
+        }
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap as isize == -1 {
+                return false;
+            }
+            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+            pe.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as DWORD;
+            let mut found = false;
+            if Process32FirstW(snap, &mut pe) != 0 {
+                loop {
+                    let len = pe.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(260);
+                    let name = String::from_utf16_lossy(&pe.sz_exe_file[..len]).to_lowercase();
+                    if name == "stardew valley.exe"
+                        || name == "stardewmoddingapi.exe"
+                        || name == "stardewvalley.exe"
+                    {
+                        found = true;
+                        break;
+                    }
+                    if Process32NextW(snap, &mut pe) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            found
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        false
+    }
+}

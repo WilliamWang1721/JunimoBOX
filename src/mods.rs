@@ -566,8 +566,153 @@ pub fn find_nexus_id_for_mod(mods: &[ModEntry], query: &str) -> Option<u64> {
         .and_then(|m| m.nexus_id)
 }
 
+/// Moves a mod directory to the OS Trash / Recycle Bin, falling back to `remove_dir_all`
+/// only when moving to Trash is unavailable or fails.
+pub fn move_to_trash(path: &Path) -> io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let trash_dir = PathBuf::from(home).join(".Trash");
+            if trash_dir.is_dir() {
+                let base = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "mod".to_string());
+                let mut dst = trash_dir.join(&base);
+                if dst.exists() {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    dst = trash_dir.join(format!("{base}_{ts}_{}", crate::util::next_unique_seq()));
+                }
+                if fs::rename(path, &dst).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(p_str) = path.to_str() {
+            if let Ok(st) = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    r#"tell application "Finder" to delete (POSIX file (item 1 of argv) as alias)"#,
+                    "-e",
+                    "end run",
+                    "--",
+                    p_str,
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                if st.success() && !path.exists() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if windows_recycle_bin(path) && !path.exists() {
+            return Ok(());
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(st) = std::process::Command::new("gio")
+            .arg("trash")
+            .arg(path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+        {
+            if st.success() && !path.exists() {
+                return Ok(());
+            }
+        }
+        let trash_root = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+            .map(|d| d.join("Trash"));
+        if let Some(root) = trash_root {
+            let files_dir = root.join("files");
+            let info_dir = root.join("info");
+            if fs::create_dir_all(&files_dir).is_ok() && fs::create_dir_all(&info_dir).is_ok() {
+                let base = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "mod".to_string());
+                let mut name = base.clone();
+                let mut dst = files_dir.join(&name);
+                if dst.exists() {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    name = format!("{base}_{ts}_{}", crate::util::next_unique_seq());
+                    dst = files_dir.join(&name);
+                }
+                if fs::rename(path, &dst).is_ok() {
+                    let info = format!(
+                        "[Trash Info]\nPath={}\nDeletionDate=1970-01-01T00:00:00\n",
+                        path.to_string_lossy()
+                    );
+                    let _ = fs::write(info_dir.join(format!("{name}.trashinfo")), info);
+                    return Ok(());
+                }
+            }
+        }
+    }
+    fs::remove_dir_all(path)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_recycle_bin(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct SHFILEOPSTRUCTW {
+        hwnd: *mut std::ffi::c_void,
+        w_func: u32,
+        p_from: *const u16,
+        p_to: *const u16,
+        f_flags: u16,
+        f_any_operations_aborted: i32,
+        h_name_mappings: *mut std::ffi::c_void,
+        lpsz_progress_title: *const u16,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHFileOperationW(lp_file_op: *mut SHFILEOPSTRUCTW) -> i32;
+    }
+    const FO_DELETE: u32 = 3;
+    const FOF_SILENT: u16 = 0x0004;
+    const FOF_NOCONFIRMATION: u16 = 0x0010;
+    const FOF_ALLOWUNDO: u16 = 0x0040;
+    const FOF_NOERRORUI: u16 = 0x0400;
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    wide.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        w_func: FO_DELETE,
+        p_from: wide.as_ptr(),
+        p_to: std::ptr::null(),
+        f_flags: FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI,
+        f_any_operations_aborted: 0,
+        h_name_mappings: std::ptr::null_mut(),
+        lpsz_progress_title: std::ptr::null(),
+    };
+    unsafe { SHFileOperationW(&mut op) == 0 && op.f_any_operations_aborted == 0 }
+}
+
 pub fn delete_mod(entry: &ModEntry) -> io::Result<()> {
-    fs::remove_dir_all(&entry.path)
+    move_to_trash(&entry.path)
 }
 
 pub fn install_zip(zip_path: &Path, mods_dir: &Path) -> Result<String, String> {

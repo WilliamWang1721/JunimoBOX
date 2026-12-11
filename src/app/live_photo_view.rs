@@ -33,15 +33,16 @@ impl JunimoApp {
                     pixel_badge(
                         ui,
                         &format!(
-                            "● 已连接 · 快捷键 {}",
+                            "{} {}",
+                            i18n::localize_str("● 已连接 · 快捷键"),
                             if self.config.enable_companion_live_photo {
-                                self.config.live_photo_hotkey.as_str()
+                                std::borrow::Cow::Borrowed(self.config.live_photo_hotkey.as_str())
                             } else {
-                                "已关闭"
+                                i18n::localize_str("已关闭")
                             }
                         ),
                         JUNIMO_SOFT,
-                        JUNIMO_GREEN,
+                        JUNIMO_LO,
                     );
                 } else if self.companion.connected {
                     pixel_badge(ui, "游戏在标题界面 · 请先载入存档", HONEY_SOFT, WOOD_DARK);
@@ -120,7 +121,7 @@ impl JunimoApp {
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("游戏画面正在同步倒计时 / 录制中，无需切出游戏")
+                        RichText::new(i18n::localize_str("游戏画面正在同步倒计时 / 录制中，无需切出游戏").as_ref())
                             .size(12.0)
                             .color(INK_MUTED),
                     );
@@ -128,23 +129,17 @@ impl JunimoApp {
                     let mode_cta = match self.config.live_photo_trigger_mode {
                         LivePhotoTriggerMode::StartAfterCountdown => {
                             if self.config.live_photo_countdown_sec > 0.05 {
-                                format!(
-                                    "🎬 开始 {:.0}s 倒计时 → 录制 {:.1}s",
-                                    self.config.live_photo_countdown_sec,
-                                    self.config.live_photo_duration_sec
-                                )
+                                i18n::localize_str("🎬 开始 {cd}s 倒计时 → 录制 {dur}s")
+                                    .replace("{cd}", &format!("{:.0}", self.config.live_photo_countdown_sec))
+                                    .replace("{dur}", &format!("{:.1}", self.config.live_photo_duration_sec))
                             } else {
-                                format!(
-                                    "🎬 立即开始录制 {:.1}s 实况",
-                                    self.config.live_photo_duration_sec
-                                )
+                                i18n::localize_str("🎬 立即开始录制 {dur}s 实况")
+                                    .replace("{dur}", &format!("{:.1}", self.config.live_photo_duration_sec))
                             }
                         }
                         LivePhotoTriggerMode::StopAtCountdown => {
-                            format!(
-                                "🎬 立即录制并在 {:.0}s 倒计时结束时定格",
-                                self.config.live_photo_countdown_sec.max(1.0)
-                            )
+                            i18n::localize_str("🎬 立即录制并在 {cd}s 倒计时结束时定格")
+                                .replace("{cd}", &format!("{:.0}", self.config.live_photo_countdown_sec.max(1.0)))
                         }
                     };
                     let btn_style = if is_live && !is_exporting {
@@ -164,7 +159,7 @@ impl JunimoApp {
                     if self.config.enable_companion_live_photo {
                         pixel_badge(
                             ui,
-                            &format!("游戏内按 {} 也可直接触发", self.config.live_photo_hotkey),
+                            &i18n::localize_str("游戏内按 {key} 也可直接触发").replace("{key}", &self.config.live_photo_hotkey),
                             HONEY_SOFT,
                             WOOD_DARK,
                         );
@@ -231,16 +226,19 @@ impl JunimoApp {
                 }
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(format!(
-                        "素材规格：{}×{} · {} fps · 共 {} 帧（切换边框或格式后可直接点右上角「重新导出」，无需重拍）",
-                        res.job.width, res.job.height, res.job.fps, res.job.frame_count
-                    ))
+                    RichText::new(
+                        i18n::localize_str("素材规格：{w}×{h} · {fps} fps · 共 {n} 帧（切换边框或格式后可直接点右上角「重新导出」，无需重拍）")
+                            .replace("{w}", &res.job.width.to_string())
+                            .replace("{h}", &res.job.height.to_string())
+                            .replace("{fps}", &res.job.fps.to_string())
+                            .replace("{n}", &res.job.frame_count.to_string()),
+                    )
                     .size(11.0)
                     .color(INK_MUTED),
                 );
             } else {
                 ui.label(
-                    RichText::new("尚未生成实况成品。拍摄完成后将自动按导出配置生成文件，并展示在这里方便一键定位或换格式重导。")
+                    RichText::new(i18n::localize_str("尚未生成实况成品。拍摄完成后将自动按导出配置生成文件，并展示在这里方便一键定位或换格式重导。").as_ref())
                         .size(12.0)
                         .color(INK_MUTED),
                 );
@@ -320,7 +318,7 @@ impl JunimoApp {
         p.text(
             pill_rect.center(),
             Align2::CENTER_CENTER,
-            top_pill.0,
+            i18n::localize_str(top_pill.0).as_ref(),
             FontId::new(12.0, FontFamily::Proportional),
             top_pill.1,
         );
@@ -329,7 +327,7 @@ impl JunimoApp {
             "{} FPS · {:.1}s · {}",
             self.config.live_photo_fps,
             self.config.live_photo_duration_sec,
-            if self.config.live_photo_hide_hud { "纯净无UI" } else { "含游戏UI" }
+            i18n::localize_str(if self.config.live_photo_hide_hud { "纯净无UI" } else { "含游戏UI" })
         );
         let spec_rect = Rect::from_min_size(Pos2::new(rr - 188.0, rt + 4.0), Vec2::new(182.0, 24.0));
         p.rect_filled(spec_rect, 4.0, Color32::from_rgba_unmultiplied(24, 12, 8, 200));
@@ -359,11 +357,11 @@ impl JunimoApp {
             p.text(
                 inner.center() + Vec2::new(0.0, 28.0),
                 Align2::CENTER_CENTER,
-                if is_stop_mode {
+                i18n::localize_str(if is_stop_mode {
                     "正在录制 · 倒计时结束自动定格停止"
                 } else {
                     "游戏界面已同步倒计时 · 归零后自动开始录制"
-                },
+                }).as_ref(),
                 FontId::new(13.5, FontFamily::Proportional),
                 Color32::from_rgb(255, 242, 214),
             );
@@ -389,7 +387,7 @@ impl JunimoApp {
             p.text(
                 inner.center() + Vec2::new(0.0, 22.0),
                 Align2::CENTER_CENTER,
-                format!("正在采集游戏实况画面 · 已捕获 {} 帧", self.live_photo_status.captured_frames),
+                i18n::localize_str("正在采集游戏实况画面 · 已捕获 {n} 帧").replace("{n}", &self.live_photo_status.captured_frames.to_string()),
                 FontId::new(13.0, FontFamily::Proportional),
                 Color32::from_rgb(255, 232, 228),
             );
@@ -405,11 +403,11 @@ impl JunimoApp {
             p.text(
                 inner.center() + Vec2::new(0.0, 32.0),
                 Align2::CENTER_CENTER,
-                if is_exporting {
+                i18n::localize_str(if is_exporting {
                     "正在封装多端实况照片并叠加边框…"
                 } else {
                     "伴生 MOD 正在落盘实况帧序列…"
-                },
+                }).as_ref(),
                 FontId::new(13.5, FontFamily::Proportional),
                 Color32::from_rgb(255, 240, 206),
             );
@@ -419,17 +417,15 @@ impl JunimoApp {
             p.text(
                 inner.center() + Vec2::new(0.0, 16.0),
                 Align2::CENTER_CENTER,
-                "准备就绪 · 捕获星露谷鲜活瞬间",
+                i18n::localize_str("准备就绪 · 捕获星露谷鲜活瞬间").as_ref(),
                 FontId::new(15.5, FontFamily::Proportional),
                 Color32::from_rgb(255, 244, 218),
             );
             p.text(
                 inner.center() + Vec2::new(0.0, 40.0),
                 Align2::CENTER_CENTER,
-                format!(
-                    "点击下方按钮或在游戏内按 {}，游戏画面将同步倒计时",
-                    self.config.live_photo_hotkey
-                ),
+                i18n::localize_str("点击下方按钮或在游戏内按 {key}，游戏画面将同步倒计时")
+                    .replace("{key}", &self.config.live_photo_hotkey),
                 FontId::new(12.0, FontFamily::Proportional),
                 Color32::from_rgb(218, 192, 152),
             );
@@ -477,21 +473,21 @@ impl JunimoApp {
                     p.text(
                         Pos2::new(r.left() + 10.0, r.top() + 19.0),
                         Align2::LEFT_CENTER,
-                        title,
+                        i18n::localize_str(title).as_ref(),
                         FontId::new(12.5, FontFamily::Proportional),
-                        if active { JUNIMO_GREEN } else { INK_PRIMARY },
+                        if active { JUNIMO_LO } else { INK_PRIMARY },
                     );
                     p.text(
                         Pos2::new(r.left() + 10.0, r.top() + 40.0),
                         Align2::LEFT_CENTER,
-                        timeline,
+                        i18n::localize_str(timeline).as_ref(),
                         FontId::new(11.5, FontFamily::Proportional),
                         if active { WOOD_DARK } else { INK_MUTED },
                     );
                     p.text(
                         Pos2::new(r.left() + 10.0, r.top() + 58.0),
                         Align2::LEFT_CENTER,
-                        desc,
+                        i18n::localize_str(desc).as_ref(),
                         FontId::new(10.5, FontFamily::Proportional),
                         INK_MUTED,
                     );
@@ -506,7 +502,7 @@ impl JunimoApp {
 
             // Countdown seconds
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("倒计时秒数：").size(12.5).color(INK_PRIMARY));
+                ui.label(RichText::new(i18n::localize_str("倒计时秒数：").as_ref()).size(12.5).color(INK_PRIMARY));
                 for sec in [0.0f32, 2.0, 3.0, 5.0, 8.0] {
                     let sel = (self.config.live_photo_countdown_sec - sec).abs() < 0.05;
                     let lbl = if sec == 0.0 { "无倒计时".to_string() } else { format!("{sec:.0}s") };
@@ -525,12 +521,12 @@ impl JunimoApp {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("精细调节：").size(11.5).color(INK_MUTED));
+                ui.label(RichText::new(i18n::localize_str("精细调节：").as_ref()).size(11.5).color(INK_MUTED));
                 let resp = ui.add_enabled(
                     !is_busy,
                     egui::Slider::new(&mut self.config.live_photo_countdown_sec, 0.0..=15.0)
                         .step_by(1.0)
-                        .suffix(" 秒"),
+                        .suffix(i18n::localize_str(" 秒").as_ref()),
                 );
                 if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                     config_changed = true;
@@ -541,7 +537,7 @@ impl JunimoApp {
 
             // Recording duration seconds
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("录制时长：").size(12.5).color(INK_PRIMARY));
+                ui.label(RichText::new(i18n::localize_str("录制时长：").as_ref()).size(12.5).color(INK_PRIMARY));
                 for sec in [1.5f32, 3.0, 5.0, 8.0, 10.0] {
                     let sel = (self.config.live_photo_duration_sec - sec).abs() < 0.05;
                     if pixel_chip_button(
@@ -559,12 +555,12 @@ impl JunimoApp {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("精细调节：").size(11.5).color(INK_MUTED));
+                ui.label(RichText::new(i18n::localize_str("精细调节：").as_ref()).size(11.5).color(INK_MUTED));
                 let resp = ui.add_enabled(
                     !is_busy,
                     egui::Slider::new(&mut self.config.live_photo_duration_sec, 1.0..=15.0)
                         .step_by(0.5)
-                        .suffix(" 秒"),
+                        .suffix(i18n::localize_str(" 秒").as_ref()),
                 );
                 if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
                     config_changed = true;
@@ -575,7 +571,7 @@ impl JunimoApp {
 
             // FPS & Hide HUD
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("帧率：").size(12.5).color(INK_PRIMARY));
+                ui.label(RichText::new(i18n::localize_str("帧率：").as_ref()).size(12.5).color(INK_PRIMARY));
                 for fps in [15u8, 20, 24] {
                     let sel = self.config.live_photo_fps == fps;
                     if pixel_chip_button(
@@ -591,7 +587,7 @@ impl JunimoApp {
                     }
                 }
                 ui.add_space(8.0);
-                ui.label(RichText::new("纯净无 UI：").size(12.5).color(INK_PRIMARY));
+                ui.label(RichText::new(i18n::localize_str("纯净无 UI：").as_ref()).size(12.5).color(INK_PRIMARY));
                 if toggle_switch(ui, self.config.live_photo_hide_hud).clicked() && !is_busy {
                     self.config.live_photo_hide_hud = !self.config.live_photo_hide_hud;
                     config_changed = true;
@@ -646,13 +642,13 @@ impl JunimoApp {
             if !self.live_photo_use_custom_export {
                 pixel_badge(
                     ui,
-                    &format!("当前默认：{}", self.config.live_photo_default_format.label()),
+                    &format!("{}{}", i18n::localize_str("当前默认："), i18n::localize_str(self.config.live_photo_default_format.label())),
                     JUNIMO_SOFT,
-                    JUNIMO_GREEN,
+                    JUNIMO_LO,
                 );
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("可在「系统设置 → 伴生 MOD」修改全局默认格式，或点上方「自定义本次导出格式」临时多选。")
+                    RichText::new(i18n::localize_str("可在「系统设置 → 伴生 MOD」修改全局默认格式，或点上方「自定义本次导出格式」临时多选。").as_ref())
                         .size(11.0)
                         .color(INK_MUTED),
                 );
@@ -693,7 +689,7 @@ impl JunimoApp {
             // Brand frame toggle & caption
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("为 Live 图片叠加 JunimoBOX 像素木框：")
+                    RichText::new(i18n::localize_str("为 Live 图片叠加 JunimoBOX 像素木框：").as_ref())
                         .size(12.5)
                         .color(INK_PRIMARY),
                 );
@@ -712,7 +708,7 @@ impl JunimoApp {
                     .map(|p| p.is_file())
                     .unwrap_or(false);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("边框来源：").size(12.0).color(INK_MUTED));
+                    ui.label(RichText::new(i18n::localize_str("边框来源：").as_ref()).size(12.0).color(INK_MUTED));
                     if pixel_chip_button(
                         ui,
                         "默认 JunimoBOX 木框",
@@ -731,8 +727,8 @@ impl JunimoApp {
                     .clicked()
                     {
                         if let Some(file) = rfd::FileDialog::new()
-                            .set_title("选择透明镂空 PNG 边框图片")
-                            .add_filter("PNG 边框图", &["png"])
+                            .set_title(i18n::localize_str("选择透明镂空 PNG 边框图片").as_ref())
+                            .add_filter(i18n::localize_str("PNG 边框图").as_ref(), &["png"])
                             .pick_file()
                         {
                             self.config.live_photo_custom_frame_path = Some(file);
@@ -744,9 +740,9 @@ impl JunimoApp {
                     let fname = cf.file_name().and_then(|n| n.to_str()).unwrap_or("custom_frame.png");
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        pixel_badge(ui, &format!("已导入：{fname}"), HONEY_SOFT, WOOD_DARK);
+                        pixel_badge(ui, &format!("{}{fname}", i18n::localize_str("已导入：")), HONEY_SOFT, WOOD_DARK);
                         ui.label(
-                            RichText::new("将按画面尺寸自动适配并叠加到静态图与实况视频")
+                            RichText::new(i18n::localize_str("将按画面尺寸自动适配并叠加到静态图与实况视频").as_ref())
                                 .size(11.0)
                                 .color(INK_MUTED),
                         );
@@ -754,11 +750,11 @@ impl JunimoApp {
                 } else {
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("边框底栏文字：").size(12.0).color(INK_MUTED));
+                        ui.label(RichText::new(i18n::localize_str("边框底栏文字：").as_ref()).size(12.0).color(INK_MUTED));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.live_photo_custom_caption)
                                 .desired_width((ui.available_width() - 10.0).max(120.0))
-                                .hint_text("留空自动填游戏日期（如 Y2 FALL D08）"),
+                                .hint_text(i18n::localize_str("留空自动填游戏日期（如 Y2 FALL D08）").as_ref()),
                         );
                     });
                 }
@@ -766,7 +762,7 @@ impl JunimoApp {
 
             ui.add_space(8.0);
             ui.label(
-                RichText::new("提示：iOS 需将同名的 .jpg 与 .mov 一并隔空投送或导入 Apple「照片」即可识别为原生实况；Android 直接传单张 .jpg 即可长按播放。")
+                RichText::new(i18n::localize_str("提示：iOS 需将同名的 .jpg 与 .mov 一并隔空投送或导入 Apple「照片」即可识别为原生实况；Android 直接传单张 .jpg 即可长按播放。").as_ref())
                     .size(11.0)
                     .color(INK_MUTED),
             );
