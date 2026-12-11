@@ -84,6 +84,7 @@ pub struct ModEntry {
     pub search_haystack: String,
     pub has_config_json: bool,
     pub has_previewable_skins: bool,
+    pub modified_unix: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -374,6 +375,12 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
 
         let enabled = !dir_name.starts_with('.');
         let display_fallback = dir_name.trim_start_matches('.').to_string();
+        let modified_unix = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
 
         let mut manifests = Vec::new();
         collect_manifests(&path, 0, &mut manifests);
@@ -401,6 +408,7 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
                 is_unmatched_translation: false,
                 has_config_json,
                 has_previewable_skins,
+                modified_unix,
             });
             continue;
         }
@@ -467,6 +475,7 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
             is_unmatched_translation: false,
             has_config_json,
             has_previewable_skins,
+            modified_unix,
         });
     }
 
@@ -1440,6 +1449,7 @@ mod tests {
             search_haystack: String::new(),
             has_config_json: false,
             has_previewable_skins: false,
+            modified_unix: 0,
         }];
         recompute_missing_deps(&mut mods);
         assert_eq!(mods[0].missing_deps, vec!["Pathoschild.ContentPatcher"]);

@@ -227,8 +227,14 @@ impl JunimoApp {
     pub(super) fn render_home_bento_view(&mut self, ui: &mut egui::Ui) {
         let time = ui.input(|i| i.time) as f32;
         let focused = ui.input(|i| i.focused);
+        let needs_fast_repaint = focused
+            && (self.smapi_proc.is_some()
+                || self.home_edit_mode
+                || self.live_photo_status.is_busy()
+                || !self.nexus_stage.is_empty()
+                || self.view_switched_at.elapsed().as_secs_f32() < 0.35);
         ui.ctx()
-            .request_repaint_after(Duration::from_millis(if focused { 60 } else { 1000 }));
+            .request_repaint_after(Duration::from_millis(if needs_fast_repaint { 60 } else { 1000 }));
 
         let is_running = self.smapi_proc.is_some();
         let active_cnt = self.runtime_status.active_mods.len();

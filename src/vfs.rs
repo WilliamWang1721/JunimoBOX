@@ -50,6 +50,8 @@ pub struct VfsSummary {
     pub symlinked_files: usize,
     pub copied_files: usize,
     #[serde(default)]
+    pub symlink_fallback_to_copy: usize,
+    #[serde(default)]
     pub reused_files: usize,
     #[serde(default)]
     pub added_or_updated_files: usize,
@@ -294,6 +296,7 @@ pub fn materialize_vfs_with_options(
         hardlinked_files: 0,
         symlinked_files: 0,
         copied_files: 0,
+        symlink_fallback_to_copy: 0,
         reused_files: 0,
         added_or_updated_files: 0,
         removed_files: 0,
@@ -459,6 +462,7 @@ fn project_symlink_or_copy(
         .map_err(|e| format!("跨卷投影文件失败 ({}): {e}", entry.rel_path))?;
     entry.link_mode = "copy".into();
     summary.copied_files += 1;
+    summary.symlink_fallback_to_copy += 1;
     Ok(())
 }
 

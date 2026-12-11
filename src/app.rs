@@ -221,6 +221,23 @@ enum FilterTab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum ModSortMode {
+    NameAsc,
+    RecentModified,
+    EnabledFirst,
+}
+
+impl ModSortMode {
+    fn label(self) -> &'static str {
+        match self {
+            ModSortMode::NameAsc => "按名称",
+            ModSortMode::RecentModified => "最近修改",
+            ModSortMode::EnabledFirst => "已启用优先",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum EditorSubTab {
     SaveGod,
     ModConfig,
@@ -258,7 +275,7 @@ pub struct JunimoApp {
     important_modal: Option<(String, String, bool)>,
     pending_nxm_after_key: Option<String>,
     expanded_chain_dir: Option<String>,
-    confirm_delete: Option<String>,
+    confirm_delete: Option<(String, Instant)>,
     status_msg: Option<(String, bool)>,
     toast_expires_at: Option<Instant>,
 
@@ -548,6 +565,8 @@ pub struct JunimoApp {
     cmd_history: Vec<String>,
     cmd_history_idx: Option<usize>,
     pending_backpack_shrink: Option<i64>,
+    mod_sort: ModSortMode,
+    vfs_fallback_hint_shown: bool,
     predictor_panel: predictor_panel::PredictorPanelState,
     coop_hub: crate::coop_hub::CoopHubRuntime,
     coop_hub_panel: coop_hub_panel::CoopHubPanelState,
@@ -979,6 +998,8 @@ impl JunimoApp {
             cmd_history: Vec::new(),
             cmd_history_idx: None,
             pending_backpack_shrink: None,
+            mod_sort: ModSortMode::NameAsc,
+            vfs_fallback_hint_shown: false,
             predictor_panel: predictor_panel::PredictorPanelState::default(),
             coop_hub: crate::coop_hub::CoopHubRuntime::load(),
             coop_hub_panel: coop_hub_panel::CoopHubPanelState::default(),
@@ -1301,7 +1322,22 @@ impl JunimoApp {
             self.run_save_backup("启动前备份");
         }
 
-        let isolated_mods_dir = match self.profiles.materialize_active_profile_with_mode(&self.library_dir, self.config.enable_vfs).map(|(dir, sum)| { self.last_vfs_summary = sum; dir }) {
+        let isolated_mods_dir = match self.profiles.materialize_active_profile_with_mode(&self.library_dir, self.config.enable_vfs).map(|(dir, sum)| {
+            if let Some(ref s) = sum {
+                if s.symlink_fallback_to_copy > 0 && !self.vfs_fallback_hint_shown {
+                    self.vfs_fallback_hint_shown = true;
+                    self.set_status(
+                        format!(
+                            "提示：VFS 有 {} 个文件从软链接降级为复制。建议开启 Windows 开发者模式以启用零复制软链接，可大幅加快切换并节省磁盘空间。",
+                            s.symlink_fallback_to_copy
+                        ),
+                        false,
+                    );
+                }
+            }
+            self.last_vfs_summary = sum;
+            dir
+        }) {
             Ok(dir) => dir,
             Err(err) => {
                 self.set_status(err, true);
@@ -3069,6 +3105,7 @@ impl JunimoApp {
                 search_haystack: String::new(),
                 has_config_json: true,
                 has_previewable_skins: false,
+                modified_unix: 0,
             }
         } else {
             self.mod_settings_dir = None;
@@ -4310,6 +4347,13 @@ impl JunimoApp {
     /// Compressed, high-density-content MOD Library with Grid/List mode, Nexus thumbnails, categories,
     /// merged Chinese translations, custom search box, square "查更新" & "添加" buttons, and inline flowchart chain!
     fn render_mods_view(&mut self, ui: &mut egui::Ui) {
+        if let Some((_, armed_at)) = &self.confirm_delete {
+            if armed_at.elapsed() >= Duration::from_secs(5) {
+                self.confirm_delete = None;
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(400));
+            }
+        }
         let (mut total, mut enabled_cnt, mut issue_cnt, mut upd_cnt) = (0usize, 0usize, 0usize, 0usize);
         for m in &self.mods {
             if is_smapi_builtin_mod(m) {
@@ -4806,6 +4850,19 @@ impl JunimoApp {
             {
                 self.filter = FilterTab::Updatable;
             }
+            ui.add_space(8.0);
+            ui.label(RichText::new(i18n::localize_str("排序:").as_ref()).size(12.0).color(INK_MUTED));
+            for mode in [ModSortMode::NameAsc, ModSortMode::RecentModified, ModSortMode::EnabledFirst] {
+                if pixel_chip_button(
+                    ui,
+                    mode.label(),
+                    if self.mod_sort == mode { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
+                )
+                .clicked()
+                {
+                    self.mod_sort = mode;
+                }
+            }
         });
 
         ui.add_space(6.0);
@@ -4929,6 +4986,33 @@ impl JunimoApp {
             })
             .map(|(i, _)| i)
             .collect();
+        let mut filtered = filtered;
+        match self.mod_sort {
+            ModSortMode::NameAsc => {
+                filtered.sort_by(|&a, &b| {
+                    self.mods[a]
+                        .name
+                        .to_lowercase()
+                        .cmp(&self.mods[b].name.to_lowercase())
+                });
+            }
+            ModSortMode::RecentModified => {
+                filtered.sort_by(|&a, &b| {
+                    self.mods[b]
+                        .modified_unix
+                        .cmp(&self.mods[a].modified_unix)
+                        .then_with(|| self.mods[a].name.to_lowercase().cmp(&self.mods[b].name.to_lowercase()))
+                });
+            }
+            ModSortMode::EnabledFirst => {
+                filtered.sort_by(|&a, &b| {
+                    self.mods[b]
+                        .enabled
+                        .cmp(&self.mods[a].enabled)
+                        .then_with(|| self.mods[a].name.to_lowercase().cmp(&self.mods[b].name.to_lowercase()))
+                });
+            }
+        }
 
         // System / Core Framework Mods (placed in discreet bottom collapsible area)
         let framework_indices: Vec<usize> = self
@@ -5209,12 +5293,15 @@ impl JunimoApp {
                                             }
                                         }
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if self.confirm_delete.as_deref() == Some(m.dir_name.as_str()) {
+                                            if self.confirm_delete.as_ref().map(|(d, _)| d.as_str()) == Some(m.dir_name.as_str()) {
+                                                if pixel_chip_button(ui, "×", PixelBtnStyle::Parchment).clicked() {
+                                                    self.confirm_delete = None;
+                                                }
                                                 if pixel_chip_button(ui, "确认", PixelBtnStyle::Red).clicked() {
                                                     action_delete = Some(idx);
                                                 }
                                             } else if pixel_chip_button(ui, "删", PixelBtnStyle::Red).clicked() {
-                                                self.confirm_delete = Some(m.dir_name.clone());
+                                                self.confirm_delete = Some((m.dir_name.clone(), Instant::now()));
                                             }
                                         });
                                     });
@@ -5325,12 +5412,15 @@ impl JunimoApp {
                                     ui.label(RichText::new(format!("v{} · {}", m.version, m.author)).size(12.0).color(INK_MUTED));
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if self.confirm_delete.as_deref() == Some(m.dir_name.as_str()) {
+                                    if self.confirm_delete.as_ref().map(|(d, _)| d.as_str()) == Some(m.dir_name.as_str()) {
+                                        if pixel_chip_button(ui, "×", PixelBtnStyle::Parchment).clicked() {
+                                            self.confirm_delete = None;
+                                        }
                                         if pixel_chip_button(ui, "确认删", PixelBtnStyle::Red).clicked() {
                                             action_delete = Some(idx);
                                         }
                                     } else if pixel_chip_button(ui, "删除", PixelBtnStyle::Red).clicked() {
-                                        self.confirm_delete = Some(m.dir_name.clone());
+                                        self.confirm_delete = Some((m.dir_name.clone(), Instant::now()));
                                     }
                                     if let Some(nid) = m.nexus_id {
                                         if pixel_chip_button(ui, "更新", PixelBtnStyle::Green).clicked() {
@@ -5445,12 +5535,15 @@ impl JunimoApp {
                                                 pixel_badge(ui, "可更新", HONEY_SOFT, WOOD_DARK);
                                             }
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if self.confirm_delete.as_deref() == Some(m.dir_name.as_str()) {
+                                                if self.confirm_delete.as_ref().map(|(d, _)| d.as_str()) == Some(m.dir_name.as_str()) {
+                                                    if pixel_chip_button(ui, "×", PixelBtnStyle::Parchment).clicked() {
+                                                        self.confirm_delete = None;
+                                                    }
                                                     if pixel_chip_button(ui, "确认删", PixelBtnStyle::Red).clicked() {
                                                         action_delete = Some(idx);
                                                     }
                                                 } else if pixel_chip_button(ui, "删除", PixelBtnStyle::Red).clicked() {
-                                                    self.confirm_delete = Some(m.dir_name.clone());
+                                                    self.confirm_delete = Some((m.dir_name.clone(), Instant::now()));
                                                 }
                                                 if pixel_chip_button(ui, "设置", PixelBtnStyle::Wood).clicked() {
                                                     action_mod_settings = Some(m.dir_name.clone());
