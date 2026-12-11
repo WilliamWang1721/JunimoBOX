@@ -1278,6 +1278,9 @@ impl JunimoApp {
                 } else {
                     match validate_api_key(&self.config.nexus_api_key) {
                         Ok(u) => {
+                            self.config.nexus_is_premium = Some(u.is_premium);
+                            self.config.nexus_username = u.name.clone();
+                            self.config.save();
                             let msg = format!(
                                 "{}{}",
                                 t("已验证并保存 Nexus 账号：", "Verified & saved Nexus account: "),

@@ -552,7 +552,7 @@ impl CollectionStore {
                 }
             }
         }
-        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        sessions.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
         let active_session_id = sessions.first().map(|s| s.id.clone());
         Self {
             sessions,
@@ -1728,15 +1728,35 @@ fn install_bundled_item(
 ) -> Result<Vec<String>, String> {
     let root = bundled_root.ok_or_else(|| "缺少合集内置 bundled 目录".to_string())?;
     let clean_rel = bundled_path.replace('\\', "/");
-    let src = root.join(clean_rel.trim_start_matches('/'));
+    let mut safe_rel = PathBuf::new();
+    for comp in Path::new(&clean_rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => safe_rel.push(seg),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(format!("非法合集内置路径（拒绝越权访问）: {bundled_path}"));
+            }
+        }
+    }
+    if safe_rel.as_os_str().is_empty() {
+        return Err(format!("合集内置路径为空: {bundled_path}"));
+    }
+    let src = root.join(&safe_rel);
     if !src.exists() {
         return Err(format!("合集内置路径不存在: {bundled_path}"));
     }
-    if src.is_dir() {
-        let dir = install_folder(&src, library_dir)?;
+    let canon_root = fs::canonicalize(root).map_err(|e| format!("解析 bundled 目录失败: {e}"))?;
+    let canon_src = fs::canonicalize(&src).map_err(|e| format!("解析内置文件路径失败: {e}"))?;
+    if !canon_src.starts_with(&canon_root) {
+        return Err(format!("非法合集内置路径（符号链接越界）: {bundled_path}"));
+    }
+    if canon_src.is_dir() {
+        let dir = install_folder(&canon_src, library_dir)?;
         Ok(vec![dir])
     } else {
-        let dir = install_archive(&src, library_dir)?;
+        let dir = install_archive(&canon_src, library_dir)?;
         Ok(vec![dir])
     }
 }
@@ -1777,23 +1797,36 @@ fn download_file_to(
     let mut buf = [0u8; 32 * 1024];
     let mut got: u64 = 0;
     let mut last_report: u64 = 0;
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("下载中断: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        out.write_all(&buf[..n])
-            .map_err(|e| format!("写入下载文件失败: {e}"))?;
-        got += n as u64;
-        if let Some(cb) = on_progress.as_deref_mut() {
-            if got - last_report >= 128 * 1024 || got == total {
-                last_report = got;
-                cb(got, total);
+    let copy_res: Result<(), String> = (|| {
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| format!("下载中断: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("写入下载文件失败: {e}"))?;
+            got += n as u64;
+            if let Some(cb) = on_progress.as_deref_mut() {
+                if got - last_report >= 128 * 1024 || got == total {
+                    last_report = got;
+                    cb(got, total);
+                }
             }
         }
-    }
+        Ok(())
+    })();
     drop(out);
-    fs::rename(&tmp, dst).map_err(|e| format!("保存下载文件失败: {e}"))?;
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if dst.exists() {
+        let _ = fs::remove_file(dst);
+    }
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("保存下载文件失败: {e}")
+    })?;
     Ok(())
 }
 
@@ -2043,6 +2076,7 @@ mod tests {
             search_haystack: String::new(),
             has_config_json: false,
             has_previewable_skins: false,
+            modified_unix: 0,
         }];
 
         let session = CollectionSession::from_manifest(manifest, &local);
@@ -2062,5 +2096,21 @@ mod tests {
             md5_bytes(b"message digest"),
             "f96b697d7cb7938d525a2f31aaf161d0"
         );
+    }
+
+    #[test]
+    fn install_bundled_item_rejects_path_traversal() {
+        let base = std::env::temp_dir().join(format!("junimobox_bundled_sec_{}", std::process::id()));
+        let bundled = base.join("bundled");
+        let lib = base.join("lib");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&bundled).unwrap();
+        fs::create_dir_all(&lib).unwrap();
+
+        assert!(install_bundled_item(Some(&bundled), "../secret.zip", &lib).is_err());
+        assert!(install_bundled_item(Some(&bundled), "/etc/passwd", &lib).is_err());
+        assert!(install_bundled_item(Some(&bundled), "sub/../../escape", &lib).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

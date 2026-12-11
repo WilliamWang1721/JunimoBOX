@@ -512,7 +512,15 @@ fn clear_readonly_if_needed(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path) {
         let mut perms = meta.permissions();
         if perms.readonly() {
-            perms.set_readonly(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                perms.set_mode(perms.mode() | 0o200);
+            }
+            #[cfg(not(unix))]
+            {
+                perms.set_readonly(false);
+            }
             let _ = fs::set_permissions(path, perms);
         }
     }
@@ -565,7 +573,7 @@ fn strip_top_level_symlinks_safely(profile_mods_dir: &Path) -> Result<(), String
 }
 
 fn prune_empty_dirs_bottom_up(root: &Path, mut dirs: Vec<PathBuf>) {
-    dirs.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
+    dirs.sort_by_key(|b| std::cmp::Reverse(b.as_os_str().len()));
     dirs.dedup();
     for mut cur in dirs {
         while cur != root && cur.starts_with(root) {
@@ -644,8 +652,11 @@ pub fn sync_vfs_overwrite_on_exit(
             } else if meta.is_file() {
                 let key = rel_path.to_lowercase();
                 if let Some(orig) = manifest.entries.get_mut(&key) {
-                    // Check if copied mutable config.json or Overwrite file was modified during gameplay
-                    if orig.link_mode == "copy" {
+                    // Only write back genuinely mutable files (config.json, etc.) or Overwrite layer files,
+                    // never read-only assets that merely fell back to copy mode (e.g. Windows without symlink privileges).
+                    if orig.link_mode == "copy"
+                        && (orig.owner_mod == VFS_OVERWRITE_OWNER || is_mutable_rel_path(&orig.rel_path))
+                    {
                         let cur_mtime = mtime_secs_of(&meta);
                         let cur_size = meta.len();
                         if (cur_mtime > orig.mtime_secs || cur_size != orig.size_bytes)

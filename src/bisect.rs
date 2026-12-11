@@ -34,6 +34,18 @@ struct BisectStepSnapshot {
     current_test_half: Vec<String>,
     current_disabled_half: Vec<String>,
     status: BisectStatus,
+    #[serde(default)]
+    pinned_mods: Vec<String>,
+    #[serde(default)]
+    auto_pin_dependencies: bool,
+    #[serde(default)]
+    initial_suspect_count: usize,
+    #[serde(default = "default_true")]
+    pushed_history: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,6 +327,10 @@ impl BisectSession {
             current_test_half: self.current_test_half.clone(),
             current_disabled_half: self.current_disabled_half.clone(),
             status: self.status.clone(),
+            pinned_mods: self.pinned_mods.clone(),
+            auto_pin_dependencies: self.auto_pin_dependencies,
+            initial_suspect_count: self.initial_suspect_count,
+            pushed_history: true,
         });
 
         self.history.push(BisectRoundRecord {
@@ -325,10 +341,10 @@ impl BisectSession {
         });
 
         if crashed {
-            self.cleared_mods.extend(self.current_disabled_half.drain(..));
+            self.cleared_mods.append(&mut self.current_disabled_half);
             self.suspects = std::mem::take(&mut self.current_test_half);
         } else {
-            self.cleared_mods.extend(self.current_test_half.drain(..));
+            self.cleared_mods.append(&mut self.current_test_half);
             self.suspects = std::mem::take(&mut self.current_disabled_half);
         }
 
@@ -355,18 +371,25 @@ impl BisectSession {
         self.save();
     }
 
-    /// Undo the most recent verdict and restore the exact previous round state.
+    /// Undo the most recent verdict or pinned-pool expansion and restore the exact previous state.
     pub fn undo_last_round(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
-        let _ = self.history.pop();
+        if prev.pushed_history {
+            let _ = self.history.pop();
+        }
         self.round = prev.round;
         self.suspects = prev.suspects;
         self.cleared_mods = prev.cleared_mods;
         self.current_test_half = prev.current_test_half;
         self.current_disabled_half = prev.current_disabled_half;
         self.status = prev.status;
+        self.pinned_mods = prev.pinned_mods;
+        self.auto_pin_dependencies = prev.auto_pin_dependencies;
+        if prev.initial_suspect_count > 0 {
+            self.initial_suspect_count = prev.initial_suspect_count;
+        }
         self.save();
         true
     }
@@ -392,9 +415,13 @@ impl BisectSession {
             current_test_half: self.current_test_half.clone(),
             current_disabled_half: self.current_disabled_half.clone(),
             status: self.status.clone(),
+            pinned_mods: self.pinned_mods.clone(),
+            auto_pin_dependencies: self.auto_pin_dependencies,
+            initial_suspect_count: self.initial_suspect_count,
+            pushed_history: false,
         });
         let mut combined: Vec<String> = std::mem::take(&mut self.pinned_mods);
-        combined.extend(self.suspects.drain(..));
+        combined.append(&mut self.suspects);
         self.auto_pin_dependencies = false;
         self.suspects = combined;
         self.initial_suspect_count = self.suspects.len();
@@ -457,6 +484,7 @@ mod tests {
             search_haystack: String::new(),
             has_config_json: false,
             has_previewable_skins: false,
+            modified_unix: 0,
         }
     }
 
@@ -536,5 +564,34 @@ mod tests {
         assert_eq!(session.suspects, before_suspects);
         assert_eq!(session.round, 1);
         BisectSession::clear_saved();
+    }
+
+    #[test]
+    fn undo_after_include_pinned_restores_pinned_and_preserves_history() {
+        let mods = vec![
+            make_mod("ContentPatcher", "Pathoschild.ContentPatcher", &[], ModCategory::Framework),
+            make_mod("ModA", "A.A", &["Pathoschild.ContentPatcher"], ModCategory::Utility),
+            make_mod("ModB", "B.B", &["Pathoschild.ContentPatcher"], ModCategory::Utility),
+            make_mod("ModC", "C.C", &["Pathoschild.ContentPatcher"], ModCategory::Utility),
+        ];
+        let enabled: Vec<String> = mods.iter().map(|m| m.dir_name.clone()).collect();
+        let mut sess = BisectSession::start("p1".into(), "Default".into(), enabled, &mods, true).unwrap();
+        assert_eq!(sess.pinned_mods, vec!["ContentPatcher".to_string()]);
+        sess.report_verdict(false);
+        assert_eq!(sess.history.len(), 1);
+        let prev_suspects = sess.suspects.clone();
+        let prev_initial = sess.initial_suspect_count;
+
+        sess.include_pinned_in_bisect();
+        assert!(sess.pinned_mods.is_empty());
+        assert!(!sess.auto_pin_dependencies);
+        assert_eq!(sess.history.len(), 1);
+
+        assert!(sess.undo_last_round());
+        assert_eq!(sess.pinned_mods, vec!["ContentPatcher".to_string()]);
+        assert!(sess.auto_pin_dependencies);
+        assert_eq!(sess.suspects, prev_suspects);
+        assert_eq!(sess.initial_suspect_count, prev_initial);
+        assert_eq!(sess.history.len(), 1);
     }
 }

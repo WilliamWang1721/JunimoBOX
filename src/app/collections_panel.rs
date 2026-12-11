@@ -13,8 +13,8 @@ use crate::fomod::{
 use crate::nexus::{nexus_mod_file_download_page, open_url_in_browser, validate_api_key, NxmLink};
 use crate::theme::{
     pixel_badge, pixel_button, pixel_checkbox, pixel_chip_button, pixel_progress_bar,
-    stardew_card, PixelBtnStyle, BERRY_SOFT, BERRY_WARN, GOLD_COIN, HONEY_SOFT, INK_MUTED,
-    INK_PRIMARY, JUNIMO_GREEN, JUNIMO_SOFT, PARCHMENT_BG, PARCHMENT_CARD, PARCHMENT_DIM,
+    stardew_card, PixelBtnStyle, BERRY_LO, BERRY_SOFT, GOLD_COIN, HONEY_SOFT,
+    INK_MUTED, INK_PRIMARY, JUNIMO_GREEN, JUNIMO_SOFT, PARCHMENT_BG, PARCHMENT_CARD, PARCHMENT_DIM,
     WOOD_MID, WOOD_OUTLINE,
 };
 use egui::{Align, Color32, Layout, RichText, Vec2};
@@ -342,7 +342,7 @@ impl JunimoApp {
                                 }
                             }
                         } else {
-                            pixel_badge(ui, "未绑定 Nexus API Key", BERRY_SOFT, BERRY_WARN);
+                            pixel_badge(ui, "未绑定 Nexus API Key", BERRY_SOFT, BERRY_LO);
                             if pixel_chip_button(ui, "去设置绑定", PixelBtnStyle::Parchment).clicked() {
                                 self.view = ActiveView::Guide;
                             }
@@ -747,7 +747,7 @@ impl JunimoApp {
                                         ui,
                                         &format!("本地 v{local_version}"),
                                         BERRY_SOFT,
-                                        BERRY_WARN,
+                                        BERRY_LO,
                                     );
                                 }
                                 LocalMatchKind::None => {}
@@ -859,7 +859,7 @@ impl JunimoApp {
                         });
 
                         if let CollectionItemStatus::Failed(err) = &item.status {
-                            ui.label(RichText::new(err).size(11.5).color(BERRY_WARN));
+                            ui.label(RichText::new(err).size(11.5).color(BERRY_LO));
                         }
                         if let Some(instr) = &item.spec.instructions {
                             if !instr.trim().is_empty() {
@@ -1102,7 +1102,7 @@ impl JunimoApp {
             return;
         };
 
-        let mut close_cancel = false;
+        let mut close_cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut confirm_install = false;
 
         egui::Window::new(crate::i18n::localize_str("FOMOD 组件装配向导").as_ref())
@@ -1326,7 +1326,7 @@ impl JunimoApp {
 
                 if let Some(err) = &modal.error_msg {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(err).size(12.0).color(BERRY_WARN));
+                    ui.label(RichText::new(err).size(12.0).color(BERRY_LO));
                 }
 
                 ui.add_space(8.0);

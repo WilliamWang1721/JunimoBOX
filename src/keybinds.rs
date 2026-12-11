@@ -172,6 +172,7 @@ mod tests {
             search_haystack: String::new(),
             has_config_json: false,
             has_previewable_skins: false,
+            modified_unix: 0,
         };
         let map = scan_all_keybinds(&[entry]);
         assert!(map.get("P").map(|v| v.len()).unwrap_or(0) >= 1);

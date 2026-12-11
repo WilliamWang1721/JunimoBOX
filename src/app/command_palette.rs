@@ -66,7 +66,7 @@ struct PaletteEntry {
     icon: PixelIcon,
     title: String,
     subtitle: String,
-    shortcut: &'static str,
+    shortcut: String,
     score: i32,
     action: PaletteAction,
 }
@@ -135,32 +135,35 @@ impl JunimoApp {
         let prefer_zh = i18n::active_lang().is_chinese();
         let mut out: Vec<PaletteEntry> = Vec::with_capacity(40);
 
-        // 1. Features & Quick Actions
+        // 1. Features & Quick Actions (shortcuts unified with NAV_SHORTCUTS & platform modifier)
         if matches!(filter, PaletteKind::All | PaletteKind::Feature) {
+            let sc_or_empty = |k: &str| if k.is_empty() { String::new() } else { super::shortcut_hint(k) };
             let features: &[(&str, &str, PixelIcon, &'static str, PaletteAction)] = &[
-                ("首页", "Home 仪表盘 磁贴 启动游戏", PixelIcon::Home, "⌘1", PaletteAction::GoView(ActiveView::Home)),
-                ("星露谷百科", "Wiki 词条 搜索 攻略", PixelIcon::Book, "⌘8", PaletteAction::GoView(ActiveView::Wiki)),
-                ("实时看板", "农场看板 Dashboard 运势 天气 村民送礼", PixelIcon::Calendar, "⌘3", PaletteAction::GoView(ActiveView::Dashboard)),
+                ("首页", "Home 仪表盘 磁贴 启动游戏", PixelIcon::Home, "1", PaletteAction::GoView(ActiveView::Home)),
+                ("星露谷百科", "Wiki 词条 搜索 攻略", PixelIcon::Book, "2", PaletteAction::GoView(ActiveView::Wiki)),
+                ("实时看板", "农场看板 Dashboard 运势 天气 村民送礼", PixelIcon::Calendar, "3", PaletteAction::GoView(ActiveView::Dashboard)),
                 ("此刻可做", "农场看板 RightNow 钓鱼 作物 倒计时", PixelIcon::Parsnip, "", PaletteAction::GoView(ActiveView::RightNow)),
                 ("购物清单", "农场看板 ShoppingList 献祭 完美度 清单", PixelIcon::Scroll, "", PaletteAction::GoView(ActiveView::ShoppingList)),
                 ("存档体检", "农场看板 Checkup 完美度 爷爷评价 收益精算", PixelIcon::Heart, "", PaletteAction::GoView(ActiveView::Checkup)),
                 ("种子预测", "农场看板 Predictor 运势 晶球 猪车 垃圾桶", PixelIcon::Sparkle, "", PaletteAction::GoView(ActiveView::Predictor)),
-                ("MOD 库", "Mods 模组管理 启用 禁用 冲突", PixelIcon::Chest, "⌘2", PaletteAction::GoView(ActiveView::Mods)),
+                ("MOD 库", "Mods 模组管理 启用 禁用 冲突", PixelIcon::Chest, "4", PaletteAction::GoView(ActiveView::Mods)),
                 ("MOD 预设方案", "Presets 方案切换 模组包", PixelIcon::Chest, "", PaletteAction::GoModSubTab(1)),
                 ("多语言校验 (I18N)", "翻译检查 汉化 校验", PixelIcon::Book, "", PaletteAction::GoModSubTab(2)),
-                ("联机", "Co-op P2P Tailscale 好友同玩 联机码", PixelIcon::Coop, "⌘4", PaletteAction::GoView(ActiveView::P2p)),
-                ("存档备份", "Backup 快照 恢复 自动备份", PixelIcon::SaveBox, "⌘5", PaletteAction::GoView(ActiveView::Backup)),
-                ("上帝编辑", "Editor 金币 技能 背包 刷物品 实时修改", PixelIcon::Coin, "⌘6", PaletteAction::GoView(ActiveView::Editor)),
+                ("二分排错向导", "Bisect 崩溃定位 二分法 VFS 排错", PixelIcon::Alert, "", PaletteAction::GoModSubTab(3)),
+                ("N 网合集", "Nexus Collections 整合包 FOMOD 队列", PixelIcon::Sparkle, "", PaletteAction::GoModSubTab(4)),
+                ("联机", "Co-op P2P Tailscale 好友同玩 联机码", PixelIcon::Coop, "5", PaletteAction::GoView(ActiveView::P2p)),
+                ("存档备份", "Backup 快照 恢复 自动备份", PixelIcon::SaveBox, "6", PaletteAction::GoView(ActiveView::Backup)),
+                ("上帝编辑", "Editor 金币 技能 背包 刷物品 实时修改", PixelIcon::Coin, "7", PaletteAction::GoView(ActiveView::Editor)),
+                ("延迟摄影与布局", "工具棚 Studio Timelapse 农场全景 摄影", PixelIcon::Camera, "8", PaletteAction::GoView(ActiveView::Studio)),
                 ("Live Photo 实况照片", "工具棚 实况 照片 相框 小红书 导出 截屏", PixelIcon::Sparkle, "", PaletteAction::GoView(ActiveView::LivePhoto)),
                 ("快捷键热力图", "工具棚 Keybinds 按键占用 冲突 热力图", PixelIcon::Keyboard, "", PaletteAction::GoView(ActiveView::Keybinds)),
-                ("延迟摄影与布局", "工具棚 Studio Timelapse 农场全景 摄影", PixelIcon::Camera, "⌘7", PaletteAction::GoView(ActiveView::Studio)),
                 ("排障工具", "工具棚 Tools 日志短链 故障方案 诊断", PixelIcon::Alert, "", PaletteAction::GoView(ActiveView::Tools)),
                 ("SMAPI 终端", "Console 日志 控制台 报错 实时输出", PixelIcon::Keyboard, "", PaletteAction::GoView(ActiveView::SmapiTerminal)),
-                ("系统设置", "Settings 主题 伴生Mod VFS 语言 关于", PixelIcon::Gear, "⌘9", PaletteAction::GoView(ActiveView::Guide)),
-                ("启动星露谷游戏", "Launch Start SMAPI 运行游戏", PixelIcon::Junimo, "⌘↵", PaletteAction::LaunchGame),
-                ("立即备份存档", "Backup Now 快照", PixelIcon::SaveBox, "⌘B", PaletteAction::BackupNow),
-                ("添加 / 导入 Mod", "Install Add Mod 压缩包 Nexus 链接", PixelIcon::Chest, "⌘I", PaletteAction::OpenAddMod),
-                ("后台检查 Mod 更新", "Check Updates 刷新 兼容性", PixelIcon::Sparkle, "⌘R", PaletteAction::CheckUpdates),
+                ("系统设置", "Settings 主题 伴生Mod VFS 语言 关于", PixelIcon::Gear, "9", PaletteAction::GoView(ActiveView::Guide)),
+                ("启动星露谷游戏", "Launch Start SMAPI 运行游戏", PixelIcon::Junimo, "Enter", PaletteAction::LaunchGame),
+                ("立即备份存档", "Backup Now 快照", PixelIcon::SaveBox, "B", PaletteAction::BackupNow),
+                ("添加 / 导入 Mod", "Install Add Mod 压缩包 Nexus 链接", PixelIcon::Chest, "I", PaletteAction::OpenAddMod),
+                ("后台检查 Mod 更新", "Check Updates 刷新 兼容性", PixelIcon::Sparkle, "R", PaletteAction::CheckUpdates),
                 ("常见故障方案库", "Bug Solutions 闪退 白屏 排查", PixelIcon::Alert, "", PaletteAction::OpenBugSolutions),
                 ("解析 smapi.io 网页日志", "Web Log Parser 诊断评分", PixelIcon::Search, "", PaletteAction::OpenWebLogParser),
                 ("自定义首页布局", "Edit Home Layout 拖拽 隐藏 磁贴", PixelIcon::Gear, "", PaletteAction::ToggleHomeEdit),
@@ -174,7 +177,7 @@ impl JunimoApp {
                         icon: *icon,
                         title: i18n::localize_str(title).into_owned(),
                         subtitle: kw.to_string(),
-                        shortcut: sc,
+                        shortcut: sc_or_empty(sc),
                         score: score + if q.is_empty() { 20 } else { 15 },
                         action: act.clone(),
                     });
@@ -210,7 +213,7 @@ impl JunimoApp {
                             m.version,
                             m.author
                         ),
-                        shortcut: "",
+                        shortcut: String::new(),
                         score: score + if m.enabled { 5 } else { 0 },
                         action: PaletteAction::FocusMod(m.name.clone()),
                     });
@@ -250,7 +253,7 @@ impl JunimoApp {
                             npc.npc_key.clone()
                         },
                         subtitle: format!("最爱：{loved_preview}"),
-                        shortcut: "",
+                        shortcut: String::new(),
                         score,
                         action: PaletteAction::OpenVillager {
                             en_key: npc.npc_key.clone(),
@@ -287,7 +290,7 @@ impl JunimoApp {
                             en.to_string()
                         },
                         subtitle: "在星露谷百科中查看物品详情".to_string(),
-                        shortcut: "",
+                        shortcut: String::new(),
                         score: score - 2,
                         action: PaletteAction::OpenWikiPage(wiki_target),
                     });
@@ -310,7 +313,7 @@ impl JunimoApp {
                         icon: PixelIcon::Book,
                         title: (*label).to_string(),
                         subtitle: format!("百科词条 · {page_title}"),
-                        shortcut: "",
+                        shortcut: String::new(),
                         score: score - 4,
                         action: PaletteAction::OpenWikiPage((*page_title).to_string()),
                     });
@@ -329,7 +332,7 @@ impl JunimoApp {
                             } else {
                                 hit.snippet
                             },
-                            shortcut: "",
+                            shortcut: String::new(),
                             score: 65,
                             action: PaletteAction::OpenWikiPage(hit.title),
                         });
@@ -340,7 +343,7 @@ impl JunimoApp {
                     icon: PixelIcon::Search,
                     title: format!("在星露谷百科中搜索「{}」", q_raw.trim()),
                     subtitle: "按回车立即联网检索全部百科源".to_string(),
-                    shortcut: "↵",
+                    shortcut: "↵".to_string(),
                     score: 1,
                     action: PaletteAction::SearchWiki(q_raw.trim().to_string()),
                 });
@@ -594,7 +597,7 @@ impl JunimoApp {
                                             });
                                             if !entry.shortcut.is_empty() {
                                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                    pixel_badge(ui, entry.shortcut, CREAM_CARD, WOOD_DARK);
+                                                    pixel_badge(ui, &entry.shortcut, CREAM_CARD, WOOD_DARK);
                                                 });
                                             }
                                         });

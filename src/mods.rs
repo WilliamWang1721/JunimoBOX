@@ -658,9 +658,32 @@ pub fn move_to_trash(path: &Path) -> io::Result<()> {
                     dst = files_dir.join(&name);
                 }
                 if fs::rename(path, &dst).is_ok() {
+                    let encoded_path: String = path
+                        .to_string_lossy()
+                        .split('/')
+                        .map(crate::util::url_encode)
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    let secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let days = (secs / 86_400) as i64;
+                    let tod = secs % 86_400;
+                    let (hh, mm, ss) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+                    // Civil date from Unix epoch days (Howard Hinnant's algorithm)
+                    let z = days + 719_468;
+                    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+                    let doe = (z - era * 146_097) as u64;
+                    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+                    let y = yoe as i64 + era * 400;
+                    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+                    let mp = (5 * doy + 2) / 153;
+                    let d = doy - (153 * mp + 2) / 5 + 1;
+                    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+                    let y = if m <= 2 { y + 1 } else { y };
                     let info = format!(
-                        "[Trash Info]\nPath={}\nDeletionDate=1970-01-01T00:00:00\n",
-                        path.to_string_lossy()
+                        "[Trash Info]\nPath={encoded_path}\nDeletionDate={y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}\n"
                     );
                     let _ = fs::write(info_dir.join(format!("{name}.trashinfo")), info);
                     return Ok(());
@@ -1150,10 +1173,34 @@ pub fn extract_archive_to_dir(archive_path: &Path, dst_dir: &Path) -> Result<(),
 
 /// Extract archive and check for `fomod/ModuleConfig.xml`; if FOMOD is present, returns `NeedsFomod`
 /// so the caller can either apply collection presets or open the interactive FOMOD wizard.
+fn zip_has_fomod_manifest(archive_path: &Path) -> Option<bool> {
+    let lower = archive_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !lower.ends_with(".zip") {
+        return None;
+    }
+    let file = fs::File::open(archive_path).ok()?;
+    let archive = zip::ZipArchive::new(file).ok()?;
+    for name in archive.file_names() {
+        let norm = name.replace('\\', "/").to_ascii_lowercase();
+        if norm.ends_with("/fomod/moduleconfig.xml") || norm == "fomod/moduleconfig.xml" {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 pub fn install_archive_or_prepare_fomod(
     archive_path: &Path,
     dst_root: &Path,
 ) -> Result<ArchiveInstallOutcome, String> {
+    if zip_has_fomod_manifest(archive_path) == Some(false) {
+        let installed = install_archive(archive_path, dst_root)?;
+        return Ok(ArchiveInstallOutcome::Installed(vec![installed]));
+    }
     let tmp_dir = crate::util::unique_temp_path("junimobox_fomod_chk", "");
     let mut tmp_guard = crate::util::TempPathGuard::new(tmp_dir.clone());
     extract_archive_to_dir(archive_path, &tmp_dir)?;

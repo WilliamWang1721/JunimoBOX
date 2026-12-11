@@ -1246,11 +1246,7 @@ impl JunimoApp {
     fn render_destructive_confirm_modals(&mut self, ctx: &egui::Context) {
         // 1. Batch Delete Confirmation Modal
         if let Some((targets, focus_init)) = self.pending_batch_delete.clone() {
-            let screen = ctx.screen_rect();
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("batch_del_dim")))
-                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 185));
-
-            let mut do_cancel = ctx.input(|i| i.key_pressed(Key::Escape));
+            let mut do_cancel = stardew_modal_backdrop(ctx, "batch_del_dim", 185);
             let mut do_confirm = false;
             let total = targets.len();
             egui::Area::new(egui::Id::new("batch_del_confirm_modal"))
@@ -1348,11 +1344,7 @@ impl JunimoApp {
 
         // 2. Backup Rollback Confirmation Modal
         if let Some((path, fname, is_mod, focus_init)) = self.pending_rollback.clone() {
-            let screen = ctx.screen_rect();
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("rollback_dim")))
-                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 185));
-
-            let mut do_cancel = ctx.input(|i| i.key_pressed(Key::Escape));
+            let mut do_cancel = stardew_modal_backdrop(ctx, "rollback_dim", 185);
             let mut do_confirm = false;
             egui::Area::new(egui::Id::new("rollback_confirm_modal"))
                 .order(egui::Order::Foreground)
@@ -5375,19 +5367,26 @@ impl JunimoApp {
             });
             ui.add_space(6.0);
             if batch_enable || batch_disable {
-                let dirs: Vec<String> = self.selected_mod_dirs.iter().cloned().collect();
-                for d in &dirs {
-                    self.profiles.set_enabled_in_active(d, batch_enable);
+                if self.profiles.is_active_protected() {
+                    self.set_status(
+                        "当前为受保护的合集专属方案，请先点击「一键克隆为自定义方案」后再批量修改",
+                        true,
+                    );
+                } else {
+                    let dirs: Vec<String> = self.selected_mod_dirs.iter().cloned().collect();
+                    for d in &dirs {
+                        self.profiles.set_enabled_in_active(d, batch_enable);
+                    }
+                    self.reload_mods();
+                    self.set_status(
+                        format!(
+                            "{} {} 个 Mod",
+                            if batch_enable { crate::i18n::localize_str("批量启用") } else { crate::i18n::localize_str("批量禁用") },
+                            dirs.len()
+                        ),
+                        false,
+                    );
                 }
-                self.reload_mods();
-                self.set_status(
-                    format!(
-                        "{} {} 个 Mod",
-                        if batch_enable { crate::i18n::localize_str("批量启用") } else { crate::i18n::localize_str("批量禁用") },
-                        dirs.len()
-                    ),
-                    false,
-                );
             } else if batch_delete {
                 let targets: Vec<(String, String)> = self
                     .selected_mod_dirs
@@ -12641,33 +12640,36 @@ impl JunimoApp {
                     }
                     self.smapi_launched_for_bisect = false;
                 }
-                if let Some(sess) = self.bisect_session.as_mut() {
+                let status_msg = self.bisect_session.as_mut().map(|sess| {
                     sess.report_verdict(crashed);
                     match &sess.status {
                         crate::bisect::BisectStatus::CulpritFound { culprit } => {
-                            self.set_status(format!("已精准锁定肇事 Mod：{culprit}"), false);
+                            format!("已精准锁定肇事 Mod：{culprit}")
                         }
-                        crate::bisect::BisectStatus::Testing => {
-                            self.set_status(
-                                format!(
-                                    "已进入第 {} 轮，剩余 {} 个嫌疑 Mod，点击「一键启动本轮测试」继续",
-                                    sess.round,
-                                    sess.suspects.len()
-                                ),
-                                false,
-                            );
-                        }
+                        crate::bisect::BisectStatus::Testing => format!(
+                            "已进入第 {} 轮，剩余 {} 个嫌疑 Mod，点击「一键启动本轮测试」继续",
+                            sess.round,
+                            sess.suspects.len()
+                        ),
                         crate::bisect::BisectStatus::ConflictOrIntermittent => {
-                            self.set_status("未锁定单一肇事 Mod，可撤销上一轮或将前置框架纳入排查", false);
+                            "未锁定单一肇事 Mod，可撤销上一轮或将前置框架纳入排查".to_string()
                         }
                     }
+                });
+                if let Some(msg) = status_msg {
+                    self.set_status(msg, false);
                 }
             }
             bisect_panel::BisectPanelAction::UndoLastRound => {
-                if let Some(sess) = self.bisect_session.as_mut() {
+                let undo_msg = self.bisect_session.as_mut().and_then(|sess| {
                     if sess.undo_last_round() {
-                        self.set_status(format!("已撤销上一轮，回到第 {} 轮", sess.round), false);
+                        Some(format!("已撤销上一轮，回到第 {} 轮", sess.round))
+                    } else {
+                        None
                     }
+                });
+                if let Some(msg) = undo_msg {
+                    self.set_status(msg, false);
                 }
             }
             bisect_panel::BisectPanelAction::SwapTestHalf => {
@@ -12773,15 +12775,38 @@ impl JunimoApp {
             return;
         };
         let restored = sess.restored_enabled_mods(disable_culprit.as_deref());
-        if let Some(prof) = self
+        let target_is_protected = self
             .profiles
             .profiles
-            .iter_mut()
+            .iter()
             .find(|p| p.id == sess.profile_id)
-        {
-            prof.enabled_mods = restored;
-        } else {
-            self.profiles.active_mut().enabled_mods = restored;
+            .map(|p| p.protected)
+            .unwrap_or_else(|| self.profiles.is_active_protected());
+        let mut cloned_protected = false;
+        if target_is_protected && disable_culprit.is_some() {
+            let src_id = if self.profiles.profiles.iter().any(|p| p.id == sess.profile_id) {
+                sess.profile_id.clone()
+            } else {
+                self.profiles.active().id.clone()
+            };
+            if let Some(new_id) = self.profiles.clone_profile(&src_id, None) {
+                if let Some(p) = self.profiles.profiles.iter_mut().find(|p| p.id == new_id) {
+                    p.enabled_mods = restored;
+                }
+                self.profiles.active_profile_id = new_id;
+                cloned_protected = true;
+            }
+        } else if !target_is_protected {
+            if let Some(prof) = self
+                .profiles
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == sess.profile_id)
+            {
+                prof.enabled_mods = restored;
+            } else {
+                self.profiles.active_mut().enabled_mods = restored;
+            }
         }
         self.profiles.save();
 
@@ -12793,7 +12818,14 @@ impl JunimoApp {
         crate::bisect::BisectSession::clear_saved();
         self.reload_mods();
         if let Some(bad) = disable_culprit {
-            self.set_status(format!("已自动恢复原配置，并禁用肇事 Mod「{bad}」"), false);
+            if cloned_protected {
+                self.set_status(
+                    format!("原合集方案受保护：已自动克隆为自定义方案并禁用肇事 Mod「{bad}」"),
+                    false,
+                );
+            } else {
+                self.set_status(format!("已自动恢复原配置，并禁用肇事 Mod「{bad}」"), false);
+            }
         } else {
             self.set_status("已结束二分排错，并完整恢复原方案的 Mod 配置", false);
         }

@@ -7,8 +7,8 @@ use crate::i18n;
 use crate::mods::ModEntry;
 use crate::theme::{
     pixel_badge, pixel_bold_label, pixel_button, pixel_checkbox, pixel_chip_button, stardew_card,
-    stardew_panel, PixelBtnStyle, BERRY_SOFT, BERRY_WARN, HONEY_SOFT, INK_MUTED, INK_PRIMARY,
-    JUNIMO_GREEN, JUNIMO_SOFT, PARCHMENT_CARD, WOOD_MID, WOOD_OUTLINE,
+    stardew_panel, PixelBtnStyle, BERRY_LO, BERRY_SOFT, BERRY_WARN, HONEY_SOFT, INK_MUTED,
+    INK_PRIMARY, JUNIMO_GREEN, JUNIMO_LO, JUNIMO_SOFT, PARCHMENT_CARD, WOOD_MID, WOOD_OUTLINE,
 };
 use egui::{Align, Layout, ProgressBar, RichText, ScrollArea, Ui};
 
@@ -63,10 +63,10 @@ pub fn render_bisect_wizard_panel(
                     );
                 }
                 BisectStatus::CulpritFound { .. } => {
-                    pixel_badge(ui, "已精准锁定肇事 Mod", JUNIMO_SOFT, JUNIMO_GREEN);
+                    pixel_badge(ui, "已精准锁定肇事 Mod", JUNIMO_SOFT, JUNIMO_LO);
                 }
                 BisectStatus::ConflictOrIntermittent => {
-                    pixel_badge(ui, "疑似多 Mod 冲突或偶发崩溃", BERRY_SOFT, BERRY_WARN);
+                    pixel_badge(ui, "疑似多 Mod 冲突或偶发崩溃", BERRY_SOFT, BERRY_LO);
                 }
             }
             if let Some(ms) = sess.last_vfs_elapsed_ms {
@@ -74,7 +74,7 @@ pub fn render_bisect_wizard_panel(
                     ui,
                     &format!("VFS 秒切 {ms}ms"),
                     JUNIMO_SOFT,
-                    JUNIMO_GREEN,
+                    JUNIMO_LO,
                 );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -189,7 +189,7 @@ pub fn render_bisect_wizard_panel(
                     .iter()
                     .find(|m| m.dir_name.eq_ignore_ascii_case(culprit));
                 stardew_card(ui, BERRY_SOFT, BERRY_WARN, |ui| {
-                    pixel_bold_label(ui, "已锁定肇事 Mod！", 15.5, BERRY_WARN);
+                    pixel_bold_label(ui, "已锁定肇事 Mod！", 15.5, BERRY_LO);
                     ui.add_space(4.0);
                     let display_title = meta
                         .map(|m| format!("{}（目录：{} · v{} · 作者：{}）", m.name, m.dir_name, m.version, m.author))
@@ -291,9 +291,9 @@ pub fn render_bisect_wizard_panel(
                 ui.add_space(4.0);
                 for rec in sess.history.iter().rev().take(8) {
                     let (tag, col) = if rec.verdict_crashed {
-                        ("仍崩溃", BERRY_WARN)
+                        ("仍崩溃", BERRY_LO)
                     } else {
-                        ("正常", JUNIMO_GREEN)
+                        ("正常", JUNIMO_LO)
                     };
                     ui.horizontal(|ui| {
                         ui.label(
@@ -339,7 +339,7 @@ fn render_setup_view(
     stardew_panel(ui, |ui| {
         ui.horizontal(|ui| {
             pixel_bold_label(ui, "二分法崩溃定位器（Mod Bisect Wizard）", 16.0, INK_PRIMARY);
-            pixel_badge(ui, "硬核排错杀器 · VFS 驱动", JUNIMO_SOFT, JUNIMO_GREEN);
+            pixel_badge(ui, "硬核排错杀器 · VFS 驱动", JUNIMO_SOFT, JUNIMO_LO);
         });
         ui.add_space(6.0);
         ui.label(
@@ -387,7 +387,7 @@ fn render_setup_view(
                     ui.label(
                         RichText::new("请先配置游戏目录并安装 SMAPI")
                             .size(12.0)
-                            .color(BERRY_WARN),
+                            .color(BERRY_LO),
                     );
                 } else if enabled_mods.len() < 2 {
                     ui.label(
@@ -418,7 +418,7 @@ fn render_half_preview_columns(ui: &mut Ui, sess: &BisectSession, installed_mods
                 ui,
                 &format!("本轮启用嫌疑 ({})", sess.current_test_half.len()),
                 13.0,
-                JUNIMO_GREEN,
+                JUNIMO_LO,
             );
             ui.add_space(4.0);
             ScrollArea::vertical()
