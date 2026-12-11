@@ -344,6 +344,28 @@ pub struct AppConfig {
     pub live_photo_add_frame: bool,
     #[serde(default)]
     pub live_photo_custom_frame_path: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub notify_desktop_enabled: bool,
+    #[serde(default = "default_true")]
+    pub notify_ingame_enabled: bool,
+    #[serde(default = "default_true")]
+    pub notify_crops_and_machines: bool,
+    #[serde(default = "default_shipping_alert_gold")]
+    pub notify_shipping_threshold: i64,
+    #[serde(default = "default_true")]
+    pub notify_late_night_and_vitals: bool,
+    #[serde(default = "default_low_vital_pct")]
+    pub notify_low_vital_pct: i32,
+    #[serde(default = "default_true")]
+    pub notify_tomorrow_preview: bool,
+}
+
+fn default_shipping_alert_gold() -> i64 {
+    10_000
+}
+
+fn default_low_vital_pct() -> i32 {
+    20
 }
 
 

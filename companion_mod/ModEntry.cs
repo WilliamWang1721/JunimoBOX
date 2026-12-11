@@ -1666,6 +1666,14 @@ namespace JunimoBox.Companion
                         case "quick_sleep_exit":
                             _mainThreadQueue.Enqueue(StartQuickSleepAndExit);
                             break;
+                        case "hud_notify":
+                            _mainThreadQueue.Enqueue(() =>
+                            {
+                                if (!Context.IsWorldReady || string.IsNullOrWhiteSpace(req.StringValue)) return;
+                                int msgType = req.IntValue ?? HUDMessage.newQuest_type;
+                                Game1.addHUDMessage(new HUDMessage(req.StringValue, msgType));
+                            });
+                            break;
                         case "set_pause_when_unfocused":
                             _mainThreadQueue.Enqueue(() =>
                             {

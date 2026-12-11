@@ -1601,9 +1601,16 @@ impl CompanionGatewayClient {
                         let _ = evt_tx.send(CompanionEvent::GodEditDone(res));
                     }
                     GatewayRequest::SendCommand(payload) => {
+                        let is_hud_notify = payload.command == "hud_notify";
                         let mut body = serde_json::json!({ "command": payload.command });
                         if let Some(bv) = payload.bool_value {
                             body["boolValue"] = serde_json::json!(bv);
+                        }
+                        if let Some(iv) = payload.int_value {
+                            body["intValue"] = serde_json::json!(iv);
+                        }
+                        if let Some(sv) = &payload.string_value {
+                            body["stringValue"] = serde_json::json!(sv);
                         }
                         let url = format!("{COMPANION_GATEWAY_BASE}/v1/command");
                         match agent.post(&url).send_json(body) {
@@ -1619,21 +1626,27 @@ impl CompanionGatewayClient {
                                         });
                                     }
                                 }
-                                let _ = evt_tx.send(CompanionEvent::CommandDone(Ok("指令已执行".to_string())));
+                                if !is_hud_notify {
+                                    let _ = evt_tx.send(CompanionEvent::CommandDone(Ok("指令已执行".to_string())));
+                                }
                             }
                             Err(ureq::Error::Status(400, resp)) => {
-                                let srv_err = resp
-                                    .into_json::<Value>()
-                                    .ok()
-                                    .and_then(|v| v.get("error").and_then(|x| x.as_str()).map(ToString::to_string))
-                                    .unwrap_or_else(|| "伴生 MOD 版本过旧或拒绝了该指令 (HTTP 400)".to_string());
-                                let _ = evt_tx.send(CompanionEvent::CommandNeedsRepair {
-                                    command: payload.command.clone(),
-                                    detail: srv_err,
-                                });
+                                if !is_hud_notify {
+                                    let srv_err = resp
+                                        .into_json::<Value>()
+                                        .ok()
+                                        .and_then(|v| v.get("error").and_then(|x| x.as_str()).map(ToString::to_string))
+                                        .unwrap_or_else(|| "伴生 MOD 版本过旧或拒绝了该指令 (HTTP 400)".to_string());
+                                    let _ = evt_tx.send(CompanionEvent::CommandNeedsRepair {
+                                        command: payload.command.clone(),
+                                        detail: srv_err,
+                                    });
+                                }
                             }
                             Err(e) => {
-                                let _ = evt_tx.send(CompanionEvent::CommandDone(Err(format!("指令下发失败: {e}"))));
+                                if !is_hud_notify {
+                                    let _ = evt_tx.send(CompanionEvent::CommandDone(Err(format!("指令下发失败: {e}"))));
+                                }
                             }
                         }
                     }
@@ -1833,6 +1846,15 @@ impl CompanionGatewayClient {
             bool_value,
             int_value: None,
             string_value: None,
+        }));
+    }
+
+    pub fn send_hud_notify(&self, message: impl Into<String>, urgent: bool) {
+        let _ = self.req_tx.send(GatewayRequest::SendCommand(UnifiedCommandPayload {
+            command: "hud_notify".to_string(),
+            bool_value: None,
+            int_value: Some(if urgent { 3 } else { 2 }),
+            string_value: Some(message.into()),
         }));
     }
 

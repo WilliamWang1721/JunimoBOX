@@ -100,6 +100,111 @@ impl JunimoApp {
             None => "今日运势 · 明日天气 · 收益 · 村民 · 献祭进度".to_string(),
         };
         page_header_banner(ui, PixelIcon::Sparkle, "游戏实时看板", &subtitle, |ui| {
+            let alerts_on = self.config.notify_desktop_enabled || self.config.notify_ingame_enabled;
+            let alert_btn_txt = format!(
+                "{} ▾",
+                i18n::localize_str(if alerts_on { "提醒: 开" } else { "提醒: 关" })
+            );
+            ui.menu_button(
+                RichText::new(alert_btn_txt)
+                    .size(12.0)
+                    .strong()
+                    .color(if alerts_on { JUNIMO_GREEN } else { INK_MUTED }),
+                |ui| {
+                    ui.set_min_width(300.0);
+                    ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
+                    let mut dirty = false;
+                    pixel_bold_label(ui, "桌面系统通知与游戏内提醒", 13.0, INK_PRIMARY);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if toggle_switch(ui, self.config.notify_desktop_enabled).clicked() {
+                            self.config.notify_desktop_enabled = !self.config.notify_desktop_enabled;
+                            dirty = true;
+                        }
+                        ui.label(RichText::new(i18n::localize_str("桌面系统通知")).size(12.0).color(INK_PRIMARY));
+                        ui.add_space(10.0);
+                        if toggle_switch(ui, self.config.notify_ingame_enabled).clicked() {
+                            self.config.notify_ingame_enabled = !self.config.notify_ingame_enabled;
+                            dirty = true;
+                        }
+                        ui.label(RichText::new(i18n::localize_str("游戏内提醒")).size(12.0).color(INK_PRIMARY));
+                    });
+                    ui.add_space(6.0);
+                    for (flag, lbl) in [
+                        (0u8, "作物待浇水 / 换季枯萎 / 机器完工"),
+                        (1u8, "01:50 快晕倒 / 低血量与体力"),
+                        (2u8, "明日预告（雨天/猪车/生日）"),
+                    ] {
+                        let cur = match flag {
+                            0 => self.config.notify_crops_and_machines,
+                            1 => self.config.notify_late_night_and_vitals,
+                            _ => self.config.notify_tomorrow_preview,
+                        };
+                        ui.horizontal(|ui| {
+                            if toggle_switch(ui, cur).clicked() {
+                                match flag {
+                                    0 => self.config.notify_crops_and_machines = !cur,
+                                    1 => self.config.notify_late_night_and_vitals = !cur,
+                                    _ => self.config.notify_tomorrow_preview = !cur,
+                                }
+                                dirty = true;
+                            }
+                            ui.label(RichText::new(i18n::localize_str(lbl)).size(12.0).color(INK_PRIMARY));
+                        });
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(i18n::localize_str("出货箱满多少提醒：")).size(11.5).color(INK_MUTED));
+                        for (val, lbl) in [(0i64, "关闭"), (5_000, "5千g"), (10_000, "1万g"), (50_000, "5万g"), (100_000, "10万g")] {
+                            let sel = self.config.notify_shipping_threshold == val;
+                            if pixel_chip_button(ui, lbl, if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment }).clicked() {
+                                self.config.notify_shipping_threshold = val;
+                                dirty = true;
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(i18n::localize_str("低血/体力警戒线：")).size(11.5).color(INK_MUTED));
+                        for pct in [15i32, 20, 30] {
+                            let sel = self.config.notify_low_vital_pct == pct;
+                            if pixel_chip_button(ui, &format!("{pct}%"), if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment }).clicked() {
+                                self.config.notify_low_vital_pct = pct;
+                                dirty = true;
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    if pixel_chip_button(ui, "发一条测试通知", PixelBtnStyle::Green).clicked() {
+                        let is_zh = i18n::active_lang().is_chinese();
+                        let (t, b) = if is_zh {
+                            ("通知测试", "桌面系统通知已就绪，挂机或冻结游戏时也会及时提醒。")
+                        } else {
+                            ("Notification Test", "Desktop alerts are active for AFK and frozen-game sessions.")
+                        };
+                        self.notifications.record_alert(if is_zh { "测试" } else { "Test" }, t, b, false);
+                        crate::notifications::send_desktop_notification(t, b, false);
+                        if self.companion.is_live_save_loaded() && self.config.notify_ingame_enabled {
+                            self.companion.send_hud_notify(format!("JunimoBox: {t} — {b}"), false);
+                        }
+                        self.set_status("已发送测试通知", false);
+                    }
+                    if !self.notifications.recent_alerts.is_empty() {
+                        ui.add_space(8.0);
+                        pixel_bold_label(ui, "最近提醒", 12.0, INK_MUTED);
+                        for item in &self.notifications.recent_alerts {
+                            let col = if item.urgent { BERRY_WARN } else { INK_PRIMARY };
+                            ui.label(
+                                RichText::new(format!("{} {} · {}", item.time_label, item.title, item.body))
+                                    .size(11.5)
+                                    .color(col),
+                            );
+                        }
+                    }
+                    if dirty {
+                        self.config.save();
+                    }
+                },
+            );
             let top_lbl = if self.dashboard_always_on_top { "取消置顶" } else { "浮屏置顶" };
             if pixel_chip_button(ui, top_lbl, if self.dashboard_always_on_top { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment })
                 .clicked()
@@ -250,6 +355,9 @@ impl JunimoApp {
             d.today_reminders.join("  ·  ")
         };
         text(&p, rem_r.left_top() + Vec2::new(0.0, 8.0), Align2::LEFT_CENTER, &i18n::localize_str("今日提醒"), 12.0, INK_MUTED, true, None);
+        if !raw.birthday_npcs.is_empty() {
+            text(&p, Pos2::new(rem_r.right() - 2.0, rem_r.top() + 8.0), Align2::RIGHT_CENTER, &i18n::localize_str("查看寿星 →"), 11.5, GOLD_LO, true, None);
+        }
         let g = p.layout(reminders.clone(), egui::FontId::proportional(12.5), INK_PRIMARY, rem_r.width());
         p.galley(rem_r.left_top() + Vec2::new(0.0, 18.0), g, INK_PRIMARY);
         let has_bday = !raw.birthday_npcs.is_empty();
@@ -485,8 +593,8 @@ impl JunimoApp {
                 "同步中…"
             } else {
                 match self.gift_guide.catalog.source {
-                    GiftDataSource::WikiLive | GiftDataSource::WikiDiskCache => "↻ 百科礼物",
-                    GiftDataSource::Builtin => "↻ 同步百科",
+                    GiftDataSource::WikiLive | GiftDataSource::WikiDiskCache => "↻ 同步百科礼物",
+                    GiftDataSource::Builtin => "↻ 同步百科礼物",
                 }
             };
             let sync_tip = self
@@ -501,6 +609,21 @@ impl JunimoApp {
                 self.gift_guide.trigger_sync(&self.config);
             }
         });
+        if raw.owned_items.is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(i18n::localize_str("提示：当前存档快照尚无背包/箱子库存，更新伴生 MOD 后进一次游戏即可自动标出已有礼物。"))
+                        .size(11.5)
+                        .color(INK_MUTED),
+                );
+                if pixel_chip_button(ui, "一键更新伴生 MOD", PixelBtnStyle::Gold).clicked() {
+                    self.config.enable_companion_mod = true;
+                    self.config.save();
+                    self.apply_companion_install_toggle();
+                }
+            });
+        }
         ui.add_space(8.0);
         let q = self.dashboard_npc_search.trim().to_lowercase();
         let mut list: Vec<(&RawNpcInfo, &ResolvedNpcGifts)> = resolved_all
@@ -749,13 +872,13 @@ fn paint_gift_strip(
             if is_zh {
                 format!("{} 包×{}", g.label, g.bag_count)
             } else {
-                format!("{} B×{}", g.label, g.bag_count)
+                format!("{} Bag×{}", g.label, g.bag_count)
             }
         } else if g.chest_count > 0 {
             if is_zh {
                 format!("{} 箱×{}", g.label, g.chest_count)
             } else {
-                format!("{} C×{}", g.label, g.chest_count)
+                format!("{} Box×{}", g.label, g.chest_count)
             }
         } else {
             g.label.clone()

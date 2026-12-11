@@ -476,6 +476,7 @@ pub struct JunimoApp {
     dashboard_only_untalked_npcs: bool,
     dashboard_only_giftable_loved_npcs: bool,
     gift_guide: crate::gift_guide::GiftGuideState,
+    notifications: crate::notifications::NotificationEngine,
     dashboard_always_on_top: bool,
     live_god_time_of_day: i32,
     live_god_qi_gems: i64,
@@ -860,6 +861,7 @@ impl JunimoApp {
             dashboard_only_untalked_npcs: false,
             dashboard_only_giftable_loved_npcs: false,
             gift_guide: crate::gift_guide::GiftGuideState::new(),
+            notifications: crate::notifications::NotificationEngine::new(),
             dashboard_always_on_top: false,
             live_god_time_of_day: 900,
             live_god_qi_gems: 0,
@@ -2422,12 +2424,31 @@ impl JunimoApp {
                             self.live_god_synced_once = true;
                         }
                         self.live_god_freeze_time = state.time_frozen;
+                        let is_zh = i18n::active_lang().is_chinese();
+                        let alerts = self.notifications.evaluate(
+                            &state,
+                            &self.config,
+                            &self.gift_guide.catalog,
+                            is_zh,
+                        );
+                        for ev in alerts {
+                            let t_lbl = format!("{:02}:{:02}", (state.time_of_day / 100) % 24, state.time_of_day % 100);
+                            self.notifications.record_alert(&t_lbl, &ev.title, &ev.body, ev.urgent);
+                            if self.config.notify_desktop_enabled {
+                                crate::notifications::send_desktop_notification(&ev.title, &ev.body, ev.urgent);
+                            }
+                            if self.config.notify_ingame_enabled {
+                                self.companion
+                                    .send_hud_notify(format!("JunimoBox: {} — {}", ev.title, ev.body), ev.urgent);
+                            }
+                        }
                     }
                     ctx.request_repaint();
                 }
                 CompanionEvent::Disconnected => {
                     self.gmcm_connected = false;
                     self.live_god_synced_once = false;
+                    self.notifications.reset();
                 }
                 CompanionEvent::GodEditDone(res) => match res {
                     Ok(msg) => self.set_status(msg, false),
@@ -11667,6 +11688,101 @@ impl JunimoApp {
             if lp_cfg_dirty {
                 self.config.save();
                 self.sync_live_photo_config_to_companion();
+            }
+
+            // Desktop OS notifications & in-game HUD alerts
+            ui.add_space(12.0);
+            let mut notify_dirty = false;
+            ui.horizontal_wrapped(|ui| {
+                pixel_bold_label(ui, "桌面系统通知与游戏内提醒", 13.5, INK_PRIMARY);
+                ui.add_space(6.0);
+                if toggle_switch(ui, self.config.notify_desktop_enabled).clicked() {
+                    self.config.notify_desktop_enabled = !self.config.notify_desktop_enabled;
+                    notify_dirty = true;
+                }
+                ui.label(RichText::new(i18n::localize_str("桌面系统通知")).size(12.0).color(INK_PRIMARY));
+                ui.add_space(8.0);
+                if toggle_switch(ui, self.config.notify_ingame_enabled).clicked() {
+                    self.config.notify_ingame_enabled = !self.config.notify_ingame_enabled;
+                    notify_dirty = true;
+                }
+                ui.label(RichText::new(i18n::localize_str("游戏内提醒")).size(12.0).color(INK_PRIMARY));
+                ui.add_space(8.0);
+                if pixel_chip_button(ui, "测试通知", PixelBtnStyle::Parchment).clicked() {
+                    let is_zh = i18n::active_lang().is_chinese();
+                    let (t, b) = if is_zh {
+                        ("通知测试", "桌面系统通知已就绪，挂机或冻结游戏时也会及时提醒。")
+                    } else {
+                        ("Notification Test", "Desktop alerts are active for AFK and frozen-game sessions.")
+                    };
+                    self.notifications.record_alert(if is_zh { "测试" } else { "Test" }, t, b, false);
+                    crate::notifications::send_desktop_notification(t, b, false);
+                    if self.companion.is_live_save_loaded() && self.config.notify_ingame_enabled {
+                        self.companion.send_hud_notify(format!("JunimoBox: {t} — {b}"), false);
+                    }
+                    self.set_status("已发送测试通知", false);
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if toggle_switch(ui, self.config.notify_crops_and_machines).clicked() {
+                    self.config.notify_crops_and_machines = !self.config.notify_crops_and_machines;
+                    notify_dirty = true;
+                }
+                ui.label(RichText::new(i18n::localize_str("作物待浇水 / 换季枯萎 / 机器完工")).size(12.0).color(INK_PRIMARY));
+                ui.add_space(8.0);
+                if toggle_switch(ui, self.config.notify_late_night_and_vitals).clicked() {
+                    self.config.notify_late_night_and_vitals = !self.config.notify_late_night_and_vitals;
+                    notify_dirty = true;
+                }
+                ui.label(RichText::new(i18n::localize_str("01:50 快晕倒 / 低血量与体力")).size(12.0).color(INK_PRIMARY));
+                ui.add_space(8.0);
+                if toggle_switch(ui, self.config.notify_tomorrow_preview).clicked() {
+                    self.config.notify_tomorrow_preview = !self.config.notify_tomorrow_preview;
+                    notify_dirty = true;
+                }
+                ui.label(RichText::new(i18n::localize_str("明日预告（雨天/猪车/生日）")).size(12.0).color(INK_PRIMARY));
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(i18n::localize_str("出货箱满多少提醒：")).size(12.0).color(INK_MUTED));
+                for (val, lbl) in [
+                    (0i64, "关闭"),
+                    (5_000, "5千g"),
+                    (10_000, "1万g"),
+                    (50_000, "5万g"),
+                    (100_000, "10万g"),
+                ] {
+                    let sel = self.config.notify_shipping_threshold == val;
+                    if pixel_chip_button(
+                        ui,
+                        lbl,
+                        if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
+                    )
+                    .clicked()
+                    {
+                        self.config.notify_shipping_threshold = val;
+                        notify_dirty = true;
+                    }
+                }
+                ui.add_space(10.0);
+                ui.label(RichText::new(i18n::localize_str("低血/体力警戒线：")).size(12.0).color(INK_MUTED));
+                for pct in [15i32, 20, 30] {
+                    let sel = self.config.notify_low_vital_pct == pct;
+                    if pixel_chip_button(
+                        ui,
+                        &format!("{pct}%"),
+                        if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
+                    )
+                    .clicked()
+                    {
+                        self.config.notify_low_vital_pct = pct;
+                        notify_dirty = true;
+                    }
+                }
+            });
+            if notify_dirty {
+                self.config.save();
             }
         });
     }
