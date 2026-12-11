@@ -115,3 +115,28 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 }
+
+#[cfg(test)]
+mod slimmer_tests {
+    use super::slim_stardew_save;
+    use std::fs;
+
+    #[test]
+    fn preserves_nil_items_and_multiline_text() {
+        let dir = crate::util::unique_temp_path("junimobox_slimmer_test", "dir");
+        let _g = crate::util::TempPathGuard::new(dir.clone());
+        let saves_root = dir.join("Saves");
+        let save_dir = saves_root.join("TestFarm_123");
+        let bkp = dir.join("bkp");
+        fs::create_dir_all(&save_dir).unwrap();
+        fs::create_dir_all(&bkp).unwrap();
+        let main = save_dir.join("TestFarm_123");
+        let xml = "<SaveGame>\n  <items>\n    <Item xsi:nil=\"true\" />\n    <Item><name>Axe</name></Item>\n  </items>\n  <mail>Line 1\nLine 2</mail>\n</SaveGame>";
+        fs::write(&main, xml).unwrap();
+        slim_stardew_save(&saves_root, "TestFarm_123", &bkp, &crate::config::BackupSettings::default()).unwrap();
+        let out = fs::read_to_string(&main).unwrap();
+        assert!(out.contains("<Item xsi:nil=\"true\" />"));
+        assert!(out.contains("<mail>Line 1\nLine 2</mail>"));
+        assert!(!out.contains(">\n  <"));
+    }
+}

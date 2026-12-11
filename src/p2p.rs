@@ -1462,7 +1462,7 @@ fn run_coop_worker(
                                     }
                                     let got = entry.2 as usize;
                                     let ratio = (got as f32 / entry.1 as f32).clamp(0.0, 1.0);
-                                    if got % 8 == 0 || got == entry.1 as usize {
+                                    if got.is_multiple_of(8) || got == entry.1 as usize {
                                         let _ = tx.send(P2pEvent::ModTransferProgress {
                                             peer: from,
                                             mod_name: entry.0.clone(),

@@ -143,7 +143,26 @@ pub fn is_newer_version(latest: &str, current: &str) -> bool {
     match (a_pre, b_pre) {
         (None, Some(_)) => true,
         (Some(_), None) => false,
-        (Some(ap), Some(bp)) => ap > bp,
+        (Some(ap), Some(bp)) => {
+            let mut ai = ap.split('.');
+            let mut bi = bp.split('.');
+            loop {
+                match (ai.next(), bi.next()) {
+                    (Some(x), Some(y)) => {
+                        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                            (Ok(xn), Ok(yn)) => xn.cmp(&yn),
+                            _ => x.cmp(y),
+                        };
+                        if ord != std::cmp::Ordering::Equal {
+                            return ord == std::cmp::Ordering::Greater;
+                        }
+                    }
+                    (Some(_), None) => return true,
+                    (None, Some(_)) => return false,
+                    (None, None) => return false,
+                }
+            }
+        }
         (None, None) => false,
     }
 }
@@ -475,5 +494,20 @@ impl Drop for SmapiProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod semver_tests {
+    use super::is_newer_version;
+
+    #[test]
+    fn semver_prerelease_comparison() {
+        assert!(is_newer_version("4.1.0", "4.1.0-beta.1"));
+        assert!(!is_newer_version("4.1.0-beta.1", "4.1.0"));
+        assert!(is_newer_version("4.1.0-beta.10", "4.1.0-beta.2"));
+        assert!(!is_newer_version("4.1.0-beta.2", "4.1.0-beta.10"));
+        assert!(!is_newer_version("4.1.0", "4.1.0"));
+        assert!(is_newer_version("4.2.0-alpha.1", "4.1.9"));
     }
 }

@@ -9,17 +9,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Determines whether recording starts or stops when the countdown hits zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LivePhotoTriggerMode {
+    #[default]
     StartAfterCountdown,
     StopAtCountdown,
-}
-
-impl Default for LivePhotoTriggerMode {
-    fn default() -> Self {
-        Self::StartAfterCountdown
-    }
 }
 
 impl LivePhotoTriggerMode {
@@ -39,19 +34,14 @@ impl LivePhotoTriggerMode {
 }
 
 /// Default export preset configured in System Settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LivePhotoDefaultFormat {
+    #[default]
     AllPlatforms,
     IosLivePhoto,
     AndroidMotionPhoto,
     DesktopMp4,
-}
-
-impl Default for LivePhotoDefaultFormat {
-    fn default() -> Self {
-        Self::AllPlatforms
-    }
 }
 
 impl LivePhotoDefaultFormat {

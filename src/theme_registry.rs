@@ -351,4 +351,26 @@ mod tests {
         };
         assert!(validate_manifest(&bad_id, None).is_err());
     }
+
+    #[test]
+    fn rejects_traversal_and_absolute_theme_paths() {
+        let mut m = ThemeManifest {
+            schema_version: THEME_SCHEMA_VERSION,
+            id: "my-theme".into(),
+            name: "My Theme".into(),
+            version: "1.0.0".into(),
+            author: "dev".into(),
+            description: String::new(),
+            engine: ThemeEngine::WebBridge,
+            entry: Some("/etc/passwd".into()),
+            native_tokens: None,
+            tags: Vec::new(),
+        };
+        assert!(validate_manifest(&m, None).is_err());
+        m.entry = Some("../secret.html".into());
+        assert!(validate_manifest(&m, None).is_err());
+        m.entry = Some("dist/index.html".into());
+        assert!(validate_manifest(&m, None).is_ok());
+        assert!(uninstall_user_theme("../escape").is_err());
+    }
 }

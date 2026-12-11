@@ -1979,7 +1979,7 @@ mod tests {
             money: 12345,
             ..Default::default()
         };
-        save_cached_state(&cache_dir, &[saves_root.clone()], &state).unwrap();
+        save_cached_state(&cache_dir, std::slice::from_ref(&saves_root), &state).unwrap();
 
         let loaded = load_all_cached_states(&cache_dir, std::slice::from_ref(&saves_root));
         assert_eq!(loaded.len(), 1);

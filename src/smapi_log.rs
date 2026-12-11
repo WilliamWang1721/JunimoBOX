@@ -887,4 +887,13 @@ mod tests {
         assert!(expl.contains("Content Patcher"));
         assert!(!steps.is_empty());
     }
+
+    #[test]
+    fn utf8_nexus_url_does_not_panic() {
+        assert_eq!(
+            extract_nexus_id_from_url("中文前缀 https://www.nexusmods.com/stardewvalley/mods/1915 中文后缀"),
+            Some(1915)
+        );
+        assert_eq!(extract_nexus_id_from_url("https://evil.example/stardewvalley/mods/1915"), None);
+    }
 }

@@ -140,7 +140,6 @@ impl ActiveView {
         match self {
             Self::Checkup => Self::Dashboard,
             Self::Keybinds | Self::Tools => Self::Studio,
-            Self::Presets => Self::Mods,
             v => v,
         }
     }
@@ -190,7 +189,6 @@ enum ActiveView {
     Home,
     Dashboard,
     Mods,
-    Presets,
     P2p,
     Backup,
     Editor,
@@ -3562,7 +3560,6 @@ impl eframe::App for JunimoApp {
                         self.render_farm_board(ui, ctx);
                     }
                     ActiveView::Mods => self.render_mods_view(ui),
-                    ActiveView::Presets => { self.view = ActiveView::Mods; self.mods_sub_tab = 1; self.render_mods_view(ui); }
                     ActiveView::P2p => self.render_p2p_view(ui),
                     ActiveView::Backup => self.render_backup_view(ui),
                     ActiveView::Editor => self.render_editor_view(ui),

@@ -1,15 +1,12 @@
 use std::borrow::Cow;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const APP_USER_AGENT: &str = concat!("JunimoBox/", env!("CARGO_PKG_VERSION"));
 
 static UNIQUE_SEQ: AtomicU64 = AtomicU64::new(1);
-static SHARED_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 pub fn next_unique_seq() -> u64 {
     UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed)
@@ -20,34 +17,6 @@ pub fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-pub fn shared_http_agent() -> &'static ureq::Agent {
-    SHARED_HTTP_AGENT.get_or_init(|| {
-        ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(10))
-            .timeout_read(Duration::from_secs(20))
-            .user_agent(APP_USER_AGENT)
-            .build()
-    })
-}
-
-pub fn read_body_bounded(resp: ureq::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut buf = Vec::new();
-    let limit = max_bytes.saturating_add(1) as u64;
-    resp.into_reader()
-        .take(limit)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("读取响应失败: {e}"))?;
-    if buf.len() > max_bytes {
-        return Err(format!("响应体超过大小上限 ({} bytes)", max_bytes));
-    }
-    Ok(buf)
-}
-
-pub fn read_body_string_bounded(resp: ureq::Response, max_bytes: usize) -> Result<String, String> {
-    let bytes = read_body_bounded(resp, max_bytes)?;
-    String::from_utf8(bytes).map_err(|e| format!("响应不是有效 UTF-8: {e}"))
 }
 
 pub fn unique_temp_path(prefix: &str, suffix: &str) -> PathBuf {
@@ -187,37 +156,29 @@ pub fn url_encode(s: &str) -> String {
     out
 }
 
-pub fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-#[inline]
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 pub fn desktop_or_temp_dir() -> PathBuf {
     crate::config::user_home_dir()
         .map(|h| h.join("Desktop"))
         .filter(|d| d.is_dir())
         .unwrap_or_else(std::env::temp_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_xml_special_chars_and_borrows_clean_text() {
+        assert!(matches!(escape_xml_text("Junimo"), Cow::Borrowed("Junimo")));
+        assert_eq!(
+            escape_xml_text(r#"A&B <C> "D" 'E'"#),
+            "A&amp;B &lt;C&gt; &quot;D&quot; &apos;E&apos;"
+        );
+    }
+
+    #[test]
+    fn url_encodes_spaces_and_unicode() {
+        assert_eq!(url_encode("hello world/a_b-c.d~"), "hello%20world%2Fa_b-c.d~");
+        assert_eq!(url_encode("星露谷"), "%E6%98%9F%E9%9C%B2%E8%B0%B7");
+    }
 }

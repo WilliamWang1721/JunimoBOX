@@ -859,4 +859,33 @@ mod tests {
         assert_eq!(plain, b"stardew-udp-payload");
         assert!(guest_c.open_packet(b"WRONG", &frame).is_none());
     }
+
+    #[test]
+    fn rejects_replayed_and_stale_packets() {
+        let host_kp = CoopKeypair::generate().unwrap();
+        let guest_kp = CoopKeypair::generate().unwrap();
+        let mut tx = CoopSessionCipher::derive(&host_kp, &guest_kp.public, true).unwrap();
+        let mut rx = CoopSessionCipher::derive(&guest_kp, &host_kp.public, false).unwrap();
+
+        let p1 = tx.seal_packet(b"aad", b"msg1");
+        let p2 = tx.seal_packet(b"aad", b"msg2");
+        let p3 = tx.seal_packet(b"aad", b"msg3");
+
+        // Out-of-order delivery within 64-packet window succeeds
+        assert_eq!(rx.open_packet(b"aad", &p3).as_deref(), Some(&b"msg3"[..]));
+        assert_eq!(rx.open_packet(b"aad", &p1).as_deref(), Some(&b"msg1"[..]));
+        assert_eq!(rx.open_packet(b"aad", &p2).as_deref(), Some(&b"msg2"[..]));
+
+        // Replaying any already-seen packet is rejected
+        assert_eq!(rx.open_packet(b"aad", &p1), None);
+        assert_eq!(rx.open_packet(b"aad", &p2), None);
+        assert_eq!(rx.open_packet(b"aad", &p3), None);
+
+        // Advance beyond 64-packet window
+        for _ in 0..70 {
+            let p = tx.seal_packet(b"aad", b"advance");
+            assert!(rx.open_packet(b"aad", &p).is_some());
+        }
+        assert_eq!(rx.open_packet(b"aad", &p1), None);
+    }
 }

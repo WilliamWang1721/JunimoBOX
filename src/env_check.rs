@@ -331,7 +331,7 @@ fn windows_drive_letter(path: &Path) -> char {
         }
     }
     let s = path.to_string_lossy();
-    let stripped = s.strip_prefix(r"\?\").unwrap_or(&s);
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
     stripped
         .chars()
         .next()
