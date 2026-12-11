@@ -49,6 +49,7 @@ mod profiles;
 mod smapi;
 mod smapi_log;
 mod smapi_shortlink;
+mod bisect;
 mod vfs;
 mod theme;
 mod theme_bridge;
