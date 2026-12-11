@@ -178,8 +178,12 @@ impl FarmPlannerGrid {
     pub fn is_protected_by_scarecrow(&self, x: usize, y: usize) -> bool {
         let xi = x as isize;
         let yi = y as isize;
-        for sy in 0..PLANNER_H as isize {
-            for sx in 0..PLANNER_W as isize {
+        let y0 = (yi - 8).max(0);
+        let y1 = (yi + 8).min(PLANNER_H as isize - 1);
+        let x0 = (xi - 8).max(0);
+        let x1 = (xi + 8).min(PLANNER_W as isize - 1);
+        for sy in y0..=y1 {
+            for sx in x0..=x1 {
                 if self.get(sx as usize, sy as usize) == PlannerTool::Scarecrow {
                     let dx = sx - xi;
                     let dy = sy - yi;
@@ -195,12 +199,15 @@ impl FarmPlannerGrid {
     pub fn is_in_junimo_range(&self, x: usize, y: usize) -> bool {
         let xi = x as isize;
         let yi = y as isize;
-        for sy in 0..PLANNER_H as isize {
-            for sx in 0..PLANNER_W as isize {
-                if self.get(sx as usize, sy as usize) == PlannerTool::JunimoHut
-                    && (sx - xi).abs() <= 8 && (sy - yi).abs() <= 8 {
-                        return true;
-                    }
+        let y0 = (yi - 8).max(0);
+        let y1 = (yi + 8).min(PLANNER_H as isize - 1);
+        let x0 = (xi - 8).max(0);
+        let x1 = (xi + 8).min(PLANNER_W as isize - 1);
+        for sy in y0..=y1 {
+            for sx in x0..=x1 {
+                if self.get(sx as usize, sy as usize) == PlannerTool::JunimoHut {
+                    return true;
+                }
             }
         }
         false

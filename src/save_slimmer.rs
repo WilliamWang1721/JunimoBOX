@@ -25,8 +25,9 @@ pub fn slim_stardew_save(
         .map_err(|e| format!("无法读取存档主文件 {}: {e}", xml_path.display()))?;
     let before_bytes = raw.len() as u64;
 
-    // Automatic pre-slim safety backup
-    let _ = crate::backup::create_save_backup(saves_root, backup_root, "存档瘦身前保护", settings);
+    // Automatic pre-slim safety backup (must succeed before mutating live save)
+    crate::backup::create_save_backup(saves_root, backup_root, "存档瘦身前保护", settings)
+        .map_err(|e| format!("瘦身前安全备份失败，已中止修改: {e}"))?;
 
     let mut cleaned = raw;
     let mut removed_empty_moddata = 0usize;
@@ -40,28 +41,38 @@ pub fn slim_stardew_save(
         }
     }
 
-    // Remove orphan invalid item entries with empty/broken ItemId tags
-    for broken in [
-        "<Item xsi:nil=\"true\" /><Item xsi:nil=\"true\" />",
-        "<Object xsi:nil=\"true\" />",
-        "<itemId></itemId>",
-    ] {
+    // Remove orphan invalid object/empty itemId tags without touching positional <Item xsi:nil="true" /> slots
+    for broken in ["<Object xsi:nil=\"true\" />", "<itemId></itemId>"] {
         let cnt = cleaned.matches(broken).count();
         if cnt > 0 {
             removed_invalid_items += cnt;
-            if broken == "<Item xsi:nil=\"true\" /><Item xsi:nil=\"true\" />" {
-                cleaned = cleaned.replace(broken, "<Item xsi:nil=\"true\" />");
-            } else {
-                cleaned = cleaned.replace(broken, "");
-            }
+            cleaned = cleaned.replace(broken, "");
         }
     }
 
-    // Collapse redundant inter-tag indentation newlines safely
-    if cleaned.contains(">\n  <") || cleaned.contains(">\r\n  <") {
+    // Collapse ONLY inter-tag indentation whitespace (`> ... <`), preserving text-node newlines/spaces
+    if cleaned.contains(">\n") || cleaned.contains(">\r\n") {
         let mut compact = String::with_capacity(cleaned.len());
-        for line in cleaned.lines() {
-            compact.push_str(line.trim());
+        let bytes = cleaned.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'>' {
+                compact.push('>');
+                i += 1;
+                let ws_start = i;
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+                    i += 1;
+                }
+                // Only drop whitespace if it sits strictly between `>` and `<`
+                if i < bytes.len() && bytes[i] == b'<' {
+                    continue;
+                }
+                compact.push_str(&cleaned[ws_start..i]);
+            } else {
+                let next_gt = cleaned[i..].find('>').map(|d| i + d).unwrap_or(bytes.len());
+                compact.push_str(&cleaned[i..next_gt]);
+                i = next_gt;
+            }
         }
         if compact.len() < cleaned.len() {
             cleaned = compact;

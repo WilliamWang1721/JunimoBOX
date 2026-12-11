@@ -78,7 +78,8 @@ pub fn read_log_tail_bounded(path: &Path, max_bytes: u64) -> Result<String, Stri
     if len > max_bytes {
         file.seek(SeekFrom::Start(len - max_bytes))
             .map_err(|e| format!("定位日志尾部失败: {e}"))?;
-        file.read_to_end(&mut buf)
+        file.take(max_bytes)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("读取日志尾部失败: {e}"))?;
         let text = String::from_utf8_lossy(&buf);
         // Drop potentially partial first line after seek
@@ -92,7 +93,8 @@ pub fn read_log_tail_bounded(path: &Path, max_bytes: u64) -> Result<String, Stri
             clean
         ))
     } else {
-        file.read_to_end(&mut buf)
+        file.take(max_bytes)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("读取日志失败: {e}"))?;
         Ok(String::from_utf8_lossy(&buf).into_owned())
     }

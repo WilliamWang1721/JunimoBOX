@@ -64,7 +64,7 @@ pub fn dir_size_bytes(dir: &Path) -> u64 {
                 continue;
             };
             // Never follow symlinks/junctions to prevent infinite recursion or double-counting
-            if meta.file_type().is_symlink() {
+            if crate::util::is_symlink_or_reparse_point(&meta) {
                 continue;
             }
             if meta.is_dir() {
@@ -137,13 +137,21 @@ pub fn create_save_backup(
     let file_name = format!("Saves_{now}__{safe_reason}.zip");
     let out_path = backup_root.join(&file_name);
 
-    let file = File::create(&out_path).map_err(|e| format!("创建备份文件失败: {e}"))?;
+    let tmp_path = backup_root.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        crate::util::next_unique_seq()
+    ));
+    let mut tmp_guard = crate::util::TempPathGuard::new(tmp_path.clone());
+    let file = File::create(&tmp_path).map_err(|e| format!("创建备份文件失败: {e}"))?;
     let mut zip = ZipWriter::new(file);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
     add_dir_to_zip(&mut zip, saves_dir, saves_dir, opts)
         .map_err(|e| format!("压缩存档失败: {e}"))?;
     zip.finish().map_err(|e| format!("完成压缩失败: {e}"))?;
+    fs::rename(&tmp_path, &out_path).map_err(|e| format!("提交备份文件失败: {e}"))?;
+    tmp_guard.disarm();
 
     prune_old_backups(backup_root, settings.max_keep.max(1));
 
@@ -183,7 +191,7 @@ fn add_dir_to_zip(
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if crate::util::is_symlink_or_reparse_point(&meta) {
                 continue;
             }
             let rel = path
@@ -223,7 +231,8 @@ pub fn restore_save_backup(
     }
     // Always protect current saves before rollback
     if saves_dir.is_dir() {
-        let _ = create_save_backup(saves_dir, backup_root, "回滚前自动保护", settings);
+        create_save_backup(saves_dir, backup_root, "回滚前自动保护", settings)
+            .map_err(|e| format!("回滚前自动保护备份失败，已中止覆盖: {e}"))?;
     }
 
     let file = File::open(snapshot_path).map_err(|e| format!("打开备份包失败: {e}"))?;
@@ -305,7 +314,7 @@ fn is_mod_data_file(path: &Path) -> bool {
     if fname == "config.json" || fname == "config.user.json" || fname.ends_with(".cfg") || fname.ends_with(".ini") {
         return true;
     }
-    let full = path.to_string_lossy().to_lowercase();
+    let full = path.to_string_lossy().replace('\\', "/").to_lowercase();
     (full.contains("/data/") || full.contains("/savedata/") || full.contains("/saves/"))
         && (fname.ends_with(".json") || fname.ends_with(".xml") || fname.ends_with(".txt"))
 }
@@ -338,7 +347,7 @@ fn add_mod_data_to_zip(
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if crate::util::is_symlink_or_reparse_point(&meta) {
                 continue;
             }
             let rel = path
@@ -473,7 +482,8 @@ pub fn rollback_save_to_yesterday(
     }
 
     // Safety protection: snapshot today's save before rolling back
-    let _ = create_save_backup(saves_root, backup_root, "返回昨天前自动保护", settings);
+    create_save_backup(saves_root, backup_root, "返回昨天前自动保护", settings)
+        .map_err(|e| format!("返回昨天前自动保护备份失败，已中止覆盖: {e}"))?;
 
     fs::copy(&old_file, &main_file)
         .map_err(|e| format!("回档主存档文件失败: {e}"))?;
@@ -546,7 +556,7 @@ mod tests {
         fs::write(save_dir.join("Pelican_7"), "<SaveGame><farmName>Pelican</farmName><year>2</year><currentSeason>spring</currentSeason><dayOfMonth>15</dayOfMonth></SaveGame>").unwrap();
         fs::write(save_dir.join("Pelican_7_old"), "<SaveGame><farmName>Pelican</farmName><year>2</year><currentSeason>spring</currentSeason><dayOfMonth>14</dayOfMonth></SaveGame>").unwrap();
 
-        let list = list_yesterday_rollbacks(&[saves_root.clone()]);
+        let list = list_yesterday_rollbacks(std::slice::from_ref(&saves_root));
         assert_eq!(list.len(), 1);
         assert!(list[0].current_date_label.contains("15"));
         assert!(list[0].yesterday_date_label.contains("14"));

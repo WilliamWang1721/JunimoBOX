@@ -189,7 +189,10 @@ pub fn materialize_profile_links(
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
             let meta = fs::symlink_metadata(&path);
-            let is_symlink = meta.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+            let is_symlink = meta
+                .as_ref()
+                .map(crate::util::is_symlink_or_reparse_point)
+                .unwrap_or(false);
             if !desired.contains(&name) || !library_dir.join(&name).is_dir() {
                 if is_symlink {
                     #[cfg(target_os = "windows")]
@@ -216,8 +219,17 @@ pub fn materialize_profile_links(
             continue;
         }
         let dst = profile_mods_dir.join(mod_dir_name);
-        if fs::symlink_metadata(&dst).is_ok() {
-            continue;
+        if let Ok(meta) = fs::symlink_metadata(&dst) {
+            if crate::util::is_symlink_or_reparse_point(&meta) {
+                continue;
+            }
+            // Stale real directory/file left behind (e.g. switching back from VFS Beta)
+            if meta.is_dir() {
+                let _ = crate::vfs::clean_dir_entries_safely(&dst);
+                let _ = fs::remove_dir(&dst);
+            } else {
+                let _ = fs::remove_file(&dst);
+            }
         }
         #[cfg(unix)]
         {

@@ -464,9 +464,19 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        let mut cfg: Self = fs::read_to_string(Self::config_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+        let primary_path = Self::config_path();
+        let primary_raw = fs::read_to_string(&primary_path).ok();
+        let primary_parsed = primary_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Self>(s).ok());
+        if primary_raw.is_some() && primary_parsed.is_none() {
+            let corrupt_bak = primary_path.with_extension(format!(
+                "json.corrupt.{}",
+                crate::util::now_unix_secs()
+            ));
+            let _ = fs::copy(&primary_path, &corrupt_bak);
+        }
+        let mut cfg: Self = primary_parsed
             .or_else(|| {
                 // Backward compatibility with previous Application Support location
                 Self::app_support_dir()
@@ -542,7 +552,14 @@ impl AppConfig {
             existing.kind = kind;
             self.active_game_id = Some(existing.id.clone());
         } else {
-            let id = format!("game_{}", self.games.len() + 1);
+            let mut n = self.games.len() + 1;
+            let id = loop {
+                let cand = format!("game_{n}");
+                if !self.games.iter().any(|g| g.id == cand) {
+                    break cand;
+                }
+                n += 1;
+            };
             self.games.push(GameInstallEntry {
                 id: id.clone(),
                 name,
@@ -560,7 +577,14 @@ impl AppConfig {
         if let Some(existing) = self.libraries.iter().find(|l| l.path == path) {
             self.active_library_id = Some(existing.id.clone());
         } else {
-            let id = format!("lib_{}", self.libraries.len() + 1);
+            let mut n = self.libraries.len() + 1;
+            let id = loop {
+                let cand = format!("lib_{n}");
+                if !self.libraries.iter().any(|l| l.id == cand) {
+                    break cand;
+                }
+                n += 1;
+            };
             self.libraries.push(ModLibraryEntry {
                 id: id.clone(),
                 name,
@@ -676,8 +700,9 @@ pub fn atomic_write(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io:
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
+    let seq = crate::util::next_unique_seq();
     let tmp_path = path.with_file_name(format!(
-        ".{file_name}.{}.junimobox.tmp",
+        ".{file_name}.{}.{seq}.junimobox.tmp",
         std::process::id()
     ));
     let write_res = (|| -> std::io::Result<()> {
@@ -696,7 +721,7 @@ pub fn atomic_write(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io:
             #[cfg(target_os = "windows")]
             {
                 let bak_path = path.with_file_name(format!(
-                    ".{file_name}.{}.junimobox.bak",
+                    ".{file_name}.{}.{seq}.junimobox.bak",
                     std::process::id()
                 ));
                 let _ = fs::remove_file(&bak_path);

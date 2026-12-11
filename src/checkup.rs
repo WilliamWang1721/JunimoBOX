@@ -412,7 +412,14 @@ pub fn parse_save_checkup(saves_root: &Path, save_folder: &str) -> Result<Checku
             .map(|s| count_tag_occurrences(s, "<int>").min(25))
             .unwrap_or(0),
         journal_scraps_found: read_tag(player, "secretNotesSeen")
-            .map(|s| s.matches("<int>10").count().min(11))
+            .map(|s| {
+                s.split("<int>")
+                    .skip(1)
+                    .filter_map(|part| part.split("</int>").next()?.trim().parse::<u32>().ok())
+                    .filter(|&id| (1001..=1011).contains(&id))
+                    .count()
+                    .min(11)
+            })
             .unwrap_or(0),
     })
 }

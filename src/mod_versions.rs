@@ -109,7 +109,7 @@ pub fn archive_mod_version(
         vault_dir: slot.clone(),
     };
     if let Ok(json) = serde_json::to_string_pretty(&meta) {
-        let _ = fs::write(slot.join("version_meta.json"), json);
+        let _ = crate::config::atomic_write(&slot.join("version_meta.json"), json);
     }
     Ok(meta)
 }
@@ -139,7 +139,15 @@ pub fn list_stored_versions(mod_key: &str) -> Vec<StoredModVersion> {
         item.vault_dir = slot;
         list.push(item);
     }
-    list.sort_by(|a, b| b.version.cmp(&a.version));
+    list.sort_by(|a, b| {
+        if crate::smapi::is_newer_version(&b.version, &a.version) {
+            std::cmp::Ordering::Greater
+        } else if crate::smapi::is_newer_version(&a.version, &b.version) {
+            std::cmp::Ordering::Less
+        } else {
+            b.version.cmp(&a.version)
+        }
+    });
     list
 }
 
@@ -157,8 +165,10 @@ pub fn switch_to_stored_version(
     }
     // Preserve current active version first so switching is always reversible
     if current_active_dir.is_dir() {
-        let _ = archive_mod_version(mod_key, current_version, current_active_dir);
-        let _ = fs::remove_dir_all(current_active_dir);
+        archive_mod_version(mod_key, current_version, current_active_dir)
+            .map_err(|e| format!("归档当前版本失败，已中止切换以防丢失: {e}"))?;
+        fs::remove_dir_all(current_active_dir)
+            .map_err(|e| format!("清理旧活动版本目录失败: {e}"))?;
     }
     let dst_name = if !target.dir_name.is_empty() {
         target.dir_name.clone()

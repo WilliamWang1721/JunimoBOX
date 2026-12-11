@@ -815,8 +815,9 @@ fn extract_keyframe_rgb(job: &LivePhotoReadyJob) -> Result<RgbImage, String> {
     let frame_bytes = (job.width as u64)
         .saturating_mul(job.height as u64)
         .saturating_mul(4);
-    if frame_bytes == 0 {
-        return Err("实况帧尺寸无效".into());
+    const MAX_FRAME_BYTES: u64 = 128 * 1024 * 1024;
+    if frame_bytes == 0 || frame_bytes > MAX_FRAME_BYTES {
+        return Err("实况帧尺寸无效或超出安全上限".into());
     }
     let mut file = fs::File::open(&raw_path).map_err(|e| format!("读取实况帧数据失败: {e}"))?;
     let file_len = file
@@ -848,24 +849,26 @@ fn encode_jpeg_bytes(img: &RgbImage) -> Result<Vec<u8>, String> {
     Ok(buf.into_inner())
 }
 
-fn run_ffmpeg_encode(
-    raw_path: &Path,
+struct FfmpegEncodeParams<'a> {
+    raw_path: &'a Path,
     width: u32,
     height: u32,
     fps: u8,
-    overlay_path: Option<&Path>,
+    overlay_path: Option<&'a Path>,
     overlay_uses_pad: bool,
-    extra_args: &[&str],
-    out_path: &Path,
-) -> Result<(), String> {
+    extra_args: &'a [&'a str],
+    out_path: &'a Path,
+}
+
+fn run_ffmpeg_encode(p: &FfmpegEncodeParams<'_>) -> Result<(), String> {
     let mut cmd = Command::new("ffmpeg");
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let size = format!("{width}x{height}");
-    let fps_s = fps.max(1).to_string();
+    let size = format!("{}x{}", p.width, p.height);
+    let fps_s = p.fps.max(1).to_string();
     cmd.args([
         "-y",
         "-f",
@@ -877,28 +880,28 @@ fn run_ffmpeg_encode(
         "-r",
         &fps_s,
         "-i",
-        &raw_path.to_string_lossy(),
-    ]);
+    ])
+    .arg(p.raw_path);
 
-    if let Some(ov) = overlay_path {
-        let filter = if overlay_uses_pad {
-            let (_, border, _, out_w, out_h) = live_frame_metrics(width, height);
+    if let Some(ov) = p.overlay_path {
+        let filter = if p.overlay_uses_pad {
+            let (_, border, _, out_w, out_h) = live_frame_metrics(p.width, p.height);
             format!(
                 "[0:v]pad={out_w}:{out_h}:{border}:{border}:color=#34160a[bg];[bg][1:v]overlay=0:0,scale=trunc(iw/2)*2:trunc(ih/2)*2"
             )
         } else {
             "[0:v][1:v]overlay=0:0,scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string()
         };
-        cmd.args(["-i", &ov.to_string_lossy(), "-filter_complex", &filter]);
+        cmd.arg("-i").arg(ov).args(["-filter_complex", &filter]);
     } else {
         cmd.args(["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]);
     }
 
     cmd.args(["-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p"]);
-    for a in extra_args {
+    for a in p.extra_args {
         cmd.arg(a);
     }
-    cmd.arg(out_path);
+    cmd.arg(p.out_path);
 
     let res = cmd.output().map_err(|_| "NO_FFMPEG".to_string())?;
     if !res.status.success() {
@@ -977,14 +980,14 @@ pub fn export_live_photo_job(
         let tagged_jpg = inject_apple_live_photo_exif(&base_jpeg, &uuid);
 
         let meta_id = format!("com.apple.quicktime.content.identifier={uuid}");
-        let mov_res = run_ffmpeg_encode(
-            &raw_path,
-            job.width,
-            job.height,
-            job.fps,
-            overlay_path.as_deref(),
+        let mov_res = run_ffmpeg_encode(&FfmpegEncodeParams {
+            raw_path: &raw_path,
+            width: job.width,
+            height: job.height,
+            fps: job.fps,
+            overlay_path: overlay_path.as_deref(),
             overlay_uses_pad,
-            &[
+            extra_args: &[
                 "-movflags",
                 "+faststart+use_metadata_tags",
                 "-metadata:g",
@@ -992,8 +995,8 @@ pub fn export_live_photo_job(
                 "-metadata:g",
                 "com.apple.quicktime.still-image-time=0",
             ],
-            &ios_mov,
-        );
+            out_path: &ios_mov,
+        });
         match mov_res {
             Ok(()) => {
                 fs::write(&ios_jpg, &tagged_jpg)
@@ -1018,22 +1021,28 @@ pub fn export_live_photo_job(
 
     // 4. Desktop MP4 & Android Motion Photo (share one H.264 +faststart MP4 encode!)
     if (targets.mp4 || targets.android) && warning.is_none() {
+        let is_temp_mp4 = !targets.mp4;
         let mp4_path = if targets.mp4 {
             out_dir.join(format!("{stem}_PC.mp4"))
         } else {
             Path::new(&job.temp_dir).join("motion_tmp.mp4")
         };
+        let _temp_mp4_guard = if is_temp_mp4 {
+            Some(crate::util::TempPathGuard::new(mp4_path.clone()))
+        } else {
+            None
+        };
 
-        match run_ffmpeg_encode(
-            &raw_path,
-            job.width,
-            job.height,
-            job.fps,
-            overlay_path.as_deref(),
+        match run_ffmpeg_encode(&FfmpegEncodeParams {
+            raw_path: &raw_path,
+            width: job.width,
+            height: job.height,
+            fps: job.fps,
+            overlay_path: overlay_path.as_deref(),
             overlay_uses_pad,
-            &["-movflags", "+faststart"],
-            &mp4_path,
-        ) {
+            extra_args: &["-movflags", "+faststart"],
+            out_path: &mp4_path,
+        }) {
             Ok(()) => {
                 if targets.mp4 {
                     outputs.push(LivePhotoOutputFile {

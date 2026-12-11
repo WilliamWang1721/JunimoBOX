@@ -172,7 +172,7 @@ impl CompatDatabase {
             let _ = fs::create_dir_all(p);
         }
         if let Ok(json) = serde_json::to_string(self) {
-            let _ = fs::write(path, json);
+            let _ = crate::config::atomic_write(&path, json);
         }
     }
 }
@@ -205,7 +205,17 @@ pub fn parse_smapi_compat_jsonc(raw: &str) -> Result<CompatDatabase, String> {
             "broken" => CompatStatus::Broken,
             "abandoned" | "obsolete" => CompatStatus::Obsolete,
             "unofficial" => CompatStatus::UnofficialUpdate,
-            _ => continue, // Only store actionable alerts to keep cache ultra-light!
+            "ok" => {
+                if let Some(ids) = item.get("id").and_then(|v| v.as_array()) {
+                    for id in ids.iter().filter_map(|v| v.as_str()) {
+                        db.entries_by_id.remove(&id.to_lowercase());
+                    }
+                } else if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                    db.entries_by_id.remove(&id.to_lowercase());
+                }
+                continue;
+            }
+            _ => continue,
         };
 
         let name = item

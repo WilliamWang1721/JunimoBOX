@@ -33,11 +33,12 @@ fn read_7bit_encoded_int(data: &[u8], pos: &mut usize) -> Option<usize> {
 
 fn read_xnb_string(data: &[u8], pos: &mut usize) -> Option<String> {
     let len = read_7bit_encoded_int(data, pos)?;
-    if *pos + len > data.len() {
+    let end = pos.checked_add(len)?;
+    if end > data.len() {
         return None;
     }
-    let s = String::from_utf8_lossy(&data[*pos..*pos + len]).into_owned();
-    *pos += len;
+    let s = String::from_utf8_lossy(&data[*pos..end]).into_owned();
+    *pos = end;
     Some(s)
 }
 
@@ -71,11 +72,15 @@ fn decompress_lz4_block(src: &[u8], expected_len: usize) -> Result<Vec<u8>, Stri
                 }
             }
         }
-        if i + lit_len > src.len() {
+        let lit_end = i.checked_add(lit_len).ok_or_else(|| "LZ4 字面量长度溢出".to_string())?;
+        if lit_end > src.len() {
             return Err("LZ4 字面量越界".into());
         }
-        out.extend_from_slice(&src[i..i + lit_len]);
-        i += lit_len;
+        if out.len().saturating_add(lit_len) > expected_len {
+            return Err("LZ4 解压数据超出声明大小".into());
+        }
+        out.extend_from_slice(&src[i..lit_end]);
+        i = lit_end;
         if i >= src.len() || out.len() >= expected_len {
             break;
         }
@@ -148,8 +153,11 @@ pub fn inspect_xnb_bytes(data: &[u8]) -> Result<XnbInfo, String> {
 
     let mut pos = 0usize;
     let reader_count = read_7bit_encoded_int(&payload, &mut pos).unwrap_or(0);
+    if reader_count > 32 {
+        return Err("XNB 类型读取器数量超出安全上限".into());
+    }
     let mut readers = Vec::new();
-    for _ in 0..reader_count.min(32) {
+    for _ in 0..reader_count {
         if let Some(name) = read_xnb_string(&payload, &mut pos) {
             let _ver = read_u32_le(&payload, &mut pos);
             readers.push(name);
@@ -179,7 +187,7 @@ pub fn inspect_xnb_bytes(data: &[u8]) -> Result<XnbInfo, String> {
                 && w <= 4096
                 && h <= 4096
                 && (byte_len as usize) >= expected
-                && pos + expected <= payload.len()
+                && pos.checked_add(expected).is_some_and(|end| end <= payload.len())
             {
                 texture_rgba = Some((w as usize, h as usize, payload[pos..pos + expected].to_vec()));
             }

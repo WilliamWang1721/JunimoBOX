@@ -118,12 +118,34 @@ pub fn detect_installed_smapi_version(game_dir: &Path) -> Option<String> {
 }
 
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
-    let parse = |s: &str| -> Vec<u32> {
-        s.split(['.', '-'])
+    let split = |s: &str| -> (Vec<u32>, Option<String>) {
+        let trimmed = s.trim().trim_start_matches(['v', 'V']);
+        let (core, pre) = match trimmed.split_once('-') {
+            Some((c, p)) => (c, Some(p.to_ascii_lowercase())),
+            None => (trimmed, None),
+        };
+        let nums: Vec<u32> = core
+            .split('.')
             .filter_map(|p| p.parse::<u32>().ok())
-            .collect()
+            .collect();
+        (nums, pre)
     };
-    parse(latest) > parse(current)
+    let (a, a_pre) = split(latest);
+    let (b, b_pre) = split(current);
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let av = a.get(i).copied().unwrap_or(0);
+        let bv = b.get(i).copied().unwrap_or(0);
+        if av != bv {
+            return av > bv;
+        }
+    }
+    match (a_pre, b_pre) {
+        (None, Some(_)) => true,
+        (Some(_), None) => false,
+        (Some(ap), Some(bp)) => ap > bp,
+        (None, None) => false,
+    }
 }
 
 pub fn clear_macos_quarantine(game_dir: &Path) -> Result<(), String> {
@@ -164,8 +186,8 @@ fn run_install_flow(game_dir: &Path, tx: &Sender<InstallEvent>) -> Result<(), St
         release.version
     )));
 
-    let work_dir = std::env::temp_dir().join(format!("junimobox_smapi_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&work_dir);
+    let work_guard = crate::util::TempPathGuard::new(crate::util::unique_temp_path("junimobox_smapi", ""));
+    let work_dir = work_guard.path().to_path_buf();
     fs::create_dir_all(&work_dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
     let zip_path = work_dir.join("smapi-installer.zip");
 
@@ -260,6 +282,18 @@ fn run_install_flow(game_dir: &Path, tx: &Sender<InstallEvent>) -> Result<(), St
         .spawn()
         .map_err(|e| format!("无法启动 SMAPI 安装器: {e}"))?;
 
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        let tx_err = tx.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let clean = crate::smapi_log::strip_ansi(&line);
+                if !clean.trim().is_empty() {
+                    let _ = tx_err.send(InstallEvent::Log(clean));
+                }
+            }
+        })
+    });
+
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             let clean = crate::smapi_log::strip_ansi(&line);
@@ -267,6 +301,9 @@ fn run_install_flow(game_dir: &Path, tx: &Sender<InstallEvent>) -> Result<(), St
                 let _ = tx.send(InstallEvent::Log(clean));
             }
         }
+    }
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
     }
 
     let status = child
@@ -286,7 +323,6 @@ fn run_install_flow(game_dir: &Path, tx: &Sender<InstallEvent>) -> Result<(), St
     }
 
     let _ = clear_macos_quarantine(game_dir);
-    let _ = fs::remove_dir_all(&work_dir);
     let _ = tx.send(InstallEvent::Progress {
         stage: format!("SMAPI {} 安装完成！", release.version),
         ratio: 1.0,
@@ -438,5 +474,6 @@ impl SmapiProcess {
 impl Drop for SmapiProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }

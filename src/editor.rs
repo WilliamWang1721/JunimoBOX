@@ -20,28 +20,19 @@ pub struct SaveGodFields {
 }
 
 fn read_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].to_string())
+    crate::util::read_xml_tag(xml, tag).map(str::to_string)
 }
 
-fn replace_xml_tag(xml: &str, tag: &str, new_val: &str) -> String {
+fn replace_xml_tag_in_place(xml: &mut String, tag: &str, new_val: &str) {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     if let Some(s) = xml.find(&open) {
         let val_start = s + open.len();
         if let Some(rel_end) = xml[val_start..].find(&close) {
             let val_end = val_start + rel_end;
-            let mut out = String::with_capacity(xml.len() + new_val.len());
-            out.push_str(&xml[..val_start]);
-            out.push_str(new_val);
-            out.push_str(&xml[val_end..]);
-            return out;
+            xml.replace_range(val_start..val_end, new_val);
         }
     }
-    xml.to_string()
 }
 
 pub fn load_save_god_fields(saves_dir: &Path, save_folder: &str) -> Result<SaveGodFields, String> {
@@ -89,40 +80,48 @@ pub fn save_god_fields(fields: &SaveGodFields) -> Result<(), String> {
         return Err("存档 <player> 结构异常".into());
     }
 
+    // Best-effort pre-edit sibling backup (.junimobox.bak) so accidental edits remain recoverable
+    let _ = fs::copy(
+        &fields.xml_path,
+        fields.xml_path.with_extension("junimobox.bak"),
+    );
+
+    let safe_player = crate::util::escape_xml_text(&fields.player_name);
+    let safe_farm = crate::util::escape_xml_text(&fields.farm_name);
     let mut player_block = xml[a..b].to_string();
-    player_block = replace_xml_tag(&player_block, "name", &fields.player_name);
-    player_block = replace_xml_tag(&player_block, "farmName", &fields.farm_name);
-    player_block = replace_xml_tag(&player_block, "money", &fields.money.to_string());
-    player_block = replace_xml_tag(
-        &player_block,
+    replace_xml_tag_in_place(&mut player_block, "name", &safe_player);
+    replace_xml_tag_in_place(&mut player_block, "farmName", &safe_farm);
+    replace_xml_tag_in_place(&mut player_block, "money", &fields.money.to_string());
+    replace_xml_tag_in_place(
+        &mut player_block,
         "totalMoneyEarned",
         &fields.total_money_earned.max(fields.money).to_string(),
     );
-    player_block = replace_xml_tag(&player_block, "maxStamina", &fields.max_stamina.to_string());
-    player_block = replace_xml_tag(&player_block, "maxHealth", &fields.max_health.to_string());
-    player_block = replace_xml_tag(&player_block, "maxItems", &fields.max_items.to_string());
-    player_block = replace_xml_tag(
-        &player_block,
+    replace_xml_tag_in_place(&mut player_block, "maxStamina", &fields.max_stamina.to_string());
+    replace_xml_tag_in_place(&mut player_block, "maxHealth", &fields.max_health.to_string());
+    replace_xml_tag_in_place(&mut player_block, "maxItems", &fields.max_items.to_string());
+    replace_xml_tag_in_place(
+        &mut player_block,
         "farmingLevel",
         &fields.farming_level.clamp(0, 10).to_string(),
     );
-    player_block = replace_xml_tag(
-        &player_block,
+    replace_xml_tag_in_place(
+        &mut player_block,
         "miningLevel",
         &fields.mining_level.clamp(0, 10).to_string(),
     );
-    player_block = replace_xml_tag(
-        &player_block,
+    replace_xml_tag_in_place(
+        &mut player_block,
         "foragingLevel",
         &fields.foraging_level.clamp(0, 10).to_string(),
     );
-    player_block = replace_xml_tag(
-        &player_block,
+    replace_xml_tag_in_place(
+        &mut player_block,
         "fishingLevel",
         &fields.fishing_level.clamp(0, 10).to_string(),
     );
-    player_block = replace_xml_tag(
-        &player_block,
+    replace_xml_tag_in_place(
+        &mut player_block,
         "combatLevel",
         &fields.combat_level.clamp(0, 10).to_string(),
     );
@@ -135,15 +134,11 @@ pub fn save_god_fields(fields: &SaveGodFields) -> Result<(), String> {
     crate::config::atomic_write(&fields.xml_path, updated).map_err(|e| format!("写回存档失败: {e}"))?;
 
     // Sync SaveGameInfo preview file if present
-    let info_path = fields
-        .xml_path
-        .parent()
-        .map(|p| p.join("SaveGameInfo"));
-    if let Some(ip) = info_path {
+    if let Some(ip) = fields.xml_path.parent().map(|p| p.join("SaveGameInfo")) {
         if let Ok(mut info_xml) = fs::read_to_string(&ip) {
-            info_xml = replace_xml_tag(&info_xml, "name", &fields.player_name);
-            info_xml = replace_xml_tag(&info_xml, "farmName", &fields.farm_name);
-            info_xml = replace_xml_tag(&info_xml, "money", &fields.money.to_string());
+            replace_xml_tag_in_place(&mut info_xml, "name", &safe_player);
+            replace_xml_tag_in_place(&mut info_xml, "farmName", &safe_farm);
+            replace_xml_tag_in_place(&mut info_xml, "money", &fields.money.to_string());
             let _ = crate::config::atomic_write(&ip, info_xml);
         }
     }

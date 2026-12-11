@@ -137,7 +137,11 @@ fn copy_tree_recursive_depth(src: &Path, dst: &Path, depth: usize) -> Result<usi
             // Skip identical mtime & size for fast incremental sync
             let skip = match (fs::metadata(&p), fs::metadata(&target)) {
                 (Ok(ms), Ok(mt)) => {
-                    ms.len() == mt.len() && ms.modified().ok() == mt.modified().ok()
+                    ms.len() == mt.len()
+                        && match (ms.modified().ok(), mt.modified().ok()) {
+                            (Some(s), Some(t)) => t >= s,
+                            _ => false,
+                        }
                 }
                 _ => false,
             };
@@ -205,6 +209,7 @@ fn pack_sync_bundle_zip(
     cfg: &CloudSyncConfig,
 ) -> Result<PathBuf, String> {
     let out_zip = unique_temp_zip_path("junimobox_cloud_bundle");
+    let mut guard = crate::util::TempPathGuard::new(out_zip.clone());
     let file = fs::File::create(&out_zip).map_err(|e| format!("创建同步包失败: {e}"))?;
     let mut zw = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default()
@@ -231,6 +236,7 @@ fn pack_sync_bundle_zip(
         add_dir_to_zip(&mut zw, library_dir, "mods", opts)?;
     }
     zw.finish().map_err(|e| format!("打包同步文件失败: {e}"))?;
+    guard.disarm();
     Ok(out_zip)
 }
 
@@ -252,15 +258,30 @@ fn add_dir_to_zip<W: Write + std::io::Seek>(
     prefix: &str,
     opts: zip::write::SimpleFileOptions,
 ) -> Result<(), String> {
+    add_dir_to_zip_depth(zw, dir, prefix, opts, 0)
+}
+
+fn add_dir_to_zip_depth<W: Write + std::io::Seek>(
+    zw: &mut zip::ZipWriter<W>,
+    dir: &Path,
+    prefix: &str,
+    opts: zip::write::SimpleFileOptions,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 32 {
+        return Ok(());
+    }
     let Ok(entries) = fs::read_dir(dir) else { return Ok(()) };
     for e in entries.flatten() {
         let p = e.path();
         let n = e.file_name().to_string_lossy().into_owned();
         if n == ".DS_Store" || n == "__MACOSX" { continue; }
+        let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+        if crate::util::is_symlink_or_reparse_point(&meta) { continue; }
         let rel = format!("{prefix}/{n}");
-        if p.is_dir() {
-            add_dir_to_zip(zw, &p, &rel, opts)?;
-        } else if p.is_file() {
+        if meta.is_dir() {
+            add_dir_to_zip_depth(zw, &p, &rel, opts, depth + 1)?;
+        } else if meta.is_file() {
             add_file_to_zip(zw, &p, &rel, opts)?;
         }
     }

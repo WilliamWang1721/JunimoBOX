@@ -32,11 +32,7 @@ pub fn timelapse_dir_for_save(save_folder: &str) -> PathBuf {
 }
 
 fn read_xml_val<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let a = xml.find(&open)? + open.len();
-    let b = xml[a..].find(&close)? + a;
-    Some(xml[a..b].trim())
+    crate::util::read_xml_tag(xml, tag)
 }
 
 /// Parses Farm buildings, crop tile coordinates, and farm animal coordinates directly from Stardew save XML.
@@ -49,9 +45,9 @@ pub fn parse_farm_layout_from_xml(saves_root: &Path, save_folder: &str) -> Resul
     let day = read_xml_val(&xml, "dayOfMonth").and_then(|s| s.parse().ok()).unwrap_or(1);
     let season = read_xml_val(&xml, "currentSeason").unwrap_or("spring").to_string();
 
-    // Narrow to the Farm GameLocation block if present
+    // Narrow to the Farm GameLocation block if present (UTF-8 char-boundary safe)
     let farm_slice = if let Some(idx) = xml.find("<name>Farm</name>") {
-        let start = idx.saturating_sub(256);
+        let start = xml[..idx].rfind("<GameLocation").unwrap_or(idx);
         let end = xml[idx..]
             .find("</GameLocation>")
             .map(|e| idx + e)
@@ -351,12 +347,17 @@ pub fn export_timelapse_media_to(save_folder: &str, format_ext: &str, custom_out
     }
     let dir = timelapse_dir_for_save(save_folder);
     let list_file = dir.join("frames_list.txt");
+    let esc_concat = |p: &Path| {
+        p.to_string_lossy()
+            .replace('\\', "/")
+            .replace('\'', "'\\''")
+    };
     let mut list_txt = String::new();
     for f in &frames {
-        list_txt.push_str(&format!("file '{}'\nduration 0.5\n", f.display()));
+        list_txt.push_str(&format!("file '{}'\nduration 0.5\n", esc_concat(f)));
     }
     if let Some(last) = frames.last() {
-        list_txt.push_str(&format!("file '{}'\n", last.display()));
+        list_txt.push_str(&format!("file '{}'\n", esc_concat(last)));
     }
     fs::write(&list_file, list_txt).map_err(|e| format!("写入帧列表失败: {e}"))?;
 

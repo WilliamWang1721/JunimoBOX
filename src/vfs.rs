@@ -178,6 +178,15 @@ pub fn materialize_vfs(
         if is_mutable_cfg {
             fs::copy(&entry.source_path, &dst)
                 .map_err(|e| format!("投影配置文件失败 ({}): {e}", entry.rel_path))?;
+            if let Ok(dst_meta) = fs::metadata(&dst) {
+                entry.mtime_secs = dst_meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(entry.mtime_secs);
+                entry.size_bytes = dst_meta.len();
+            }
             entry.link_mode = "copy".into();
             summary.copied_files += 1;
         } else if fs::hard_link(&entry.source_path, &dst).is_ok() {
@@ -202,7 +211,7 @@ pub fn materialize_vfs(
     };
     let manifest_path = profile_mods_dir.join(VFS_MANIFEST_FILE);
     if let Ok(json) = serde_json::to_string(&manifest) {
-        let _ = fs::write(manifest_path, json);
+        let _ = crate::config::atomic_write(&manifest_path, json);
     }
 
     Ok(summary)
@@ -241,7 +250,7 @@ pub fn sync_vfs_overwrite_on_exit(
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if crate::util::is_symlink_or_reparse_point(&meta) {
                 continue;
             }
             let rel_path = if rel_prefix.is_empty() {
@@ -295,7 +304,7 @@ pub fn clean_dir_entries_safely(dir: &Path) -> Result<(), String> {
         let Ok(meta) = fs::symlink_metadata(&p) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if crate::util::is_symlink_or_reparse_point(&meta) {
             #[cfg(target_os = "windows")]
             {
                 let _ = fs::remove_dir(&p).or_else(|_| fs::remove_file(&p));

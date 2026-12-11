@@ -641,8 +641,9 @@ fn extract_parenthesized(msg: &str) -> Option<String> {
 
 fn extract_nexus_id_from_url(msg: &str) -> Option<u64> {
     let marker = "nexusmods.com/stardewvalley/mods/";
-    let idx = msg.to_lowercase().find(marker)?;
-    let rest = &msg[idx + marker.len()..];
+    let lower = msg.to_lowercase();
+    let idx = lower.find(marker)?;
+    let rest = &lower[idx + marker.len()..];
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse::<u64>().ok()
 }
@@ -712,10 +713,19 @@ pub fn normalize_smapi_log_raw_url(input: &str) -> Result<String, String> {
     }
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         let base = trimmed.split('?').next().unwrap_or(trimmed).trim_end_matches('/');
-        if !base.to_lowercase().contains("smapi.io/log/") {
+        let lower = base.to_lowercase();
+        let after = lower
+            .strip_prefix("https://smapi.io/log/")
+            .or_else(|| lower.strip_prefix("http://smapi.io/log/"))
+            .or_else(|| lower.strip_prefix("https://www.smapi.io/log/"))
+            .or_else(|| lower.strip_prefix("http://www.smapi.io/log/"));
+        let Some(id_part) = after else {
+            return Err("链接必须是 https://smapi.io/log/<id> 格式".into());
+        };
+        if id_part.is_empty() || id_part.contains('/') {
             return Err("链接必须是 https://smapi.io/log/<id> 格式".into());
         }
-        return Ok(format!("{base}?format=RawDownload"));
+        return Ok(format!("https://smapi.io/log/{id_part}?format=RawDownload"));
     }
     let clean_id: String = trimmed
         .chars()
@@ -731,6 +741,8 @@ pub fn normalize_smapi_log_raw_url(input: &str) -> Result<String, String> {
 pub fn parse_full_smapi_log_text(source_url: String, raw_text: &str) -> WebLogParseResult {
     let mut status = RuntimeModStatus::default();
     let mut alerts = Vec::new();
+    let mut seen_alerts: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     let mut total_lines = 0usize;
     let mut preview_lines = Vec::new();
 
@@ -741,7 +753,7 @@ pub fn parse_full_smapi_log_text(source_url: String, raw_text: &str) -> WebLogPa
         }
         let parsed = parse_log_line(line);
         if let Some(alert) = status.ingest(&parsed) {
-            if !alerts.iter().any(|a: &SmartAlert| a.title == alert.title && a.mod_name == alert.mod_name) {
+            if seen_alerts.insert((alert.title.clone(), alert.mod_name.clone())) {
                 alerts.push(alert);
             }
         }

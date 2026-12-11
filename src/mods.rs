@@ -581,11 +581,16 @@ pub fn install_zip(zip_path: &Path, mods_dir: &Path) -> Result<String, String> {
     }
 
     let extract_root = if has_root_manifest || top_entries.len() > 1 {
-        let stem = zip_path
+        let raw_stem = zip_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("InstalledMod")
             .trim_start_matches('.');
+        let stem = if raw_stem.is_empty() || raw_stem == "." || raw_stem == ".." || raw_stem.contains(['/', '\\']) {
+            "InstalledMod"
+        } else {
+            raw_stem
+        };
         let folder = mods_dir.join(stem);
         fs::create_dir_all(&folder).map_err(|e| format!("创建目录失败: {e}"))?;
         folder
@@ -645,42 +650,24 @@ pub fn install_folder(src_dir: &Path, mods_dir: &Path) -> Result<String, String>
     if src_dir.canonicalize().ok() == dst.canonicalize().ok() {
         return Ok(folder_name.to_string());
     }
+    let stage = mods_dir.join(format!(
+        ".{folder_name}.{}.{}.stage",
+        std::process::id(),
+        crate::util::next_unique_seq()
+    ));
+    let mut stage_guard = crate::util::TempPathGuard::new(stage.clone());
+    crate::util::copy_dir_recursive(src_dir, &stage)
+        .map_err(|e| format!("复制 Mod 文件夹失败: {e}"))?;
     if dst.exists() {
         fs::remove_dir_all(&dst).map_err(|e| format!("清理旧版本目录失败: {e}"))?;
     }
-    copy_dir_recursive(src_dir, &dst).map_err(|e| format!("复制 Mod 文件夹失败: {e}"))?;
+    if fs::rename(&stage, &dst).is_err() {
+        crate::util::copy_dir_recursive(&stage, &dst)
+            .map_err(|e| format!("写入 Mod 文件夹失败: {e}"))?;
+    } else {
+        stage_guard.disarm();
+    }
     Ok(folder_name.to_string())
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
-    copy_dir_recursive_depth(src, dst, 0)
-}
-
-fn copy_dir_recursive_depth(src: &Path, dst: &Path, depth: usize) -> io::Result<()> {
-    if depth > 64 {
-        return Ok(());
-    }
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            continue;
-        }
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == ".DS_Store" || name_str == "__MACOSX" {
-            continue;
-        }
-        let from = entry.path();
-        let to = dst.join(&name);
-        if ft.is_dir() {
-            copy_dir_recursive_depth(&from, &to, depth + 1)?;
-        } else if ft.is_file() {
-            fs::copy(&from, &to)?;
-        }
-    }
-    Ok(())
 }
 
 
@@ -719,7 +706,7 @@ pub fn import_existing_game_mods_to_library(
         }
         let dst = library_dir.join(&clean_name);
         if !dst.exists() {
-            copy_dir_recursive(&path, &dst).map_err(|e| format!("收纳「{clean_name}」失败: {e}"))?;
+            crate::util::copy_dir_recursive(&path, &dst).map_err(|e| format!("收纳「{clean_name}」失败: {e}"))?;
         }
         imported.push((clean_name, was_enabled));
     }
@@ -954,13 +941,12 @@ pub fn install_archive(archive_path: &Path, dst_root: &Path) -> Result<String, S
         return install_zip(archive_path, dst_root);
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!("junimobox_arc_{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp_dir);
+    let tmp_guard = crate::util::TempPathGuard::new(crate::util::unique_temp_path("junimobox_arc", ""));
+    let tmp_dir = tmp_guard.path().to_path_buf();
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
 
     let extracted_ok = try_extract_external(archive_path, &tmp_dir)?;
     if !extracted_ok {
-        let _ = fs::remove_dir_all(&tmp_dir);
         return Err("解压失败：请确认已安装 7z/unar（可通过 brew install p7zip unar 安装）".into());
     }
 
@@ -978,20 +964,41 @@ pub fn install_archive(archive_path: &Path, dst_root: &Path) -> Result<String, S
     let installed_name = if entries.len() == 1 && entries[0].is_dir() {
         install_folder(&entries[0], dst_root)?
     } else {
-        let stem = archive_path
+        let raw_stem = archive_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("ImportedMod")
-            .trim_end_matches(".tar");
+            .trim_end_matches(".tar")
+            .trim_start_matches('.');
+        let stem = if raw_stem.is_empty() || raw_stem == "." || raw_stem == ".." || raw_stem.contains(['/', '\\']) {
+            "ImportedMod"
+        } else {
+            raw_stem
+        };
         let target_folder = dst_root.join(stem);
+        if target_folder.parent() != Some(dst_root) {
+            return Err("压缩包目标目录名不合法".into());
+        }
+        let stage = dst_root.join(format!(
+            ".{stem}.{}.{}.stage",
+            std::process::id(),
+            crate::util::next_unique_seq()
+        ));
+        let mut stage_guard = crate::util::TempPathGuard::new(stage.clone());
+        crate::util::copy_dir_recursive(&tmp_dir, &stage)
+            .map_err(|e| format!("复制解压内容失败: {e}"))?;
         if target_folder.exists() {
             let _ = fs::remove_dir_all(&target_folder);
         }
-        copy_dir_recursive(&tmp_dir, &target_folder).map_err(|e| format!("复制解压内容失败: {e}"))?;
+        if fs::rename(&stage, &target_folder).is_err() {
+            crate::util::copy_dir_recursive(&stage, &target_folder)
+                .map_err(|e| format!("写入解压内容失败: {e}"))?;
+        } else {
+            stage_guard.disarm();
+        }
         stem.to_string()
     };
 
-    let _ = fs::remove_dir_all(&tmp_dir);
     Ok(installed_name)
 }
 
@@ -1463,7 +1470,7 @@ mod symlink_safety_tests {
         fs::write(src.join("manifest.json"), b"{}").unwrap();
         symlink(&src, src.join("loop_self")).unwrap();
 
-        copy_dir_recursive(&src, &dst).unwrap();
+        crate::util::copy_dir_recursive(&src, &dst).unwrap();
         assert!(dst.join("manifest.json").is_file());
         assert!(!dst.join("loop_self").exists());
         let _ = fs::remove_dir_all(&base);

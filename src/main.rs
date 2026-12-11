@@ -53,6 +53,7 @@ mod updates;
 mod wiki;
 mod wiki_webview;
 mod loading_anim;
+mod util;
 
 fn main() -> eframe::Result {
     self_update::cleanup_old_exe_backup();
