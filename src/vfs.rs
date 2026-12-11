@@ -125,15 +125,6 @@ fn mtime_secs_of(meta: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-/// Build the priority-ordered file-level Virtual File Tree in memory without touching disk.
-/// `ordered_enabled_mods`: earlier items have lower priority; later items override earlier ones.
-pub fn build_virtual_file_tree(
-    library_dir: &Path,
-    ordered_enabled_mods: &[String],
-) -> (Vec<VfsFileEntry>, Vec<VfsConflictRecord>) {
-    build_virtual_file_tree_with_overwrite(library_dir, ordered_enabled_mods, None)
-}
-
 /// Build the priority-ordered file-level Virtual File Tree in memory, optionally layering
 /// `overwrite_dir` on top at highest priority so runtime-captured files persist across launches.
 pub fn build_virtual_file_tree_with_overwrite(
@@ -251,15 +242,6 @@ fn scan_layer_into_tree(
             }
         }
     }
-}
-
-/// Materialize the file-level Virtual File Tree into `profile_mods_dir` using incremental zero-copy projection.
-pub fn materialize_vfs(
-    library_dir: &Path,
-    profile_mods_dir: &Path,
-    ordered_enabled_mods: &[String],
-) -> Result<VfsSummary, String> {
-    materialize_vfs_with_options(library_dir, profile_mods_dir, ordered_enabled_mods, None, true)
 }
 
 /// Production incremental differential VFS materialization:
