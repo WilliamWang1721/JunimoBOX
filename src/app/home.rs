@@ -297,7 +297,7 @@ impl JunimoApp {
                 }
                 _ => continue,
             };
-            let sw = if item.span_w >= 4 { 4 } else { 2 };
+            let sw = item.span_w.clamp(1, COLS);
             let sh = if item.span_h >= 2 { 2 } else { 1 };
             tiles.push((layout_idx, tile, sw, sh, runtime_only));
         }
@@ -416,7 +416,10 @@ impl JunimoApp {
                             if let Some(p) = pointer_pos {
                                 let dx = (p.x - r.left()).max(40.0);
                                 let dy = (p.y - r.top()).max(40.0);
-                                let new_w = if dx > u * 2.55 + GAP * 2.0 { 4 } else { 2 };
+                                let col_step = u + GAP;
+                                let new_w = ((dx + col_step * 0.45) / col_step)
+                                    .floor()
+                                    .clamp(1.0, COLS as f32) as usize;
                                 let new_h = if dy > rh * 1.45 + GAP { 2 } else { 1 };
                                 if new_w != cw || new_h != chh {
                                     resize_change = Some((tile_id_str.to_string(), new_w, new_h));
@@ -482,10 +485,12 @@ impl JunimoApp {
                         );
                         if size_resp.clicked() {
                             let (nw, nh) = match (cw, chh) {
-                                (2, 1) => (4, 1),
+                                (1, 1) => (2, 1),
+                                (2, 1) => (3, 1),
+                                (3, 1) => (4, 1),
                                 (4, 1) => (2, 2),
                                 (2, 2) => (4, 2),
-                                _ => (2, 1),
+                                _ => (1, 1),
                             };
                             resize_change = Some((tile_id_str.to_string(), nw, nh));
                         }
@@ -1636,12 +1641,13 @@ impl JunimoApp {
         } else {
             cur.clone().unwrap_or_else(|| i18n::localize_str("已安装").into_owned())
         };
+        let ver_size = if body.width() < 180.0 { 19.5 } else { 24.0 };
         text(
             &p,
             Pos2::new(body.left() + 12.0, body.center().y + 2.0),
             Align2::LEFT_CENTER,
             &display_ver,
-            24.0,
+            ver_size,
             INK_PRIMARY,
             true,
             None,

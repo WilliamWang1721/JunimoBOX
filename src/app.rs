@@ -9709,7 +9709,7 @@ impl JunimoApp {
                             if i > 0 && pixel_chip_button(ui, "↑", PixelBtnStyle::Parchment).clicked() {
                                 swap_pair = Some((i, i - 1));
                             }
-                            for (pw, ph, lbl) in [(4, 2, "4×2"), (4, 1, "4×1"), (2, 2, "2×2"), (2, 1, "2×1")] {
+                            for (pw, ph, lbl) in [(4, 2, "4×2"), (4, 1, "4×1"), (3, 1, "3×1"), (2, 2, "2×2"), (2, 1, "2×1"), (1, 1, "1×1")] {
                                 let active = sw == pw && sh == ph;
                                 if pixel_chip_button(
                                     ui,
@@ -13673,11 +13673,6 @@ impl JunimoApp {
                             pixel_bold_label(ui, &dlg.title, 17.5, INK_PRIMARY);
                             pixel_badge(ui, &dlg.source_label, HONEY_SOFT, WOOD_DARK);
                         });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
-                                close_modal = true;
-                            }
-                        });
                     });
 
                     ui.add_space(10.0);
@@ -13733,6 +13728,11 @@ impl JunimoApp {
                         });
                     }
 
+                    let import_succeeded = dlg.started
+                        && self.nexus_stage.is_empty()
+                        && self.nexus_rx.is_none()
+                        && !matches!(self.last_nexus_result, Some(Err(_)));
+
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if let Some(ref u) = dlg.nxm_url {
@@ -13744,7 +13744,9 @@ impl JunimoApp {
                                     dlg.started = true;
                                     trigger_nxm = Some(u.clone());
                                 }
-                            } else if pixel_button(ui, "转入后台运行", PixelBtnStyle::Gold).clicked() {
+                            } else if !import_succeeded
+                                && pixel_button(ui, "转入后台运行", PixelBtnStyle::Gold).clicked()
+                            {
                                 close_modal = true;
                                 self.set_status("已转入后台任务队列继续下载安装，可在 MOD 库「后台任务」查看实时进度", false);
                             }
