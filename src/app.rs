@@ -92,7 +92,7 @@ use crate::vfs::{sync_vfs_overwrite_on_exit, verify_vfs_health, VfsHealthReport,
 use crate::theme::{
     draw_pixel_junimo, metro_tile, metro_tile_interactive, stardew_mod_card_interactive, PARCHMENT_INPUT, page_header_banner, paint_desk_pattern, paint_sidebar_wood_grain,
     paint_pixel_check, paint_pixel_flag, pixel_badge, pixel_bold_label, pixel_button, pixel_button_sized, pixel_checkbox, pixel_chip_button,
-    pixel_kpi_card, pixel_perf_bars, pixel_pie_chart, pixel_progress_bar, format_gold_compact, pixel_search_box, truncate_ellipsis,
+    pixel_perf_bars, pixel_pie_chart, pixel_progress_bar, format_gold_compact, pixel_search_box, truncate_ellipsis,
     show_pixel_toast_at, notched_fill, pixel_box, wood_frame, PixelShapes, GOLD_COIN, WOOD_OUTLINE, sidebar_calendar_hud, sidebar_garden_strip, sidebar_pixel_tab_with_icon, stardew_card, stardew_gold_coin_bar,
     stardew_hero_button, stardew_panel, stardew_stage_flowchart, toggle_switch, PixelBtnStyle, BERRY_SOFT, BERRY_WARN,
     DESK_BG, GOLD_COIN as HONEY_GOLD, HONEY_SOFT, INK_MUTED, INK_PRIMARY, JUNIMO_GREEN,
@@ -543,6 +543,7 @@ pub struct JunimoApp {
     checkup_last_watch: Instant,
     advisor: advisor_panel::AdvisorPanelState,
     command_palette: command_palette::CommandPaletteState,
+    mods_health_alerts_expanded: bool,
     predictor_panel: predictor_panel::PredictorPanelState,
     coop_hub: crate::coop_hub::CoopHubRuntime,
     coop_hub_panel: coop_hub_panel::CoopHubPanelState,
@@ -622,6 +623,25 @@ pub struct JunimoApp {
     live_photo_custom_android: bool,
     live_photo_custom_mp4: bool,
     live_photo_custom_caption: String,
+}
+
+/// Unified modal backdrop helper: paints a dimmed overlay that closes on Esc or outside click.
+fn stardew_modal_backdrop(ctx: &egui::Context, backdrop_id: &str, alpha: u8) -> bool {
+    let screen = ctx.screen_rect();
+    let mut dismiss = ctx.input(|i| i.key_pressed(Key::Escape));
+    egui::Area::new(egui::Id::new(backdrop_id))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .movable(false)
+        .show(ctx, |ui| {
+            let resp = ui.allocate_rect(screen, egui::Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, alpha));
+            if resp.clicked() {
+                dismiss = true;
+            }
+        });
+    dismiss
 }
 
 impl JunimoApp {
@@ -950,6 +970,7 @@ impl JunimoApp {
             checkup_last_watch: Instant::now() - Duration::from_secs(5),
             advisor: advisor_panel::AdvisorPanelState::default(),
             command_palette: command_palette::CommandPaletteState::default(),
+            mods_health_alerts_expanded: false,
             predictor_panel: predictor_panel::PredictorPanelState::default(),
             coop_hub: crate::coop_hub::CoopHubRuntime::load(),
             coop_hub_panel: coop_hub_panel::CoopHubPanelState::default(),
@@ -3046,11 +3067,7 @@ impl JunimoApp {
             return;
         };
 
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("mod_settings_dim")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
-
-        let mut close_modal = false;
+        let mut close_modal = stardew_modal_backdrop(ctx, "mod_settings_dim", 175);
         let mut pending_gmcm_sets: Vec<(String, String, Value)> = Vec::new();
         let mut reset_gmcm_id: Option<String> = None;
         let mut save_cfg_now = false;
@@ -3847,9 +3864,9 @@ impl eframe::App for JunimoApp {
 
         // Unified Add Mod Modal (Dimmed backdrop + Drag Zone + Smart Import + Bottom File Picker Bar!)
         if self.show_add_mod_popup {
-            let screen = ctx.screen_rect();
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("add_mod_dim")))
-                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+            if stardew_modal_backdrop(ctx, "add_mod_dim", 175) {
+                self.show_add_mod_popup = false;
+            }
 
             egui::Area::new(egui::Id::new("add_mod_unified_modal"))
                 .order(egui::Order::Foreground)
@@ -3951,9 +3968,9 @@ impl eframe::App for JunimoApp {
 
         // Vortex / Nexus Mod Manager Jump Guide Modal
         if self.show_vortex_guide_modal {
-            let screen = ctx.screen_rect();
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("vortex_guide_dim")))
-                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+            if stardew_modal_backdrop(ctx, "vortex_guide_dim", 175) {
+                self.show_vortex_guide_modal = false;
+            }
 
             egui::Area::new(egui::Id::new("vortex_guide_modal"))
                 .order(egui::Order::Foreground)
@@ -3999,9 +4016,9 @@ impl eframe::App for JunimoApp {
 
         // Important Dimmed-Backdrop Big Notice Modal (for Portable Mode, missing Nexus API Key, NXM registration!)
         if let Some((title, body, is_err)) = self.important_modal.clone() {
-            let screen = ctx.screen_rect();
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("important_notice_dim")))
-                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 185));
+            if stardew_modal_backdrop(ctx, "important_notice_dim", 185) {
+                self.important_modal = None;
+            }
 
             egui::Area::new(egui::Id::new("important_notice_modal"))
                 .order(egui::Order::Foreground)
@@ -4075,9 +4092,9 @@ impl eframe::App for JunimoApp {
         // Official-Style Stardew Save Picker Modal (with Pixel Farmer Portrait!)
         if self.show_save_picker_modal {
             let mut picked: Option<SavePreviewCard> = None;
-            let screen = ctx.screen_rect();
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("save_picker_dim")))
-                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 180));
+            if stardew_modal_backdrop(ctx, "save_picker_dim", 180) {
+                self.show_save_picker_modal = false;
+            }
 
             egui::Area::new(egui::Id::new("custom_stardew_save_picker"))
                 .order(egui::Order::Foreground)
@@ -4499,7 +4516,7 @@ impl JunimoApp {
 
         self.render_view_first_time_guide(ui, "mods", !self.mods.is_empty());
 
-        // Highlighted Missing Dependencies Alert Bar (covers both enabled & disabled mods, with 1-click install!)
+        // Single collapsible 「健康预警条」 merging missing deps, SMAPI compat warnings, and mod conflicts
         let mut missing_map: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
         if issue_cnt > 0 {
             for m in &self.mods {
@@ -4508,50 +4525,89 @@ impl JunimoApp {
                 }
             }
         }
-        if !missing_map.is_empty() {
-            let mut dep_to_install: Option<String> = None;
-            stardew_card(ui, BERRY_SOFT, BERRY_WARN, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    pixel_badge(ui, "缺失前置模组", BERRY_WARN, Color32::WHITE);
-                    for (dep_id, cnt) in missing_map.iter().take(6) {
-                        ui.label(
-                            RichText::new(format!("{dep_id} (影响 {cnt} 个)"))
-                                .size(12.0)
-                                .strong()
-                                .color(INK_PRIMARY),
-                        );
-                        if pixel_chip_button(ui, "一键安装", PixelBtnStyle::Green).clicked() {
-                            dep_to_install = Some(dep_id.clone());
-                        }
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            if let Some(dep_id) = dep_to_install {
-                self.install_or_open_missing_dep(&dep_id);
-            }
-        }
-
-        // SMAPI Compatibility List Alert Banner
         let compat_flagged: usize = self
             .mods
             .iter()
             .filter(|m| self.compat_db.lookup_any(&m.unique_ids).is_some())
             .count();
-        if compat_flagged > 0 {
+        let conflict_cnt = self.conflicts.len();
+        let health_issue_types = usize::from(!missing_map.is_empty())
+            + usize::from(compat_flagged > 0)
+            + usize::from(conflict_cnt > 0);
+        if health_issue_types > 0 {
+            let mut dep_to_install: Option<String> = None;
+            let mut open_conflict_gal = false;
             stardew_card(ui, BERRY_SOFT, BERRY_WARN, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    pixel_badge(ui, "SMAPI 兼容性预警", BERRY_WARN, Color32::WHITE);
-                    ui.label(
-                        RichText::new(format!(
-                            "检测到 {compat_flagged} 个 Mod 在兼容性数据库中被标记为「已失效 / 已废弃 / 需非官方更新」，已在下方卡片标出。"
-                        ))
-                        .size(12.0)
-                        .color(INK_PRIMARY),
-                    );
+                    pixel_badge(ui, "健康预警", BERRY_WARN, Color32::WHITE);
+                    let mut parts: Vec<String> = Vec::new();
+                    if !missing_map.is_empty() {
+                        parts.push(format!("缺前置 {} 项", missing_map.len()));
+                    }
+                    if compat_flagged > 0 {
+                        parts.push(format!("兼容性预警 {compat_flagged} 个"));
+                    }
+                    if conflict_cnt > 0 {
+                        parts.push(format!("Mod 冲突 {conflict_cnt} 处"));
+                    }
+                    ui.label(RichText::new(parts.join(" · ")).size(12.0).strong().color(INK_PRIMARY));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let toggle_lbl = if self.mods_health_alerts_expanded { "收起详情 ▴" } else { "展开详情 ▾" };
+                        if pixel_chip_button(ui, toggle_lbl, PixelBtnStyle::Parchment).clicked() {
+                            self.mods_health_alerts_expanded = !self.mods_health_alerts_expanded;
+                        }
+                        if conflict_cnt > 0 && pixel_chip_button(ui, "冲突画廊", PixelBtnStyle::Red).clicked() {
+                            open_conflict_gal = true;
+                        }
+                    });
                 });
+                if self.mods_health_alerts_expanded {
+                    ui.add_space(6.0);
+                    if !missing_map.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            pixel_badge(ui, "缺失前置", BERRY_WARN, Color32::WHITE);
+                            for (dep_id, cnt) in missing_map.iter().take(6) {
+                                ui.label(RichText::new(format!("{dep_id} (影响 {cnt} 个)")).size(12.0).color(INK_PRIMARY));
+                                if pixel_chip_button(ui, "一键安装", PixelBtnStyle::Green).clicked() {
+                                    dep_to_install = Some(dep_id.clone());
+                                }
+                            }
+                        });
+                    }
+                    if compat_flagged > 0 {
+                        ui.horizontal_wrapped(|ui| {
+                            pixel_badge(ui, "兼容性", WOOD_DARK, Color32::WHITE);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{compat_flagged} 个 Mod 被标记为「已失效 / 已废弃 / 需非官方更新」，已在卡片标出。"
+                                ))
+                                .size(12.0)
+                                .color(INK_PRIMARY),
+                            );
+                        });
+                    }
+                    if conflict_cnt > 0 {
+                        ui.horizontal_wrapped(|ui| {
+                            pixel_badge(ui, "排斥冲突", BERRY_WARN, Color32::WHITE);
+                            ui.label(
+                                RichText::new(format!(
+                                    "检测到 {conflict_cnt} 处冲突（{} ⇄ {}）",
+                                    self.conflicts[0].mod_a, self.conflicts[0].mod_b
+                                ))
+                                .size(12.0)
+                                .color(BERRY_WARN),
+                            );
+                        });
+                    }
+                }
             });
             ui.add_space(6.0);
+            if let Some(dep_id) = dep_to_install {
+                self.install_or_open_missing_dep(&dep_id);
+            }
+            if open_conflict_gal {
+                self.open_conflict_gallery(0, ui.ctx());
+            }
         }
 
         // ROW 2: Category Chips + Custom Search Box + View Toggle + Library/Profile Drawer in ONE clean row!
@@ -4690,37 +4746,53 @@ impl JunimoApp {
             self.reload_mods();
         }
 
-        ui.add_space(8.0);
+        ui.add_space(5.0);
 
-        // 4 Big-Number KPI Cards (Title Top-Left, Big 26px Number Bottom-Right!)
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let kpi_w = ((ui.available_width() - 24.0) / 4.0).max(110.0);
-            if pixel_kpi_card(ui, "Mod 总数", &format!("{total}"), WOOD_DARK, self.filter == FilterTab::All, kpi_w).clicked() {
+        // Compact stat filter capsules (replaces 4 tall KPI cards to maximize first-screen list height)
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            let issues_total = issue_cnt + self.conflicts.len();
+            if pixel_chip_button(
+                ui,
+                &format!("全部 {total}"),
+                if self.filter == FilterTab::All { PixelBtnStyle::Wood } else { PixelBtnStyle::Parchment },
+            )
+            .clicked()
+            {
                 self.filter = FilterTab::All;
             }
-            if pixel_kpi_card(ui, "已开启", &format!("{enabled_cnt}"), JUNIMO_GREEN, self.filter == FilterTab::Enabled, kpi_w).clicked() {
+            if pixel_chip_button(
+                ui,
+                &format!("已开启 {enabled_cnt}"),
+                if self.filter == FilterTab::Enabled { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+            )
+            .clicked()
+            {
                 self.filter = FilterTab::Enabled;
             }
-            if pixel_kpi_card(
+            if pixel_chip_button(
                 ui,
-                "异常/冲突",
-                &format!("{}", issue_cnt + self.conflicts.len()),
-                if issue_cnt + self.conflicts.len() > 0 { BERRY_WARN } else { WOOD_DARK },
-                self.filter == FilterTab::Issues,
-                kpi_w,
+                &format!("异常/冲突 {issues_total}"),
+                if self.filter == FilterTab::Issues {
+                    PixelBtnStyle::Red
+                } else if issues_total > 0 {
+                    PixelBtnStyle::Gold
+                } else {
+                    PixelBtnStyle::Parchment
+                },
             )
             .clicked()
             {
                 self.filter = FilterTab::Issues;
             }
-            if pixel_kpi_card(
+            if pixel_chip_button(
                 ui,
-                "可更新",
-                &format!("{upd_cnt}"),
-                if upd_cnt > 0 { HONEY_GOLD } else { WOOD_DARK },
-                self.filter == FilterTab::Updatable,
-                kpi_w,
+                &format!("可更新 {upd_cnt}"),
+                if self.filter == FilterTab::Updatable {
+                    PixelBtnStyle::Gold
+                } else {
+                    PixelBtnStyle::Parchment
+                },
             )
             .clicked()
             {
@@ -4728,18 +4800,7 @@ impl JunimoApp {
             }
         });
 
-        if !self.conflicts.is_empty() {
-            ui.add_space(6.0);
-            stardew_card(ui, BERRY_SOFT, BERRY_WARN, |ui| {
-                ui.label(
-                    RichText::new(format!("⚠ 检测到 {} 处 Mod 排斥冲突（{} ⇄ {}）", self.conflicts.len(), self.conflicts[0].mod_a, self.conflicts[0].mod_b))
-                        .size(12.5)
-                        .color(BERRY_WARN),
-                );
-            });
-        }
-
-        ui.add_space(8.0);
+        ui.add_space(6.0);
 
         // Structured Category & Tag Filter Panel (cleanly separated from Management & Multi-Select controls)
         stardew_card(ui, PARCHMENT_INPUT, WOOD_BORDER, |ui| {
@@ -7571,134 +7632,16 @@ impl JunimoApp {
                 let gap = 10.0;
 
                 // ================================================================
-                // 1. ABOUT HERO PAGE (Landing view when clicking「系统设置」tab)
-                // ================================================================
-                ui.allocate_ui_with_layout(
-                    Vec2::new(full_w, 0.0),
-                    Layout::top_down(Align::LEFT),
-                    |ui| {
-                        ui.set_min_width(full_w);
-                        stardew_panel(ui, |ui| {
-                            ui.set_min_width((full_w - 28.0).max(460.0));
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(10.0);
-                                if let Some(tid) = app_icon_id {
-                                    ui.image((tid, Vec2::splat(88.0)));
-                                } else {
-                                    draw_pixel_icon(ui, PixelIcon::Junimo, 6.0);
-                                }
-                                ui.add_space(10.0);
-                                pixel_bold_label(ui, crate::i18n::tr("祝尼魔盒子", "祝尼魔盒子", "JunimoBOX"), 22.0, INK_PRIMARY);
-                                ui.add_space(6.0);
-                                let ver_badge = format!("{} v{}", crate::i18n::tr("版本", "版本", "Version"), env!("CARGO_PKG_VERSION"));
-                                let b2 = crate::i18n::tr("Rust 原生", "Rust 原生", "Rust Native");
-                                let b3 = crate::i18n::tr("零 GPL 开源", "零 GPL 開源", "Zero-GPL OSS");
-                                let spacing_x = ui.spacing().item_spacing.x;
-                                let measure_badge = |ui: &egui::Ui, txt: &str| -> f32 {
-                                    let g = ui.painter().layout_no_wrap(
-                                        crate::i18n::localize_str(txt).into_owned(),
-                                        egui::FontId::proportional(12.5),
-                                        INK_PRIMARY,
-                                    );
-                                    g.size().x + 16.0
-                                };
-                                let badge_row_w = measure_badge(ui, &ver_badge)
-                                    + measure_badge(ui, b2)
-                                    + measure_badge(ui, b3)
-                                    + spacing_x * 2.0;
-                                ui.horizontal(|ui| {
-                                    let pad = ((ui.available_width() - badge_row_w) * 0.5).max(0.0);
-                                    ui.add_space(pad);
-                                    pixel_badge(ui, &ver_badge, JUNIMO_SOFT, JUNIMO_GREEN);
-                                    pixel_badge(ui, b2, HONEY_SOFT, WOOD_DARK);
-                                    pixel_badge(ui, b3, CREAM_CARD, INK_PRIMARY);
-                                });
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new(crate::i18n::tr(
-                                        "星露谷物语跨平台像素风模组管理器 · 实时农场看板与进度追踪 · 存档编辑器 · 联机助手",
-                                        "星露谷物語跨平台像素風模組管理器 · 即時農場看板與進度追蹤 · 存檔編輯器 · 聯機助手",
-                                        "Cross-platform Stardew Valley Mod Manager · Perfection Tracker & Live Companion · Save Editor · P2P Co-op",
-                                    ))
-                                        .size(13.0)
-                                        .color(INK_MUTED),
-                                );
-                                ui.add_space(12.0);
-
-                                // Author & Project Information directly underneath brand hero
-                                stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                                    ui.set_min_width((full_w - 64.0).max(420.0));
-                                    ui.vertical_centered(|ui| {
-                                        pixel_bold_label(
-                                            ui,
-                                            crate::i18n::tr(
-                                                "作者：William Wang (@WilliamWang1721)",
-                                                "作者：William Wang (@WilliamWang1721)",
-                                                "Author: William Wang (@WilliamWang1721)",
-                                            ),
-                                            14.0,
-                                            INK_PRIMARY,
-                                        );
-                                        ui.add_space(8.0);
-                                        let btn_labels = [
-                                            "查看更新日志",
-                                            "GitHub 仓库 ↗",
-                                            "Nexus 主页 (#56529) ↗",
-                                            "开源协议与致谢",
-                                        ];
-                                        let measure_chip = |ui: &egui::Ui, txt: &str| -> f32 {
-                                            let g = ui.painter().layout_no_wrap(
-                                                crate::i18n::localize_str(txt).into_owned(),
-                                                egui::FontId::new(13.5, egui::FontFamily::Proportional),
-                                                Color32::WHITE,
-                                            );
-                                            g.size().x + 18.0
-                                        };
-                                        let row_w: f32 = btn_labels.iter().map(|t| measure_chip(ui, t)).sum::<f32>()
-                                            + spacing_x * (btn_labels.len() as f32 - 1.0);
-                                        ui.horizontal(|ui| {
-                                            let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
-                                            ui.add_space(pad);
-                                            if pixel_chip_button(ui, btn_labels[0], PixelBtnStyle::Green).clicked() {
-                                                self.show_changelog_modal = true;
-                                            }
-                                            if pixel_chip_button(ui, btn_labels[1], PixelBtnStyle::Parchment).clicked() {
-                                                open_url_in_browser("https://github.com/WilliamWang1721/JunimoBox");
-                                            }
-                                            if pixel_chip_button(ui, btn_labels[2], PixelBtnStyle::Gold).clicked() {
-                                                open_url_in_browser(JUNIMOBOX_NEXUS_MOD_URL);
-                                            }
-                                            if pixel_chip_button(ui, btn_labels[3], PixelBtnStyle::Parchment).clicked() {
-                                                self.show_licenses_modal = true;
-                                            }
-                                        });
-                                    });
-                                });
-
-                                ui.add_space(10.0);
-                                ui.label(
-                                    RichText::new(i18n::localize_str("↓ 向下滚动进入分类系统设置 ↓").as_ref())
-                                        .size(12.0)
-                                        .color(INK_MUTED),
-                                );
-                                ui.add_space(4.0);
-                            });
-                        });
-                    },
-                );
-
-                ui.add_space(14.0);
-
-                // ================================================================
                 // 2. SCROLLABLE CATEGORIZED SETTINGS (Uniform 100% Width Cards)
                 // ================================================================
-                let categories: [(usize, &str, &str); 6] = [
+                let categories: [(usize, &str, &str); 7] = [
                     (0, "常规与语言", "界面语言、输入法、翻译与导入"),
                     (1, "文件与路径", "默认保存目录、便携模式、游戏与云同步"),
                     (2, "外观与主题", "主题引擎切换与性能图表"),
                     (3, "伴侣与工具", "Companion 网关、VFS、上帝与调试"),
                     (4, "网络、百科与更新", "维基直连/代理、多源聚合、自定义维基与 Nexus"),
                     (5, "日志与诊断", "运行日志记录与一键回滚"),
+                    (6, "关于与致谢", "版本信息、更新日志、GitHub 与开源协议"),
                 ];
 
                 // 3x2 flush equal-width category selector tiles
@@ -8659,11 +8602,125 @@ impl JunimoApp {
                     }
 
                     // Category 5: Logs & Rollback
-                    _ => {
+                    5 => {
                         ui.allocate_ui_with_layout(Vec2::new(full_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
                             ui.set_min_width(full_w);
                             self.render_app_log_and_rollback_panel(ui);
                         });
+                    }
+                    // Category 6: About & Credits (moved out of top landing screen)
+                    _ => {
+                // ================================================================
+                // 1. ABOUT HERO PAGE (Landing view when clicking「系统设置」tab)
+                // ================================================================
+                ui.allocate_ui_with_layout(
+                    Vec2::new(full_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_min_width(full_w);
+                        stardew_panel(ui, |ui| {
+                            ui.set_min_width((full_w - 28.0).max(460.0));
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(10.0);
+                                if let Some(tid) = app_icon_id {
+                                    ui.image((tid, Vec2::splat(88.0)));
+                                } else {
+                                    draw_pixel_icon(ui, PixelIcon::Junimo, 6.0);
+                                }
+                                ui.add_space(10.0);
+                                pixel_bold_label(ui, crate::i18n::tr("祝尼魔盒子", "祝尼魔盒子", "JunimoBOX"), 22.0, INK_PRIMARY);
+                                ui.add_space(6.0);
+                                let ver_badge = format!("{} v{}", crate::i18n::tr("版本", "版本", "Version"), env!("CARGO_PKG_VERSION"));
+                                let b2 = crate::i18n::tr("Rust 原生", "Rust 原生", "Rust Native");
+                                let b3 = crate::i18n::tr("零 GPL 开源", "零 GPL 開源", "Zero-GPL OSS");
+                                let spacing_x = ui.spacing().item_spacing.x;
+                                let measure_badge = |ui: &egui::Ui, txt: &str| -> f32 {
+                                    let g = ui.painter().layout_no_wrap(
+                                        crate::i18n::localize_str(txt).into_owned(),
+                                        egui::FontId::proportional(12.5),
+                                        INK_PRIMARY,
+                                    );
+                                    g.size().x + 16.0
+                                };
+                                let badge_row_w = measure_badge(ui, &ver_badge)
+                                    + measure_badge(ui, b2)
+                                    + measure_badge(ui, b3)
+                                    + spacing_x * 2.0;
+                                ui.horizontal(|ui| {
+                                    let pad = ((ui.available_width() - badge_row_w) * 0.5).max(0.0);
+                                    ui.add_space(pad);
+                                    pixel_badge(ui, &ver_badge, JUNIMO_SOFT, JUNIMO_GREEN);
+                                    pixel_badge(ui, b2, HONEY_SOFT, WOOD_DARK);
+                                    pixel_badge(ui, b3, CREAM_CARD, INK_PRIMARY);
+                                });
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new(crate::i18n::tr(
+                                        "星露谷物语跨平台像素风模组管理器 · 实时农场看板与进度追踪 · 存档编辑器 · 联机助手",
+                                        "星露谷物語跨平台像素風模組管理器 · 即時農場看板與進度追蹤 · 存檔編輯器 · 聯機助手",
+                                        "Cross-platform Stardew Valley Mod Manager · Perfection Tracker & Live Companion · Save Editor · P2P Co-op",
+                                    ))
+                                        .size(13.0)
+                                        .color(INK_MUTED),
+                                );
+                                ui.add_space(12.0);
+
+                                // Author & Project Information directly underneath brand hero
+                                stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                    ui.set_min_width((full_w - 64.0).max(420.0));
+                                    ui.vertical_centered(|ui| {
+                                        pixel_bold_label(
+                                            ui,
+                                            crate::i18n::tr(
+                                                "作者：William Wang (@WilliamWang1721)",
+                                                "作者：William Wang (@WilliamWang1721)",
+                                                "Author: William Wang (@WilliamWang1721)",
+                                            ),
+                                            14.0,
+                                            INK_PRIMARY,
+                                        );
+                                        ui.add_space(8.0);
+                                        let btn_labels = [
+                                            "查看更新日志",
+                                            "GitHub 仓库 ↗",
+                                            "Nexus 主页 (#56529) ↗",
+                                            "开源协议与致谢",
+                                        ];
+                                        let measure_chip = |ui: &egui::Ui, txt: &str| -> f32 {
+                                            let g = ui.painter().layout_no_wrap(
+                                                crate::i18n::localize_str(txt).into_owned(),
+                                                egui::FontId::new(13.5, egui::FontFamily::Proportional),
+                                                Color32::WHITE,
+                                            );
+                                            g.size().x + 18.0
+                                        };
+                                        let row_w: f32 = btn_labels.iter().map(|t| measure_chip(ui, t)).sum::<f32>()
+                                            + spacing_x * (btn_labels.len() as f32 - 1.0);
+                                        ui.horizontal(|ui| {
+                                            let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
+                                            ui.add_space(pad);
+                                            if pixel_chip_button(ui, btn_labels[0], PixelBtnStyle::Green).clicked() {
+                                                self.show_changelog_modal = true;
+                                            }
+                                            if pixel_chip_button(ui, btn_labels[1], PixelBtnStyle::Parchment).clicked() {
+                                                open_url_in_browser("https://github.com/WilliamWang1721/JunimoBox");
+                                            }
+                                            if pixel_chip_button(ui, btn_labels[2], PixelBtnStyle::Gold).clicked() {
+                                                open_url_in_browser(JUNIMOBOX_NEXUS_MOD_URL);
+                                            }
+                                            if pixel_chip_button(ui, btn_labels[3], PixelBtnStyle::Parchment).clicked() {
+                                                self.show_licenses_modal = true;
+                                            }
+                                        });
+                                    });
+                                });
+                            });
+                        });
+                    },
+                );
+
+                ui.add_space(14.0);
+
                     }
                 }
             });
@@ -8856,11 +8913,7 @@ impl JunimoApp {
         let alert = self.smart_alerts[idx].clone();
         let (cat_badge, explanation, steps) = alert.plain_diagnosis();
 
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("alert_diag_dim")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
-
-        let mut close_now = false;
+        let mut close_now = stardew_modal_backdrop(ctx, "alert_diag_dim", 175);
         let mut run_fix = false;
         let mut dismiss_now = false;
 
@@ -9160,11 +9213,7 @@ impl JunimoApp {
         };
         let chain = build_dependency_chain(&self.mods, &target_dir);
 
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("dep_board_dim")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
-
-        let mut close_now = false;
+        let mut close_now = stardew_modal_backdrop(ctx, "dep_board_dim", 175);
         let mut jump_to_name: Option<String> = None;
         let mut install_dep_id: Option<String> = None;
         let mut enable_dir: Option<String> = None;
@@ -9310,11 +9359,7 @@ impl JunimoApp {
         if !self.show_bg_tasks_modal {
             return;
         }
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("bg_tasks_dim")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
-
-        let mut close_now = false;
+        let mut close_now = stardew_modal_backdrop(ctx, "bg_tasks_dim", 175);
         let mut clear_done = false;
         let mut toggle_pause_id: Option<u64> = None;
         let mut terminate_id: Option<u64> = None;
@@ -9772,9 +9817,9 @@ impl JunimoApp {
         if !self.show_lang_modal {
             return;
         }
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("lang_modal_dim")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+        if stardew_modal_backdrop(ctx, "lang_modal_dim", 175) {
+            self.show_lang_modal = false;
+        }
 
         egui::Area::new(egui::Id::new("lang_modal_card"))
             .order(egui::Order::Foreground)
@@ -9868,9 +9913,9 @@ impl JunimoApp {
             self.show_auto_update_modal = false;
             return;
         };
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("auto_upd_dim")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+        if stardew_modal_backdrop(ctx, "auto_upd_dim", 175) {
+            self.show_auto_update_modal = false;
+        }
 
         egui::Area::new(egui::Id::new("auto_upd_modal_card"))
             .order(egui::Order::Foreground)
@@ -9964,9 +10009,9 @@ impl JunimoApp {
         if !self.show_changelog_modal {
             return;
         }
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("changelog_dim")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+        if stardew_modal_backdrop(ctx, "changelog_dim", 175) {
+            self.show_changelog_modal = false;
+        }
 
         egui::Area::new(egui::Id::new("changelog_modal_card"))
             .order(egui::Order::Foreground)
@@ -10034,9 +10079,9 @@ impl JunimoApp {
         if !self.show_save_dir_modal {
             return;
         }
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("save_dir_dim")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+        if stardew_modal_backdrop(ctx, "save_dir_dim", 175) {
+            self.show_save_dir_modal = false;
+        }
 
         egui::Area::new(egui::Id::new("save_dir_modal_card"))
             .order(egui::Order::Foreground)
@@ -10081,9 +10126,9 @@ impl JunimoApp {
     fn render_mod_org_modals(&mut self, ctx: &egui::Context) {
         // 1. Global Tag & Custom Category Manager Modal
         if self.show_tag_manager_modal {
-            let screen = ctx.screen_rect();
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("tag_mgr_dim")))
-                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+            if stardew_modal_backdrop(ctx, "tag_mgr_dim", 175) {
+                self.show_tag_manager_modal = false;
+            }
 
             egui::Area::new(egui::Id::new("tag_mgr_modal"))
                 .order(egui::Order::Foreground)
@@ -10197,9 +10242,9 @@ impl JunimoApp {
 
         // 2. Per-Mod Tag / Category / Preset Pixel Icon Editor Modal
         if let Some((mkey, mname)) = self.editing_mod_org.clone() {
-            let screen = ctx.screen_rect();
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("mod_org_dim")))
-                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+            if stardew_modal_backdrop(ctx, "mod_org_dim", 175) {
+                self.editing_mod_org = None;
+            }
 
             egui::Area::new(egui::Id::new("mod_org_modal"))
                 .order(egui::Order::Foreground)
@@ -10321,9 +10366,9 @@ impl JunimoApp {
         let Some((mkey, mname, cur_ver, cur_path)) = self.version_mgr_mod.clone() else {
             return;
         };
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("mod_ver_dim")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+        if stardew_modal_backdrop(ctx, "mod_ver_dim", 175) {
+            self.version_mgr_mod = None;
+        }
 
         egui::Area::new(egui::Id::new("mod_ver_modal"))
             .order(egui::Order::Foreground)
@@ -10442,9 +10487,9 @@ impl JunimoApp {
             });
     }
     fn render_licenses_modal(&mut self, ctx: &egui::Context) {
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("licenses_dim")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+        if stardew_modal_backdrop(ctx, "licenses_dim", 175) {
+            self.show_licenses_modal = false;
+        }
 
         egui::Area::new(egui::Id::new("licenses_modal_card"))
             .order(egui::Order::Foreground)
@@ -10612,9 +10657,9 @@ impl JunimoApp {
     }
 
     fn render_essentials_modal(&mut self, ctx: &egui::Context) {
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("essentials_dim")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 175));
+        if stardew_modal_backdrop(ctx, "essentials_dim", 175) {
+            self.show_essentials_modal = false;
+        }
 
         egui::Area::new(egui::Id::new("essentials_modal_card"))
             .order(egui::Order::Foreground)
@@ -12905,16 +12950,17 @@ impl JunimoApp {
                     self.paths.game_dir.clone(),
                     self.library_dir.clone(),
                 ));
-                self.onboarding_step = 4;
+                self.onboarding_step = 2;
+                self.onboarding_more = true;
                 self.show_onboarding = true;
             }
         }
     }
 
     fn render_bug_solutions_modal(&mut self, ctx: &egui::Context) {
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("bug_sol_dim")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 180));
+        if stardew_modal_backdrop(ctx, "bug_sol_dim", 180) {
+            self.show_bug_solutions_modal = false;
+        }
 
         let mut pending_act: Option<BugFixAction> = None;
         egui::Area::new(egui::Id::new("bug_solutions_catalog_modal"))
@@ -12974,11 +13020,7 @@ impl JunimoApp {
         let Some(mut dlg) = self.external_import_modal.clone() else {
             return;
         };
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("ext_import_dim")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 180));
-
-        let mut close_modal = false;
+        let mut close_modal = stardew_modal_backdrop(ctx, "ext_import_dim", 180);
         let mut trigger_nxm: Option<String> = None;
         let mut trigger_paths: Option<Vec<PathBuf>> = None;
 
@@ -13680,9 +13722,9 @@ impl JunimoApp {
 
 impl JunimoApp {
     fn render_god_mode_confirm_modal(&mut self, ctx: &egui::Context) {
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("god_confirm_dim")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 185));
+        if stardew_modal_backdrop(ctx, "god_confirm_dim", 185) {
+            self.show_god_mode_confirm_modal = false;
+        }
 
         egui::Area::new(egui::Id::new("god_mode_cheat_warning_modal"))
             .order(egui::Order::Foreground)
@@ -14286,11 +14328,7 @@ impl JunimoApp {
             return;
         };
 
-        let screen = ctx.screen_rect();
-        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("cg_dim")))
-            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, 185));
-
-        let mut close = false;
+        let mut close = stardew_modal_backdrop(ctx, "cg_dim", 185);
         let mut disable_name: Option<String> = None;
         let mut next_idx: Option<usize> = None;
 
@@ -14540,6 +14578,9 @@ impl JunimoApp {
         let menu_present = !self.config_bridge_conflict.is_empty();
         let game_running = self.smapi_proc.is_some();
 
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            snooze = true;
+        }
         egui::Window::new(i18n::localize_str("选择祝尼魔设置中心的工作方式").as_ref())
             .collapsible(false)
             .resizable(false)
@@ -14621,6 +14662,10 @@ impl JunimoApp {
         let mut trigger_fetch = false;
         let mut pending_fix: Option<AutoFix> = None;
 
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.show_web_log_modal = false;
+            return;
+        }
         egui::Window::new(i18n::localize_str("SMAPI 网页日志解析器 · smapi.io/log").as_ref())
             .open(&mut open)
             .collapsible(false)

@@ -15,18 +15,13 @@ use crate::theme::{
 use egui::{Align2, FontFamily, FontId, Id, Order, Pos2, Rect, Sense, Shape, UiBuilder};
 use std::f32::consts::{PI, TAU};
 
-const OB_LAST: usize = 8;
+const OB_LAST: usize = 3;
 /// Backdrop time of day per page: dawn → noon → sunset → starry night with fireworks.
-const OB_PHASE: [f32; OB_LAST + 1] = [0.0, 0.14, 0.28, 0.4, 0.5, 0.6, 0.7, 0.84, 1.0];
+const OB_PHASE: [f32; OB_LAST + 1] = [0.0, 0.34, 0.68, 1.0];
 const OB_HERO: [PixelIcon; OB_LAST + 1] = [
     PixelIcon::Junimo,
     PixelIcon::Home,
-    PixelIcon::Gear,
     PixelIcon::Sparkle,
-    PixelIcon::Chest,
-    PixelIcon::SaveBox,
-    PixelIcon::Scroll,
-    PixelIcon::Heart,
     PixelIcon::Stardrop,
 ];
 /// Typewriter speed (characters per second).
@@ -264,76 +259,31 @@ impl JunimoApp {
             0 => (
                 t("嗨，欢迎来到祝尼魔盒子！", "Hi, welcome to JunimoBOX!"),
                 t(
-                    "我是祝尼魔，以后由我来帮你打理星露谷的 Mod。跟着我走几步就好～",
-                    "I'm a Junimo, and I'll look after your Stardew mods from now on. Just follow me for a few steps~",
+                    "我是祝尼魔，以后由我来帮你打理星露谷的 Mod。只需 3 步就能搞定～",
+                    "I'm a Junimo, and I'll look after your Stardew mods. Just 3 quick steps~",
                 ),
             ),
             1 if self.paths.game_dir.is_some() => (
-                t("找到你的农场啦", "Found your farm"),
+                t("确认游戏目录与 SMAPI", "Confirm Game & SMAPI"),
                 t(
-                    "星露谷就装在下面这个位置。没问题的话，直接下一步。",
-                    "Stardew Valley is installed right here. If that looks right, just carry on.",
+                    "已检测到你的星露谷目录。核对路径与 SMAPI 状态，没问题就下一步。",
+                    "Stardew Valley was found below. Verify the path and SMAPI status, then continue.",
                 ),
             ),
             1 => (
-                t("你的星露谷在哪里？", "Where is Stardew Valley?"),
+                t("定位星露谷与 SMAPI", "Locate Stardew Valley & SMAPI"),
                 t(
-                    "我没能自动找到游戏，帮我指一下它装在哪里吧。",
-                    "I couldn't find the game on my own. Show me where it's installed.",
+                    "请帮我指一下游戏装在哪里，并确认 SMAPI 已就绪。",
+                    "Point me to your Stardew Valley folder and make sure SMAPI is ready.",
                 ),
             ),
             2 => (
-                t("装上 SMAPI", "Install SMAPI"),
+                t("小帮手与存档保护", "Companion & Save Backups"),
                 t(
-                    "SMAPI 是让 Mod 跑起来的「发动机」，没有它，Mod 都不会生效。",
-                    "SMAPI is the engine that makes mods run. Without it, no mod will load.",
+                    "按需开启伴生小帮手和自动备份；常用框架、Nexus 一键下载和电脑体检也可随时展开配置。",
+                    "Configure the Companion Mod and auto-backups; frameworks, Nexus one-click, and PC checkup are optional below.",
                 ),
             ),
-            3 => (
-                t("带上小帮手", "Bring a little helper"),
-                t(
-                    "小帮手是一个伴生 Mod。装上后，能在这里看游戏实时数据、截图和改模组设置。",
-                    "The helper is a companion mod. With it you can see live game data, take screenshots and change mod settings from here.",
-                ),
-            ),
-            4 => (
-                t("打好地基", "Lay the groundwork"),
-                t(
-                    "很多 Mod 都要靠这几个前置才能运行。一次装好，以后省心。",
-                    "Many mods need these base frameworks to run. Install them once and stop worrying.",
-                ),
-            ),
-            5 => (
-                t("存档自动备份", "Automatic save backups"),
-                t(
-                    "选一个备份频率。存档万一出问题，随时可以找回来。",
-                    "Pick how often to back up. If a save ever breaks, you can bring it back.",
-                ),
-            ),
-            6 => (
-                t("网页一键下载（可选）", "One-click downloads (optional)"),
-                t(
-                    "开启后，在 Nexus 网站点「Mod Manager Download」，Mod 就会自动装进来。",
-                    "Turn this on and clicking \"Mod Manager Download\" on Nexus installs the mod here automatically.",
-                ),
-            ),
-            7 => {
-                let line = match &self.env_report {
-                    None => t(
-                        "我正在看看你的电脑跑 Mod 吃不吃力，马上就好……",
-                        "Checking whether your computer handles mods comfortably. One moment...",
-                    ),
-                    Some(r) if r.is_healthy() => t(
-                        "体检完成！你的电脑跑星露谷和大型 Mod 都没问题。",
-                        "All done! Your computer handles Stardew and big mod packs just fine.",
-                    ),
-                    Some(_) => t(
-                        "体检完成。有几处可以优化，不影响继续使用。",
-                        "Done. A few things could be better, but nothing stops you from carrying on.",
-                    ),
-                };
-                (t("给电脑做个体检", "Quick computer checkup"), line)
-            }
             _ => (
                 t("一切就绪！", "All set!"),
                 t(
@@ -383,7 +333,7 @@ impl JunimoApp {
 
                 // Hero sprite drops in with a bounce, then floats. On short windows an expanded
                 // list (e.g. picking frameworks by hand) pushes the hero off-screen to make room.
-                let compact = self.onboarding_more && step == 4 && screen.height() < 860.0;
+                let compact = self.onboarding_more && step == 2 && screen.height() < 860.0;
                 let hero_px = if screen.height() < 680.0 { 7.0 } else { 9.0 };
                 let hero_cy = if compact {
                     screen.top() - hero_px * 10.0
@@ -490,23 +440,51 @@ impl JunimoApp {
 
         ui.add_space(14.0);
 
-        // The page's single action fades in while the sentence is being "spoken".
-        let type_dur = n_total as f32 / TYPE_CPS;
-        let a = ((since - 0.2 - type_dur * 0.6) / 0.35).clamp(0.0, 1.0);
+        // Controls are immediately interactive without waiting for the typewriter animation.
+        let a = (since / 0.18).clamp(0.35, 1.0);
         ui.scope(|ui| {
             ui.multiply_opacity(a);
-            if a < 0.5 {
-                ui.disable();
-            }
             match step {
                 0 => self.ob_step_welcome(ui, time),
-                1 => self.ob_step_game(ui),
-                2 => self.ob_step_smapi(ui, time),
-                3 => self.ob_step_companion(ui, time),
-                4 => self.ob_step_essentials(ui),
-                5 => self.ob_backup_cards(ui, time),
-                6 => self.ob_step_nexus(ui),
-                7 => self.ob_step_env(ui, time),
+                1 => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("ob_step1_scroll")
+                        .max_height((ui.ctx().screen_rect().height() * 0.42).clamp(160.0, 340.0))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            self.ob_step_game(ui);
+                            ui.add_space(10.0);
+                            self.ob_step_smapi(ui, time);
+                        });
+                }
+                2 => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("ob_step2_scroll")
+                        .max_height((ui.ctx().screen_rect().height() * 0.42).clamp(160.0, 340.0))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            self.ob_step_companion(ui, time);
+                            ui.add_space(10.0);
+                            self.ob_backup_cards(ui, time);
+                            ui.add_space(8.0);
+                            let more_lbl = if self.onboarding_more {
+                                t("收起可选增强项 ▴", "Hide optional extras ▴")
+                            } else {
+                                t("展开可选增强（常用框架 / Nexus 一键下载 / 电脑体检）▾", "Optional extras (Frameworks / Nexus / PC Check) ▾")
+                            };
+                            if pixel_chip_button(ui, &more_lbl, PixelBtnStyle::Parchment).clicked() {
+                                self.onboarding_more = !self.onboarding_more;
+                            }
+                            if self.onboarding_more {
+                                ui.add_space(8.0);
+                                self.ob_step_essentials(ui);
+                                ui.add_space(8.0);
+                                self.ob_step_nexus(ui);
+                                ui.add_space(8.0);
+                                self.ob_step_env(ui, time);
+                            }
+                        });
+                }
                 _ => self.ob_step_done(ui),
             }
         });
@@ -552,6 +530,10 @@ impl JunimoApp {
                         {
                             self.ob_go(step - 1);
                         }
+                    }
+                    ui.add_space(4.0);
+                    if pixel_chip_button(ui, &t("跳过引导", "Skip setup"), PixelBtnStyle::Parchment).clicked() {
+                        self.ob_finish(false);
                     }
                 }
             });
@@ -1342,11 +1324,20 @@ impl JunimoApp {
 
     fn ob_step_done(&mut self, ui: &mut egui::Ui) {
         let smapi_ok = self.paths.smapi_bin.is_some();
+        let companion_installed = self.config.enable_companion_mod
+            && self.paths.mods_dir.as_ref().is_some_and(|d| {
+                d.join(crate::companion::COMPANION_MOD_FOLDER)
+                    .join("manifest.json")
+                    .is_file()
+            });
+        let backup_enabled = self.config.backup.on_launch
+            || self.config.backup.on_mod_action
+            || self.config.backup.periodic_enabled;
         let items = [
             (self.paths.game_dir.is_some(), t("游戏", "Game")),
             (smapi_ok, std::borrow::Cow::Borrowed("SMAPI")),
-            (self.config.enable_companion_mod, t("小帮手", "Helper")),
-            (true, t("自动备份", "Backups")),
+            (companion_installed, t("小帮手", "Helper")),
+            (backup_enabled, t("自动备份", "Backups")),
         ];
         ui.horizontal_wrapped(|ui| {
             for (ok, lbl) in items {
