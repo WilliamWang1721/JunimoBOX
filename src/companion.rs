@@ -13,7 +13,49 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const COMPANION_GATEWAY_BASE: &str = "http://127.0.0.1:24649";
 pub const COMPANION_MOD_FOLDER: &str = "JunimoBox.Companion";
-pub const COMPANION_VERSION: &str = "3.6.0";
+const COMPANION_MANIFEST_JSON: &str = include_str!("../companion_mod/manifest.json");
+
+const fn parse_manifest_version(json: &'static str) -> &'static str {
+    let bytes = json.as_bytes();
+    let needle = b"\"Version\"";
+    let mut i = 0;
+    while i + needle.len() < bytes.len() {
+        let mut matched = true;
+        let mut j = 0;
+        while j < needle.len() {
+            if bytes[i + j] != needle[j] {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if matched {
+            let mut k = i + needle.len();
+            while k < bytes.len() && bytes[k] != b':' {
+                k += 1;
+            }
+            k += 1;
+            while k < bytes.len() && bytes[k] != b'"' {
+                k += 1;
+            }
+            let start = k + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'"' {
+                end += 1;
+            }
+            if start <= end && end <= bytes.len() {
+                if let Ok(s) = std::str::from_utf8(bytes.split_at(end).0.split_at(start).1) {
+                    return s;
+                }
+            }
+            break;
+        }
+        i += 1;
+    }
+    "0.0.0"
+}
+
+pub const COMPANION_VERSION: &str = parse_manifest_version(COMPANION_MANIFEST_JSON);
 /// UniqueID of the standalone third-party config-menu mod (MIT, credited in the licenses page).
 pub const STANDALONE_CONFIG_MENU_ID: &str = "spacechase0.GenericModConfigMenu";
 /// Nexus Mods page id of the standalone config menu, used to install it for sync mode.

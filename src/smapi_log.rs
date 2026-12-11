@@ -16,6 +16,7 @@ pub struct LogLine {
     pub source: String,
     pub message: String,
     pub raw: String,
+    pub raw_lower: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -410,6 +411,7 @@ pub fn parse_log_line(raw_line: &str) -> LogLine {
                 level,
                 source,
                 message: preserved,
+                raw_lower: trimmed.to_lowercase(),
                 raw: trimmed.to_string(),
             };
         }
@@ -429,6 +431,7 @@ pub fn parse_log_line(raw_line: &str) -> LogLine {
         source: String::new(),
         message: trimmed.to_string(),
         raw: trimmed.to_string(),
+        raw_lower: lower,
     }
 }
 

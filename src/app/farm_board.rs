@@ -276,8 +276,17 @@ impl JunimoApp {
     // Row 1: four KPI tiles
     // ------------------------------------------------------------------------
     fn farm_kpi_row(&mut self, ui: &mut egui::Ui, w: f32, raw: &RawGameState, d: &DerivedDashboard, time: f32) {
-        let (area, _) = ui.allocate_exact_size(Vec2::new(w, KPI_H), Sense::hover());
-        let cols = split_cols(area, 4, GAP);
+        let cols = if w < 700.0 {
+            let (area, _) = ui.allocate_exact_size(Vec2::new(w, KPI_H * 2.0 + GAP), Sense::hover());
+            let top = Rect::from_min_size(area.min, Vec2::new(w, KPI_H));
+            let bot = Rect::from_min_size(Pos2::new(area.left(), top.bottom() + GAP), Vec2::new(w, KPI_H));
+            let mut c = split_cols(top, 2, GAP);
+            c.extend(split_cols(bot, 2, GAP));
+            c
+        } else {
+            let (area, _) = ui.allocate_exact_size(Vec2::new(w, KPI_H), Sense::hover());
+            split_cols(area, 4, GAP)
+        };
         let luck_color = match d.luck_tier {
             4 => JUNIMO_GREEN,
             3 => Color32::from_rgb(66, 138, 66),
@@ -329,10 +338,23 @@ impl JunimoApp {
     // Row 2: today's chores | the farmer
     // ------------------------------------------------------------------------
     fn farm_group_row(&mut self, ui: &mut egui::Ui, w: f32, raw: &RawGameState, d: &DerivedDashboard) {
-        let (area, _) = ui.allocate_exact_size(Vec2::new(w, GROUP_H), Sense::hover());
-        let left_w = ((w - GAP) * 0.58).floor();
-        let left = Rect::from_min_size(area.min, Vec2::new(left_w, GROUP_H));
-        let right = Rect::from_min_max(Pos2::new(left.right() + GAP, area.top()), area.max);
+        let stacked = w < 820.0;
+        let left_w_est = if stacked { w } else { ((w - GAP) * 0.58).floor() };
+        let wrap_chores = (left_w_est - 24.0) < 460.0;
+        let chores_h = if wrap_chores { GROUP_H + 66.0 } else { GROUP_H };
+        let (left, right) = if stacked {
+            let (area, _) = ui.allocate_exact_size(Vec2::new(w, chores_h + GAP + GROUP_H), Sense::hover());
+            let top = Rect::from_min_size(area.min, Vec2::new(w, chores_h));
+            let bot = Rect::from_min_size(Pos2::new(area.left(), top.bottom() + GAP), Vec2::new(w, GROUP_H));
+            (top, bot)
+        } else {
+            let row_h = chores_h.max(GROUP_H);
+            let (area, _) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::hover());
+            let left_w = ((w - GAP) * 0.58).floor();
+            let l = Rect::from_min_size(area.min, Vec2::new(left_w, row_h));
+            let r = Rect::from_min_max(Pos2::new(l.right() + GAP, area.top()), area.max);
+            (l, r)
+        };
 
         // Chores
         let right_txt = if d.farm_todo_count > 0 {
@@ -341,7 +363,6 @@ impl JunimoApp {
             i18n::localize_str("都做完了").into_owned()
         };
         let inner = group_card(ui.painter(), left, PixelIcon::Parsnip, "今日待办", &right_txt);
-        let cells_r = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 62.0));
         let stats: [(&str, i32, String); 5] = [
             ("可收作物", raw.farm_crops_ready + raw.greenhouse_crops_ready, format!("{} {}", i18n::localize_str("温室"), raw.greenhouse_crops_ready)),
             ("待浇水", raw.farm_crops_need_water, format!("{} {}", i18n::localize_str("共种"), raw.farm_crops_total)),
@@ -349,7 +370,17 @@ impl JunimoApp {
             ("未抚摸", raw.animals_unpetted, format!("{} {}", i18n::localize_str("动物"), raw.animals_total)),
             ("动物产品", raw.animals_produce_ready, i18n::localize_str("可收集").into_owned()),
         ];
-        for (k, cr) in split_cols(cells_r, stats.len(), 5.0).into_iter().enumerate() {
+        let (cell_rects, cells_r) = if wrap_chores {
+            let row1 = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 60.0));
+            let row2 = Rect::from_min_size(Pos2::new(inner.left(), row1.bottom() + 5.0), Vec2::new(inner.width(), 60.0));
+            let mut cr = split_cols(row1, 3, 5.0);
+            cr.extend(split_cols(row2, 2, 5.0));
+            (cr, Rect::from_min_max(row1.min, row2.max))
+        } else {
+            let r = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 62.0));
+            (split_cols(r, stats.len(), 5.0), r)
+        };
+        for (k, cr) in cell_rects.into_iter().enumerate() {
             let (label, n, sub) = &stats[k];
             let busy = *n > 0;
             let body = cell_bg(ui.painter(), cr, if busy { Color32::from_rgb(252, 240, 206) } else { PARCHMENT_CARD }, false);

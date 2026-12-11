@@ -544,6 +544,10 @@ pub struct JunimoApp {
     advisor: advisor_panel::AdvisorPanelState,
     command_palette: command_palette::CommandPaletteState,
     mods_health_alerts_expanded: bool,
+    terminal_auto_scroll: bool,
+    cmd_history: Vec<String>,
+    cmd_history_idx: Option<usize>,
+    pending_backpack_shrink: Option<i64>,
     predictor_panel: predictor_panel::PredictorPanelState,
     coop_hub: crate::coop_hub::CoopHubRuntime,
     coop_hub_panel: coop_hub_panel::CoopHubPanelState,
@@ -971,6 +975,10 @@ impl JunimoApp {
             advisor: advisor_panel::AdvisorPanelState::default(),
             command_palette: command_palette::CommandPaletteState::default(),
             mods_health_alerts_expanded: false,
+            terminal_auto_scroll: true,
+            cmd_history: Vec::new(),
+            cmd_history_idx: None,
+            pending_backpack_shrink: None,
             predictor_panel: predictor_panel::PredictorPanelState::default(),
             coop_hub: crate::coop_hub::CoopHubRuntime::load(),
             coop_hub_panel: coop_hub_panel::CoopHubPanelState::default(),
@@ -6028,21 +6036,36 @@ impl JunimoApp {
                             });
                         });
                         ui.add_space(8.0);
-                        for (lbl, val) in [
+                        for (skill_idx, (lbl, val)) in [
                             ("耕种", &mut fields.farming_level),
                             ("采矿", &mut fields.mining_level),
                             ("采集", &mut fields.foraging_level),
                             ("钓鱼", &mut fields.fishing_level),
                             ("战斗", &mut fields.combat_level),
-                        ] {
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(lbl).size(14.0));
+                                let prev = *val;
                                 if pixel_chip_button(ui, "-", PixelBtnStyle::Parchment).clicked() {
                                     *val = (*val - 1).clamp(0, 10);
                                 }
                                 pixel_badge(ui, &format!("Lv.{val}"), HONEY_SOFT, INK_PRIMARY);
                                 if pixel_chip_button(ui, "+", PixelBtnStyle::Green).clicked() {
                                     *val = (*val + 1).clamp(0, 10);
+                                }
+                                if is_live && *val != prev {
+                                    let mut payload = GodEditPayload::default();
+                                    match skill_idx {
+                                        0 => payload.farming_level = Some(*val),
+                                        1 => payload.mining_level = Some(*val),
+                                        2 => payload.foraging_level = Some(*val),
+                                        3 => payload.fishing_level = Some(*val),
+                                        _ => payload.combat_level = Some(*val),
+                                    }
+                                    quick_live_payload = Some(payload);
                                 }
                             });
                         }
@@ -6068,26 +6091,72 @@ impl JunimoApp {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.label(i18n::localize_str("体力上限:").as_ref());
-                            ui.add(egui::DragValue::new(&mut fields.max_stamina).range(100..=2000));
+                            let st_r = ui.add(egui::DragValue::new(&mut fields.max_stamina).range(100..=2000));
+                            if is_live && (st_r.drag_stopped() || (st_r.lost_focus() && st_r.changed())) {
+                                quick_live_payload = Some(GodEditPayload {
+                                    max_stamina: Some(fields.max_stamina),
+                                    ..Default::default()
+                                });
+                            }
                             ui.label(i18n::localize_str("生命上限:").as_ref());
-                            ui.add(egui::DragValue::new(&mut fields.max_health).range(100..=2000));
+                            let hp_r = ui.add(egui::DragValue::new(&mut fields.max_health).range(100..=2000));
+                            if is_live && (hp_r.drag_stopped() || (hp_r.lost_focus() && hp_r.changed())) {
+                                quick_live_payload = Some(GodEditPayload {
+                                    max_health: Some(fields.max_health),
+                                    ..Default::default()
+                                });
+                            }
                         });
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.label(i18n::localize_str("背包:").as_ref());
                             for n in [12, 24, 36] {
                                 let st = if fields.max_items == n { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment };
-                                if pixel_chip_button(ui, &format!("{n}格"), st).clicked() {
-                                    fields.max_items = n;
-                                    if is_live {
-                                        quick_live_payload = Some(GodEditPayload {
-                                            max_items: Some(n),
-                                            ..Default::default()
-                                        });
+                                if pixel_chip_button(ui, &format!("{n}格"), st).clicked() && fields.max_items != n {
+                                    if n < fields.max_items {
+                                        self.pending_backpack_shrink = Some(n);
+                                    } else {
+                                        self.pending_backpack_shrink = None;
+                                        fields.max_items = n;
+                                        if is_live {
+                                            quick_live_payload = Some(GodEditPayload {
+                                                max_items: Some(n),
+                                                ..Default::default()
+                                            });
+                                        }
                                     }
                                 }
                             }
                         });
+                        if let Some(target_n) = self.pending_backpack_shrink {
+                            ui.add_space(6.0);
+                            stardew_card(ui, BERRY_SOFT, BERRY_WARN, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "⚠ 缩小背包（{}格 → {target_n}格）可能导致超出格子的物品永久丢失！",
+                                            fields.max_items
+                                        ))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(BERRY_WARN),
+                                    );
+                                    if pixel_chip_button(ui, "确认缩小", PixelBtnStyle::Red).clicked() {
+                                        fields.max_items = target_n;
+                                        self.pending_backpack_shrink = None;
+                                        if is_live {
+                                            quick_live_payload = Some(GodEditPayload {
+                                                max_items: Some(target_n),
+                                                ..Default::default()
+                                            });
+                                        }
+                                    }
+                                    if pixel_chip_button(ui, "取消", PixelBtnStyle::Parchment).clicked() {
+                                        self.pending_backpack_shrink = None;
+                                    }
+                                });
+                            });
+                        }
                         ui.add_space(12.0);
                         ui.horizontal_wrapped(|ui| {
                             if is_live {
@@ -7015,7 +7084,8 @@ impl JunimoApp {
                 if !self.p2p_my_code.is_empty() {
                     ui.horizontal(|ui| {
                         ui.label(i18n::localize_str("1. 我的联机码:").as_ref());
-                        ui.add_sized(Vec2::new(280.0, 28.0), egui::TextEdit::singleline(&mut self.p2p_my_code));
+                        let mut code_ro: &str = &self.p2p_my_code;
+                        ui.add_sized(Vec2::new(280.0, 28.0), egui::TextEdit::singleline(&mut code_ro));
                         if pixel_button(ui, "复制联机码", PixelBtnStyle::Gold).clicked() {
                             ui.ctx().copy_text(self.p2p_my_code.clone());
                             self.set_status("已复制 JunimoBox 联机码", false);
@@ -8770,6 +8840,25 @@ impl JunimoApp {
 
     fn render_smapi_terminal_view(&mut self, ui: &mut egui::Ui) {
         let w = ui.available_width().max(520.0);
+        let q = self.terminal_search.trim().to_lowercase();
+
+        // Pre-filter indices using precomputed `raw_lower` (zero per-frame `.to_lowercase()`!)
+        let matched_indices: Vec<usize> = self
+            .console_logs
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                if self.terminal_level_filter == 1 && line.level != LogLevel::Error {
+                    return false;
+                }
+                if self.terminal_level_filter == 2 && !matches!(line.level, LogLevel::Warn | LogLevel::Error) {
+                    return false;
+                }
+                q.is_empty() || line.raw_lower.contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
         // Header toolbar
         stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
             ui.set_min_width((w - 20.0).max(480.0));
@@ -8781,11 +8870,30 @@ impl JunimoApp {
                 ui.add_space(4.0);
                 draw_pixel_icon(ui, PixelIcon::Keyboard, 2.0);
                 pixel_bold_label(ui, "SMAPI 终端", 16.5, INK_PRIMARY);
-                pixel_badge(ui, &format!("{} 行", self.console_logs.len()), HONEY_SOFT, WOOD_DARK);
+                pixel_badge(
+                    ui,
+                    &format!("{}/{} 行", matched_indices.len(), self.console_logs.len()),
+                    HONEY_SOFT,
+                    WOOD_DARK,
+                );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pixel_chip_button(ui, "排障工具 →", PixelBtnStyle::Parchment).clicked() {
+                        self.view = ActiveView::Tools;
+                        self.view_switched_at = Instant::now();
+                    }
                     if pixel_chip_button(ui, "清空", PixelBtnStyle::Parchment).clicked() {
                         self.console_logs.clear();
+                    }
+                    if pixel_chip_button(ui, "复制日志", PixelBtnStyle::Parchment).clicked() {
+                        let copied: String = matched_indices
+                            .iter()
+                            .filter_map(|&i| self.console_logs.get(i))
+                            .map(|l| l.raw.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        ui.ctx().copy_text(copied);
+                        self.set_status("已复制当前筛选日志到剪贴板", false);
                     }
                     let uploading = self.shortlink_rx.is_some();
                     if pixel_chip_button(
@@ -8802,7 +8910,7 @@ impl JunimoApp {
                 });
             });
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 crate::theme::pixel_search_box(ui, &mut self.terminal_search, "搜索日志…", 260.0);
                 ui.add_space(6.0);
                 for (code, lbl) in [(0u8, "全部日志"), (1u8, "仅报错"), (2u8, "仅警告")] {
@@ -8816,82 +8924,176 @@ impl JunimoApp {
                         self.terminal_level_filter = code;
                     }
                 }
+                ui.add_space(6.0);
+                if pixel_chip_button(
+                    ui,
+                    if self.terminal_auto_scroll { "自动滚底: 开" } else { "自动滚底: 关" },
+                    if self.terminal_auto_scroll { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                )
+                .clicked()
+                {
+                    self.terminal_auto_scroll = !self.terminal_auto_scroll;
+                }
             });
         });
 
+        // Surface smart_alerts one-click fix bar directly inside SMAPI Terminal
+        let unresolved_alerts: Vec<usize> = self
+            .smart_alerts
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !a.resolved && a.severity != AlertSeverity::Info)
+            .map(|(i, _)| i)
+            .collect();
+        if !unresolved_alerts.is_empty() {
+            ui.add_space(6.0);
+            let mut fix_idx: Option<usize> = None;
+            let mut open_alert_idx: Option<usize> = None;
+            let mut fix_all = false;
+            let fixable_cnt = unresolved_alerts
+                .iter()
+                .filter(|&&i| self.smart_alerts[i].fix != AutoFix::None)
+                .count();
+            stardew_card(ui, BERRY_SOFT, BERRY_WARN, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    pixel_badge(ui, &format!("智能诊断 {} 项", unresolved_alerts.len()), BERRY_WARN, Color32::WHITE);
+                    let top_i = unresolved_alerts[0];
+                    ui.label(
+                        RichText::new(&self.smart_alerts[top_i].title)
+                            .size(12.0)
+                            .strong()
+                            .color(INK_PRIMARY),
+                    );
+                    if self.smart_alerts[top_i].fix != AutoFix::None
+                        && pixel_chip_button(ui, "一键修复", PixelBtnStyle::Green).clicked()
+                    {
+                        fix_idx = Some(top_i);
+                    }
+                    if pixel_chip_button(ui, "查看详情", PixelBtnStyle::Parchment).clicked() {
+                        open_alert_idx = Some(top_i);
+                    }
+                    if fixable_cnt > 1 && pixel_chip_button(ui, "全部自动修复", PixelBtnStyle::Gold).clicked() {
+                        fix_all = true;
+                    }
+                });
+            });
+            if fix_all {
+                self.auto_fix_all_local();
+            } else if let Some(i) = fix_idx {
+                self.apply_autofix(i);
+            }
+            if let Some(i) = open_alert_idx {
+                self.selected_alert_modal = Some(i);
+            }
+        }
+
         ui.add_space(8.0);
 
-        // Full-height dark terminal body
-        let avail_h = (ui.available_height() - 48.0).max(220.0);
-        let q = self.terminal_search.trim().to_lowercase();
-        Frame::new()
+        // Full-height dark terminal body with virtual scrolling + selectable text + smart auto-scroll
+        let avail_h = (ui.available_height() - 48.0).max(200.0);
+        let row_h = 18.0;
+        let frame_resp = Frame::new()
             .fill(TERM_BG)
             .stroke(Stroke::new(2.0_f32, crate::theme::WOOD_OUTLINE))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ui.set_min_width((w - 24.0).max(480.0));
                 ui.set_min_height(avail_h);
-                egui::ScrollArea::vertical()
-                    .id_salt("dedicated_smapi_terminal_scroll")
-                    .max_height(avail_h)
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let mut shown = 0usize;
-                        for line in &self.console_logs {
-                            if self.terminal_level_filter == 1 && line.level != LogLevel::Error {
-                                continue;
+                if matched_indices.is_empty() {
+                    ui.label(
+                        RichText::new(crate::i18n::tr(
+                            "暂无匹配日志，启动游戏后 SMAPI 实时输出会显示在这里。",
+                            "暫無匹配日誌，啟動遊戲後 SMAPI 即時輸出會顯示在這裡。",
+                            "No matching logs yet. Live SMAPI output will stream here once the game starts.",
+                        ))
+                        .monospace()
+                        .size(12.0)
+                        .color(TERM_DIM),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("dedicated_smapi_terminal_scroll")
+                        .max_height(avail_h)
+                        .stick_to_bottom(self.terminal_auto_scroll)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_h, matched_indices.len(), |ui, row_range| {
+                            for idx in row_range {
+                                let line = &self.console_logs[matched_indices[idx]];
+                                let col = match line.level {
+                                    LogLevel::Error => TERM_RED,
+                                    LogLevel::Warn => TERM_GOLD,
+                                    LogLevel::Alert => TERM_GREEN,
+                                    LogLevel::Trace | LogLevel::Debug => TERM_DIM,
+                                    LogLevel::Info => TERM_TEXT,
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&line.raw).monospace().size(12.0).color(col),
+                                    )
+                                    .selectable(true),
+                                );
                             }
-                            if self.terminal_level_filter == 2 && !matches!(line.level, LogLevel::Warn | LogLevel::Error) {
-                                continue;
-                            }
-                            if !q.is_empty() && !line.raw.to_lowercase().contains(&q) {
-                                continue;
-                            }
-                            let col = match line.level {
-                                LogLevel::Error => TERM_RED,
-                                LogLevel::Warn => TERM_GOLD,
-                                LogLevel::Alert => TERM_GREEN,
-                                LogLevel::Trace | LogLevel::Debug => TERM_DIM,
-                                LogLevel::Info => TERM_TEXT,
-                            };
-                            ui.label(RichText::new(&line.raw).monospace().size(12.0).color(col));
-                            shown += 1;
-                        }
-                        if shown == 0 {
-                            ui.label(
-                                RichText::new(crate::i18n::tr(
-                                    "暂无匹配日志，启动游戏后 SMAPI 实时输出会显示在这里。",
-                                    "暫無匹配日誌，啟動遊戲後 SMAPI 即時輸出會顯示在這裡。",
-                                    "No matching logs yet. Live SMAPI output will stream here once the game starts.",
-                                ))
-                                .monospace()
-                                .size(12.0)
-                                .color(TERM_DIM),
-                            );
-                        }
-                    });
-            });
+                        });
+                }
+            })
+            .response;
+
+        // Pause auto-scroll automatically when the user scrolls upward inside the log viewport
+        if frame_resp.hovered() {
+            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll_y > 1.0 && self.terminal_auto_scroll {
+                self.terminal_auto_scroll = false;
+            }
+        }
 
         ui.add_space(6.0);
 
-        // Command input bar
+        // Command input bar with Up/Down command history
         ui.horizontal(|ui| {
             ui.label(RichText::new(">").monospace().size(14.0).strong().color(JUNIMO_GREEN));
             let resp = ui.add_sized(
                 Vec2::new((w - 110.0).max(200.0), 28.0),
                 egui::TextEdit::singleline(&mut self.cmd_input)
                     .hint_text(crate::i18n::tr(
-                        "输入 SMAPI 控制台指令（如 help / list_items / debug）按回车发送…",
-                        "輸入 SMAPI 控制台指令（如 help / list_items / debug）按 Enter 發送…",
-                        "Enter SMAPI command (e.g. help, list_items, debug) and press Enter…",
+                        "输入 SMAPI 控制台指令（↑/↓ 翻阅历史，如 help / list_items / debug）按回车发送…",
+                        "輸入 SMAPI 控制台指令（↑/↓ 翻閱歷史，如 help / list_items / debug）按 Enter 發送…",
+                        "Enter SMAPI command (Up/Down for history, e.g. help, list_items) and press Enter…",
                     )),
             );
+            if resp.has_focus() && !self.cmd_history.is_empty() {
+                let (up, down) = ui.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
+                if up {
+                    let next_idx = match self.cmd_history_idx {
+                        None => self.cmd_history.len().saturating_sub(1),
+                        Some(i) => i.saturating_sub(1),
+                    };
+                    self.cmd_history_idx = Some(next_idx);
+                    self.cmd_input = self.cmd_history[next_idx].clone();
+                } else if down {
+                    if let Some(i) = self.cmd_history_idx {
+                        if i + 1 < self.cmd_history.len() {
+                            self.cmd_history_idx = Some(i + 1);
+                            self.cmd_input = self.cmd_history[i + 1].clone();
+                        } else {
+                            self.cmd_history_idx = None;
+                            self.cmd_input.clear();
+                        }
+                    }
+                }
+            }
             let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 || pixel_chip_button(ui, "发送", PixelBtnStyle::Green).clicked();
             if submit {
                 let cmd = self.cmd_input.trim().to_string();
                 if !cmd.is_empty() {
+                    if self.cmd_history.last().map(|s| s.as_str()) != Some(cmd.as_str()) {
+                        self.cmd_history.push(cmd.clone());
+                        if self.cmd_history.len() > 64 {
+                            self.cmd_history.remove(0);
+                        }
+                    }
+                    self.cmd_history_idx = None;
+                    self.terminal_auto_scroll = true;
                     self.push_console_line(&format!("> {cmd}"));
                     if let Some(p) = &mut self.smapi_proc {
                         let _ = p.send_command(&cmd);
