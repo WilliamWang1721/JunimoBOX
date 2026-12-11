@@ -474,6 +474,8 @@ pub struct JunimoApp {
     dashboard_npc_search: String,
     dashboard_only_incomplete_bundles: bool,
     dashboard_only_untalked_npcs: bool,
+    dashboard_only_giftable_loved_npcs: bool,
+    gift_guide: crate::gift_guide::GiftGuideState,
     dashboard_always_on_top: bool,
     live_god_time_of_day: i32,
     live_god_qi_gems: i64,
@@ -856,6 +858,8 @@ impl JunimoApp {
             dashboard_npc_search: String::new(),
             dashboard_only_incomplete_bundles: true,
             dashboard_only_untalked_npcs: false,
+            dashboard_only_giftable_loved_npcs: false,
+            gift_guide: crate::gift_guide::GiftGuideState::new(),
             dashboard_always_on_top: false,
             live_god_time_of_day: 900,
             live_god_qi_gems: 0,
@@ -1025,7 +1029,7 @@ impl JunimoApp {
                 return derived.clone();
             }
         }
-        let d = compute_derived(state);
+        let d = crate::companion::compute_derived_with_gifts(state, &self.gift_guide.catalog);
         self.cached_derived_dashboard = Some((state.snapshot_seq, state.save_folder.clone(), d.clone()));
         d
     }

@@ -4,7 +4,8 @@
 
 use super::home::{cell_bg, group_card, mini_bar, split_cols, text, tile_bg, weather_icon, GAP};
 use super::*;
-use crate::companion::{orphan_mod_item, BundleRoomSummary, DerivedDashboard, OrphanModItem, RawNpcInfo};
+use crate::companion::{compute_derived_with_gifts, orphan_mod_item, BundleRoomSummary, DerivedDashboard, OrphanModItem, RawNpcInfo};
+use crate::gift_guide::{can_gift_today, GiftDataSource, OwnedItemIndex, ResolvedGift, ResolvedNpcGifts};
 use crate::pixel_icons::{paint_pixel_icon_at, PixelIcon};
 use crate::theme::{mix, PixelShapes, GOLD_COIN, GOLD_LO, PARCHMENT_CARD, WOOD_MID};
 use egui::{Align2, Id, Pos2, Rect, Sense};
@@ -66,6 +67,13 @@ impl JunimoApp {
             return;
         };
 
+        if self.gift_guide.poll() {
+            self.cached_derived_dashboard = None;
+        }
+        if self.gift_guide.syncing {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        self.gift_guide.maybe_auto_sync(&self.config);
         let d = self.derived_dashboard_for(&raw);
         let time = ui.input(|i| i.time) as f32;
         egui::ScrollArea::vertical().id_salt("companion_dashboard_scroll").show(ui, |ui| {
@@ -242,8 +250,27 @@ impl JunimoApp {
             d.today_reminders.join("  ·  ")
         };
         text(&p, rem_r.left_top() + Vec2::new(0.0, 8.0), Align2::LEFT_CENTER, &i18n::localize_str("今日提醒"), 12.0, INK_MUTED, true, None);
-        let g = p.layout(reminders, egui::FontId::proportional(12.5), INK_PRIMARY, rem_r.width());
+        let g = p.layout(reminders.clone(), egui::FontId::proportional(12.5), INK_PRIMARY, rem_r.width());
         p.galley(rem_r.left_top() + Vec2::new(0.0, 18.0), g, INK_PRIMARY);
+        let has_bday = !raw.birthday_npcs.is_empty();
+        let rem_resp = ui
+            .interact(
+                rem_r,
+                Id::new("farm_today_reminders"),
+                if has_bday { Sense::click() } else { Sense::hover() },
+            )
+            .on_hover_cursor(if has_bday { CursorIcon::PointingHand } else { CursorIcon::Default });
+        let rem_tip = if has_bday {
+            format!("{reminders}\n\n{}", i18n::localize_str("点击查看今日寿星礼物"))
+        } else {
+            reminders
+        };
+        if rem_resp.on_hover_text(rem_tip).clicked() && has_bday {
+            self.dashboard_sub_tab = 1;
+            self.dashboard_npc_search.clear();
+            self.dashboard_only_untalked_npcs = false;
+            self.dashboard_only_giftable_loved_npcs = false;
+        }
 
         // Farmer
         let right_txt = format!("{} {}", i18n::localize_str("矿井最深"), raw.deepest_mine_level);
@@ -305,11 +332,35 @@ impl JunimoApp {
     // Row 3: bundles / villagers / quests
     // ------------------------------------------------------------------------
     fn farm_detail_tabs(&mut self, ui: &mut egui::Ui, raw: &RawGameState, d: &DerivedDashboard) {
+        let is_zh = i18n::active_lang().is_chinese();
+        let owned_idx = OwnedItemIndex::from_raw(&raw.owned_items);
+        let resolved_npcs: Vec<(&RawNpcInfo, ResolvedNpcGifts)> = d
+            .npcs_sorted
+            .iter()
+            .map(|n| (n, self.gift_guide.catalog.resolve_npc_gifts(n, &owned_idx, is_zh)))
+            .collect();
+        let giftable_loved_count = resolved_npcs
+            .iter()
+            .filter(|(n, g)| can_gift_today(n) && g.has_any_loved_owned())
+            .count();
+
+        let npc_tab_lbl = if giftable_loved_count > 0 {
+            format!(
+                "{} {} · {} {}",
+                i18n::localize_str("村民好感"),
+                d.npcs_sorted.len(),
+                i18n::localize_str("可送"),
+                giftable_loved_count
+            )
+        } else {
+            format!("{} {}", i18n::localize_str("村民好感"), d.npcs_sorted.len())
+        };
+
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for (idx, lbl) in [
                 (0, format!("{} {}/{}", i18n::localize_str("献祭收集包"), d.completed_bundles, d.total_bundles)),
-                (1, format!("{} {}", i18n::localize_str("村民好感"), d.npcs_sorted.len())),
+                (1, npc_tab_lbl),
                 (2, format!("{} {}", i18n::localize_str("进行中的任务"), raw.quests.len())),
             ] {
                 let st = if self.dashboard_sub_tab == idx { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment };
@@ -321,7 +372,7 @@ impl JunimoApp {
         ui.add_space(8.0);
         match self.dashboard_sub_tab {
             0 => self.farm_bundles(ui, raw, d),
-            1 => self.farm_npcs(ui, d),
+            1 => self.farm_npcs(ui, raw, d, &resolved_npcs, giftable_loved_count, is_zh),
             _ => farm_quests(ui, raw),
         }
     }
@@ -361,47 +412,149 @@ impl JunimoApp {
         });
     }
 
-    fn farm_npcs(&mut self, ui: &mut egui::Ui, d: &DerivedDashboard) {
+    fn farm_npcs(
+        &mut self,
+        ui: &mut egui::Ui,
+        raw: &RawGameState,
+        d: &DerivedDashboard,
+        resolved_all: &[(&RawNpcInfo, ResolvedNpcGifts)],
+        giftable_loved_count: usize,
+        is_zh: bool,
+    ) {
+        let untalked_count = d.npcs_sorted.len().saturating_sub(d.npc_talked_today);
+        let no_filter = !self.dashboard_only_untalked_npcs && !self.dashboard_only_giftable_loved_npcs;
+
         ui.horizontal_wrapped(|ui| {
-            pixel_search_box(ui, &mut self.dashboard_npc_search, "搜索村民名字或位置…", 220.0);
-            ui.add_space(8.0);
-            if toggle_switch(ui, self.dashboard_only_untalked_npcs).clicked() {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            pixel_search_box(ui, &mut self.dashboard_npc_search, "搜索村民、位置或礼物…", 200.0);
+
+            if pixel_chip_button(
+                ui,
+                &format!("{} {}", i18n::localize_str("全部"), d.npcs_sorted.len()),
+                if no_filter { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+            )
+            .clicked()
+            {
+                self.dashboard_only_untalked_npcs = false;
+                self.dashboard_only_giftable_loved_npcs = false;
+            }
+
+            let loved_style = if self.dashboard_only_giftable_loved_npcs {
+                PixelBtnStyle::Green
+            } else if giftable_loved_count > 0 {
+                PixelBtnStyle::Gold
+            } else {
+                PixelBtnStyle::Parchment
+            };
+            if pixel_chip_button(
+                ui,
+                &format!("{} {giftable_loved_count}", i18n::localize_str("可送爱礼")),
+                loved_style,
+            )
+            .on_hover_text(i18n::localize_str("只看今天还没送、且背包或箱子里已有最爱礼物的村民"))
+            .clicked()
+            {
+                self.dashboard_only_giftable_loved_npcs = !self.dashboard_only_giftable_loved_npcs;
+            }
+
+            if pixel_chip_button(
+                ui,
+                &format!("{} {untalked_count}", i18n::localize_str("未聊过")),
+                if self.dashboard_only_untalked_npcs { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+            )
+            .on_hover_text(i18n::localize_str("只看今天还没聊过的村民"))
+            .clicked()
+            {
                 self.dashboard_only_untalked_npcs = !self.dashboard_only_untalked_npcs;
             }
-            ui.label(RichText::new(i18n::localize_str("只看今天没聊过的")).size(12.5).color(INK_PRIMARY));
-            ui.add_space(8.0);
-            pixel_badge(ui, &format!("{} {}", i18n::localize_str("满心"), d.npc_maxed_hearts), JUNIMO_SOFT, JUNIMO_GREEN);
-            pixel_badge(ui, &format!("{} {}", i18n::localize_str("今日已聊"), d.npc_talked_today), HONEY_SOFT, WOOD_DARK);
-            pixel_badge(ui, &format!("{} {}", i18n::localize_str("今日已送礼"), d.npc_gifted_today), HONEY_SOFT, WOOD_DARK);
+
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} {} · {} {}",
+                    i18n::localize_str("满心"),
+                    d.npc_maxed_hearts,
+                    i18n::localize_str("今日已送"),
+                    d.npc_gifted_today
+                ))
+                .size(12.0)
+                .color(INK_MUTED),
+            );
+
+            let sync_lbl = if self.gift_guide.syncing {
+                "同步中…"
+            } else {
+                match self.gift_guide.catalog.source {
+                    GiftDataSource::WikiLive | GiftDataSource::WikiDiskCache => "↻ 百科礼物",
+                    GiftDataSource::Builtin => "↻ 同步百科",
+                }
+            };
+            let sync_tip = self
+                .gift_guide
+                .last_status
+                .as_deref()
+                .unwrap_or("从内置 Wiki 同步最新村民礼物偏好并缓存到本地");
+            if pixel_chip_button(ui, sync_lbl, PixelBtnStyle::Parchment)
+                .on_hover_text(i18n::localize_str(sync_tip))
+                .clicked()
+            {
+                self.gift_guide.trigger_sync(&self.config);
+            }
         });
         ui.add_space(8.0);
         let q = self.dashboard_npc_search.trim().to_lowercase();
-        let list: Vec<&RawNpcInfo> = d
-            .npcs_sorted
+        let mut list: Vec<(&RawNpcInfo, &ResolvedNpcGifts)> = resolved_all
             .iter()
-            .filter(|n| !(self.dashboard_only_untalked_npcs && n.talked_today))
-            .filter(|n| {
+            .filter(|(n, _)| !(self.dashboard_only_untalked_npcs && n.talked_today))
+            .filter(|(n, g)| {
+                !(self.dashboard_only_giftable_loved_npcs && !(can_gift_today(n) && g.has_any_loved_owned()))
+            })
+            .filter(|(n, _)| {
                 q.is_empty()
                     || n.display_name.to_lowercase().contains(&q)
                     || n.name.to_lowercase().contains(&q)
                     || n.location.to_lowercase().contains(&q)
+                    || self.gift_guide.catalog.matches_npc_gift_query(n, &q)
             })
+            .map(|(n, g)| (*n, g))
             .collect();
+        if self.dashboard_only_giftable_loved_npcs {
+            list.sort_by(|(an, ag), (bn, bg)| {
+                bn.is_birthday_today
+                    .cmp(&an.is_birthday_today)
+                    .then_with(|| bg.has_loved_in_bag.cmp(&ag.has_loved_in_bag))
+                    .then_with(|| bn.points.cmp(&an.points))
+            });
+        }
         if list.is_empty() {
-            ui.label(RichText::new(i18n::localize_str("没有符合条件的村民。")).size(13.0).color(INK_MUTED));
+            let empty_msg = if self.dashboard_only_giftable_loved_npcs && raw.owned_items.is_empty() {
+                "尚未读取到背包/箱子物品。请更新并启用伴生 Mod (v3.8+) 后重新进入游戏。"
+            } else {
+                "没有符合条件的村民。"
+            };
+            ui.label(RichText::new(i18n::localize_str(empty_msg)).size(13.0).color(INK_MUTED));
             return;
         }
         let w = ui.available_width();
-        let ncols = ((w / 230.0).floor() as usize).clamp(1, 4);
+        let ncols = ((w / 285.0).floor() as usize).clamp(1, 3);
         let cw = ((w - GAP * (ncols as f32 - 1.0)) / ncols as f32).floor();
-        let ch = 66.0;
+        let ch = 108.0;
+        let mut open_wiki_npc: Option<String> = None;
         for row in list.chunks(ncols) {
             let (area, _) = ui.allocate_exact_size(Vec2::new(w, ch), Sense::hover());
-            for (k, npc) in row.iter().enumerate() {
+            for (k, (npc, gifts)) in row.iter().enumerate() {
                 let r = Rect::from_min_size(Pos2::new(area.left() + k as f32 * (cw + GAP), area.top()), Vec2::new(cw, ch));
-                npc_card(ui, r, npc);
+                if npc_card(ui, r, npc, gifts, is_zh) {
+                    open_wiki_npc = Some(self.gift_guide.catalog.wiki_page_title(npc, self.wiki.lang));
+                }
             }
             ui.add_space(GAP);
+        }
+        if let Some(title) = open_wiki_npc {
+            let lang = self.wiki.lang;
+            self.wiki.open_page(lang, title, false, true);
+            self.view = ActiveView::Wiki;
+            self.view_switched_at = Instant::now();
         }
     }
 }
@@ -507,32 +660,196 @@ fn bundle_room_card(ui: &mut egui::Ui, room: &BundleRoomSummary, only_incomplete
     });
 }
 
-fn npc_card(ui: &mut egui::Ui, r: Rect, npc: &RawNpcInfo) {
-    let fill = if npc.is_birthday_today { Color32::from_rgb(252, 240, 206) } else { PARCHMENT_CARD };
-    let body = cell_bg(ui.painter(), r, fill, false);
+fn npc_card(ui: &mut egui::Ui, r: Rect, npc: &RawNpcInfo, gifts: &ResolvedNpcGifts, is_zh: bool) -> bool {
+    let resp = ui
+        .interact(r, Id::new(("npc_gift_card", &npc.name)), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let hovered = resp.hovered();
+    let can_gift = can_gift_today(npc);
+    let fill = if npc.is_birthday_today {
+        Color32::from_rgb(252, 240, 206)
+    } else if can_gift && gifts.has_loved_in_bag {
+        mix(PARCHMENT_CARD, JUNIMO_SOFT, 0.35)
+    } else {
+        PARCHMENT_CARD
+    };
+    let body = cell_bg(ui.painter(), r, fill, hovered);
     let p = ui.painter();
     let x = body.left() + 10.0;
-    paint_pixel_icon_at(p, PixelIcon::Heart, Pos2::new(x, body.top() + 8.0), 1.5);
-    text(p, Pos2::new(x + 22.0, body.top() + 15.0), Align2::LEFT_CENTER, &npc.display_name, 14.0, INK_PRIMARY, true, None);
+    paint_pixel_icon_at(p, PixelIcon::Heart, Pos2::new(x, body.top() + 7.0), 1.5);
+    text(p, Pos2::new(x + 22.0, body.top() + 14.0), Align2::LEFT_CENTER, &npc.display_name, 14.0, INK_PRIMARY, true, None);
     let maxed = npc.max_hearts > 0 && npc.hearts >= npc.max_hearts;
-    let tag = if npc.is_birthday_today {
+    let tag = if npc.is_birthday_today && npc.gifts_today > 0 {
+        Some((i18n::localize_str("生日已送"), JUNIMO_GREEN))
+    } else if npc.is_birthday_today {
         Some((i18n::localize_str("今日生日"), GOLD_LO))
+    } else if npc.gifts_today > 0 {
+        Some((i18n::localize_str("今日已送"), JUNIMO_GREEN))
+    } else if npc.gifts_this_week >= 2 && !npc.status.eq_ignore_ascii_case("Married") {
+        Some((i18n::localize_str("本周已满"), INK_MUTED))
     } else if !npc.talked_today {
         Some((i18n::localize_str("还没聊"), BERRY_WARN))
     } else {
         None
     };
     if let Some((t, c)) = tag {
-        text(p, Pos2::new(body.right() - 10.0, body.top() + 15.0), Align2::RIGHT_CENTER, &t, 11.5, c, true, None);
+        text(p, Pos2::new(body.right() - 10.0, body.top() + 14.0), Align2::RIGHT_CENTER, &t, 11.5, c, true, None);
     }
     let ratio = if npc.max_hearts > 0 { npc.hearts as f32 / npc.max_hearts as f32 } else { 0.0 };
-    let bar = Rect::from_min_size(Pos2::new(x, body.top() + 29.0), Vec2::new(body.width() - 70.0, 8.0));
+    let bar = Rect::from_min_size(Pos2::new(x, body.top() + 26.0), Vec2::new(body.width() - 70.0, 7.0));
     mini_bar(p, bar, ratio, if maxed { JUNIMO_GREEN } else { BERRY_WARN }, PARCHMENT_DIM);
-    text(p, Pos2::new(body.right() - 10.0, bar.center().y), Align2::RIGHT_CENTER, &format!("{}/{} {}", npc.hearts, npc.max_hearts, i18n::localize_str("心")), 11.5, INK_PRIMARY, false, None);
+    text(
+        p,
+        Pos2::new(body.right() - 10.0, bar.center().y),
+        Align2::RIGHT_CENTER,
+        &format!("{}/{} {}", npc.hearts, npc.max_hearts, i18n::localize_str("心")),
+        11.5,
+        INK_PRIMARY,
+        false,
+        None,
+    );
+
     let loc = if npc.location.is_empty() { i18n::localize_str("位置未知").into_owned() } else { npc.location.clone() };
     let line = format!("{} {}/2 · {loc}", i18n::localize_str("本周礼物"), npc.gifts_this_week);
-    let line = crate::theme::truncate_ellipsis(&line, ((body.width() - 20.0) / 6.4) as usize);
-    text(p, Pos2::new(x, body.bottom() - 11.0), Align2::LEFT_CENTER, &line, 11.0, INK_MUTED, false, None);
+    let line = crate::theme::truncate_ellipsis(&line, ((body.width() - 20.0).max(40.0) / 6.4) as usize);
+    text(p, Pos2::new(x, body.top() + 43.0), Align2::LEFT_CENTER, &line, 11.0, INK_MUTED, false, None);
+
+    paint_gift_strip(p, x, body.right() - 10.0, body.top() + 62.0, &i18n::localize_str("最爱"), BERRY_WARN, &gifts.loved, is_zh);
+    paint_gift_strip(p, x, body.right() - 10.0, body.top() + 86.0, &i18n::localize_str("喜欢"), INK_MUTED, &gifts.liked, is_zh);
+
+    let clicked = resp.clicked();
+    if hovered {
+        resp.on_hover_text(format_npc_gift_tooltip(npc, gifts, is_zh));
+    }
+    clicked
+}
+
+fn paint_gift_strip(
+    p: &egui::Painter,
+    left: f32,
+    right: f32,
+    cy: f32,
+    label: &str,
+    label_col: Color32,
+    items: &[ResolvedGift],
+    is_zh: bool,
+) {
+    text(p, Pos2::new(left, cy), Align2::LEFT_CENTER, label, 10.5, label_col, true, None);
+    let mut cx = left + if is_zh { 28.0 } else { 36.0 };
+    if items.is_empty() {
+        text(p, Pos2::new(cx, cy), Align2::LEFT_CENTER, "—", 10.5, INK_MUTED, false, None);
+        return;
+    }
+
+    let font = egui::FontId::proportional(10.5);
+    let pill_h = 17.0;
+    let total = items.len();
+    for (idx, g) in items.iter().enumerate() {
+        let chip_txt = if g.bag_count > 0 {
+            if is_zh {
+                format!("{} 包×{}", g.label, g.bag_count)
+            } else {
+                format!("{} B×{}", g.label, g.bag_count)
+            }
+        } else if g.chest_count > 0 {
+            if is_zh {
+                format!("{} 箱×{}", g.label, g.chest_count)
+            } else {
+                format!("{} C×{}", g.label, g.chest_count)
+            }
+        } else {
+            g.label.clone()
+        };
+
+        let (bg, fg) = if g.bag_count > 0 {
+            (JUNIMO_SOFT, JUNIMO_GREEN)
+        } else if g.chest_count > 0 {
+            (HONEY_SOFT, WOOD_DARK)
+        } else {
+            (PARCHMENT_HI, INK_PRIMARY)
+        };
+
+        let galley = p.layout_no_wrap(chip_txt, font.clone(), fg);
+        let pill_w = galley.size().x + 8.0;
+        let remain = total.saturating_sub(idx);
+        let reserve_more = if remain > 1 { 26.0 } else { 0.0 };
+
+        if cx + pill_w + reserve_more > right {
+            if cx + 22.0 <= right {
+                let more_g = p.layout_no_wrap(format!("+{remain}"), font, INK_MUTED);
+                let mw = more_g.size().x + 6.0;
+                let mr = Rect::from_min_size(Pos2::new(cx, cy - pill_h * 0.5), Vec2::new(mw, pill_h));
+                p.rect_filled(mr, 2.0, PARCHMENT_DIM);
+                p.galley(Pos2::new(mr.left() + 3.0, cy - more_g.size().y * 0.5), more_g, INK_MUTED);
+            }
+            break;
+        }
+
+        let pr = Rect::from_min_size(Pos2::new(cx, cy - pill_h * 0.5), Vec2::new(pill_w, pill_h));
+        p.rect_filled(pr, 2.0, bg);
+        p.galley(Pos2::new(pr.left() + 4.0, cy - galley.size().y * 0.5), galley, fg);
+        cx += pill_w + 4.0;
+    }
+}
+
+fn format_npc_gift_tooltip(npc: &RawNpcInfo, gifts: &ResolvedNpcGifts, is_zh: bool) -> String {
+    let sep = if is_zh { "、" } else { ", " };
+    let fmt_list = |items: &[ResolvedGift]| -> String {
+        if items.is_empty() {
+            return "—".to_string();
+        }
+        items
+            .iter()
+            .map(|g| {
+                if g.bag_count > 0 && g.chest_count > 0 {
+                    if is_zh {
+                        format!("{}（背包×{} / 箱×{}）", g.label, g.bag_count, g.chest_count)
+                    } else {
+                        format!("{} (Bag×{} / Chest×{})", g.label, g.bag_count, g.chest_count)
+                    }
+                } else if g.bag_count > 0 {
+                    if is_zh {
+                        format!("{}（背包×{}）", g.label, g.bag_count)
+                    } else {
+                        format!("{} (Bag×{})", g.label, g.bag_count)
+                    }
+                } else if g.chest_count > 0 {
+                    if is_zh {
+                        format!("{}（箱×{}）", g.label, g.chest_count)
+                    } else {
+                        format!("{} (Chest×{})", g.label, g.chest_count)
+                    }
+                } else {
+                    g.label.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(sep)
+    };
+
+    let loved_hdr = if is_zh { "最爱礼物" } else { "Loved Gifts" };
+    let liked_hdr = if is_zh { "喜欢礼物" } else { "Liked Gifts" };
+    let bday_line = if !npc.birthday_season.is_empty() && npc.birthday_day > 0 {
+        let s_lbl = crate::companion::season_to_cn(&npc.birthday_season);
+        if is_zh {
+            format!("\n生日：{s_lbl} {}日", npc.birthday_day)
+        } else {
+            format!("\nBirthday: {s_lbl} {}", npc.birthday_day)
+        }
+    } else {
+        String::new()
+    };
+    let hint = if is_zh {
+        "点击打开内置百科查看行程与详情"
+    } else {
+        "Click to open in built-in Wiki"
+    };
+    format!(
+        "{}{bday_line}\n\n{loved_hdr}：{}\n\n{liked_hdr}：{}\n\n{hint}",
+        npc.display_name,
+        fmt_list(&gifts.loved),
+        fmt_list(&gifts.liked),
+    )
 }
 
 fn farm_quests(ui: &mut egui::Ui, raw: &RawGameState) {

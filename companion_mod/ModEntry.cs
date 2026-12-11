@@ -21,6 +21,7 @@ using StardewValley;
 using StardewValley.Buildings;
 using StardewValley.Locations;
 using StardewValley.Menus;
+using StardewValley.Objects;
 using StardewValley.TerrainFeatures;
 
 namespace JunimoBox.Companion
@@ -34,7 +35,7 @@ namespace JunimoBox.Companion
     public sealed class ModEntry : Mod
     {
         private const int GatewayPort = 24649;
-        private const string ModVersion = "3.7.0";
+        private const string ModVersion = "3.8.0";
         private static readonly int[] SkillXpThresholds = { 0, 100, 380, 770, 1300, 2150, 3300, 4800, 6900, 10000, 15000 };
 
         private readonly GmcmBridgeApi _gmcm = new();
@@ -1019,6 +1020,9 @@ namespace JunimoBox.Companion
                 // NPCs & Birthdays
                 CollectNpcs(p, state);
 
+                // Backpack & Chest Giftable Items
+                CollectOwnedItems(p, state);
+
                 // Community Center Bundles
                 CollectBundles(state);
 
@@ -1154,6 +1158,68 @@ namespace JunimoBox.Companion
                     Location = npc.currentLocation?.DisplayName ?? npc.currentLocation?.Name ?? ""
                 });
             }
+        }
+
+        private static void CollectOwnedItems(Farmer p, RawGameState state)
+        {
+            var map = new Dictionary<string, RawOwnedItem>(StringComparer.OrdinalIgnoreCase);
+
+            static void AddItem(Dictionary<string, RawOwnedItem> map, Item? item, bool fromBag)
+            {
+                if (item is null || item.Stack <= 0 || !item.canBeGivenAsGift()) return;
+                string itemId = item.ItemId ?? "";
+                string name = item.Name ?? "";
+                string key = !string.IsNullOrEmpty(itemId) ? itemId : name;
+                if (string.IsNullOrEmpty(key)) return;
+                if (!map.TryGetValue(key, out var entry))
+                {
+                    entry = new RawOwnedItem
+                    {
+                        ItemId = itemId,
+                        Name = name,
+                        DisplayName = item.DisplayName ?? name
+                    };
+                    map[key] = entry;
+                }
+                if (fromBag) entry.BagCount += item.Stack;
+                else entry.ChestCount += item.Stack;
+            }
+
+            foreach (var item in p.Items)
+                AddItem(map, item, fromBag: true);
+
+            static void ScanChests(GameLocation? loc, Farmer p, Dictionary<string, RawOwnedItem> map)
+            {
+                if (loc is null) return;
+                foreach (var obj in loc.Objects.Values)
+                {
+                    if (obj is Chest chest && chest.playerChest.Value)
+                    {
+                        var items = chest.GetItemsForPlayer(p.UniqueMultiplayerID);
+                        if (items is null) continue;
+                        foreach (var item in items)
+                            AddItem(map, item, fromBag: false);
+                    }
+                }
+                if (loc is FarmHouse fh && fh.fridge.Value is Chest fridge)
+                {
+                    foreach (var item in fridge.Items)
+                        AddItem(map, item, fromBag: false);
+                }
+            }
+
+            if (Game1.getLocationFromName("Farm") is Farm farm)
+            {
+                ScanChests(farm, p, map);
+                foreach (var b in farm.buildings)
+                    ScanChests(b.indoors.Value, p, map);
+            }
+            ScanChests(Game1.getLocationFromName("FarmHouse"), p, map);
+            ScanChests(Game1.getLocationFromName("Greenhouse"), p, map);
+            ScanChests(Game1.getLocationFromName("IslandFarmHouse"), p, map);
+            ScanChests(Game1.getLocationFromName("IslandWest"), p, map);
+
+            state.OwnedItems.AddRange(map.Values);
         }
 
         private static void CollectBundles(RawGameState state)
@@ -1916,6 +1982,16 @@ namespace JunimoBox.Companion
         public List<RawBundleInfo> Bundles { get; set; } = new();
         public List<RawNpcInfo> Npcs { get; set; } = new();
         public List<RawQuestInfo> Quests { get; set; } = new();
+        public List<RawOwnedItem> OwnedItems { get; set; } = new();
+    }
+
+    internal sealed class RawOwnedItem
+    {
+        public string ItemId { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string DisplayName { get; set; } = "";
+        public int BagCount { get; set; }
+        public int ChestCount { get; set; }
     }
 
     internal sealed class RawBundleRoom

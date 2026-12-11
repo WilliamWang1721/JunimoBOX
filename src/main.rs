@@ -7,6 +7,7 @@ mod changelog;
 mod mod_org;
 mod mod_versions;
 mod companion;
+mod gift_guide;
 mod checkup;
 mod compat_db;
 mod farm_planner;

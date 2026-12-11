@@ -1445,6 +1445,31 @@ pub fn fetch_wiki_page_for_source(
     Ok(page)
 }
 
+/// Fetches raw parsed MediaWiki HTML for a page using the existing source/proxy/CF session stack.
+pub fn fetch_wiki_raw_html_for_source(
+    source: &WikiSource,
+    title: &str,
+    cfg: &WikiFetchConfig,
+) -> Result<String, String> {
+    let clean_title = title.split('#').next().unwrap_or_default().trim().replace('_', " ");
+    let api_url = source.page_api_url(&clean_title);
+    let page_url = source.article_url(&clean_title);
+    let resp = fetch_json_with_source(&api_url, &page_url, source, cfg)?;
+    if let Some(err) = resp.get("error") {
+        let info = err.get("info").and_then(|v| v.as_str()).unwrap_or("wiki api error");
+        return Err(info.to_string());
+    }
+    let parse = resp.get("parse").ok_or_else(|| "missing parse payload".to_string())?;
+    let html = parse
+        .get("text")
+        .and_then(|t| t.as_str().or_else(|| t.get("*").and_then(|v| v.as_str())))
+        .unwrap_or_default();
+    if html.is_empty() {
+        return Err("empty wiki html".to_string());
+    }
+    Ok(html.to_string())
+}
+
 fn save_page_to_disk_cache(root: &Path, source: &WikiSource, requested_title: &str, page: &WikiPage) {
     if let Ok(serialized) = serde_json::to_string(page) {
         let _ = fs::create_dir_all(root.join("pages"));

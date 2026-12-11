@@ -164,6 +164,23 @@ pub struct RawGameState {
     pub npcs: Vec<RawNpcInfo>,
     #[serde(default)]
     pub quests: Vec<RawQuestInfo>,
+    #[serde(default)]
+    pub owned_items: Vec<RawOwnedItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawOwnedItem {
+    #[serde(default)]
+    pub item_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub bag_count: i32,
+    #[serde(default)]
+    pub chest_count: i32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -575,6 +592,13 @@ pub fn quality_to_cn(q: i32) -> &'static str {
 
 /// Pure-Rust analytics engine: transforms raw C# API telemetry into complete dashboard metrics.
 pub fn compute_derived(raw: &RawGameState) -> DerivedDashboard {
+    compute_derived_with_gifts(raw, crate::gift_guide::GiftCatalog::builtin_ref())
+}
+
+pub fn compute_derived_with_gifts(
+    raw: &RawGameState,
+    gifts: &crate::gift_guide::GiftCatalog,
+) -> DerivedDashboard {
     let time_label = format_stardew_time(raw.time_of_day);
     let year = raw.year.max(1);
     let day = raw.day_of_month.max(1);
@@ -603,8 +627,41 @@ pub fn compute_derived(raw: &RawGameState) -> DerivedDashboard {
         today_reminders.push(crate::i18n::tr("今日婚礼", "今日婚禮", "Wedding today").into());
     }
     if !raw.birthday_npcs.is_empty() {
-        let sep = if crate::i18n::active_lang().is_chinese() { "、" } else { ", " };
-        today_reminders.push(format!("{} {}", crate::i18n::tr("今日生日：", "今日生日：", "Birthday today:"), raw.birthday_npcs.join(sep)));
+        let is_zh = crate::i18n::active_lang().is_chinese();
+        let sep = if is_zh { "、" } else { ", " };
+        let owned_idx = crate::gift_guide::OwnedItemIndex::from_raw(&raw.owned_items);
+        let bring_lbl = crate::i18n::tr("推荐带：", "推薦帶：", "Bring: ");
+        let entries: Vec<String> = raw
+            .birthday_npcs
+            .iter()
+            .map(|bname| {
+                let canonical = raw
+                    .npcs
+                    .iter()
+                    .find(|n| {
+                        n.is_birthday_today
+                            && (n.display_name.eq_ignore_ascii_case(bname)
+                                || n.name.eq_ignore_ascii_case(bname))
+                    })
+                    .map(|n| n.name.as_str())
+                    .unwrap_or(bname.as_str());
+                match gifts.birthday_recommendation(canonical, bname, &owned_idx, is_zh) {
+                    Some(rec) => {
+                        if is_zh {
+                            format!("{bname}（{bring_lbl}{rec}）")
+                        } else {
+                            format!("{bname} ({bring_lbl}{rec})")
+                        }
+                    }
+                    None => bname.clone(),
+                }
+            })
+            .collect();
+        today_reminders.push(format!(
+            "{} {}",
+            crate::i18n::tr("今日生日：", "今日生日：", "Birthday today:"),
+            entries.join(sep)
+        ));
     }
     if raw.traveling_cart_today {
         today_reminders.push(crate::i18n::tr("旅行货车（猪车）今日营业", "旅行貨車今日營業", "Traveling Cart is open today").into());

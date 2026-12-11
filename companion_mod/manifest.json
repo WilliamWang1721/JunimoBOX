@@ -1,7 +1,7 @@
 {
   "Name": "JunimoBox Companion",
   "Author": "JunimoBox",
-  "Version": "3.7.0",
+  "Version": "3.8.0",
   "MinimumApiVersion": "4.0.0",
   "Description": "Unified high-performance companion gateway for JunimoBox: live HUD & telemetry, Junimo Config settings hub, screenshots, and UpdateTicked live commands.",
   "UniqueID": "JunimoBox.Companion",
