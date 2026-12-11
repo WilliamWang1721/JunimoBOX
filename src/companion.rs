@@ -1449,22 +1449,13 @@ impl CompanionGatewayClient {
                         match agent.get(&url).call() {
                             Ok(resp) => {
                                 let latency_ms = t0.elapsed().as_millis().min(9999) as u32;
-                                if let Ok(hr) = agent.get(&format!("{COMPANION_GATEWAY_BASE}/v1/health")).call() {
-                                    if let Ok(hv) = hr.into_json::<Value>() {
-                                        if let (Some(hud), Some(tf)) = (
-                                            hv.get("hudEnabled").and_then(|x| x.as_bool()),
-                                            hv.get("timeFrozen").and_then(|x| x.as_bool()),
-                                        ) {
-                                            let _ = evt_tx.send(CompanionEvent::StatusSynced {
-                                                hud_enabled: hud,
-                                                time_frozen: tf,
-                                            });
-                                        }
-                                    }
-                                }
                                 if resp.status() == 304 {
                                     let _ = evt_tx.send(CompanionEvent::PollUnchanged { latency_ms });
                                 } else if let Ok(state) = resp.into_json::<RawGameState>() {
+                                    let _ = evt_tx.send(CompanionEvent::StatusSynced {
+                                        hud_enabled: state.hud_enabled,
+                                        time_frozen: state.time_frozen,
+                                    });
                                     let _ = evt_tx.send(CompanionEvent::StateUpdated {
                                         state: Box::new(state),
                                         latency_ms,
@@ -1707,14 +1698,15 @@ impl CompanionGatewayClient {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                 let mut reader = BufReader::new(stream);
+                const MAX_HDR_LINE: u64 = 8 * 1024;
                 let mut req_line = String::new();
-                if reader.read_line(&mut req_line).is_err() {
+                if (&mut reader).take(MAX_HDR_LINE).read_line(&mut req_line).is_err() {
                     continue;
                 }
                 let mut content_len: usize = 0;
                 for _ in 0..64 {
                     let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    if (&mut reader).take(MAX_HDR_LINE).read_line(&mut line).unwrap_or(0) == 0 {
                         break;
                     }
                     let trimmed = line.trim();
@@ -1989,7 +1981,7 @@ mod tests {
         };
         save_cached_state(&cache_dir, &[saves_root.clone()], &state).unwrap();
 
-        let loaded = load_all_cached_states(&cache_dir, &[saves_root.clone()]);
+        let loaded = load_all_cached_states(&cache_dir, std::slice::from_ref(&saves_root));
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].0.state.money, 12345);
         assert_eq!(loaded[0].1, CacheFreshness::ExactMatch);

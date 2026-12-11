@@ -81,9 +81,15 @@ namespace JunimoBox.Companion
         private int _frozenTimeOfDay = 600;
         private string? _pushUrl;
 
-        // Lock-free atomic snapshot buffer (pre-serialized UTF-8 JSON)
+        // Lock-free atomic snapshot envelope (prevents Seq/Bytes tearing across threads)
+        private sealed class SnapshotEnvelope
+        {
+            public readonly long Seq;
+            public readonly byte[] Bytes;
+            public SnapshotEnvelope(long seq, byte[] bytes) { Seq = seq; Bytes = bytes; }
+        }
         private long _snapshotSeq;
-        private byte[] _snapshotBytes = Encoding.UTF8.GetBytes("{\"isLoaded\":false}");
+        private SnapshotEnvelope _snapshot = new(0, Encoding.UTF8.GetBytes("{\"isLoaded\":false}"));
         private int _ticksSinceLastSnapshot;
 
         // Pre-formatted zero-allocation HUD lines (updated only when snapshot changes)
@@ -1048,7 +1054,7 @@ namespace JunimoBox.Companion
             long nextSeq = Interlocked.Increment(ref _snapshotSeq);
             state.SnapshotSeq = nextSeq;
             var bytes = JsonSerializer.SerializeToUtf8Bytes(state, JsonOpts);
-            Volatile.Write(ref _snapshotBytes, bytes);
+            Volatile.Write(ref _snapshot, new SnapshotEnvelope(nextSeq, bytes));
             if (!string.IsNullOrEmpty(Volatile.Read(ref _pushUrl)))
                 _pushSignal.Set();
         }
@@ -1356,10 +1362,11 @@ namespace JunimoBox.Companion
                 var url = Volatile.Read(ref _pushUrl);
                 if (string.IsNullOrEmpty(url)) continue;
 
-                long seq = Volatile.Read(ref _snapshotSeq);
+                var snap = Volatile.Read(ref _snapshot);
+                long seq = snap.Seq;
                 if (seq == lastPushedSeq) continue;
 
-                var bytes = Volatile.Read(ref _snapshotBytes);
+                var bytes = snap.Bytes;
                 try
                 {
                     using var content = new ByteArrayContent(bytes);
@@ -1421,7 +1428,8 @@ namespace JunimoBox.Companion
                 // 2. Lock-free Zero-Alloc State Snapshot (Conditional 304!)
                 if (method == "GET" && path == "/v1/state")
                 {
-                    long seq = Volatile.Read(ref _snapshotSeq);
+                    var snap = Volatile.Read(ref _snapshot);
+                    long seq = snap.Seq;
                     var sinceStr = ctx.Request.QueryString["since"];
                     if (long.TryParse(sinceStr, out long since) && since == seq)
                     {
@@ -1431,7 +1439,7 @@ namespace JunimoBox.Companion
                         ctx.Response.OutputStream.Close();
                         return;
                     }
-                    var bytes = Volatile.Read(ref _snapshotBytes);
+                    var bytes = snap.Bytes;
                     ctx.Response.StatusCode = 200;
                     ctx.Response.ContentType = "application/json; charset=utf-8";
                     ctx.Response.Headers["X-Snapshot-Seq"] = seq.ToString();
@@ -1793,8 +1801,21 @@ namespace JunimoBox.Companion
 
         private static string ReadBody(HttpListenerRequest req)
         {
-            using var reader = new StreamReader(req.InputStream, Encoding.UTF8);
-            return reader.ReadToEnd();
+            const int MaxBodyBytes = 1024 * 1024;
+            if (req.ContentLength64 > MaxBodyBytes)
+                throw new InvalidOperationException("Request body exceeds 1 MiB limit.");
+            using var ms = new MemoryStream();
+            var buf = new byte[8192];
+            int total = 0;
+            int read;
+            while ((read = req.InputStream.Read(buf, 0, Math.Min(buf.Length, MaxBodyBytes - total + 1))) > 0)
+            {
+                total += read;
+                if (total > MaxBodyBytes)
+                    throw new InvalidOperationException("Request body exceeds 1 MiB limit.");
+                ms.Write(buf, 0, read);
+            }
+            return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
         }
 
         private static void WriteJson(HttpListenerResponse resp, int status, object payload)
@@ -1812,9 +1833,10 @@ namespace JunimoBox.Companion
         protected override void Dispose(bool disposing)
         {
             _running = false;
-            _pushSignal.Set();
+            try { _pushSignal.Set(); } catch { }
             try { _listener?.Stop(); _listener?.Close(); } catch { }
             try { _pushClient.Dispose(); } catch { }
+            try { _pushSignal.Dispose(); } catch { }
             base.Dispose(disposing);
         }
     }

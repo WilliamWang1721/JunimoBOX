@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"tailscale.com/tsnet"
@@ -31,9 +32,13 @@ type peerInfo struct {
 	Online   bool   `json:"online"`
 }
 
+var emitMu sync.Mutex
+
 func emit(v any) {
 	b, _ := json.Marshal(v)
+	emitMu.Lock()
 	fmt.Println(string(b))
+	emitMu.Unlock()
 }
 
 func main() {
@@ -50,6 +55,12 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	var loginCancel context.CancelFunc
+	defer func() {
+		if loginCancel != nil {
+			loginCancel()
+		}
+	}()
 
 	emitStatus := func() {
 		lc, err := srv.LocalClient()
@@ -121,15 +132,20 @@ func main() {
 				emit(map[string]any{"event": "error", "message": err.Error()})
 				continue
 			}
-			go func() {
+			if loginCancel != nil {
+				loginCancel()
+			}
+			var lctx context.Context
+			lctx, loginCancel = context.WithCancel(ctx)
+			go func(lctx context.Context) {
 				lc, err := srv.LocalClient()
 				if err != nil {
 					emit(map[string]any{"event": "error", "message": err.Error()})
 					return
 				}
-				_ = lc.StartLoginInteractive(ctx)
+				_ = lc.StartLoginInteractive(lctx)
 				for i := 0; i < 60; i++ {
-					st, err := lc.Status(ctx)
+					st, err := lc.Status(lctx)
 					if err == nil {
 						if st.AuthURL != "" {
 							emit(map[string]any{"event": "auth_url", "url": st.AuthURL})
@@ -140,9 +156,13 @@ func main() {
 							return
 						}
 					}
-					time.Sleep(500 * time.Millisecond)
+					select {
+					case <-lctx.Done():
+						return
+					case <-time.After(500 * time.Millisecond):
+					}
 				}
-			}()
+			}(lctx)
 		case "logout":
 			if lc, err := srv.LocalClient(); err == nil {
 				_ = lc.Logout(ctx)

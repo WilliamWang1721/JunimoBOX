@@ -489,7 +489,7 @@ pub fn start_coop_session(cfg: CoopStartConfig) -> P2pTunnelHandle {
     }
 }
 
-type RecvFileBuffer = (String, u32, Vec<Option<Vec<u8>>>);
+type RecvFileBuffer = (String, u32, u32, Vec<Option<Vec<u8>>>);
 
 struct PeerSession {
     addr: SocketAddr,
@@ -752,7 +752,7 @@ fn run_coop_worker(
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("绑定本地 UDP 端口失败: {e}"))?;
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(80)));
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(10)));
     let bound_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
 
     let (share_addr, nat_type) = match cfg.transport {
@@ -1159,6 +1159,16 @@ fn run_coop_worker(
                             p.version_check = ver_item.clone();
                             p.remote_hello = Some(remote_hello.clone());
 
+                            if local_hello.encrypt_traffic && !remote_hello.encrypt_traffic {
+                                p.encrypt_active = false;
+                                p.crypto_confirmed = false;
+                                p.crypto_check = HandshakeCheckItem {
+                                    status: CheckStatus::Fail,
+                                    summary: "对方未开启端到端加密，已拒绝降级连接".into(),
+                                };
+                                let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
+                                continue;
+                            }
                             let encrypt_active = local_hello.encrypt_traffic && remote_hello.encrypt_traffic;
                             p.encrypt_active = encrypt_active;
 
@@ -1204,6 +1214,16 @@ fn run_coop_worker(
                             let (ver_item, ver_ok) = evaluate_version_check(&local_hello, &ack.hello);
                             p.version_check = ver_item;
                             p.remote_hello = Some(ack.hello.clone());
+                            if local_hello.encrypt_traffic && !ack.hello.encrypt_traffic {
+                                p.encrypt_active = false;
+                                p.crypto_confirmed = false;
+                                p.crypto_check = HandshakeCheckItem {
+                                    status: CheckStatus::Fail,
+                                    summary: "对方未开启端到端加密，已拒绝降级连接".into(),
+                                };
+                                let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
+                                continue;
+                            }
                             let encrypt_active = local_hello.encrypt_traffic && ack.hello.encrypt_traffic;
                             p.encrypt_active = encrypt_active;
 
@@ -1214,6 +1234,7 @@ fn run_coop_worker(
                             }
                             if let Some(c) = &p.cipher {
                                 if c.verify_tag == ack.verify_tag && ack.crypto_ok {
+                                    let was_confirmed = p.crypto_confirmed;
                                     p.crypto_confirmed = true;
                                     p.crypto_check = HandshakeCheckItem {
                                         status: CheckStatus::Pass,
@@ -1223,19 +1244,20 @@ fn run_coop_worker(
                                             format!("已确认 · 指纹 {}", c.safety_fingerprint)
                                         },
                                     };
-                                    // Reply with our own HELLO_ACK if we haven't confirmed peer yet
-                                    let reply_ack = HandshakeAck {
-                                        hello: local_hello.clone(),
-                                        verify_tag: c.verify_tag,
-                                        version_ok: ver_ok,
-                                        version_note: p.version_check.summary.clone(),
-                                        crypto_ok: true,
-                                    };
-                                    if let Ok(payload) = serde_json::to_vec(&reply_ack) {
-                                        let mut pkt = Vec::with_capacity(4 + payload.len());
-                                        pkt.extend_from_slice(PKT_HELLO_ACK);
-                                        pkt.extend_from_slice(&payload);
-                                        let _ = sock.send_to(&pkt, from);
+                                    if !was_confirmed {
+                                        let reply_ack = HandshakeAck {
+                                            hello: local_hello.clone(),
+                                            verify_tag: c.verify_tag,
+                                            version_ok: ver_ok,
+                                            version_note: p.version_check.summary.clone(),
+                                            crypto_ok: true,
+                                        };
+                                        if let Ok(payload) = serde_json::to_vec(&reply_ack) {
+                                            let mut pkt = Vec::with_capacity(4 + payload.len());
+                                            pkt.extend_from_slice(PKT_HELLO_ACK);
+                                            pkt.extend_from_slice(&payload);
+                                            let _ = sock.send_to(&pkt, from);
+                                        }
                                     }
                                 } else {
                                     p.crypto_check = HandshakeCheckItem {
@@ -1337,10 +1359,19 @@ fn run_coop_worker(
                             }
                         }
                     } else if tag == PKT_BYE {
-                        let reason = p
-                            .open_or_plain(PKT_BYE, &buf[4..n])
+                        let authenticated = p.open_or_plain(PKT_BYE, &buf[4..n]);
+                        if p.encrypt_active && p.crypto_confirmed && authenticated.is_none() {
+                            continue;
+                        }
+                        let reason = authenticated
                             .and_then(|r| serde_json::from_slice::<HandshakeAdmit>(&r).ok())
-                            .or_else(|| serde_json::from_slice::<HandshakeAdmit>(&buf[4..n]).ok())
+                            .or_else(|| {
+                                if !(p.encrypt_active && p.crypto_confirmed) {
+                                    serde_json::from_slice::<HandshakeAdmit>(&buf[4..n]).ok()
+                                } else {
+                                    None
+                                }
+                            })
                             .map(|a| a.reason)
                             .unwrap_or_else(|| "对方已断开连接".into());
                         peers.remove(&from);
@@ -1423,12 +1454,13 @@ fn run_coop_worker(
                                     let _ = sock.send_to(&ack_pkt, from);
 
                                     let entry = p.recv_files.entry(fid).or_insert_with(|| {
-                                        (name.clone(), total, vec![None; total as usize])
+                                        (name.clone(), total, 0, vec![None; total as usize])
                                     });
-                                    if (idx as usize) < entry.2.len() && entry.2[idx as usize].is_none() {
-                                        entry.2[idx as usize] = Some(data);
+                                    if (idx as usize) < entry.3.len() && entry.3[idx as usize].is_none() {
+                                        entry.3[idx as usize] = Some(data);
+                                        entry.2 = entry.2.saturating_add(1);
                                     }
-                                    let got = entry.2.iter().filter(|c| c.is_some()).count();
+                                    let got = entry.2 as usize;
                                     let ratio = (got as f32 / entry.1 as f32).clamp(0.0, 1.0);
                                     if got % 8 == 0 || got == entry.1 as usize {
                                         let _ = tx.send(P2pEvent::ModTransferProgress {
@@ -1439,7 +1471,7 @@ fn run_coop_worker(
                                         });
                                     }
                                     if got == entry.1 as usize {
-                                        if let Some((done_name, _, chunks)) = p.recv_files.remove(&fid) {
+                                        if let Some((done_name, _, _, chunks)) = p.recv_files.remove(&fid) {
                                             p.pull_files_left = p.pull_files_left.saturating_sub(1);
                                             if p.pull_files_left == 0 {
                                                 p.clear_pull();

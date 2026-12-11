@@ -342,6 +342,7 @@ pub fn spawn_download_release_asset(release: ReleaseInfo) -> Receiver<UpdateChec
         let mut reader = resp.into_reader();
         let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
         let mut buf = [0u8; 32 * 1024];
+        let mut partial_guard = crate::util::TempPathGuard::new(target_path.clone());
         let mut downloaded: u64 = 0;
         let mut last_emit: u64 = 0;
 
@@ -350,6 +351,7 @@ pub fn spawn_download_release_asset(release: ReleaseInfo) -> Receiver<UpdateChec
                 Ok(0) => break,
                 Ok(n) => {
                     if let Err(e) = file.write_all(&buf[..n]) {
+                        drop(file);
                         let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("写入更新包失败: {e}")));
                         return;
                     }
@@ -361,6 +363,7 @@ pub fn spawn_download_release_asset(release: ReleaseInfo) -> Receiver<UpdateChec
                     }
                 }
                 Err(e) => {
+                    drop(file);
                     let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("网络中断，下载失败: {e}")));
                     return;
                 }
@@ -368,14 +371,17 @@ pub fn spawn_download_release_asset(release: ReleaseInfo) -> Receiver<UpdateChec
         }
 
         if downloaded == 0 {
+            drop(file);
             let _ = tx.send(UpdateCheckEvent::DownloadFailed("下载到的更新包为空".into()));
             return;
         }
         if let Err(e) = file.flush().and_then(|_| file.sync_all()) {
+            drop(file);
             let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("写入更新包失败: {e}")));
             return;
         }
         drop(file);
+        partial_guard.disarm();
 
         // Integrity: the file must be exactly the size GitHub reports, and match GitHub's SHA-256 when given.
         // A connection that closes early without an error would otherwise leave a truncated installer
@@ -584,9 +590,11 @@ rm -f {script_self}
         let _ = fs::remove_file(&motw);
         let _ = fs::remove_dir_all(&stage_dir);
 
-        Command::new(&current_exe)
-            .spawn()
-            .map_err(|e| format!("启动新版 JunimoBox 失败: {e}"))?;
+        if let Err(e) = Command::new(&current_exe).spawn() {
+            let _ = fs::remove_file(&current_exe);
+            let _ = fs::rename(&old_exe, &current_exe);
+            return Err(format!("启动新版 JunimoBox 失败（已回滚旧版本）: {e}"));
+        }
 
         std::process::exit(0);
     }

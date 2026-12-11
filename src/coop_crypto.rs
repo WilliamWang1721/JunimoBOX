@@ -676,6 +676,7 @@ pub struct CoopSessionCipher {
     rx_key: [u8; 32],
     tx_counter: u64,
     rx_highest: u64,
+    rx_window: u64,
     pub safety_fingerprint: String,
     pub verify_tag: [u8; 16],
 }
@@ -715,6 +716,7 @@ impl CoopSessionCipher {
             rx_key,
             tx_counter: 1,
             rx_highest: 0,
+            rx_window: 0,
             safety_fingerprint,
             verify_tag,
         })
@@ -737,15 +739,30 @@ impl CoopSessionCipher {
             return None;
         }
         let ctr = u64::from_be_bytes(frame[..8].try_into().ok()?);
-        // Allow small out-of-order window (64 packets) for UDP jitter
-        if self.rx_highest > 64 && ctr < self.rx_highest - 64 {
+        if ctr == 0 {
             return None;
+        }
+        // Reject replays and packets outside the 64-packet out-of-order window
+        if ctr <= self.rx_highest {
+            let diff = self.rx_highest - ctr;
+            if diff >= 64 || (self.rx_window & (1u64 << diff)) != 0 {
+                return None;
+            }
         }
         let mut nonce = [0u8; 12];
         nonce[4..12].copy_from_slice(&ctr.to_be_bytes());
         let pt = chacha20_poly1305_open(&self.rx_key, &nonce, aad, &frame[8..])?;
         if ctr > self.rx_highest {
+            let shift = ctr - self.rx_highest;
+            self.rx_window = if shift >= 64 {
+                1u64
+            } else {
+                (self.rx_window << shift) | 1u64
+            };
             self.rx_highest = ctr;
+        } else {
+            let diff = self.rx_highest - ctr;
+            self.rx_window |= 1u64 << diff;
         }
         Some(pt)
     }

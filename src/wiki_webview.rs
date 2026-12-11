@@ -78,7 +78,7 @@ pub fn save_cf_session(host: &str, cookie_header: &str, user_agent: &str) {
     if key.is_empty() || cookie_header.trim().is_empty() {
         return;
     }
-    if let Ok(mut guard) = sessions_lock().lock() {
+    let snapshot = if let Ok(mut guard) = sessions_lock().lock() {
         guard.insert(
             key,
             CfHostSession {
@@ -87,7 +87,12 @@ pub fn save_cf_session(host: &str, cookie_header: &str, user_agent: &str) {
                 updated_at: now_unix_secs(),
             },
         );
-        persist_sessions(&guard);
+        Some(guard.clone())
+    } else {
+        None
+    };
+    if let Some(map) = snapshot {
+        persist_sessions(&map);
     }
 }
 
@@ -96,10 +101,17 @@ pub fn invalidate_cf_session(host: &str) {
     if key.is_empty() {
         return;
     }
-    if let Ok(mut guard) = sessions_lock().lock() {
+    let snapshot = if let Ok(mut guard) = sessions_lock().lock() {
         if guard.remove(&key).is_some() {
-            persist_sessions(&guard);
+            Some(guard.clone())
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some(map) = snapshot {
+        persist_sessions(&map);
     }
 }
 

@@ -123,17 +123,34 @@ pub fn drain_nxm_queue() -> Vec<String> {
     }
     let mut out = Vec::new();
     for qpath in paths {
-        if let Ok(content) = fs::read_to_string(&qpath) {
-            if !content.trim().is_empty() {
+        if !qpath.is_file() {
+            continue;
+        }
+        let draining = qpath.with_extension(format!(
+            "draining.{}.{}",
+            std::process::id(),
+            crate::util::next_unique_seq()
+        ));
+        let content = if fs::rename(&qpath, &draining).is_ok() {
+            let c = fs::read_to_string(&draining).unwrap_or_default();
+            let _ = fs::remove_file(&draining);
+            c
+        } else if let Ok(c) = fs::read_to_string(&qpath) {
+            if !c.trim().is_empty() {
                 let _ = fs::write(&qpath, "");
-                out.extend(
-                    content
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| l.starts_with("nxm://"))
-                        .map(ToString::to_string),
-                );
             }
+            c
+        } else {
+            continue;
+        };
+        if !content.trim().is_empty() {
+            out.extend(
+                content
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| l.starts_with("nxm://"))
+                    .map(ToString::to_string),
+            );
         }
     }
     out
@@ -149,7 +166,7 @@ fn nexus_agent(read_secs: u64) -> ureq::Agent {
 pub fn validate_api_key(api_key: &str) -> Result<NexusUser, String> {
     let resp = nexus_agent(15).get("https://api.nexusmods.com/v1/users/validate.json")
         .set("apikey", api_key.trim())
-        .set("User-Agent", "JunimoBox/0.3")
+        .set("User-Agent", crate::util::APP_USER_AGENT)
         .call()
         .map_err(|e| format!("Nexus API Key 验证失败: {e}"))?;
     let user: ApiUser = resp
@@ -313,7 +330,7 @@ pub fn spawn_mod_update_by_id_with_cookie(
             format!("https://api.nexusmods.com/v1/games/stardewvalley/mods/{mod_id}/files.json?category=main");
         let resp = match nexus_agent(20).get(&files_url)
             .set("apikey", api_key.trim())
-            .set("User-Agent", "JunimoBox/0.3")
+            .set("User-Agent", crate::util::APP_USER_AGENT)
             .call()
         {
             Ok(r) => r,
@@ -382,8 +399,8 @@ fn download_nxm_inner(
     mods_dir: &Path,
     tx: &Sender<NexusEvent>,
 ) -> Result<(), String> {
-    if api_key.trim().is_empty() {
-        return Err("请先在「设置与向导」填入 Nexus API Key（免费账号可用）".into());
+    if api_key.trim().is_empty() && session_cookie.trim().is_empty() {
+        return Err("请先在「设置与向导」填入 Nexus API Key（免费账号可用）或保存 Nexus 登录态 Cookie".into());
     }
 
     let _ = tx.send(NexusEvent::Progress {
@@ -391,17 +408,22 @@ fn download_nxm_inner(
         ratio: 0.12,
     });
 
-    let mod_title = nexus_agent(15).get(&format!(
-        "https://api.nexusmods.com/v1/games/{}/mods/{}.json",
-        link.game_domain, link.mod_id
-    ))
-    .set("apikey", api_key.trim())
-    .set("User-Agent", "JunimoBox/0.3")
-    .call()
-    .ok()
-    .and_then(|r| r.into_json::<ApiModInfo>().ok())
-    .and_then(|m| m.name)
-    .unwrap_or_else(|| format!("NexusMod-{}", link.mod_id));
+    let mod_title = if api_key.trim().is_empty() {
+        format!("NexusMod-{}", link.mod_id)
+    } else {
+        nexus_agent(15)
+            .get(&format!(
+                "https://api.nexusmods.com/v1/games/{}/mods/{}.json",
+                link.game_domain, link.mod_id
+            ))
+            .set("apikey", api_key.trim())
+            .set("User-Agent", crate::util::APP_USER_AGENT)
+            .call()
+            .ok()
+            .and_then(|r| r.into_json::<ApiModInfo>().ok())
+            .and_then(|m| m.name)
+            .unwrap_or_else(|| format!("NexusMod-{}", link.mod_id))
+    };
 
     let mut dl_api = format!(
         "https://api.nexusmods.com/v1/games/{}/mods/{}/files/{}/download_link.json",
@@ -418,7 +440,7 @@ fn download_nxm_inner(
         match nexus_agent(20)
             .get(&dl_api)
             .set("apikey", api_key.trim())
-            .set("User-Agent", "JunimoBox/3.6")
+            .set("User-Agent", crate::util::APP_USER_AGENT)
             .call()
         {
         Ok(resp) => {
@@ -451,7 +473,7 @@ fn download_nxm_inner(
     });
 
     let dl_resp = nexus_agent(60).get(&cdn_url)
-        .set("User-Agent", "JunimoBox/0.3")
+        .set("User-Agent", crate::util::APP_USER_AGENT)
         .call()
         .map_err(|e| format!("下载压缩包失败: {e}"))?;
 
@@ -470,10 +492,11 @@ fn download_nxm_inner(
     } else {
         "zip"
     };
-    let tmp_zip = std::env::temp_dir().join(format!(
-        "junimobox_nxm_{}_{}.{ext}",
-        link.mod_id, link.file_id
+    let tmp_guard = crate::util::TempPathGuard::new(crate::util::unique_temp_path(
+        &format!("junimobox_nxm_{}_{}", link.mod_id, link.file_id),
+        ext,
     ));
+    let tmp_zip = tmp_guard.path().to_path_buf();
     let mut reader = dl_resp.into_reader();
     let mut out = File::create(&tmp_zip).map_err(|e| format!("创建临时文件失败: {e}"))?;
     let mut buf = [0u8; 32 * 1024];
@@ -549,14 +572,10 @@ pub fn register_nxm_protocol() -> Result<String, String> {
         let exe_str = exe.display().to_string();
         let open_cmd = format!("\"{exe_str}\" \"%1\"");
         let cmds: &[&[&str]] = &[
-            &["add", r"HKCU\Software\Classes
-xm", "/ve", "/d", "URL:Nexus Mods Protocol", "/f"],
-            &["add", r"HKCU\Software\Classes
-xm", "/v", "URL Protocol", "/d", "", "/f"],
-            &["add", r"HKCU\Software\Classes
-xm\DefaultIcon", "/ve", "/d", &exe_str, "/f"],
-            &["add", r"HKCU\Software\Classes
-xm\shell\open\command", "/ve", "/d", &open_cmd, "/f"],
+            &["add", r"HKCU\Software\Classes\nxm", "/ve", "/d", "URL:Nexus Mods Protocol", "/f"],
+            &["add", r"HKCU\Software\Classes\nxm", "/v", "URL Protocol", "/d", "", "/f"],
+            &["add", r"HKCU\Software\Classes\nxm\DefaultIcon", "/ve", "/d", &exe_str, "/f"],
+            &["add", r"HKCU\Software\Classes\nxm\shell\open\command", "/ve", "/d", &open_cmd, "/f"],
         ];
         for args in cmds {
             let st = Command::new("reg")
@@ -786,7 +805,7 @@ fn download_direct_zip_inner(
     });
 
     let resp = nexus_agent(60).get(url.trim())
-        .set("User-Agent", "JunimoBox/0.4")
+        .set("User-Agent", crate::util::APP_USER_AGENT)
         .call()
         .map_err(|e| format!("下载链接请求失败: {e}"))?;
 
@@ -805,7 +824,11 @@ fn download_direct_zip_inner(
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
         .collect();
-    let tmp_zip = std::env::temp_dir().join(format!("junimobox_url_{}_{}", std::process::id(), safe_name));
+    let tmp_guard = crate::util::TempPathGuard::new(crate::util::unique_temp_path(
+        "junimobox_url",
+        &safe_name,
+    ));
+    let tmp_zip = tmp_guard.path().to_path_buf();
 
     let mut reader = resp.into_reader();
     let mut out = File::create(&tmp_zip).map_err(|e| format!("创建临时文件失败: {e}"))?;
@@ -932,7 +955,7 @@ fn download_github_inner(
 
     let latest_url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
     let release: GhRepoRelease = match nexus_agent(15).get(&latest_url)
-        .set("User-Agent", "JunimoBox/0.5")
+        .set("User-Agent", crate::util::APP_USER_AGENT)
         .set("Accept", "application/vnd.github+json")
         .call()
     {
@@ -943,7 +966,7 @@ fn download_github_inner(
             // Fallback to first release in /releases if latest is prerelease-only
             let list_url = format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=1");
             let resp = nexus_agent(15).get(&list_url)
-                .set("User-Agent", "JunimoBox/0.5")
+                .set("User-Agent", crate::util::APP_USER_AGENT)
                 .set("Accept", "application/vnd.github+json")
                 .call()
                 .map_err(|e| format!("无法获取 GitHub 仓库 {owner}/{repo} 发布信息: {e}"))?;

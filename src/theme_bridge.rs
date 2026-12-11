@@ -180,8 +180,10 @@ fn handle_connection(
                                     None
                                 }
                             })
-                            .unwrap_or(0)
-                            .min(MAX_HTTP_REQ_BYTES);
+                            .unwrap_or(0);
+                        if h_end.saturating_add(content_len) > MAX_HTTP_REQ_BYTES {
+                            return write_response(&mut stream, 413, "text/plain", b"Payload Too Large");
+                        }
                         expected_total = Some(h_end + content_len);
                     }
                 }
@@ -227,10 +229,14 @@ fn handle_connection(
     });
     let allowed_origin = origin.filter(|o| is_allowed_loopback_origin(o));
 
-    let body = req
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.trim())
-        .unwrap_or_default();
+    let body_cow = match (header_end, expected_total) {
+        (Some(h_end), Some(total)) if h_end <= raw_buf.len() => {
+            let end = total.min(raw_buf.len());
+            String::from_utf8_lossy(&raw_buf[h_end..end])
+        }
+        _ => std::borrow::Cow::Borrowed(""),
+    };
+    let body = body_cow.trim();
 
     if method == "OPTIONS" {
         return write_response_with_origin(&mut stream, 204, "text/plain", b"", allowed_origin);

@@ -839,6 +839,7 @@ fn curl_fetch_raw(
         }
     }
 
+    cmd.args(["--max-filesize", "8388608"]);
     cmd.arg(url);
 
     let out = cmd.output().map_err(|e| format!("调用系统 curl 失败: {e}"))?;
@@ -903,10 +904,11 @@ fn fetch_json_with_source(
             ) {
                 Ok((status, bytes)) => {
                     let body = String::from_utf8_lossy(&bytes).into_owned();
-                    if status == 200 && !is_cf_challenge_body(status, &body) {
-                        if serde_json::from_str::<Value>(&body).is_ok() {
-                            return Ok(body);
-                        }
+                    if status == 200
+                        && !is_cf_challenge_body(status, &body)
+                        && serde_json::from_str::<Value>(&body).is_ok()
+                    {
+                        return Ok(body);
                     }
                     if is_cf_challenge_body(status, &body) {
                         last_cf_detail = Some(format!(
@@ -1128,6 +1130,8 @@ fn source_search_cache_path(root: &Path, source: &WikiSource, query: &str) -> Pa
 }
 
 fn update_local_index(root: &Path, page: &WikiPage) {
+    static LOCAL_INDEX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCAL_INDEX_LOCK.lock().ok();
     let path = root.join("local_index.json");
     let mut entries: Vec<LocalIndexEntry> = fs::read_to_string(&path)
         .ok()
@@ -1174,7 +1178,7 @@ fn update_local_index(root: &Path, page: &WikiPage) {
     );
     entries.truncate(500);
     if let Ok(raw) = serde_json::to_string(&entries) {
-        let _ = fs::write(&path, raw);
+        let _ = crate::config::atomic_write(&path, raw);
     }
 }
 
@@ -2450,9 +2454,10 @@ impl WikiManager {
 
     pub fn has_cached_page(&self, lang: WikiLang, title: &str) -> bool {
         let src = find_wiki_source(&self.active_source_id, &self.all_custom_sources);
+        let root = wiki_cache_root();
         self.mem_pages.contains_key(&mem_key(&src.id, title))
-            || read_cached_page_for_source(&wiki_cache_root(), &src, title).is_some()
-            || page_cache_path(&wiki_cache_root(), lang, title).is_file()
+            || source_page_cache_path(&root, &src, title).is_file()
+            || page_cache_path(&root, lang, title).is_file()
     }
 
     fn remember_page(&mut self, requested_title: &str, page: &WikiPage) {

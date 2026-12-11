@@ -584,28 +584,35 @@ fn run_system_cli_sign_in(bin: &PathBuf, tx: &Sender<TsEvent>) {
         },
     };
 
-    let mut found_url = false;
-    if let Some(stderr) = child.stderr.take() {
+    let found_url = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stderr_handle = child.stderr.take().map(|stderr| {
         let tx_c = tx.clone();
+        let found_c = std::sync::Arc::clone(&found_url);
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if let Some(url) = extract_https_url(&line) {
+                    found_c.store(true, std::sync::atomic::Ordering::Release);
                     let _ = tx_c.send(TsEvent::AuthUrl(url));
                 }
             }
-        });
-    }
+        })
+    });
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Some(url) = extract_https_url(&line) {
-                found_url = true;
+                found_url.store(true, std::sync::atomic::Ordering::Release);
                 let _ = tx.send(TsEvent::AuthUrl(url));
             }
         }
     }
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
     let _ = child.wait();
     if let Ok(snap) = query_system_cli_status(bin) {
-        if snap.state == TailscaleState::Running || !found_url {
+        if snap.state == TailscaleState::Running
+            || !found_url.load(std::sync::atomic::Ordering::Acquire)
+        {
             let _ = tx.send(TsEvent::Snapshot(snap));
         }
     }
