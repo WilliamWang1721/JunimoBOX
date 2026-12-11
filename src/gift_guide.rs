@@ -263,6 +263,14 @@ impl GiftCatalog {
         }
     }
 
+    pub fn all_npcs(&self) -> impl Iterator<Item = &NpcGiftPrefs> {
+        self.by_key.values()
+    }
+
+    pub fn all_items(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.item_en_to_zh.iter().map(|(en, zh)| (en.as_str(), zh.as_str()))
+    }
+
     pub fn lookup(&self, npc_key: &str, display_name: &str) -> Option<&NpcGiftPrefs> {
         let k = normalize_key(npc_key);
         if let Some(p) = self.by_key.get(&k) {

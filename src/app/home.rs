@@ -825,8 +825,23 @@ impl JunimoApp {
         } else {
             i18n::localize_str("运势 · 体检").into_owned()
         };
-        let cells: [(PixelIcon, &str, String, Color32, ActiveView); 6] = [
+        let cells: [(PixelIcon, &str, String, Color32, ActiveView); 8] = [
             (PixelIcon::Chest, "MOD 库", format!("{enabled}/{total} {}", i18n::localize_str("已启用")), GOLD_COIN, ActiveView::Mods),
+            (PixelIcon::Calendar, "农场看板", farm_stat, JUNIMO_GREEN, ActiveView::Dashboard),
+            (
+                PixelIcon::Sparkle,
+                "Live Photo",
+                i18n::localize_str(if self.live_photo_status.is_busy() { "● 录制中" } else { "实况照片" }).into_owned(),
+                Color32::from_rgb(212, 92, 134),
+                ActiveView::LivePhoto,
+            ),
+            (
+                PixelIcon::Keyboard,
+                "快捷键热力图",
+                i18n::localize_str("按键冲突排查").into_owned(),
+                Color32::from_rgb(92, 136, 188),
+                ActiveView::Keybinds,
+            ),
             (
                 PixelIcon::SaveBox,
                 "存档备份",
@@ -834,7 +849,6 @@ impl JunimoApp {
                 WOOD_MID,
                 ActiveView::Backup,
             ),
-            (PixelIcon::Calendar, "农场看板", farm_stat, JUNIMO_GREEN, ActiveView::Dashboard),
             (
                 PixelIcon::Coop,
                 "联机",
@@ -849,9 +863,13 @@ impl JunimoApp {
                 STARDROP_PURPLE,
                 ActiveView::Editor,
             ),
-            (PixelIcon::Gear, "工具棚", i18n::localize_str("摄影 · 快捷键 · 排障").into_owned(), HONEY_GOLD, ActiveView::Studio),
+            (PixelIcon::Alert, "排障工具", i18n::localize_str("日志 · 方案库").into_owned(), HONEY_GOLD, ActiveView::Tools),
         ];
-        let rects = split_cols(inner, cells.len(), 6.0);
+        let row_h = ((inner.height() - 6.0) * 0.5).max(38.0);
+        let top_row = Rect::from_min_size(inner.min, Vec2::new(inner.width(), row_h));
+        let bot_row = Rect::from_min_size(Pos2::new(inner.left(), top_row.bottom() + 6.0), Vec2::new(inner.width(), inner.height() - row_h - 6.0));
+        let mut rects = split_cols(top_row, 4, 6.0);
+        rects.extend(split_cols(bot_row, 4, 6.0));
         for (k, (icon, title, stat, accent, target)) in cells.iter().enumerate() {
             let cr = rects[k];
             let mut resp = ui

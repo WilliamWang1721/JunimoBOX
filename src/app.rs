@@ -127,6 +127,7 @@ use std::time::{Duration, Instant};
 
 mod farm_board;
 mod home;
+mod command_palette;
 mod live_photo_view;
 mod onboarding;
 mod advisor_panel;
@@ -541,6 +542,7 @@ pub struct JunimoApp {
     checkup_sub_tab: usize,
     checkup_last_watch: Instant,
     advisor: advisor_panel::AdvisorPanelState,
+    command_palette: command_palette::CommandPaletteState,
     predictor_panel: predictor_panel::PredictorPanelState,
     coop_hub: crate::coop_hub::CoopHubRuntime,
     coop_hub_panel: coop_hub_panel::CoopHubPanelState,
@@ -947,6 +949,7 @@ impl JunimoApp {
             checkup_sub_tab: 0,
             checkup_last_watch: Instant::now() - Duration::from_secs(5),
             advisor: advisor_panel::AdvisorPanelState::default(),
+            command_palette: command_palette::CommandPaletteState::default(),
             predictor_panel: predictor_panel::PredictorPanelState::default(),
             coop_hub: crate::coop_hub::CoopHubRuntime::load(),
             coop_hub_panel: coop_hub_panel::CoopHubPanelState::default(),
@@ -3412,6 +3415,13 @@ impl JunimoApp {
             }
         });
 
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
+            self.command_palette.toggle();
+            return;
+        }
+        if self.command_palette.open {
+            return;
+        }
         let (cmd_i, cmd_r, cmd_b, cmd_enter) = ctx.input(|i| {
             let cmd = i.modifiers.command;
             (
@@ -3701,6 +3711,24 @@ impl eframe::App for JunimoApp {
                             });
                         });
 
+                        ui.add_space(8.0);
+                        let cmd_k_lbl = if cfg!(target_os = "macos") {
+                            "🔍 快速搜索  ⌘K"
+                        } else {
+                            "🔍 快速搜索  Ctrl+K"
+                        };
+                        if pixel_button_sized(
+                            ui,
+                            cmd_k_lbl,
+                            PixelBtnStyle::Parchment,
+                            Vec2::new(ui.available_width(), 28.0),
+                        )
+                        .on_hover_text(i18n::localize_str("全局命令面板：同时搜索 Mod、村民、物品、Wiki 词条和功能入口").as_ref())
+                        .clicked()
+                        {
+                            self.command_palette.open_now();
+                        }
+
                         // Seasonal calendar & clock HUD (hidden on short windows so nav tabs never overlap)
                         if ctx.screen_rect().height() >= 700.0 {
                             ui.add_space(8.0);
@@ -3815,6 +3843,7 @@ impl eframe::App for JunimoApp {
         self.render_save_dir_modal(ctx);
         self.render_mod_org_modals(ctx);
         self.render_mod_version_manager_modal(ctx);
+        self.render_command_palette_modal(ctx);
 
         // Unified Add Mod Modal (Dimmed backdrop + Drag Zone + Smart Import + Bottom File Picker Bar!)
         if self.show_add_mod_popup {

@@ -1,0 +1,637 @@
+//! Global Command Palette (Cmd+K / Ctrl+K): unified instant search across
+//! app features/actions, installed Mods, Stardew villagers, items, and Wiki entries.
+
+use super::*;
+use crate::pixel_icons::PixelIcon;
+use crate::theme::{mix, PARCHMENT_CARD};
+use crate::wiki::{search_local_cache_index, WikiLang};
+use egui::{Align, Color32, CursorIcon, Key, Layout, Margin, RichText, Sense, Stroke, Vec2};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PaletteKind {
+    All,
+    Feature,
+    Mod,
+    Villager,
+    Item,
+    Wiki,
+}
+
+impl PaletteKind {
+    fn label(self) -> &'static str {
+        match self {
+            PaletteKind::All => "全部",
+            PaletteKind::Feature => "功能",
+            PaletteKind::Mod => "MOD",
+            PaletteKind::Villager => "村民",
+            PaletteKind::Item => "物品",
+            PaletteKind::Wiki => "百科",
+        }
+    }
+
+    fn badge_colors(self) -> (Color32, Color32) {
+        match self {
+            PaletteKind::Feature => (JUNIMO_SOFT, JUNIMO_GREEN),
+            PaletteKind::Mod => (HONEY_SOFT, WOOD_DARK),
+            PaletteKind::Villager => (Color32::from_rgb(245, 224, 240), Color32::from_rgb(138, 62, 128)),
+            PaletteKind::Item => (Color32::from_rgb(220, 238, 252), Color32::from_rgb(44, 108, 166)),
+            PaletteKind::Wiki => (BERRY_SOFT, BERRY_WARN),
+            PaletteKind::All => (CREAM_CARD, INK_PRIMARY),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum PaletteAction {
+    GoView(ActiveView),
+    GoModSubTab(usize),
+    FocusMod(String),
+    OpenVillager { en_key: String, zh_name: String },
+    OpenWikiPage(String),
+    SearchWiki(String),
+    LaunchGame,
+    BackupNow,
+    OpenAddMod,
+    CheckUpdates,
+    OpenBugSolutions,
+    OpenWebLogParser,
+    ToggleHomeEdit,
+    OpenLangModal,
+    OpenChangelog,
+}
+
+#[derive(Clone)]
+struct PaletteEntry {
+    kind: PaletteKind,
+    icon: PixelIcon,
+    title: String,
+    subtitle: String,
+    shortcut: &'static str,
+    score: i32,
+    action: PaletteAction,
+}
+
+#[derive(Default)]
+pub(super) struct CommandPaletteState {
+    pub(super) open: bool,
+    pub(super) query: String,
+    pub(super) filter: Option<PaletteKind>,
+    pub(super) selected: usize,
+    pub(super) focus_input: bool,
+}
+
+impl CommandPaletteState {
+    pub(super) fn toggle(&mut self) {
+        self.open = !self.open;
+        if self.open {
+            self.selected = 0;
+            self.focus_input = true;
+        }
+    }
+
+    pub(super) fn open_now(&mut self) {
+        self.open = true;
+        self.selected = 0;
+        self.focus_input = true;
+    }
+
+    pub(super) fn close(&mut self) {
+        self.open = false;
+        self.focus_input = false;
+    }
+}
+
+fn match_score(q: &str, primary: &str, secondary: &str) -> Option<i32> {
+    if q.is_empty() {
+        return Some(10);
+    }
+    let p = primary.to_lowercase();
+    if p == q {
+        return Some(120);
+    }
+    if p.starts_with(q) {
+        return Some(95);
+    }
+    if p.contains(q) {
+        return Some(75);
+    }
+    let s = secondary.to_lowercase();
+    if s.contains(q) {
+        return Some(50);
+    }
+    // Support space-separated multi-token matching across primary + secondary
+    if q.contains(' ') {
+        let combined = format!("{p} {s}");
+        if q.split_whitespace().all(|tok| combined.contains(tok)) {
+            return Some(60);
+        }
+    }
+    None
+}
+
+impl JunimoApp {
+    fn build_palette_entries(&self, q_raw: &str, filter: PaletteKind) -> Vec<PaletteEntry> {
+        let q = q_raw.trim().to_lowercase();
+        let prefer_zh = i18n::active_lang().is_chinese();
+        let mut out: Vec<PaletteEntry> = Vec::with_capacity(40);
+
+        // 1. Features & Quick Actions
+        if matches!(filter, PaletteKind::All | PaletteKind::Feature) {
+            let features: &[(&str, &str, PixelIcon, &'static str, PaletteAction)] = &[
+                ("首页", "Home 仪表盘 磁贴 启动游戏", PixelIcon::Home, "⌘1", PaletteAction::GoView(ActiveView::Home)),
+                ("星露谷百科", "Wiki 词条 搜索 攻略", PixelIcon::Book, "⌘8", PaletteAction::GoView(ActiveView::Wiki)),
+                ("实时看板", "农场看板 Dashboard 运势 天气 村民送礼", PixelIcon::Calendar, "⌘3", PaletteAction::GoView(ActiveView::Dashboard)),
+                ("此刻可做", "农场看板 RightNow 钓鱼 作物 倒计时", PixelIcon::Parsnip, "", PaletteAction::GoView(ActiveView::RightNow)),
+                ("购物清单", "农场看板 ShoppingList 献祭 完美度 清单", PixelIcon::Scroll, "", PaletteAction::GoView(ActiveView::ShoppingList)),
+                ("存档体检", "农场看板 Checkup 完美度 爷爷评价 收益精算", PixelIcon::Heart, "", PaletteAction::GoView(ActiveView::Checkup)),
+                ("种子预测", "农场看板 Predictor 运势 晶球 猪车 垃圾桶", PixelIcon::Sparkle, "", PaletteAction::GoView(ActiveView::Predictor)),
+                ("MOD 库", "Mods 模组管理 启用 禁用 冲突", PixelIcon::Chest, "⌘2", PaletteAction::GoView(ActiveView::Mods)),
+                ("MOD 预设方案", "Presets 方案切换 模组包", PixelIcon::Chest, "", PaletteAction::GoModSubTab(1)),
+                ("多语言校验 (I18N)", "翻译检查 汉化 校验", PixelIcon::Book, "", PaletteAction::GoModSubTab(2)),
+                ("联机", "Co-op P2P Tailscale 好友同玩 联机码", PixelIcon::Coop, "⌘4", PaletteAction::GoView(ActiveView::P2p)),
+                ("存档备份", "Backup 快照 恢复 自动备份", PixelIcon::SaveBox, "⌘5", PaletteAction::GoView(ActiveView::Backup)),
+                ("上帝编辑", "Editor 金币 技能 背包 刷物品 实时修改", PixelIcon::Coin, "⌘6", PaletteAction::GoView(ActiveView::Editor)),
+                ("Live Photo 实况照片", "工具棚 实况 照片 相框 小红书 导出 截屏", PixelIcon::Sparkle, "", PaletteAction::GoView(ActiveView::LivePhoto)),
+                ("快捷键热力图", "工具棚 Keybinds 按键占用 冲突 热力图", PixelIcon::Keyboard, "", PaletteAction::GoView(ActiveView::Keybinds)),
+                ("延迟摄影与布局", "工具棚 Studio Timelapse 农场全景 摄影", PixelIcon::Camera, "⌘7", PaletteAction::GoView(ActiveView::Studio)),
+                ("排障工具", "工具棚 Tools 日志短链 故障方案 诊断", PixelIcon::Alert, "", PaletteAction::GoView(ActiveView::Tools)),
+                ("SMAPI 终端", "Console 日志 控制台 报错 实时输出", PixelIcon::Keyboard, "", PaletteAction::GoView(ActiveView::SmapiTerminal)),
+                ("系统设置", "Settings 主题 伴生Mod VFS 语言 关于", PixelIcon::Gear, "⌘9", PaletteAction::GoView(ActiveView::Guide)),
+                ("启动星露谷游戏", "Launch Start SMAPI 运行游戏", PixelIcon::Junimo, "⌘↵", PaletteAction::LaunchGame),
+                ("立即备份存档", "Backup Now 快照", PixelIcon::SaveBox, "⌘B", PaletteAction::BackupNow),
+                ("添加 / 导入 Mod", "Install Add Mod 压缩包 Nexus 链接", PixelIcon::Chest, "⌘I", PaletteAction::OpenAddMod),
+                ("后台检查 Mod 更新", "Check Updates 刷新 兼容性", PixelIcon::Sparkle, "⌘R", PaletteAction::CheckUpdates),
+                ("常见故障方案库", "Bug Solutions 闪退 白屏 排查", PixelIcon::Alert, "", PaletteAction::OpenBugSolutions),
+                ("解析 smapi.io 网页日志", "Web Log Parser 诊断评分", PixelIcon::Search, "", PaletteAction::OpenWebLogParser),
+                ("自定义首页布局", "Edit Home Layout 拖拽 隐藏 磁贴", PixelIcon::Gear, "", PaletteAction::ToggleHomeEdit),
+                ("切换界面语言", "Language 简体 繁体 English 日本語", PixelIcon::Book, "", PaletteAction::OpenLangModal),
+                ("查看更新日志", "Changelog 版本记录", PixelIcon::Scroll, "", PaletteAction::OpenChangelog),
+            ];
+            for (title, kw, icon, sc, act) in features {
+                if let Some(score) = match_score(&q, title, kw) {
+                    out.push(PaletteEntry {
+                        kind: PaletteKind::Feature,
+                        icon: *icon,
+                        title: i18n::localize_str(title).into_owned(),
+                        subtitle: kw.to_string(),
+                        shortcut: sc,
+                        score: score + if q.is_empty() { 20 } else { 15 },
+                        action: act.clone(),
+                    });
+                }
+            }
+        }
+
+        // 2. Installed Mods (only when query non-empty or specifically filtering Mods)
+        if matches!(filter, PaletteKind::All | PaletteKind::Mod)
+            && (!q.is_empty() || filter == PaletteKind::Mod)
+        {
+            let mut mod_hits: Vec<PaletteEntry> = Vec::new();
+            for m in &self.mods {
+                if is_smapi_builtin_mod(m) {
+                    continue;
+                }
+                let secondary = format!(
+                    "{} {} {} {}",
+                    m.author,
+                    m.dir_name,
+                    m.unique_ids.first().map(|s| s.as_str()).unwrap_or(""),
+                    m.category.label()
+                );
+                if let Some(score) = match_score(&q, &m.name, &secondary) {
+                    let state_lbl = if m.enabled { "已启用" } else { "已禁用" };
+                    mod_hits.push(PaletteEntry {
+                        kind: PaletteKind::Mod,
+                        icon: PixelIcon::Chest,
+                        title: m.name.clone(),
+                        subtitle: format!(
+                            "{} · v{} · {}",
+                            i18n::localize_str(state_lbl),
+                            m.version,
+                            m.author
+                        ),
+                        shortcut: "",
+                        score: score + if m.enabled { 5 } else { 0 },
+                        action: PaletteAction::FocusMod(m.name.clone()),
+                    });
+                }
+            }
+            mod_hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+            mod_hits.truncate(if filter == PaletteKind::Mod { 24 } else { 8 });
+            out.extend(mod_hits);
+        }
+
+        // 3. Stardew Villagers (from GiftCatalog)
+        if matches!(filter, PaletteKind::All | PaletteKind::Villager)
+            && (!q.is_empty() || filter == PaletteKind::Villager)
+        {
+            let mut npc_hits: Vec<PaletteEntry> = Vec::new();
+            for npc in self.gift_guide.catalog.all_npcs() {
+                let primary = if prefer_zh && !npc.zh_name.is_empty() {
+                    npc.zh_name.as_str()
+                } else {
+                    npc.npc_key.as_str()
+                };
+                let loved_preview: String = npc
+                    .loved
+                    .iter()
+                    .take(3)
+                    .map(|g| g.label(prefer_zh))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                let secondary = format!("{} {} {}", npc.npc_key, npc.zh_name, loved_preview);
+                if let Some(score) = match_score(&q, primary, &secondary) {
+                    npc_hits.push(PaletteEntry {
+                        kind: PaletteKind::Villager,
+                        icon: PixelIcon::Heart,
+                        title: if !npc.zh_name.is_empty() && npc.zh_name != npc.npc_key {
+                            format!("{} ({})", npc.zh_name, npc.npc_key)
+                        } else {
+                            npc.npc_key.clone()
+                        },
+                        subtitle: format!("最爱：{loved_preview}"),
+                        shortcut: "",
+                        score,
+                        action: PaletteAction::OpenVillager {
+                            en_key: npc.npc_key.clone(),
+                            zh_name: npc.zh_name.clone(),
+                        },
+                    });
+                }
+            }
+            npc_hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+            npc_hits.truncate(if filter == PaletteKind::Villager { 24 } else { 6 });
+            out.extend(npc_hits);
+        }
+
+        // 4. Items (from GiftCatalog item index)
+        if matches!(filter, PaletteKind::All | PaletteKind::Item)
+            && (!q.is_empty() || filter == PaletteKind::Item)
+        {
+            let mut item_hits: Vec<PaletteEntry> = Vec::new();
+            for (en, zh) in self.gift_guide.catalog.all_items() {
+                let primary = if prefer_zh && !zh.is_empty() { zh } else { en };
+                let secondary = format!("{en} {zh}");
+                if let Some(score) = match_score(&q, primary, &secondary) {
+                    let wiki_target = if prefer_zh && !zh.is_empty() {
+                        zh.to_string()
+                    } else {
+                        en.to_string()
+                    };
+                    item_hits.push(PaletteEntry {
+                        kind: PaletteKind::Item,
+                        icon: PixelIcon::Parsnip,
+                        title: if !zh.is_empty() && zh != en {
+                            format!("{zh} ({en})")
+                        } else {
+                            en.to_string()
+                        },
+                        subtitle: "在星露谷百科中查看物品详情".to_string(),
+                        shortcut: "",
+                        score: score - 2,
+                        action: PaletteAction::OpenWikiPage(wiki_target),
+                    });
+                }
+            }
+            item_hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+            item_hits.truncate(if filter == PaletteKind::Item { 24 } else { 6 });
+            out.extend(item_hits);
+        }
+
+        // 5. Wiki quick topics + local disk cache hits + direct Wiki search fallback
+        if matches!(filter, PaletteKind::All | PaletteKind::Wiki) {
+            let wiki_lang = if prefer_zh { WikiLang::Zh } else { WikiLang::En };
+            let mut seen_titles: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for (label, page_title) in wiki_lang.quick_topics() {
+                if let Some(score) = match_score(&q, label, page_title) {
+                    seen_titles.insert(page_title.to_lowercase());
+                    out.push(PaletteEntry {
+                        kind: PaletteKind::Wiki,
+                        icon: PixelIcon::Book,
+                        title: (*label).to_string(),
+                        subtitle: format!("百科词条 · {page_title}"),
+                        shortcut: "",
+                        score: score - 4,
+                        action: PaletteAction::OpenWikiPage((*page_title).to_string()),
+                    });
+                }
+            }
+            if !q.is_empty() {
+                let sources = self.wiki.active_sources();
+                for hit in search_local_cache_index(&crate::wiki::wiki_cache_root(), &q, sources).into_iter().take(6) {
+                    if seen_titles.insert(hit.title.to_lowercase()) {
+                        out.push(PaletteEntry {
+                            kind: PaletteKind::Wiki,
+                            icon: PixelIcon::Book,
+                            title: hit.title.clone(),
+                            subtitle: if hit.snippet.is_empty() {
+                                "本地缓存百科词条".to_string()
+                            } else {
+                                hit.snippet
+                            },
+                            shortcut: "",
+                            score: 65,
+                            action: PaletteAction::OpenWikiPage(hit.title),
+                        });
+                    }
+                }
+                out.push(PaletteEntry {
+                    kind: PaletteKind::Wiki,
+                    icon: PixelIcon::Search,
+                    title: format!("在星露谷百科中搜索「{}」", q_raw.trim()),
+                    subtitle: "按回车立即联网检索全部百科源".to_string(),
+                    shortcut: "↵",
+                    score: 1,
+                    action: PaletteAction::SearchWiki(q_raw.trim().to_string()),
+                });
+            }
+        }
+
+        out.sort_by(|a, b| b.score.cmp(&a.score));
+        out.truncate(26);
+        out
+    }
+
+    fn execute_palette_action(&mut self, action: PaletteAction) {
+        match action {
+            PaletteAction::GoView(v) => {
+                if matches!(v, ActiveView::Backup | ActiveView::Editor) {
+                    self.refresh_backups();
+                }
+                self.view = v;
+                self.view_switched_at = Instant::now();
+            }
+            PaletteAction::GoModSubTab(sub) => {
+                self.view = ActiveView::Mods;
+                self.mods_sub_tab = sub;
+                if sub == 2 && !self.i18n_audit_scanned {
+                    self.start_i18n_audit_scan();
+                }
+                self.view_switched_at = Instant::now();
+            }
+            PaletteAction::FocusMod(name) => {
+                self.view = ActiveView::Mods;
+                self.mods_sub_tab = 0;
+                self.filter = FilterTab::All;
+                self.category_filter = None;
+                self.custom_cat_filter = None;
+                self.tag_filter = None;
+                self.search = name;
+                self.view_switched_at = Instant::now();
+            }
+            PaletteAction::OpenVillager { en_key, zh_name } => {
+                let has_dashboard = self.companion.is_live_save_loaded() || !self.cached_dashboards.is_empty();
+                let prefer_zh = i18n::active_lang().is_chinese();
+                if has_dashboard {
+                    self.view = ActiveView::Dashboard;
+                    self.dashboard_sub_tab = 1;
+                    self.dashboard_npc_search = if prefer_zh && !zh_name.is_empty() {
+                        zh_name
+                    } else {
+                        en_key
+                    };
+                    self.dashboard_only_untalked_npcs = false;
+                    self.dashboard_only_giftable_loved_npcs = false;
+                } else {
+                    self.view = ActiveView::Wiki;
+                    let lang = if prefer_zh { WikiLang::Zh } else { WikiLang::En };
+                    let page = if prefer_zh && !zh_name.is_empty() { zh_name } else { en_key };
+                    self.wiki.open_page(lang, page, false, true);
+                }
+                self.view_switched_at = Instant::now();
+            }
+            PaletteAction::OpenWikiPage(title) => {
+                self.view = ActiveView::Wiki;
+                let lang = if i18n::active_lang().is_chinese() { WikiLang::Zh } else { WikiLang::En };
+                self.wiki.open_page(lang, title, false, true);
+                self.view_switched_at = Instant::now();
+            }
+            PaletteAction::SearchWiki(q) => {
+                self.view = ActiveView::Wiki;
+                self.wiki.query = q;
+                self.wiki.trigger_search();
+                self.view_switched_at = Instant::now();
+            }
+            PaletteAction::LaunchGame => self.start_embedded_smapi(),
+            PaletteAction::BackupNow => self.run_save_backup("命令面板备份"),
+            PaletteAction::OpenAddMod => {
+                self.view = ActiveView::Mods;
+                self.open_add_mod_entry();
+            }
+            PaletteAction::CheckUpdates => {
+                self.reload_mods();
+                self.start_silent_batch_update_check();
+                self.set_status("正在后台检查 Mod 更新…", false);
+            }
+            PaletteAction::OpenBugSolutions => self.show_bug_solutions_modal = true,
+            PaletteAction::OpenWebLogParser => self.show_web_log_modal = true,
+            PaletteAction::ToggleHomeEdit => {
+                self.view = ActiveView::Home;
+                self.home_edit_mode = !self.home_edit_mode;
+                self.view_switched_at = Instant::now();
+            }
+            PaletteAction::OpenLangModal => self.show_lang_modal = true,
+            PaletteAction::OpenChangelog => self.show_changelog_modal = true,
+        }
+    }
+
+    pub(super) fn render_command_palette_modal(&mut self, ctx: &egui::Context) {
+        if !self.command_palette.open {
+            return;
+        }
+
+        let screen = ctx.screen_rect();
+        // Interactive backdrop: clicking outside closes the palette
+        let mut close_req = ctx.input(|i| i.key_pressed(Key::Escape));
+        egui::Area::new(egui::Id::new("cmd_palette_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .movable(false)
+            .show(ctx, |ui| {
+                let resp = ui.allocate_rect(screen, Sense::click());
+                ui.painter().rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(24, 12, 6, 175));
+                if resp.clicked() {
+                    close_req = true;
+                }
+            });
+
+        let filter = self.command_palette.filter.unwrap_or(PaletteKind::All);
+        let entries = self.build_palette_entries(&self.command_palette.query, filter);
+        if self.command_palette.selected >= entries.len() {
+            self.command_palette.selected = entries.len().saturating_sub(1);
+        }
+
+        // Keyboard navigation (Up / Down / Enter)
+        let (move_up, move_down, confirm) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::Enter),
+            )
+        });
+        if move_up && !entries.is_empty() {
+            self.command_palette.selected = if self.command_palette.selected == 0 {
+                entries.len() - 1
+            } else {
+                self.command_palette.selected - 1
+            };
+        }
+        if move_down && !entries.is_empty() {
+            self.command_palette.selected = (self.command_palette.selected + 1) % entries.len();
+        }
+
+        let mut chosen: Option<PaletteAction> = None;
+        if confirm {
+            if let Some(e) = entries.get(self.command_palette.selected) {
+                chosen = Some(e.action.clone());
+            }
+        }
+
+        let modal_w = (screen.width() - 48.0).clamp(440.0, 660.0);
+        let top_y = (screen.top() + screen.height() * 0.11).max(36.0);
+
+        egui::Area::new(egui::Id::new("cmd_palette_modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::Pos2::new(screen.center().x - modal_w * 0.5, top_y))
+            .movable(false)
+            .show(ctx, |ui| {
+                ui.set_width(modal_w);
+                stardew_panel(ui, |ui| {
+                    // Header + search input
+                    ui.horizontal(|ui| {
+                        draw_pixel_icon(ui, PixelIcon::Search, 2.2);
+                        let input_w = (ui.available_width() - 56.0).max(200.0);
+                        let edit = ui.add_sized(
+                            Vec2::new(input_w, 32.0),
+                            egui::TextEdit::singleline(&mut self.command_palette.query)
+                                .hint_text(i18n::localize_str("搜索 Mod、村民、物品、Wiki 词条或功能入口…").as_ref()),
+                        );
+                        if self.command_palette.focus_input {
+                            edit.request_focus();
+                            self.command_palette.focus_input = false;
+                        }
+                        if edit.changed() {
+                            self.command_palette.selected = 0;
+                        }
+                        if pixel_chip_button(ui, "Esc", PixelBtnStyle::Parchment).clicked() {
+                            close_req = true;
+                        }
+                    });
+
+                    ui.add_space(6.0);
+
+                    // Category filter pills
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        for kind in [
+                            PaletteKind::All,
+                            PaletteKind::Feature,
+                            PaletteKind::Mod,
+                            PaletteKind::Villager,
+                            PaletteKind::Item,
+                            PaletteKind::Wiki,
+                        ] {
+                            let active = filter == kind;
+                            if pixel_chip_button(
+                                ui,
+                                kind.label(),
+                                if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                            )
+                            .clicked()
+                            {
+                                self.command_palette.filter = Some(kind);
+                                self.command_palette.selected = 0;
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+
+                    // Results list
+                    let list_h = (screen.height() * 0.52).clamp(220.0, 410.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("cmd_palette_results")
+                        .max_height(list_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if entries.is_empty() {
+                                ui.add_space(24.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new(i18n::localize_str("没有找到匹配项，试试切换关键词或分类。").as_ref())
+                                            .size(13.0)
+                                            .color(INK_MUTED),
+                                    );
+                                });
+                            }
+                            for (idx, entry) in entries.iter().enumerate() {
+                                let is_sel = idx == self.command_palette.selected;
+                                let bg = if is_sel {
+                                    mix(JUNIMO_SOFT, PARCHMENT_HI, 0.35)
+                                } else {
+                                    PARCHMENT_CARD
+                                };
+                                let border = if is_sel { JUNIMO_GREEN } else { WOOD_BORDER };
+                                let resp = egui::Frame::new()
+                                    .fill(bg)
+                                    .stroke(Stroke::new(if is_sel { 2.0_f32 } else { 1.0_f32 }, border))
+                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_width((modal_w - 48.0).max(320.0));
+                                        ui.horizontal(|ui| {
+                                            draw_pixel_icon(ui, entry.icon, 2.0);
+                                            ui.add_space(4.0);
+                                            let (badge_bg, badge_fg) = entry.kind.badge_colors();
+                                            pixel_badge(ui, entry.kind.label(), badge_bg, badge_fg);
+                                            ui.add_space(4.0);
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                pixel_bold_label(ui, &entry.title, 13.5, INK_PRIMARY);
+                                                if !entry.subtitle.is_empty() {
+                                                    let sub = crate::theme::truncate_ellipsis(&entry.subtitle, 52);
+                                                    ui.label(RichText::new(sub).size(11.5).color(INK_MUTED));
+                                                }
+                                            });
+                                            if !entry.shortcut.is_empty() {
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    pixel_badge(ui, entry.shortcut, CREAM_CARD, WOOD_DARK);
+                                                });
+                                            }
+                                        });
+                                    })
+                                    .response
+                                    .interact(Sense::click())
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                if resp.hovered() {
+                                    self.command_palette.selected = idx;
+                                }
+                                if resp.clicked() {
+                                    chosen = Some(entry.action.clone());
+                                }
+                                if is_sel && (move_up || move_down) {
+                                    resp.scroll_to_me(Some(Align::Center));
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let key_hint = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" };
+                        ui.label(
+                            RichText::new(format!("{key_hint} 开关 · ↑↓ 选择 · Enter 打开 · Esc 关闭"))
+                                .size(11.5)
+                                .color(INK_MUTED),
+                        );
+                    });
+                });
+            });
+
+        if let Some(act) = chosen {
+            self.command_palette.close();
+            self.execute_palette_action(act);
+        } else if close_req {
+            self.command_palette.close();
+        }
+    }
+}
