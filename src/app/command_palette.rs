@@ -157,7 +157,7 @@ impl JunimoApp {
                 ("延迟摄影与布局", "工具棚 Studio Timelapse 农场全景 摄影", PixelIcon::Camera, "8", PaletteAction::GoView(ActiveView::Studio)),
                 ("Live Photo 实况照片", "工具棚 实况 照片 相框 小红书 导出 截屏", PixelIcon::Sparkle, "", PaletteAction::GoView(ActiveView::LivePhoto)),
                 ("快捷键热力图", "工具棚 Keybinds 按键占用 冲突 热力图", PixelIcon::Keyboard, "", PaletteAction::GoView(ActiveView::Keybinds)),
-                ("排障工具", "工具棚 Tools 日志短链 故障方案 诊断", PixelIcon::Alert, "", PaletteAction::GoView(ActiveView::Tools)),
+                ("排障工具 · 错位地形清理", "工具棚 Tools 日志短链 故障方案 诊断 错位地形 bushreset reset terrain", PixelIcon::Alert, "", PaletteAction::GoView(ActiveView::Tools)),
                 ("SMAPI 终端", "Console 日志 控制台 报错 实时输出", PixelIcon::Keyboard, "", PaletteAction::GoView(ActiveView::SmapiTerminal)),
                 ("系统设置", "Settings 主题 伴生Mod VFS 语言 关于", PixelIcon::Gear, "9", PaletteAction::GoView(ActiveView::Guide)),
                 ("启动星露谷游戏", "Launch Start SMAPI 运行游戏", PixelIcon::Junimo, "Enter", PaletteAction::LaunchGame),

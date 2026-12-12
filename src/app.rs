@@ -525,6 +525,10 @@ pub struct JunimoApp {
     live_god_freeze_time: bool,
     live_god_synced_once: bool,
     show_bug_solutions_modal: bool,
+    show_terrain_reset_modal: bool,
+    terrain_reset_req: crate::companion::TerrainResetRequest,
+    terrain_reset_busy: bool,
+    terrain_reset_last: Option<Result<crate::companion::TerrainResetResponse, String>>,
     bug_solution_search: String,
     mods_sub_tab: usize,
     collections: crate::collections::CollectionStore,
@@ -971,6 +975,10 @@ impl JunimoApp {
             live_god_freeze_time: false,
             live_god_synced_once: false,
             show_bug_solutions_modal: false,
+            show_terrain_reset_modal: false,
+            terrain_reset_req: crate::companion::TerrainResetRequest::default(),
+            terrain_reset_busy: false,
+            terrain_reset_last: None,
             bug_solution_search: String::new(),
             mods_sub_tab: 0,
             collections: crate::collections::CollectionStore::load(),
@@ -3091,6 +3099,14 @@ impl JunimoApp {
                         self.gmcm_connected = false;
                     }
                 },
+                CompanionEvent::TerrainResetResult(res) => {
+                    self.terrain_reset_busy = false;
+                    match &res {
+                        Ok(r) => self.set_status(r.summary.clone(), false),
+                        Err(e) => self.set_status(format!("地形清理失败: {e}"), true),
+                    }
+                    self.terrain_reset_last = Some(res);
+                }
                 CompanionEvent::TestResult(res) => match res {
                     Ok(msg) => {
                         self.set_status(msg, false);
@@ -4749,6 +4765,9 @@ impl eframe::App for JunimoApp {
 
         if self.show_bug_solutions_modal {
             self.render_bug_solutions_modal(ctx);
+        }
+        if self.show_terrain_reset_modal {
+            self.render_terrain_reset_modal(ctx);
         }
 
         if self.show_web_log_modal {
@@ -14019,6 +14038,131 @@ impl JunimoApp {
                 self.onboarding_more = true;
                 self.show_onboarding = true;
             }
+        }
+    }
+
+    fn render_terrain_reset_modal(&mut self, ctx: &egui::Context) {
+        let mut close_modal = stardew_modal_backdrop(ctx, "terrain_reset_dim", 180);
+        let mut run_dry: Option<bool> = None;
+        let mut send_bushreset_cmd = false;
+
+        egui::Area::new(egui::Id::new("terrain_reset_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(600.0);
+                stardew_panel(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_pixel_icon(ui, PixelIcon::Parsnip, 2.2);
+                        pixel_bold_label(ui, "错位地形与残留资源清理", 16.5, INK_PRIMARY);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    stardew_card(ui, HONEY_SOFT, HONEY_GOLD, |ui| {
+                        ui.label(
+                            RichText::new(i18n::localize_str("卸载 SVE / 地图扩展等模组后，常出现飘在海面或地图外的灌木、树木、树桩与残留物体。建议清理前先做一次「存档备份」，清理后睡觉保存即可固化。").as_ref())
+                                .size(12.0)
+                                .color(WOOD_DARK),
+                        );
+                    });
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        pixel_bold_label(ui, "清理范围：", 13.0, INK_PRIMARY);
+                        let is_cur = self.terrain_reset_req.scope != "all";
+                        if pixel_chip_button(ui, "仅当前所在地图（推荐）", if is_cur { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment }).clicked() {
+                            self.terrain_reset_req.scope = "current".to_string();
+                        }
+                        if pixel_chip_button(ui, "全部已加载地图", if !is_cur { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment }).clicked() {
+                            self.terrain_reset_req.scope = "all".to_string();
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                        pixel_checkbox(ui, &mut self.terrain_reset_req.reset_bushes, "重置地图灌木（等效 SMAPI bushreset，自动保护玩家种植的茶树苗）");
+                        ui.add_space(4.0);
+                        pixel_checkbox(ui, &mut self.terrain_reset_req.clean_out_of_bounds_terrain, "清理地图边界外错位地形（越界树木、草丛、地板、耕地）");
+                        ui.add_space(4.0);
+                        pixel_checkbox(ui, &mut self.terrain_reset_req.clean_out_of_bounds_clumps, "清理地图边界外大型资源块（越界树桩、圆木、巨石）");
+                        ui.add_space(4.0);
+                        pixel_checkbox(ui, &mut self.terrain_reset_req.clean_out_of_bounds_objects, "清理地图边界外残留杂物（越界杂草、石块、模组装饰）");
+                        ui.add_space(4.0);
+                        pixel_checkbox(ui, &mut self.terrain_reset_req.clean_water_blocked, "同时清理落在水面上的错位资源（谨慎开启）");
+                    });
+
+                    ui.add_space(10.0);
+                    let in_game = self.companion.is_live_save_loaded();
+                    let smapi_alive = self.smapi_proc.is_some();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_enabled_ui(in_game && !self.terrain_reset_busy, |ui| {
+                            if pixel_button(ui, if self.terrain_reset_busy { "执行中…" } else { "扫描预览（不改存档）" }, PixelBtnStyle::Gold).clicked() {
+                                run_dry = Some(true);
+                            }
+                            if pixel_button(ui, "一键清理错位资源", PixelBtnStyle::Red).clicked() {
+                                run_dry = Some(false);
+                            }
+                        });
+                        ui.add_enabled_ui(smapi_alive, |ui| {
+                            if pixel_chip_button(ui, "发送 SMAPI debug bushreset", PixelBtnStyle::Parchment)
+                                .on_hover_text(i18n::localize_str("直接向 SMAPI 控制台发送内置 debug bushreset 命令（无需伴生 MOD）"))
+                                .clicked()
+                            {
+                                send_bushreset_cmd = true;
+                            }
+                        });
+                    });
+
+                    if !in_game {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(i18n::localize_str("提示：请先启动游戏并进入目标存档，伴生 MOD 连接就绪后即可扫描与一键清理。").as_ref())
+                                .size(12.0)
+                                .color(INK_MUTED),
+                        );
+                    }
+
+                    if let Some(res) = &self.terrain_reset_last {
+                        ui.add_space(8.0);
+                        match res {
+                            Ok(r) => {
+                                stardew_card(ui, JUNIMO_SOFT, JUNIMO_GREEN, |ui| {
+                                    pixel_bold_label(ui, if r.dry_run { "扫描预览结果（未修改游戏）" } else { "清理执行完成" }, 13.5, JUNIMO_LO);
+                                    ui.add_space(3.0);
+                                    ui.label(RichText::new(&r.summary).size(12.5).color(INK_PRIMARY));
+                                });
+                            }
+                            Err(err) => {
+                                stardew_card(ui, BERRY_SOFT, BERRY_WARN, |ui| {
+                                    pixel_bold_label(ui, "执行失败", 13.5, BERRY_LO);
+                                    ui.label(RichText::new(err).size(12.0).color(INK_PRIMARY));
+                                });
+                            }
+                        }
+                    }
+                });
+            });
+
+        if let Some(dry) = run_dry {
+            self.terrain_reset_req.dry_run = dry;
+            self.terrain_reset_busy = true;
+            self.companion.request_terrain_reset(self.terrain_reset_req.clone());
+        }
+        if send_bushreset_cmd {
+            if let Some(proc) = self.smapi_proc.as_mut() {
+                match proc.send_command("debug bushreset") {
+                    Ok(_) => self.set_status("已向 SMAPI 发送 debug bushreset 命令", false),
+                    Err(e) => self.set_status(format!("发送 SMAPI 命令失败: {e}"), true),
+                }
+            }
+        }
+        if close_modal {
+            self.show_terrain_reset_modal = false;
         }
     }
 

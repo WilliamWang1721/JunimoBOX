@@ -315,6 +315,35 @@ impl JunimoApp {
             });
             ui.add_space(gap);
         }
+        // 5th full-width card: Reset Terrain Features & SMAPI bushreset misplaced resource cleaner
+        {
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 96.0), Sense::click());
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            let hovered = resp.hovered();
+            let body = if hovered { r.translate(Vec2::new(0.0, -2.0)) } else { r };
+            let accent = JUNIMO_GREEN;
+            let mut sh = PixelShapes::new();
+            notched_fill(&mut sh, r.translate(Vec2::new(0.0, 3.0)), DROP_SHADOW_C, 3.0);
+            slot_frame(&mut sh, body, PARCHMENT_CARD, if hovered { GOLD_COIN } else { WOOD_OUTLINE }, 2.0);
+            sh.xywh(body.left() + 3.0, body.top() + 3.0, 5.0, body.height() - 6.0, accent);
+            sh.paint(ui.painter());
+            let p = ui.painter();
+            paint_pixel_icon_at(p, PixelIcon::Parsnip, Pos2::new(body.left() + 20.0, body.top() + 18.0), 3.2);
+            let tx = body.left() + 66.0;
+            let title_loc = i18n::localize_str("错位地形与残留资源清理（Reset Terrain / bushreset）");
+            let desc_loc = i18n::localize_str("移除地图或大型扩展模组后，一键扫描并清理飘在地图外/错位的灌木、树木、树桩与残留物体，支持预览与 SMAPI debug bushreset");
+            let f = FontId::new(16.5, FontFamily::Proportional);
+            p.text(Pos2::new(tx, body.top() + 28.0), Align2::LEFT_CENTER, title_loc.as_ref(), f.clone(), INK_PRIMARY);
+            p.text(Pos2::new(tx + 0.9, body.top() + 28.0), Align2::LEFT_CENTER, title_loc.as_ref(), f, INK_PRIMARY);
+            let g = p.layout(desc_loc.into_owned(), FontId::new(12.5, FontFamily::Proportional), INK_MUTED, body.right() - tx - 38.0);
+            p.galley(Pos2::new(tx, body.top() + 46.0), g, INK_MUTED);
+            if hovered {
+                p.text(Pos2::new(body.right() - 16.0, body.center().y), Align2::CENTER_CENTER, "→", FontId::new(18.0, FontFamily::Proportional), accent);
+            }
+            if resp.clicked() {
+                clicked = Some(4);
+            }
+        }
         match clicked {
             Some(0) if self.shortlink_rx.is_none() => {
                 let fallback_txt: String = self
@@ -328,6 +357,7 @@ impl JunimoApp {
             Some(1) => self.show_web_log_modal = true,
             Some(2) => self.show_bug_solutions_modal = true,
             Some(3) => self.export_dev_logs_now(),
+            Some(4) => self.show_terrain_reset_modal = true,
             _ => {}
         }
     }

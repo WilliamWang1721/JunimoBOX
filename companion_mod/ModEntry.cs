@@ -40,7 +40,7 @@ namespace JunimoBox.Companion
         private const int GatewayProtocolVersion = 2;
         private static readonly string[] SupportedCapabilities =
         {
-            "health", "handshake", "state", "subscribe", "gmcm",
+            "health", "handshake", "state", "subscribe", "gmcm", "terrain_reset",
             "god", "command", "screenshot", "livephoto", "quick_sleep_exit", "hud"
         };
         private static readonly int[] SkillXpThresholds = { 0, 100, 380, 770, 1300, 2150, 3300, 4800, 6900, 10000, 15000 };
@@ -2093,12 +2093,153 @@ namespace JunimoBox.Companion
                     return;
                 }
 
+                // 8. Misplaced Mod Resource / Terrain Reset (Reset Terrain Features + SMAPI bushreset)
+                if (method == "POST" && path == "/v1/terrain/reset")
+                {
+                    if (!Context.IsWorldReady)
+                    {
+                        WriteJson(ctx.Response, 409, new { ok = false, error = "存档尚未加载，请先进入游戏存档后再执行地形清理。" });
+                        return;
+                    }
+                    var req = JsonSerializer.Deserialize<TerrainResetReqDto>(ReadBody(ctx.Request), JsonOpts) ?? new TerrainResetReqDto();
+                    var res = RunTerrainResetOnMainThread(req);
+                    WriteJson(ctx.Response, res.Ok ? 200 : 500, res);
+                    return;
+                }
+
                 WriteJson(ctx.Response, 404, new { ok = false, error = "not found" });
             }
             catch (Exception ex)
             {
                 try { WriteJson(ctx.Response, 500, new { ok = false, error = ex.Message }); } catch { }
             }
+        }
+
+        private TerrainResetRespDto RunTerrainResetOnMainThread(TerrainResetReqDto req)
+        {
+            var result = new TerrainResetRespDto { DryRun = req.DryRun };
+            using var done = new ManualResetEventSlim(false);
+            _mainThreadQueue.Enqueue(() =>
+            {
+                try
+                {
+                    var locs = string.Equals(req.Scope, "all", StringComparison.OrdinalIgnoreCase)
+                        ? Game1.locations.Where(l => l is not null).ToList()
+                        : (Game1.currentLocation is not null ? new List<GameLocation> { Game1.currentLocation } : new List<GameLocation>());
+
+                    foreach (var loc in locs)
+                    {
+                        result.LocationsScanned++;
+                        int mapW = loc.Map?.Layers.FirstOrDefault()?.LayerWidth ?? 0;
+                        int mapH = loc.Map?.Layers.FirstOrDefault()?.LayerHeight ?? 0;
+                        if (mapW <= 0 || mapH <= 0) continue;
+
+                        bool IsOutOfBounds(float tx, float ty) => tx < 0 || ty < 0 || tx >= mapW || ty >= mapH;
+                        bool IsWaterMisplaced(int tx, int ty)
+                        {
+                            if (!req.CleanWaterBlocked) return false;
+                            try { return loc.isWaterTile(tx, ty); } catch { return false; }
+                        }
+
+                        // 1. Bushes reset (SMAPI debug bushreset / Reset Terrain Features; protects player tea saplings)
+                        if (req.ResetBushes)
+                        {
+                            var toRemoveBushes = new List<StardewValley.TerrainFeatures.LargeTerrainFeature>();
+                            foreach (var ltf in loc.largeTerrainFeatures)
+                            {
+                                if (ltf is StardewValley.TerrainFeatures.Bush bush)
+                                {
+                                    if (bush.size.Value == StardewValley.TerrainFeatures.Bush.greenTeaBush)
+                                        continue;
+                                    toRemoveBushes.Add(ltf);
+                                }
+                            }
+                            result.BushesReset += toRemoveBushes.Count;
+                            if (!req.DryRun && toRemoveBushes.Count > 0)
+                            {
+                                foreach (var b in toRemoveBushes)
+                                    loc.largeTerrainFeatures.Remove(b);
+                                try { loc.loadObjects(); } catch { }
+                            }
+                        }
+
+                        // 2. Out-of-bounds / misplaced terrainFeatures (trees, grass, hoe dirt, flooring)
+                        if (req.CleanOutOfBoundsTerrain)
+                        {
+                            var badKeys = new List<Vector2>();
+                            foreach (var pair in loc.terrainFeatures.Pairs)
+                            {
+                                var k = pair.Key;
+                                if (IsOutOfBounds(k.X, k.Y) || IsWaterMisplaced((int)k.X, (int)k.Y))
+                                    badKeys.Add(k);
+                            }
+                            result.TerrainCleaned += badKeys.Count;
+                            if (!req.DryRun)
+                            {
+                                foreach (var k in badKeys)
+                                    loc.terrainFeatures.Remove(k);
+                            }
+                        }
+
+                        // 3. Out-of-bounds / misplaced resourceClumps (stumps, logs, boulders)
+                        if (req.CleanOutOfBoundsClumps)
+                        {
+                            var badClumps = new List<StardewValley.TerrainFeatures.ResourceClump>();
+                            foreach (var rc in loc.resourceClumps)
+                            {
+                                var t = rc.Tile;
+                                if (IsOutOfBounds(t.X, t.Y) || IsWaterMisplaced((int)t.X, (int)t.Y))
+                                    badClumps.Add(rc);
+                            }
+                            result.ClumpsCleaned += badClumps.Count;
+                            if (!req.DryRun)
+                            {
+                                foreach (var rc in badClumps)
+                                    loc.resourceClumps.Remove(rc);
+                            }
+                        }
+
+                        // 4. Out-of-bounds / misplaced objects (debris, weeds, leftover mod props)
+                        if (req.CleanOutOfBoundsObjects)
+                        {
+                            var badObjs = new List<Vector2>();
+                            foreach (var pair in loc.objects.Pairs)
+                            {
+                                var k = pair.Key;
+                                if (IsOutOfBounds(k.X, k.Y) || IsWaterMisplaced((int)k.X, (int)k.Y))
+                                    badObjs.Add(k);
+                            }
+                            result.ObjectsCleaned += badObjs.Count;
+                            if (!req.DryRun)
+                            {
+                                foreach (var k in badObjs)
+                                    loc.objects.Remove(k);
+                            }
+                        }
+                    }
+
+                    result.Ok = true;
+                    string verb = req.DryRun ? "扫描完成" : "清理完成";
+                    result.Summary = $"{verb}：检查 {result.LocationsScanned} 张地图 · 灌木 {result.BushesReset} · 越界地形 {result.TerrainCleaned} · 越界资源块 {result.ClumpsCleaned} · 越界杂物 {result.ObjectsCleaned}";
+                    if (!req.DryRun)
+                        Monitor.Log($"JunimoBox TerrainReset: {result.Summary}", LogLevel.Info);
+                }
+                catch (Exception ex)
+                {
+                    result.Ok = false;
+                    result.Error = ex.Message;
+                }
+                finally
+                {
+                    done.Set();
+                }
+            });
+            if (!done.Wait(TimeSpan.FromSeconds(4)))
+            {
+                result.Ok = false;
+                result.Error = "主线程执行超时（请确保游戏未处于完全冻结状态）";
+            }
+            return result;
         }
 
         private static string ReadBody(HttpListenerRequest req)
@@ -2926,5 +3067,29 @@ namespace JunimoBox.Companion
         public int KeyFrameIndex { get; set; }
         public string GameDate { get; set; } = "";
         public string Mode { get; set; } = "start_after_countdown";
+    }
+
+    internal sealed class TerrainResetReqDto
+    {
+        public string Scope { get; set; } = "current";
+        public bool DryRun { get; set; } = true;
+        public bool ResetBushes { get; set; } = true;
+        public bool CleanOutOfBoundsTerrain { get; set; } = true;
+        public bool CleanOutOfBoundsClumps { get; set; } = true;
+        public bool CleanOutOfBoundsObjects { get; set; } = true;
+        public bool CleanWaterBlocked { get; set; } = false;
+    }
+
+    internal sealed class TerrainResetRespDto
+    {
+        public bool Ok { get; set; }
+        public bool DryRun { get; set; }
+        public int LocationsScanned { get; set; }
+        public int BushesReset { get; set; }
+        public int TerrainCleaned { get; set; }
+        public int ClumpsCleaned { get; set; }
+        public int ObjectsCleaned { get; set; }
+        public string Summary { get; set; } = "";
+        public string? Error { get; set; }
     }
 }

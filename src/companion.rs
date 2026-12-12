@@ -1853,6 +1853,56 @@ pub enum GatewayRequest {
     FetchGmcmMods,
     SetGmcmOption { mod_id: String, field_id: String, value: Value },
     ResetGmcmMod { mod_id: String },
+    TerrainReset(TerrainResetRequest),
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerrainResetRequest {
+    pub scope: String,
+    pub dry_run: bool,
+    pub reset_bushes: bool,
+    pub clean_out_of_bounds_terrain: bool,
+    pub clean_out_of_bounds_clumps: bool,
+    pub clean_out_of_bounds_objects: bool,
+    pub clean_water_blocked: bool,
+}
+
+impl Default for TerrainResetRequest {
+    fn default() -> Self {
+        Self {
+            scope: "current".to_string(),
+            dry_run: true,
+            reset_bushes: true,
+            clean_out_of_bounds_terrain: true,
+            clean_out_of_bounds_clumps: true,
+            clean_out_of_bounds_objects: true,
+            clean_water_blocked: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerrainResetResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub locations_scanned: usize,
+    #[serde(default)]
+    pub bushes_reset: usize,
+    #[serde(default)]
+    pub terrain_cleaned: usize,
+    #[serde(default)]
+    pub clumps_cleaned: usize,
+    #[serde(default)]
+    pub objects_cleaned: usize,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 pub enum CompanionEvent {
@@ -1883,6 +1933,7 @@ pub enum CompanionEvent {
     LivePhotoStatusUpdated(crate::live_photo::LivePhotoStatus),
     LivePhotoStartResult(Result<(), String>),
     GmcmMods(Result<Vec<GmcmModSchema>, String>),
+    TerrainResetResult(Result<TerrainResetResponse, String>),
 }
 
 pub struct CompanionGatewayClient {
@@ -2264,6 +2315,21 @@ impl CompanionGatewayClient {
                             .post(&format!("{COMPANION_GATEWAY_BASE}/v1/gmcm/reset"))
                             .send_json(serde_json::json!({ "modId": mod_id }));
                     }
+                    GatewayRequest::TerrainReset(req) => {
+                        let res = agent
+                            .post(&format!("{COMPANION_GATEWAY_BASE}/v1/terrain/reset"))
+                            .send_json(&req)
+                            .map_err(|e| format!("{e}"))
+                            .and_then(|r| r.into_json::<TerrainResetResponse>().map_err(|e| format!("{e}")))
+                            .and_then(|resp| {
+                                if resp.ok {
+                                    Ok(resp)
+                                } else {
+                                    Err(resp.error.unwrap_or_else(|| "地形清理失败".to_string()))
+                                }
+                            });
+                        let _ = evt_tx.send(CompanionEvent::TerrainResetResult(res));
+                    }
                 }
             }
         });
@@ -2415,6 +2481,10 @@ impl CompanionGatewayClient {
 
     pub fn request_gmcm_mods(&self) {
         let _ = self.req_tx.send(GatewayRequest::FetchGmcmMods);
+    }
+
+    pub fn request_terrain_reset(&self, req: TerrainResetRequest) {
+        let _ = self.req_tx.send(GatewayRequest::TerrainReset(req));
     }
 
     pub fn set_gmcm_option(&self, mod_id: String, field_id: String, value: Value) {
