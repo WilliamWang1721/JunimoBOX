@@ -138,45 +138,48 @@ impl JunimoApp {
         // 1. Features & Quick Actions (shortcuts unified with NAV_SHORTCUTS & platform modifier)
         if matches!(filter, PaletteKind::All | PaletteKind::Feature) {
             let sc_or_empty = |k: &str| if k.is_empty() { String::new() } else { super::shortcut_hint(k) };
-            let features: &[(&str, &str, PixelIcon, &'static str, PaletteAction)] = &[
-                ("首页", "Home 仪表盘 磁贴 启动游戏", PixelIcon::Home, "1", PaletteAction::GoView(ActiveView::Home)),
-                ("星露谷百科", "Wiki 词条 搜索 攻略", PixelIcon::Book, "2", PaletteAction::GoView(ActiveView::Wiki)),
-                ("实时看板", "农场看板 Dashboard 运势 天气 村民送礼", PixelIcon::Calendar, "3", PaletteAction::GoView(ActiveView::Dashboard)),
-                ("今日助手", "农场看板 RightNow 此刻可做 钓鱼 作物 倒计时", PixelIcon::Parsnip, "", PaletteAction::GoView(ActiveView::RightNow)),
-                ("购物清单", "农场看板 ShoppingList 献祭 完美度 清单", PixelIcon::Scroll, "", PaletteAction::GoView(ActiveView::ShoppingList)),
-                ("存档体检", "农场看板 Checkup 完美度 爷爷评价 收益精算", PixelIcon::Heart, "", PaletteAction::GoView(ActiveView::Checkup)),
-                ("运势与预测", "农场看板 Predictor 种子预测 运势 矿层 晶球 猪车 垃圾桶", PixelIcon::Sparkle, "", PaletteAction::GoView(ActiveView::Predictor)),
-                ("MOD 库", "Mods 模组管理 启用 禁用 冲突", PixelIcon::Chest, "4", PaletteAction::GoView(ActiveView::Mods)),
-                ("MOD 预设方案", "Presets 方案切换 模组包", PixelIcon::Chest, "", PaletteAction::GoModSubTab(1)),
-                ("多语言校验 (I18N)", "翻译检查 汉化 校验", PixelIcon::Book, "", PaletteAction::GoModSubTab(2)),
-                ("二分排错向导", "Bisect 崩溃定位 二分法 VFS 排错", PixelIcon::Alert, "", PaletteAction::GoModSubTab(3)),
-                ("N 网合集", "Nexus Collections 整合包 FOMOD 队列", PixelIcon::Sparkle, "", PaletteAction::GoModSubTab(4)),
-                ("联机", "Co-op P2P Tailscale 好友同玩 联机码", PixelIcon::Coop, "5", PaletteAction::GoView(ActiveView::P2p)),
-                ("存档备份", "Backup 快照 恢复 自动备份", PixelIcon::SaveBox, "6", PaletteAction::GoView(ActiveView::Backup)),
-                ("上帝编辑", "Editor 金币 技能 背包 刷物品 实时修改", PixelIcon::Coin, "7", PaletteAction::GoView(ActiveView::Editor)),
-                ("延迟摄影与布局", "工具棚 Studio Timelapse 农场全景 摄影", PixelIcon::Camera, "8", PaletteAction::GoView(ActiveView::Studio)),
-                ("Live Photo 实况照片", "工具棚 实况 照片 相框 小红书 导出 截屏", PixelIcon::Sparkle, "", PaletteAction::GoView(ActiveView::LivePhoto)),
-                ("快捷键热力图", "工具棚 Keybinds 按键占用 冲突 热力图", PixelIcon::Keyboard, "", PaletteAction::GoView(ActiveView::Keybinds)),
-                ("排障工具 · 错位地形清理", "工具棚 Tools 日志短链 故障方案 诊断 错位地形 bushreset reset terrain", PixelIcon::Alert, "", PaletteAction::GoView(ActiveView::Tools)),
-                ("SMAPI 终端", "Console 日志 控制台 报错 实时输出", PixelIcon::Keyboard, "", PaletteAction::GoView(ActiveView::SmapiTerminal)),
-                ("系统设置", "Settings 主题 伴生Mod VFS 语言 关于", PixelIcon::Gear, "9", PaletteAction::GoView(ActiveView::Guide)),
-                ("启动星露谷游戏", "Launch Start SMAPI 运行游戏", PixelIcon::Junimo, "Enter", PaletteAction::LaunchGame),
-                ("立即备份存档", "Backup Now 快照", PixelIcon::SaveBox, "B", PaletteAction::BackupNow),
-                ("添加 / 导入 Mod", "Install Add Mod 压缩包 Nexus 链接", PixelIcon::Chest, "I", PaletteAction::OpenAddMod),
-                ("后台检查 Mod 更新", "Check Updates 刷新 兼容性", PixelIcon::Sparkle, "R", PaletteAction::CheckUpdates),
-                ("常见故障方案库", "Bug Solutions 闪退 白屏 排查", PixelIcon::Alert, "", PaletteAction::OpenBugSolutions),
-                ("解析 smapi.io 网页日志", "Web Log Parser 诊断评分", PixelIcon::Search, "", PaletteAction::OpenWebLogParser),
-                ("自定义首页布局", "Edit Home Layout 拖拽 隐藏 磁贴", PixelIcon::Gear, "", PaletteAction::ToggleHomeEdit),
-                ("切换界面语言", "Language 简体 繁体 English 日本語", PixelIcon::Book, "", PaletteAction::OpenLangModal),
-                ("查看更新日志", "Changelog 版本记录", PixelIcon::Scroll, "", PaletteAction::OpenChangelog),
+            let is_en = i18n::active_lang() == i18n::AppLang::En;
+            let features: &[(&str, &str, &str, PixelIcon, &'static str, PaletteAction)] = &[
+                ("首页", "Home 仪表盘 磁贴 启动游戏", "Dashboard · Bento tiles · Launch game", PixelIcon::Home, "1", PaletteAction::GoView(ActiveView::Home)),
+                ("星露谷百科", "Wiki 词条 搜索 攻略", "Wiki articles · Search · Guides", PixelIcon::Book, "2", PaletteAction::GoView(ActiveView::Wiki)),
+                ("实时看板", "农场看板 Dashboard 运势 天气 村民送礼", "Farm Board · Luck, weather & villager gifts", PixelIcon::Calendar, "3", PaletteAction::GoView(ActiveView::Dashboard)),
+                ("今日助手", "农场看板 RightNow 此刻可做 钓鱼 作物 倒计时", "Farm Board · Fish, crops & deadlines right now", PixelIcon::Parsnip, "", PaletteAction::GoView(ActiveView::RightNow)),
+                ("购物清单", "农场看板 ShoppingList 献祭 完美度 清单", "Farm Board · Bundles, Perfection & shopping list", PixelIcon::Scroll, "", PaletteAction::GoView(ActiveView::ShoppingList)),
+                ("存档体检", "农场看板 Checkup 完美度 爷爷评价 收益精算", "Farm Board · Perfection, Grandpa & profit audit", PixelIcon::Heart, "", PaletteAction::GoView(ActiveView::Checkup)),
+                ("运势与预测", "农场看板 Predictor 种子预测 运势 矿层 晶球 猪车 垃圾桶", "Farm Board · Luck, mines, geodes & cart predictor", PixelIcon::Sparkle, "", PaletteAction::GoView(ActiveView::Predictor)),
+                ("MOD 库", "Mods 模组管理 启用 禁用 冲突", "Mod Library · Enable, disable & resolve conflicts", PixelIcon::Chest, "4", PaletteAction::GoView(ActiveView::Mods)),
+                ("MOD 预设方案", "Presets 方案切换 模组包", "Mod Presets · Switch & share mod packs", PixelIcon::Chest, "", PaletteAction::GoModSubTab(1)),
+                ("多语言校验 (I18N)", "翻译检查 汉化 校验", "I18N Audit · Check missing keys & placeholders", PixelIcon::Book, "", PaletteAction::GoModSubTab(2)),
+                ("二分排错向导", "Bisect 崩溃定位 二分法 VFS 排错", "Mod Bisect Wizard · Isolate crashing mods fast", PixelIcon::Alert, "", PaletteAction::GoModSubTab(3)),
+                ("N 网合集", "Nexus Collections 整合包 FOMOD 队列", "Nexus Collections · FOMOD & download queue", PixelIcon::Sparkle, "", PaletteAction::GoModSubTab(4)),
+                ("联机", "Co-op P2P Tailscale 好友同玩 联机码", "Co-op P2P · LAN, STUN & Tailscale multiplayer", PixelIcon::Coop, "5", PaletteAction::GoView(ActiveView::P2p)),
+                ("存档备份", "Backup 快照 恢复 自动备份", "Save Backups · Snapshots, rollback & slimming", PixelIcon::SaveBox, "6", PaletteAction::GoView(ActiveView::Backup)),
+                ("上帝编辑", "Editor 金币 技能 背包 刷物品 实时修改", "Save Editor · Gold, skills, time & spawn items", PixelIcon::Coin, "7", PaletteAction::GoView(ActiveView::Editor)),
+                ("延迟摄影与布局", "工具棚 Studio Timelapse 农场全景 摄影", "Tool Shed · Farm planner & timelapse studio", PixelIcon::Camera, "8", PaletteAction::GoView(ActiveView::Studio)),
+                ("Live Photo 实况照片", "工具棚 实况 照片 相框 小红书 导出 截屏", "Tool Shed · Live Photo capture & framed export", PixelIcon::Sparkle, "", PaletteAction::GoView(ActiveView::LivePhoto)),
+                ("快捷键热力图", "工具棚 Keybinds 按键占用 冲突 热力图", "Tool Shed · Keybind heatmap & conflict finder", PixelIcon::Keyboard, "", PaletteAction::GoView(ActiveView::Keybinds)),
+                ("排障工具 · 错位地形清理", "工具棚 Tools 日志短链 故障方案 诊断 错位地形 bushreset reset terrain", "Tool Shed · Diagnostics, logs & Reset Terrain", PixelIcon::Alert, "", PaletteAction::GoView(ActiveView::Tools)),
+                ("SMAPI 终端", "Console 日志 控制台 报错 实时输出", "SMAPI Console · Live log & error output", PixelIcon::Keyboard, "", PaletteAction::GoView(ActiveView::SmapiTerminal)),
+                ("系统设置", "Settings 主题 伴生Mod VFS 语言 关于", "Settings · Themes, Companion Mod, VFS & language", PixelIcon::Gear, "9", PaletteAction::GoView(ActiveView::Guide)),
+                ("启动星露谷游戏", "Launch Start SMAPI 运行游戏", "Launch Stardew Valley via SMAPI", PixelIcon::Junimo, "Enter", PaletteAction::LaunchGame),
+                ("立即备份存档", "Backup Now 快照", "Create an immediate save snapshot", PixelIcon::SaveBox, "B", PaletteAction::BackupNow),
+                ("添加 / 导入 Mod", "Install Add Mod 压缩包 Nexus 链接", "Import archives, folders or Nexus links", PixelIcon::Chest, "I", PaletteAction::OpenAddMod),
+                ("后台检查 Mod 更新", "Check Updates 刷新 兼容性", "Check mod updates & SMAPI compatibility", PixelIcon::Sparkle, "R", PaletteAction::CheckUpdates),
+                ("常见故障方案库", "Bug Solutions 闪退 白屏 排查", "Troubleshooting guides for crashes & errors", PixelIcon::Alert, "", PaletteAction::OpenBugSolutions),
+                ("解析 smapi.io 网页日志", "Web Log Parser 诊断评分", "Parse smapi.io/log links & score mod health", PixelIcon::Search, "", PaletteAction::OpenWebLogParser),
+                ("自定义首页布局", "Edit Home Layout 拖拽 隐藏 磁贴", "Drag, resize & toggle Home Bento tiles", PixelIcon::Gear, "", PaletteAction::ToggleHomeEdit),
+                ("切换界面语言", "Language 简体 繁体 English 日本語", "Switch UI language", PixelIcon::Book, "", PaletteAction::OpenLangModal),
+                ("查看更新日志", "Changelog 版本记录", "View release notes & changelog", PixelIcon::Scroll, "", PaletteAction::OpenChangelog),
             ];
-            for (title, kw, icon, sc, act) in features {
-                if let Some(score) = match_score(&q, title, kw) {
+            for (title, kw_zh, kw_en, icon, sc, act) in features {
+                let localized_title = i18n::localize_str(title);
+                let combined_kw = format!("{kw_zh} {kw_en} {localized_title}");
+                if let Some(score) = match_score(&q, title, &combined_kw) {
                     out.push(PaletteEntry {
                         kind: PaletteKind::Feature,
                         icon: *icon,
-                        title: i18n::localize_str(title).into_owned(),
-                        subtitle: kw.to_string(),
+                        title: localized_title.into_owned(),
+                        subtitle: if is_en { (*kw_en).to_string() } else { (*kw_zh).to_string() },
                         shortcut: sc_or_empty(sc),
                         score: score + if q.is_empty() { 20 } else { 15 },
                         action: act.clone(),
@@ -289,7 +292,7 @@ impl JunimoApp {
                         } else {
                             en.to_string()
                         },
-                        subtitle: "在星露谷百科中查看物品详情".to_string(),
+                        subtitle: i18n::localize_str("在星露谷百科中查看物品详情").into_owned(),
                         shortcut: String::new(),
                         score: score - 2,
                         action: PaletteAction::OpenWikiPage(wiki_target),

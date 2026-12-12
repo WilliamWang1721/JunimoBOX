@@ -158,11 +158,11 @@ impl JunimoApp {
                                         self.config.save();
                                     }
                                     ui.label(
-                                        RichText::new(if self.config.show_hover_shortcuts {
+                                        RichText::new(crate::i18n::localize_str(if self.config.show_hover_shortcuts {
                                             "已开启（显示在标签右侧）"
                                         } else {
                                             "已关闭"
-                                        })
+                                        }).as_ref())
                                         .size(12.5)
                                         .color(INK_MUTED),
                                     );
@@ -180,11 +180,11 @@ impl JunimoApp {
                                         self.config.save();
                                     }
                                     ui.label(
-                                        RichText::new(if self.config.auto_switch_english_ime {
+                                        RichText::new(crate::i18n::localize_str(if self.config.auto_switch_english_ime {
                                             "已开启（防拼音误触）"
                                         } else {
                                             "已关闭"
-                                        })
+                                        }).as_ref())
                                         .size(12.5)
                                         .color(INK_MUTED),
                                     );
@@ -202,11 +202,11 @@ impl JunimoApp {
                                         self.config.save();
                                     }
                                     ui.label(
-                                        RichText::new(if self.config.auto_translate_zh {
+                                        RichText::new(crate::i18n::localize_str(if self.config.auto_translate_zh {
                                             "已开启（保留原文）"
                                         } else {
                                             "默认关闭"
-                                        })
+                                        }).as_ref())
                                         .size(12.5)
                                         .color(INK_MUTED),
                                     );
@@ -1177,10 +1177,23 @@ impl JunimoApp {
                 });
             });
             ui.add_space(4.0);
+            let sc_toggle_lbl = if cfg!(target_os = "macos") {
+                crate::i18n::tr(
+                    "首页显示场景快捷入口（二分排查 / 此刻可钓 / 购物清单 / ⌘K）",
+                    "首頁顯示場景快捷入口（二分排查 / 此刻可釣 / 購物清單 / ⌘K）",
+                    "Show Home Quick Scenarios strip (Bisect / Fish Now / Shopping List / ⌘K)",
+                )
+            } else {
+                crate::i18n::tr(
+                    "首页显示场景快捷入口（二分排查 / 此刻可钓 / 购物清单 / Ctrl+K）",
+                    "首頁顯示場景快捷入口（二分排查 / 此刻可釣 / 購物清單 / Ctrl+K）",
+                    "Show Home Quick Scenarios strip (Bisect / Fish Now / Shopping List / Ctrl+K)",
+                )
+            };
             if pixel_checkbox(
                 ui,
                 &mut self.config.show_home_scenario_shortcuts,
-                "首页显示场景快捷入口（二分排查 / 此刻可钓 / 购物清单 / ⌘K）",
+                sc_toggle_lbl,
             )
             .changed()
             {

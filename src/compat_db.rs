@@ -285,7 +285,7 @@ pub fn spawn_sync_compat_db() -> Receiver<Result<CompatDatabase, String>> {
                 .set("User-Agent", concat!("JunimoBox/", env!("CARGO_PKG_VERSION")))
                 .timeout(Duration::from_secs(20))
                 .call()
-                .map_err(|e| format!("拉取 SMAPI 兼容性数据库失败: {e}"))?;
+                .map_err(|e| format!("{}: {e}", crate::i18n::localize_str("拉取 SMAPI 兼容性数据库失败")))?;
             let raw = resp
                 .into_string()
                 .map_err(|e| format!("读取兼容性数据失败: {e}"))?;

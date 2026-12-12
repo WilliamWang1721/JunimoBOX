@@ -996,18 +996,21 @@ impl JunimoApp {
             let tx = body.left() + 14.0 + px * 10.0;
             let title_y = top_y + px * 5.0;
             let title_sz = if spacious { 15.0 } else { 13.5 };
-            let title_max_chars = ((body.right() - tx - 26.0) / (title_sz * 0.92)).max(3.0) as usize;
+            let localized_title = i18n::localize_str(title);
+            let title_char_w = if localized_title.is_ascii() { title_sz * 0.54 } else { title_sz * 0.92 };
+            let title_max_chars = ((body.right() - tx - 10.0) / title_char_w).max(4.0) as usize;
             text(
                 p,
                 Pos2::new(tx, title_y),
                 Align2::LEFT_CENTER,
-                &crate::theme::truncate_ellipsis(&i18n::localize_str(title), title_max_chars),
+                &crate::theme::truncate_ellipsis(&localized_title, title_max_chars),
                 title_sz,
                 INK_PRIMARY,
                 true,
                 None,
             );
-            let max_chars = ((body.width() - 20.0) / 10.0).max(4.0) as usize;
+            let stat_char_w = if stat.is_ascii() { 6.6 } else { 10.0 };
+            let max_chars = ((body.width() - 20.0) / stat_char_w).max(4.0) as usize;
             let backup_btn = *target == ActiveView::Backup && body.width() >= 128.0;
             let stat_chars = if backup_btn { max_chars.saturating_sub(5) } else { max_chars };
             let stat_col = if stat.starts_with('●') { JUNIMO_LO } else { INK_MUTED };
@@ -1547,7 +1550,7 @@ impl JunimoApp {
                 None => i18n::localize_str("星露谷正在运行").into_owned(),
             }
         } else {
-            format!("{}「{}」", i18n::localize_str("方案"), self.profiles.active().name)
+            if i18n::active_lang() == i18n::AppLang::En { format!("{}: {}", i18n::localize_str("方案"), i18n::localize_str(&self.profiles.active().name)) } else { format!("{}「{}」", i18n::localize_str("方案"), self.profiles.active().name) }
         };
         let tx = ai.left() + 18.0;
         let title = crate::theme::truncate_ellipsis(&title, ((ai.width() - 90.0) / 20.0).max(6.0) as usize);

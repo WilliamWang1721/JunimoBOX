@@ -2285,9 +2285,15 @@ impl eframe::App for JunimoApp {
                             }
                         }
                         ui.add_space(6.0);
-                        let active_prof = self.profiles.active().name.clone();
+                        let active_prof_raw = self.profiles.active().name.clone();
+                        let active_prof = crate::i18n::localize_str(&active_prof_raw);
                         ui.vertical_centered(|ui| {
-                            pixel_badge(ui, &format!("方案: {active_prof}"), WOOD_SHADOW, PARCHMENT_HI);
+                            pixel_badge(
+                                ui,
+                                &format!("{}: {active_prof}", crate::i18n::localize_str("方案")),
+                                WOOD_SHADOW,
+                                PARCHMENT_HI,
+                            );
                         });
                     });
 

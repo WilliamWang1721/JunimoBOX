@@ -319,9 +319,13 @@ impl JunimoApp {
         self.render_view_first_time_guide(ui, "p2p", self.p2p_connected_hint.is_some());
         let pending_inv = self.coop_hub.pending_incoming_count();
         let hub_desc = if pending_inv > 0 {
-            format!("今日分工 · 共享进度与面板 · 防作弊审计 · {} 条新请求", pending_inv)
+            if i18n::active_lang() == i18n::AppLang::En {
+                format!("Daily Tasks · Shared HUD · Integrity Audit · {} new invites", pending_inv)
+            } else {
+                format!("今日分工 · 共享进度与面板 · 防作弊审计 · {} 条新请求", pending_inv)
+            }
         } else {
-            "今日分工 · 共享进度与面板 · 上帝模式审计 · 固定联机与请求".to_string()
+            i18n::localize_str("今日分工 · 共享进度与面板 · 上帝模式审计 · 固定联机与请求").into_owned()
         };
         let coop_tabs = [
             (PixelIcon::Coop, "联机房间与组网", "局域网 / P2P 打洞 / Tailscale 8人加密联机"),
@@ -423,7 +427,7 @@ impl JunimoApp {
                                 }
                             });
                             ui.add_space(4.0);
-                            ui.label(RichText::new(desc).size(12.0).color(INK_MUTED));
+                            ui.label(RichText::new(i18n::localize_str(desc).as_ref()).size(12.0).color(INK_MUTED));
                         });
                         let resp = ui
                             .interact(
@@ -458,7 +462,11 @@ impl JunimoApp {
                         }
                         if pixel_chip_button(
                             ui,
-                            &format!("多人联机 (最多 {} 人)", self.coop_max_players),
+                            &if i18n::active_lang() == i18n::AppLang::En {
+                                format!("Multiplayer (Up to {})", self.coop_max_players)
+                            } else {
+                                format!("多人联机 (最多 {} 人)", self.coop_max_players)
+                            },
                             if !is_duo { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
                         )
                         .clicked()
@@ -647,7 +655,7 @@ impl JunimoApp {
                                 ui.add_space(6.0);
                                 pixel_bold_label(ui, title, 17.5, INK_PRIMARY);
                                 ui.add_space(4.0);
-                                ui.label(RichText::new(sub).size(12.5).color(INK_MUTED));
+                                ui.label(RichText::new(i18n::localize_str(sub).as_ref()).size(12.5).color(INK_MUTED));
                             });
                         });
                         let resp = ui

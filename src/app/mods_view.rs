@@ -100,9 +100,13 @@ impl JunimoApp {
                     .any(|o| matches!(o.kind.as_str(), "bool" | "int" | "float" | "text" | "keybind"))
             })
             .unwrap_or(false);
-        let use_live_gmcm = live_gmcm_idx.is_some() && has_interactive_gmcm && !self.mod_settings_force_json;
-        let gmcm_section_count = if use_live_gmcm {
-            let idx = live_gmcm_idx.unwrap();
+        let live_gmcm_active = if has_interactive_gmcm && !self.mod_settings_force_json {
+            live_gmcm_idx
+        } else {
+            None
+        };
+        let use_live_gmcm = live_gmcm_active.is_some();
+        let gmcm_section_count = if let Some(idx) = live_gmcm_active {
             let mut cnt = 0usize;
             let mut cur_has_ctrl = false;
             for o in &self.gmcm_mods[idx].options {
@@ -240,8 +244,7 @@ impl JunimoApp {
                         ui.add_space(6.0);
                     }
 
-                    if use_live_gmcm {
-                        let g_idx = live_gmcm_idx.unwrap();
+                    if let Some(g_idx) = live_gmcm_active {
                         let m = &mut self.gmcm_mods[g_idx];
                         let mid = m.mod_id.clone();
 
@@ -667,7 +670,7 @@ impl JunimoApp {
             }
             if pixel_chip_button(
                 ui,
-                &format!("N 网合集 ({})", self.collections.sessions.len()),
+                &format!("{} ({})", i18n::localize_str("N 网合集"), self.collections.sessions.len()),
                 if self.mods_sub_tab == 4 { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
             )
             .clicked()
@@ -1073,7 +1076,7 @@ impl JunimoApp {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
             if pixel_chip_button(
                 ui,
-                &format!("全部 {total}"),
+                &format!("{} {total}", i18n::localize_str("全部")),
                 if self.filter == FilterTab::All { PixelBtnStyle::Wood } else { PixelBtnStyle::Parchment },
             )
             .clicked()
@@ -1082,7 +1085,7 @@ impl JunimoApp {
             }
             if pixel_chip_button(
                 ui,
-                &format!("已开启 {enabled_cnt}"),
+                &format!("{} {enabled_cnt}", i18n::localize_str("已开启")),
                 if self.filter == FilterTab::Enabled { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
             )
             .clicked()
@@ -1091,7 +1094,7 @@ impl JunimoApp {
             }
             if pixel_chip_button(
                 ui,
-                &format!("异常/冲突 {issue_cnt}"),
+                &format!("{} {issue_cnt}", i18n::localize_str("异常/冲突")),
                 if self.filter == FilterTab::Issues {
                     PixelBtnStyle::Red
                 } else if issue_cnt > 0 {
@@ -1106,7 +1109,7 @@ impl JunimoApp {
             }
             if pixel_chip_button(
                 ui,
-                &format!("可更新 {upd_cnt}"),
+                &format!("{} {upd_cnt}", i18n::localize_str("可更新")),
                 if self.filter == FilterTab::Updatable {
                     PixelBtnStyle::Gold
                 } else {
@@ -1136,30 +1139,41 @@ impl JunimoApp {
 
         // Structured Category & Tag Filter Panel (cleanly separated from Management & Multi-Select controls)
         stardew_card(ui, PARCHMENT_INPUT, WOOD_BORDER, |ui| {
-            // Row 1: Custom Categories on the left, Management / Multi-Select actions pinned to the right
-            ui.horizontal(|ui| {
+            // Row 1: Custom Categories on the left (width-bounded to prevent overlap), Management / Multi-Select pinned right
+            let row_avail = ui.available_width();
+            let right_reserve = if self.waiting_for_nxm_before_next_batch && !self.batch_update_queue.is_empty() {
+                390.0
+            } else {
+                290.0
+            };
+            let left_max_w = (row_avail - right_reserve).max(160.0);
+            ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if !self.mod_org.custom_categories.is_empty() {
-                    pixel_badge(ui, &onboarding::t("分类", "Categories"), WOOD_DARK, PARCHMENT_HI);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                        let cats = self.mod_org.custom_categories.clone();
-                        for cat in cats {
-                            let active = self.custom_cat_filter.as_deref() == Some(cat.as_str());
-                            let disp_cat = crate::mod_org::display_category(&cat);
-                            if pixel_chip_button(
-                                ui,
-                                &disp_cat,
-                                if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                            )
-                            .clicked()
-                            {
-                                self.custom_cat_filter = if active { None } else { Some(cat) };
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_max_w, 0.0),
+                        Layout::left_to_right(Align::Center).with_main_wrap(true),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                            pixel_badge(ui, &onboarding::t("分类", "Categories"), WOOD_DARK, PARCHMENT_HI);
+                            let cats = self.mod_org.custom_categories.clone();
+                            for cat in cats {
+                                let active = self.custom_cat_filter.as_deref() == Some(cat.as_str());
+                                let disp_cat = crate::mod_org::display_category(&cat);
+                                if pixel_chip_button(
+                                    ui,
+                                    &disp_cat,
+                                    if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                )
+                                .clicked()
+                                {
+                                    self.custom_cat_filter = if active { None } else { Some(cat) };
+                                }
                             }
-                        }
-                    });
+                        },
+                    );
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if pixel_chip_button(
                         ui,

@@ -149,7 +149,8 @@ impl JunimoApp {
                                             ui.set_width((card_w - 22.0).max(60.0));
                                             ui.set_min_height(64.0);
                                             ui.vertical(|ui| {
-                                                let heading = if sel { format!("✓ {title}") } else { title.to_string() };
+                                                let loc_title = crate::i18n::localize_str(title);
+                                                let heading = if sel { format!("✓ {loc_title}") } else { loc_title.into_owned() };
                                                 pixel_bold_label(
                                                     ui,
                                                     &heading,
@@ -158,7 +159,7 @@ impl JunimoApp {
                                                 );
                                                 if sel {
                                                     ui.add_space(4.0);
-                                                    ui.label(RichText::new(sub).size(12.5).color(INK_MUTED));
+                                                    ui.label(RichText::new(crate::i18n::localize_str(sub).as_ref()).size(12.5).color(INK_MUTED));
                                                 }
                                             });
                                         })
@@ -232,11 +233,11 @@ impl JunimoApp {
                                     keep as f32 / 30.0,
                                     if keep <= 12 { JUNIMO_GREEN } else { HONEY_GOLD },
                                     PARCHMENT_DIM,
-                                    &format!("{keep} 份"),
+                                    &format!("{keep}{}", crate::i18n::localize_str(" 份")),
                                     52.0,
                                 );
                                 ui.add_space(6.0);
-                                ui.label(RichText::new(format!("预计占用 ≈ {}", format_bytes(est_total))).size(12.5).color(INK_MUTED));
+                                ui.label(RichText::new(format!("{} ≈ {}", crate::i18n::localize_str("预计占用"), format_bytes(est_total))).size(12.5).color(INK_MUTED));
                             });
                             ui.add_space(6.0);
                             if ui.add(egui::Slider::new(&mut keep, 3..=30).suffix(crate::i18n::localize_str(" 份").as_ref())).changed() {
@@ -260,7 +261,7 @@ impl JunimoApp {
                 // Snapshots list
                 let mut rollback_path: Option<PathBuf> = None;
                 stardew_panel(ui, |ui| {
-                    pixel_bold_label(ui, &format!("历史快照 ({})", self.backups.len()), 15.5, INK_PRIMARY);
+                    pixel_bold_label(ui, &format!("{} ({})", crate::i18n::localize_str("历史快照"), self.backups.len()), 15.5, INK_PRIMARY);
                     ui.add_space(6.0);
                     for snap in &self.backups {
                         stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
