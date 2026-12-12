@@ -452,6 +452,8 @@ pub struct JunimoApp {
 
     // Unified Mod Settings Modal (GMCM live OR config.json fallback) inside MOD Library
     mod_settings_dir: Option<String>,
+    mod_settings_section_idx: usize,
+    mod_settings_force_json: bool,
     mod_detail_tab: usize,
     multi_select_mode: bool,
     selected_mod_dirs: HashSet<String>,
@@ -915,6 +917,8 @@ impl JunimoApp {
             gmcm_last_poll: Instant::now() - Duration::from_secs(5),
             gmcm_connected: false,
             mod_settings_dir: None,
+            mod_settings_section_idx: 0,
+            mod_settings_force_json: false,
             mod_detail_tab: 0,
             multi_select_mode: false,
             selected_mod_dirs: HashSet::new(),
@@ -3332,6 +3336,8 @@ impl JunimoApp {
     fn open_unified_mod_settings(&mut self, dir_name: &str) {
         self.mod_settings_dir = Some(dir_name.to_string());
         self.mod_detail_tab = 0;
+        self.mod_settings_section_idx = 0;
+        self.mod_settings_force_json = false;
         if let Some(m) = self.mods.iter().find(|m| m.dir_name == dir_name) {
             if let Some((path, val)) = load_mod_config_json(&m.path) {
                 self.mod_settings_cfg_path = Some(path);
@@ -3450,20 +3456,50 @@ impl JunimoApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
 
+        let has_interactive_gmcm = live_gmcm_idx
+            .map(|i| {
+                self.gmcm_mods[i]
+                    .options
+                    .iter()
+                    .any(|o| matches!(o.kind.as_str(), "bool" | "int" | "float" | "text" | "keybind"))
+            })
+            .unwrap_or(false);
+        let use_live_gmcm = live_gmcm_idx.is_some() && has_interactive_gmcm && !self.mod_settings_force_json;
+        let gmcm_section_count = if use_live_gmcm {
+            let idx = live_gmcm_idx.unwrap();
+            let mut cnt = 0usize;
+            let mut cur_has_ctrl = false;
+            for o in &self.gmcm_mods[idx].options {
+                if o.kind == "section" {
+                    if cur_has_ctrl { cnt += 1; }
+                    cur_has_ctrl = false;
+                } else if matches!(o.kind.as_str(), "bool" | "int" | "float" | "text" | "keybind") {
+                    cur_has_ctrl = true;
+                }
+            }
+            if cur_has_ctrl { cnt += 1; }
+            cnt
+        } else {
+            0
+        };
+        let modal_w = if use_live_gmcm && gmcm_section_count >= 2 { 760.0 } else { 640.0 };
+
         egui::Area::new(egui::Id::new("unified_mod_settings_modal"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_width(620.0);
+                ui.set_width(modal_w);
                 stardew_panel(ui, |ui| {
                     let title_zh = self.translator.get_or_request(&mod_entry.name, auto_tr).to_string();
                     ui.horizontal(|ui| {
                         draw_pixel_icon(ui, PixelIcon::Gear, 2.4);
                         pixel_bold_label(ui, &format!("{} · {title_zh}", crate::i18n::localize_str("模组详情")), 17.5, INK_PRIMARY);
-                        if live_gmcm_idx.is_some() {
+                        if use_live_gmcm {
                             pixel_badge(ui, "● 游戏运行中 · 实时生效", JUNIMO_SOFT, JUNIMO_LO);
                         } else if self.mod_settings_cfg_path.is_some() {
                             pixel_badge(ui, "config.json 本地配置", HONEY_SOFT, WOOD_DARK);
+                        } else if live_gmcm_idx.is_some() {
+                            pixel_badge(ui, "无标准可编辑控件", BERRY_SOFT, BERRY_LO);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
@@ -3559,117 +3595,256 @@ impl JunimoApp {
                         ui.add_space(6.0);
                     }
 
-                    if let Some(g_idx) = live_gmcm_idx {
+                    if use_live_gmcm {
+                        let g_idx = live_gmcm_idx.unwrap();
                         let m = &mut self.gmcm_mods[g_idx];
                         let mid = m.mod_id.clone();
 
-                    egui::ScrollArea::vertical()
-                            .id_salt("modal_gmcm_sc")
-                            .max_height(410.0)
-                            .show(ui, |ui| {
-                                for opt in &mut m.options {
-                                    let opt_label = self
-                                        .translator
-                                        .get_or_request(&opt.name, auto_tr)
-                                        .to_string();
-                                    let tip = if opt.tooltip.is_empty() {
-                                        opt.name.clone()
-                                    } else {
-                                        format!("{}
-{}", opt.name, opt.tooltip)
-                                    };
-                                    match opt.kind.as_str() {
-                                        "section" => {
-                                            ui.add_space(6.0);
-                                            pixel_bold_label(ui, &opt_label, 15.0, WOOD_DARK);
-                                        }
-                                        "paragraph" => {
-                                            ui.label(RichText::new(&opt_label).size(12.5).color(INK_MUTED));
-                                        }
-                                        "bool" => {
-                                            let mut cur = opt.value.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
-                                            ui.horizontal(|ui| {
-                                                if toggle_switch(ui, cur).clicked() {
-                                                    cur = !cur;
-                                                    opt.value = Some(Value::Bool(cur));
-                                                    pending_gmcm_sets.push((mid.clone(), opt.field_id.clone(), Value::Bool(cur)));
-                                                }
-                                                ui.label(&opt_label).on_hover_text(&tip);
-                                            });
-                                        }
-                                        "int" => {
-                                            let mut cur = opt.value.as_ref().and_then(|v| v.as_i64()).unwrap_or(0);
-                                            let min = opt.min.unwrap_or(-9999.0) as i64;
-                                            let max = opt.max.unwrap_or(9999.0) as i64;
-                                            ui.horizontal(|ui| {
-                                                ui.label(&opt_label).on_hover_text(&tip);
-                                                let ch = if opt.min.is_some() && opt.max.is_some() {
-                                                    ui.add(egui::Slider::new(&mut cur, min..=max)).changed()
-                                                } else {
-                                                    ui.add(egui::DragValue::new(&mut cur)).changed()
-                                                };
-                                                if ch {
-                                                    opt.value = Some(Value::from(cur));
-                                                    pending_gmcm_sets.push((mid.clone(), opt.field_id.clone(), Value::from(cur)));
-                                                }
-                                            });
-                                        }
-                                        "float" => {
-                                            let mut cur = opt.value.as_ref().and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                            let min = opt.min.unwrap_or(-999.0);
-                                            let max = opt.max.unwrap_or(999.0);
-                                            ui.horizontal(|ui| {
-                                                ui.label(&opt_label).on_hover_text(&tip);
-                                                let ch = if opt.min.is_some() && opt.max.is_some() {
-                                                    ui.add(egui::Slider::new(&mut cur, min..=max)).changed()
-                                                } else {
-                                                    ui.add(egui::DragValue::new(&mut cur).speed(0.1)).changed()
-                                                };
-                                                if ch {
-                                                    if let Some(num) = serde_json::Number::from_f64(cur) {
-                                                        opt.value = Some(Value::Number(num.clone()));
-                                                        pending_gmcm_sets.push((mid.clone(), opt.field_id.clone(), Value::Number(num)));
-                                                    }
-                                                }
-                                            });
-                                        }
-                                        "text" | "keybind" => {
-                                            let mut cur = opt.value.as_ref().and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                            ui.horizontal(|ui| {
-                                                ui.label(&opt_label).on_hover_text(&tip);
-                                                if let Some(allowed) = &opt.allowed_values {
-                                                    egui::ComboBox::from_id_salt(("m_gmcm", &mid, &opt.field_id))
-                                                        .selected_text(&cur)
-                                                        .show_ui(ui, |ui| {
-                                                            for choice in allowed {
-                                                                if ui.selectable_label(&cur == choice, choice).clicked() {
-                                                                    cur = choice.clone();
-                                                                    opt.value = Some(Value::String(cur.clone()));
-                                                                    pending_gmcm_sets.push((mid.clone(), opt.field_id.clone(), Value::String(cur.clone())));
-                                                                }
-                                                            }
-                                                        });
-                                                } else if ui.text_edit_singleline(&mut cur).lost_focus() {
-                                                    opt.value = Some(Value::String(cur.clone()));
-                                                    pending_gmcm_sets.push((mid.clone(), opt.field_id.clone(), Value::String(cur)));
-                                                }
-                                            });
-                                        }
-                                        _ => {}
-                                    }
+                        // Group options into navigable sections, keeping only sections with interactive controls
+                        struct GmcmSec {
+                            title: String,
+                            indices: Vec<usize>,
+                            ctrl_count: usize,
+                        }
+                        let mut sections: Vec<GmcmSec> = Vec::new();
+                        let mut cur_title = i18n::localize_str("常规设置").into_owned();
+                        let mut cur_indices: Vec<usize> = Vec::new();
+                        let mut cur_ctrls = 0usize;
+                        for (idx, opt) in m.options.iter().enumerate() {
+                            if opt.kind == "section" {
+                                if cur_ctrls > 0 {
+                                    sections.push(GmcmSec { title: cur_title, indices: std::mem::take(&mut cur_indices), ctrl_count: cur_ctrls });
+                                    cur_ctrls = 0;
+                                } else {
+                                    cur_indices.clear();
                                 }
+                                let t = self.translator.get_or_request(&opt.name, auto_tr).to_string();
+                                cur_title = if t.trim().is_empty() { i18n::localize_str("常规设置").into_owned() } else { t };
+                            } else {
+                                if matches!(opt.kind.as_str(), "bool" | "int" | "float" | "text" | "keybind") {
+                                    cur_ctrls += 1;
+                                }
+                                cur_indices.push(idx);
+                            }
+                        }
+                        if cur_ctrls > 0 {
+                            sections.push(GmcmSec { title: cur_title, indices: cur_indices, ctrl_count: cur_ctrls });
+                        }
+                        let total_ctrls: usize = sections.iter().map(|sec| sec.ctrl_count).sum();
+                        if self.mod_settings_section_idx > sections.len() {
+                            self.mod_settings_section_idx = 0;
+                        }
+
+                        let render_option_row = |ui: &mut egui::Ui,
+                                                 opt: &mut crate::gmcm::GmcmOption,
+                                                 translator: &mut TranslateManager,
+                                                 pending: &mut Vec<(String, String, Value)>| {
+                            let opt_label = translator.get_or_request(&opt.name, auto_tr).to_string();
+                            let tip = if opt.tooltip.is_empty() {
+                                opt.name.clone()
+                            } else {
+                                format!("{}
+{}", opt.name, opt.tooltip)
+                            };
+                            match opt.kind.as_str() {
+                                "paragraph" => {
+                                    ui.label(RichText::new(&opt_label).size(12.0).color(INK_MUTED));
+                                    ui.add_space(2.0);
+                                }
+                                "bool" => {
+                                    let mut cur = opt.value.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&opt_label).size(13.0).color(INK_PRIMARY)).on_hover_text(&tip);
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if toggle_switch(ui, cur).clicked() {
+                                                cur = !cur;
+                                                opt.value = Some(Value::Bool(cur));
+                                                pending.push((mid.clone(), opt.field_id.clone(), Value::Bool(cur)));
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(3.0);
+                                }
+                                "int" => {
+                                    let mut cur = opt.value.as_ref().and_then(|v| v.as_i64()).unwrap_or(0);
+                                    let min = opt.min.unwrap_or(-9999.0) as i64;
+                                    let max = opt.max.unwrap_or(9999.0) as i64;
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&opt_label).size(13.0).color(INK_PRIMARY)).on_hover_text(&tip);
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let ch = if opt.min.is_some() && opt.max.is_some() {
+                                                ui.add(egui::Slider::new(&mut cur, min..=max)).changed()
+                                            } else {
+                                                ui.add(egui::DragValue::new(&mut cur)).changed()
+                                            };
+                                            if ch {
+                                                opt.value = Some(Value::from(cur));
+                                                pending.push((mid.clone(), opt.field_id.clone(), Value::from(cur)));
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(3.0);
+                                }
+                                "float" => {
+                                    let mut cur = opt.value.as_ref().and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                    let min = opt.min.unwrap_or(-999.0);
+                                    let max = opt.max.unwrap_or(999.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&opt_label).size(13.0).color(INK_PRIMARY)).on_hover_text(&tip);
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let ch = if opt.min.is_some() && opt.max.is_some() {
+                                                ui.add(egui::Slider::new(&mut cur, min..=max)).changed()
+                                            } else {
+                                                ui.add(egui::DragValue::new(&mut cur).speed(0.1)).changed()
+                                            };
+                                            if ch {
+                                                if let Some(num) = serde_json::Number::from_f64(cur) {
+                                                    opt.value = Some(Value::Number(num.clone()));
+                                                    pending.push((mid.clone(), opt.field_id.clone(), Value::Number(num)));
+                                                }
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(3.0);
+                                }
+                                "text" | "keybind" => {
+                                    let mut cur = opt.value.as_ref().and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&opt_label).size(13.0).color(INK_PRIMARY)).on_hover_text(&tip);
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if let Some(allowed) = &opt.allowed_values {
+                                                egui::ComboBox::from_id_salt(("m_gmcm", &mid, &opt.field_id))
+                                                    .selected_text(&cur)
+                                                    .show_ui(ui, |ui| {
+                                                        for choice in allowed {
+                                                            if ui.selectable_label(&cur == choice, choice).clicked() {
+                                                                cur = choice.clone();
+                                                                opt.value = Some(Value::String(cur.clone()));
+                                                                pending.push((mid.clone(), opt.field_id.clone(), Value::String(cur.clone())));
+                                                            }
+                                                        }
+                                                    });
+                                            } else if ui.add(egui::TextEdit::singleline(&mut cur).desired_width(140.0)).lost_focus() {
+                                                opt.value = Some(Value::String(cur.clone()));
+                                                pending.push((mid.clone(), opt.field_id.clone(), Value::String(cur)));
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(3.0);
+                                }
+                                _ => {}
+                            }
+                        };
+
+                        if sections.len() >= 2 {
+                            ui.horizontal_top(|ui| {
+                                // Left clickable category sidebar
+                                ui.vertical(|ui| {
+                                    ui.set_width(178.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("modal_gmcm_sec_nav")
+                                        .max_height(400.0)
+                                        .show(ui, |ui| {
+                                            let all_lbl = format!("{} ({total_ctrls})", i18n::localize_str("全部选项"));
+                                            if pixel_button_sized(
+                                                ui,
+                                                &all_lbl,
+                                                if self.mod_settings_section_idx == 0 { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                                Vec2::new(168.0, 28.0),
+                                            ).clicked() {
+                                                self.mod_settings_section_idx = 0;
+                                            }
+                                            ui.add_space(4.0);
+                                            for (s_idx, sec) in sections.iter().enumerate() {
+                                                let nav_idx = s_idx + 1;
+                                                let lbl = format!("{} ({})", truncate_ellipsis(&sec.title, 11), sec.ctrl_count);
+                                                if pixel_button_sized(
+                                                    ui,
+                                                    &lbl,
+                                                    if self.mod_settings_section_idx == nav_idx { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                                    Vec2::new(168.0, 28.0),
+                                                ).on_hover_text(&sec.title).clicked() {
+                                                    self.mod_settings_section_idx = nav_idx;
+                                                }
+                                                ui.add_space(3.0);
+                                            }
+                                        });
+                                });
+                                ui.add_space(8.0);
+                                // Right interactive controls pane
+                                ui.vertical(|ui| {
+                                    ui.set_width((modal_w - 220.0).max(340.0));
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("modal_gmcm_sc", self.mod_settings_section_idx))
+                                        .max_height(400.0)
+                                        .show(ui, |ui| {
+                                            if self.mod_settings_section_idx == 0 {
+                                                for sec in &sections {
+                                                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                                        pixel_bold_label(ui, &sec.title, 14.0, WOOD_DARK);
+                                                        ui.add_space(4.0);
+                                                        for &opt_i in &sec.indices {
+                                                            render_option_row(ui, &mut m.options[opt_i], &mut self.translator, &mut pending_gmcm_sets);
+                                                        }
+                                                    });
+                                                    ui.add_space(6.0);
+                                                }
+                                            } else if let Some(sec) = sections.get(self.mod_settings_section_idx - 1) {
+                                                stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                                    pixel_bold_label(ui, &sec.title, 14.5, WOOD_DARK);
+                                                    ui.add_space(6.0);
+                                                    for &opt_i in &sec.indices {
+                                                        render_option_row(ui, &mut m.options[opt_i], &mut self.translator, &mut pending_gmcm_sets);
+                                                    }
+                                                });
+                                            }
+                                        });
+                                });
                             });
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("modal_gmcm_sc")
+                                .max_height(410.0)
+                                .show(ui, |ui| {
+                                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                        for opt in &mut m.options {
+                                            if opt.kind == "section" {
+                                                let lbl = self.translator.get_or_request(&opt.name, auto_tr).to_string();
+                                                ui.add_space(4.0);
+                                                pixel_bold_label(ui, &lbl, 14.5, WOOD_DARK);
+                                            } else {
+                                                render_option_row(ui, opt, &mut self.translator, &mut pending_gmcm_sets);
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             if pixel_button(ui, "恢复默认设置", PixelBtnStyle::Red).clicked() {
                                 reset_gmcm_id = Some(mid);
                             }
+                            if self.mod_settings_cfg_val.is_some() {
+                                if pixel_chip_button(ui, "切换 config.json 编辑", PixelBtnStyle::Parchment).clicked() {
+                                    self.mod_settings_force_json = true;
+                                }
+                            }
                         });
                     } else if let Some(mut val) = self.mod_settings_cfg_val.clone() {
-                        // Non-GMCM Mod or Offline Editing: Automatic config.json visual form!
+                        if live_gmcm_idx.is_some() && !has_interactive_gmcm {
+                            stardew_card(ui, HONEY_SOFT, HONEY_GOLD, |ui| {
+                                ui.label(
+                                    RichText::new(i18n::localize_str("该 Mod 的游戏内 GMCM 菜单未暴露标准控件（可能使用自定义界面或伴生 MOD 待更新），已自动切换为 config.json 可视化编辑。").as_ref())
+                                        .size(12.0)
+                                        .color(WOOD_DARK),
+                                );
+                            });
+                            ui.add_space(6.0);
+                        }
                         egui::ScrollArea::vertical()
                             .id_salt("modal_cfg_sc")
-                            .max_height(400.0)
+                            .max_height(390.0)
                             .show(ui, |ui| {
                                 render_json_visual_fields_translated(ui, &mut val, "", Some(&mut self.translator), auto_tr);
                             });
@@ -3683,11 +3858,26 @@ impl JunimoApp {
                                 close_modal = true;
                                 self.open_mod_in_editor(target_dir);
                             }
+                            if live_gmcm_idx.is_some() && has_interactive_gmcm {
+                                if pixel_chip_button(ui, "返回实时 GMCM", PixelBtnStyle::Gold).clicked() {
+                                    self.mod_settings_force_json = false;
+                                }
+                            }
                         });
                     } else {
                         stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                            ui.label(i18n::localize_str("该 Mod 暂无 config.json，且尚未在运行中的游戏注册设置选项。").as_ref());
-                            ui.label(RichText::new(i18n::localize_str("提示：首次启动游戏后，支持配置的 Mod 会自动生成 config.json 或接入祝尼魔设置中心。").as_ref()).size(12.5).color(INK_MUTED));
+                            if live_gmcm_idx.is_some() && !has_interactive_gmcm {
+                                pixel_bold_label(ui, "该 Mod 仅注册了标题或自定义界面，暂无可直接调控的标准选项", 13.5, INK_PRIMARY);
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(i18n::localize_str("请确认已更新并重启新版伴生 MOD（支持同步 GMCM 全部页面），或在游戏内打开该 Mod 的原生配置界面。").as_ref()).size(12.0).color(INK_MUTED));
+                                ui.add_space(6.0);
+                                if pixel_chip_button(ui, "重新拉取 GMCM 选项", PixelBtnStyle::Gold).clicked() {
+                                    self.companion.request_gmcm_mods();
+                                }
+                            } else {
+                                ui.label(i18n::localize_str("该 Mod 暂无 config.json，且尚未在运行中的游戏注册设置选项。").as_ref());
+                                ui.label(RichText::new(i18n::localize_str("提示：首次启动游戏后，支持配置的 Mod 会自动生成 config.json 或接入祝尼魔设置中心。").as_ref()).size(12.5).color(INK_MUTED));
+                            }
                         });
                     }
                 });

@@ -313,9 +313,9 @@ namespace JunimoBox.Companion
                     return;
                 target.Invoke(s_mirrorStore, args);
             }
-            catch
+            catch (Exception ex)
             {
-                // Never break another mod's registration because of the mirror.
+                System.Diagnostics.Debug.WriteLine($"JunimoBox GMCM mirror error: {ex.Message}");
             }
         }
 
@@ -2633,8 +2633,210 @@ namespace JunimoBox.Companion
             }
         }
 
+        /// <summary>
+        /// Direct reflection fallback for Sync mode: if standalone GMCM holds mods or interactive options
+        /// that were registered before Harmony mirroring attached (or via legacy overloads), import them
+        /// into _mods so JunimoBox always shows real editable controls instead of empty section lists.
+        /// </summary>
+        private void TrySyncFromStandaloneGmcm()
+        {
+            try
+            {
+                var modType = AccessTools.TypeByName("GenericModConfigMenu.Mod");
+                if (modType is null) return;
+                var instField = AccessTools.Field(modType, "instance") ?? AccessTools.Field(modType, "Instance");
+                var modInst = instField?.GetValue(null);
+                if (modInst is null) return;
+
+                var mgrProp = AccessTools.Property(modType, "ConfigManager") ?? (MemberInfo?)AccessTools.Field(modType, "ConfigManager");
+                object? mgr = mgrProp switch
+                {
+                    PropertyInfo pi => pi.GetValue(modInst),
+                    FieldInfo fi => fi.GetValue(modInst),
+                    _ => null
+                };
+                if (mgr is null) return;
+
+                var getAll = AccessTools.Method(mgr.GetType(), "GetAll");
+                if (getAll?.Invoke(mgr, null) is not System.Collections.IEnumerable configs) return;
+
+                foreach (var cfg in configs)
+                {
+                    if (cfg is null) continue;
+                    var cfgType = cfg.GetType();
+                    var manifest = AccessTools.Property(cfgType, "ModManifest")?.GetValue(cfg) as IManifest;
+                    if (manifest is null) continue;
+
+                    var pagesObj = AccessTools.Property(cfgType, "Pages")?.GetValue(cfg) as System.Collections.IDictionary;
+                    if (pagesObj is null) continue;
+
+                    var extracted = new List<OptionEntry>();
+                    int idx = 0;
+                    foreach (System.Collections.DictionaryEntry pageEntry in pagesObj)
+                    {
+                        var page = pageEntry.Value;
+                        if (page is null) continue;
+                        var pageType = page.GetType();
+                        var pageTitleFn = AccessTools.Property(pageType, "PageTitle")?.GetValue(page) as Func<string>;
+                        var pageId = pageEntry.Key?.ToString() ?? "";
+                        if (!string.IsNullOrWhiteSpace(pageId) || pageTitleFn is not null)
+                        {
+                            var pt = pageTitleFn ?? (() => pageId);
+                            var titleVal = SafeCall(pt, pageId);
+                            if (!string.IsNullOrWhiteSpace(titleVal))
+                                extracted.Add(new OptionEntry { FieldId = $"page_{idx++}", Kind = "section", Name = () => titleVal });
+                        }
+
+                        if (AccessTools.Property(pageType, "Options")?.GetValue(page) is not System.Collections.IEnumerable opts)
+                            continue;
+
+                        foreach (var opt in opts)
+                        {
+                            if (opt is null) continue;
+                            var ot = opt.GetType();
+                            var tn = ot.Name;
+                            var fid = AccessTools.Property(ot, "FieldId")?.GetValue(opt) as string;
+                            var nameFn = AccessTools.Property(ot, "Name")?.GetValue(opt) as Func<string>;
+                            var tipFn = AccessTools.Property(ot, "Tooltip")?.GetValue(opt) as Func<string>;
+                            var fidClean = string.IsNullOrWhiteSpace(fid) ? $"ref_{idx++}" : fid;
+
+                            if (tn.Contains("SectionTitle"))
+                            {
+                                var textFn = AccessTools.Property(ot, "Text")?.GetValue(opt) as Func<string> ?? nameFn;
+                                if (textFn is not null)
+                                    extracted.Add(new OptionEntry { FieldId = fidClean, Kind = "section", Name = textFn, Tooltip = tipFn });
+                                continue;
+                            }
+                            if (tn.Contains("Paragraph"))
+                            {
+                                var textFn = AccessTools.Property(ot, "Text")?.GetValue(opt) as Func<string> ?? nameFn;
+                                if (textFn is not null)
+                                    extracted.Add(new OptionEntry { FieldId = fidClean, Kind = "paragraph", Name = textFn });
+                                continue;
+                            }
+                            if (tn.Contains("SimpleOption") || tn.Contains("NumberOption") || tn.Contains("TextOption") || tn.Contains("Keybind"))
+                            {
+                                var valType = ot.IsGenericType ? ot.GetGenericArguments()[0] : AccessTools.Property(ot, "Type")?.GetValue(opt) as Type;
+                                var getValProp = AccessTools.Property(ot, "Value") ?? AccessTools.Property(ot, "GetValue");
+                                var getMethod = AccessTools.Method(ot, "GetValue");
+                                var setMethod = AccessTools.Method(ot, "SetValue");
+                                if (valType is null || (getValProp is null && getMethod is null)) continue;
+
+                                Func<object?> getter = () =>
+                                {
+                                    if (getMethod is not null && getMethod.GetParameters().Length == 0)
+                                        return getMethod.Invoke(opt, null);
+                                    return getValProp?.GetValue(opt);
+                                };
+                                Action<object?> rawSetter = v =>
+                                {
+                                    if (setMethod is not null && setMethod.GetParameters().Length == 1)
+                                        setMethod.Invoke(opt, new[] { v });
+                                    else if (getValProp is not null && getValProp.CanWrite)
+                                        getValProp.SetValue(opt, v);
+                                };
+
+                                if (valType == typeof(bool))
+                                {
+                                    extracted.Add(new OptionEntry
+                                    {
+                                        FieldId = fidClean, Kind = "bool", Name = nameFn ?? (() => fidClean), Tooltip = tipFn,
+                                        Getter = getter,
+                                        Setter = el => rawSetter(el.ValueKind == JsonValueKind.True || (el.ValueKind == JsonValueKind.String && bool.TryParse(el.GetString(), out var b) && b))
+                                    });
+                                }
+                                else if (valType == typeof(int))
+                                {
+                                    double? min = ToNullableDouble(AccessTools.Property(ot, "Min")?.GetValue(opt));
+                                    double? max = ToNullableDouble(AccessTools.Property(ot, "Max")?.GetValue(opt));
+                                    double? interval = ToNullableDouble(AccessTools.Property(ot, "Interval")?.GetValue(opt));
+                                    extracted.Add(new OptionEntry
+                                    {
+                                        FieldId = fidClean, Kind = "int", Name = nameFn ?? (() => fidClean), Tooltip = tipFn,
+                                        Min = min, Max = max, Interval = interval, Getter = getter,
+                                        Setter = el => rawSetter(el.ValueKind == JsonValueKind.Number ? (int)Math.Round(el.GetDouble()) : int.Parse(el.GetString() ?? "0"))
+                                    });
+                                }
+                                else if (valType == typeof(float))
+                                {
+                                    double? min = ToNullableDouble(AccessTools.Property(ot, "Min")?.GetValue(opt));
+                                    double? max = ToNullableDouble(AccessTools.Property(ot, "Max")?.GetValue(opt));
+                                    double? interval = ToNullableDouble(AccessTools.Property(ot, "Interval")?.GetValue(opt));
+                                    extracted.Add(new OptionEntry
+                                    {
+                                        FieldId = fidClean, Kind = "float", Name = nameFn ?? (() => fidClean), Tooltip = tipFn,
+                                        Min = min, Max = max, Interval = interval, Getter = getter,
+                                        Setter = el => rawSetter(el.ValueKind == JsonValueKind.Number ? (float)el.GetDouble() : float.Parse(el.GetString() ?? "0"))
+                                    });
+                                }
+                                else if (valType == typeof(string))
+                                {
+                                    var allowed = AccessTools.Property(ot, "AllowedValues")?.GetValue(opt) as string[];
+                                    extracted.Add(new OptionEntry
+                                    {
+                                        FieldId = fidClean, Kind = "text", Name = nameFn ?? (() => fidClean), Tooltip = tipFn,
+                                        AllowedValues = allowed, Getter = getter,
+                                        Setter = el => rawSetter(el.GetString() ?? "")
+                                    });
+                                }
+                                else if (valType == typeof(SButton))
+                                {
+                                    extracted.Add(new OptionEntry
+                                    {
+                                        FieldId = fidClean, Kind = "keybind", Name = nameFn ?? (() => fidClean), Tooltip = tipFn,
+                                        Getter = () => getter()?.ToString() ?? "",
+                                        Setter = el => { if (Enum.TryParse<SButton>(el.GetString(), true, out var btn)) rawSetter(btn); }
+                                    });
+                                }
+                                else if (valType == typeof(KeybindList))
+                                {
+                                    extracted.Add(new OptionEntry
+                                    {
+                                        FieldId = fidClean, Kind = "keybind", Name = nameFn ?? (() => fidClean), Tooltip = tipFn,
+                                        Getter = () => getter()?.ToString() ?? "",
+                                        Setter = el => rawSetter(KeybindList.Parse(el.GetString() ?? ""))
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    int newInteractive = extracted.Count(o => o.Kind is "bool" or "int" or "float" or "text" or "keybind");
+                    if (newInteractive == 0) continue;
+
+                    var resetMethod = AccessTools.Method(cfgType, "Reset");
+                    var saveMethod = AccessTools.Method(cfgType, "Save");
+                    lock (_lock)
+                    {
+                        bool shouldReplace = !_mods.TryGetValue(manifest.UniqueID, out var existing)
+                            || existing.Options.Count(o => o.Kind is "bool" or "int" or "float" or "text" or "keybind") < newInteractive;
+                        if (shouldReplace)
+                        {
+                            var rec = new ModConfigRecord(
+                                manifest,
+                                () => { try { resetMethod?.Invoke(cfg, null); } catch { } },
+                                () => { try { saveMethod?.Invoke(cfg, null); } catch { } }
+                            );
+                            rec.Options.AddRange(extracted);
+                            _mods[manifest.UniqueID] = rec;
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static double? ToNullableDouble(object? v) => v switch
+        {
+            int i => i,
+            float f => f,
+            double d => d,
+            _ => null
+        };
+
         public object SnapshotAllMods()
         {
+            TrySyncFromStandaloneGmcm();
             lock (_lock)
             {
                 return _mods.Values
