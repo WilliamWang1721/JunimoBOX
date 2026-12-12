@@ -262,7 +262,7 @@ pub fn render_predictor_panel(
     stardew_panel(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            ui.label(RichText::new("游戏种子:").size(13.5).color(INK_MUTED));
+            ui.label(RichText::new(crate::i18n::localize_str("游戏种子:").as_ref()).size(13.5).color(INK_MUTED));
             let seed_edit = ui.add(
                 egui::TextEdit::singleline(&mut state.seed_input)
                     .desired_width(120.0)
@@ -276,7 +276,7 @@ pub fn render_predictor_panel(
                 }
             }
 
-            ui.label(RichText::new("已游玩天数:").size(13.5).color(INK_MUTED));
+            ui.label(RichText::new(crate::i18n::localize_str("已游玩天数:").as_ref()).size(13.5).color(INK_MUTED));
             if ui
                 .add(
                     egui::DragValue::new(&mut state.days_played)
@@ -292,7 +292,7 @@ pub fn render_predictor_panel(
             let (_, _, _, date_label) = format_stardew_date(state.days_played);
             pixel_badge(ui, &date_label, HONEY_SOFT, INK_PRIMARY);
 
-            ui.label(RichText::new("已敲晶球:").size(13.5).color(INK_MUTED));
+            ui.label(RichText::new(crate::i18n::localize_str("已敲晶球:").as_ref()).size(13.5).color(INK_MUTED));
             if ui
                 .add(
                     egui::DragValue::new(&mut state.geodes_cracked)
@@ -354,13 +354,13 @@ fn render_daily_tab(ui: &mut Ui, state: &mut PredictorPanelState) {
                     .add(
                         egui::DragValue::new(&mut state.lookahead_days)
                             .range(7..=112)
-                            .suffix(" 天"),
+                            .suffix(crate::i18n::localize_str(" 天").as_ref()),
                     )
                     .changed()
                 {
                     state.invalidate_cache();
                 }
-                ui.label(RichText::new("预测范围:").size(13.0).color(INK_MUTED));
+                ui.label(RichText::new(crate::i18n::localize_str("预测范围:").as_ref()).size(13.0).color(INK_MUTED));
             });
         });
         ui.add_space(6.0);
@@ -464,12 +464,12 @@ fn render_geodes_tab(ui: &mut Ui, state: &mut PredictorPanelState) {
                     });
             }
 
-            ui.label(RichText::new("预测数量:").size(13.0).color(INK_MUTED));
+            ui.label(RichText::new(crate::i18n::localize_str("预测数量:").as_ref()).size(13.0).color(INK_MUTED));
             if ui
                 .add(
                     egui::DragValue::new(&mut state.geode_count)
                         .range(5..=120)
-                        .suffix(" 个"),
+                        .suffix(crate::i18n::localize_str(" 个").as_ref()),
                 )
                 .changed()
             {
@@ -571,7 +571,7 @@ fn render_geodes_tab(ui: &mut Ui, state: &mut PredictorPanelState) {
                         if pred.is_rare {
                             pixel_badge(ui, "★ 稀有", GOLD_COIN, INK_PRIMARY);
                         } else {
-                            ui.label(RichText::new("普通").size(12.0).color(INK_MUTED));
+                            ui.label(RichText::new(crate::i18n::localize_str("普通").as_ref()).size(12.0).color(INK_MUTED));
                         }
                         ui.end_row();
                     }
@@ -602,13 +602,13 @@ fn render_cart_tab(ui: &mut Ui, state: &mut PredictorPanelState) {
                     .add(
                         egui::DragValue::new(&mut state.lookahead_days)
                             .range(14..=224)
-                            .suffix(" 天"),
+                            .suffix(crate::i18n::localize_str(" 天").as_ref()),
                     )
                     .changed()
                 {
                     state.invalidate_cache();
                 }
-                ui.label(RichText::new("向后预测:").size(13.0).color(INK_MUTED));
+                ui.label(RichText::new(crate::i18n::localize_str("向后预测:").as_ref()).size(13.0).color(INK_MUTED));
             });
         });
         ui.add_space(6.0);
@@ -688,13 +688,13 @@ fn render_night_events_tab(ui: &mut Ui, state: &mut PredictorPanelState) {
                     .add(
                         egui::DragValue::new(&mut state.lookahead_days)
                             .range(28..=448)
-                            .suffix(" 天"),
+                            .suffix(crate::i18n::localize_str(" 天").as_ref()),
                     )
                     .changed()
                 {
                     state.invalidate_cache();
                 }
-                ui.label(RichText::new("预测跨度:").size(13.0).color(INK_MUTED));
+                ui.label(RichText::new(crate::i18n::localize_str("预测跨度:").as_ref()).size(13.0).color(INK_MUTED));
             });
         });
         ui.add_space(8.0);
@@ -702,7 +702,7 @@ fn render_night_events_tab(ui: &mut Ui, state: &mut PredictorPanelState) {
         if state.cached_night_events.is_empty() {
             stardew_card(ui, PARCHMENT_CARD, WOOD_MID, |ui| {
                 ui.label(
-                    RichText::new("当前预测区间内没有触发夜间随机事件，可调大预测天数查看更多年份。")
+                    RichText::new(crate::i18n::localize_str("当前预测区间内没有触发夜间随机事件，可调大预测天数查看更多年份。").as_ref())
                         .size(13.0)
                         .color(INK_MUTED),
                 );
@@ -745,7 +745,7 @@ fn render_garbage_cans_tab(ui: &mut Ui, state: &mut PredictorPanelState) {
         ui.horizontal_wrapped(|ui| {
             pixel_bold_label(ui, "鹈鹕镇 8 处垃圾桶掉落预测", 15.5, INK_PRIMARY);
             ui.add_space(10.0);
-            ui.label(RichText::new("假设当日运气:").size(13.0).color(INK_MUTED));
+            ui.label(RichText::new(crate::i18n::localize_str("假设当日运气:").as_ref()).size(13.0).color(INK_MUTED));
             if ui
                 .add(
                     egui::DragValue::new(&mut state.daily_luck_override)
@@ -824,7 +824,7 @@ fn render_garbage_cans_tab(ui: &mut Ui, state: &mut PredictorPanelState) {
         if shown_days == 0 {
             stardew_card(ui, PARCHMENT_CARD, WOOD_MID, |ui| {
                 ui.label(
-                    RichText::new("当前筛选条件下暂无垃圾桶掉落，可取消「仅显示稀有/献祭」查看全部掉落。")
+                    RichText::new(crate::i18n::localize_str("当前筛选条件下暂无垃圾桶掉落，可取消「仅显示稀有/献祭」查看全部掉落。").as_ref())
                         .size(13.0)
                         .color(INK_MUTED),
                 );

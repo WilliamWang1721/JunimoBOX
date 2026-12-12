@@ -622,7 +622,7 @@ impl JunimoApp {
                     ui.horizontal(|ui| {
                         let key_hint = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" };
                         ui.label(
-                            RichText::new(format!("{key_hint} 开关 · ↑↓ 选择 · Enter 打开 · Esc 关闭"))
+                            RichText::new(format!("{key_hint} {}", crate::i18n::localize_str("开关 · ↑↓ 选择 · Enter 打开 · Esc 关闭")))
                                 .size(11.5)
                                 .color(INK_MUTED),
                         );

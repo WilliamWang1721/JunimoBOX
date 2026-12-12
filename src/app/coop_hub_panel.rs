@@ -247,7 +247,7 @@ fn render_pending_invites_banner(
                 );
                 if !req.save_name.is_empty() {
                     ui.label(
-                        RichText::new(format!("存档：{}", req.save_name))
+                        RichText::new(format!("{}{}", crate::i18n::localize_str("存档："), req.save_name))
                             .size(12.5)
                             .color(INK_MUTED),
                     );
@@ -437,7 +437,7 @@ fn render_tasks_tab(
     if visible_tasks.is_empty() {
         stardew_card(ui, PARCHMENT_CARD, WOOD_OUTLINE, |ui| {
             ui.label(
-                RichText::new("当前没有待办分工。可以点击上方「导入今日日常模板」或「导入社区中心冲刺模板」快速开始，修改会自动经加密通道同步给所有队友。")
+                RichText::new(crate::i18n::localize_str("当前没有待办分工。可以点击上方「导入今日日常模板」或「导入社区中心冲刺模板」快速开始，修改会自动经加密通道同步给所有队友。").as_ref())
                     .size(13.0)
                     .color(INK_MUTED),
             );
@@ -546,14 +546,14 @@ fn render_tasks_tab(
                 ui.horizontal_wrapped(|ui| {
                     if !task.note.is_empty() {
                         ui.label(
-                            RichText::new(format!("备注：{}", task.note))
+                            RichText::new(format!("{}{}", crate::i18n::localize_str("备注："), task.note))
                                 .size(12.5)
                                 .color(INK_MUTED),
                         );
                     }
                     if !task.updated_by.is_empty() {
                         ui.label(
-                            RichText::new(format!("· 最近更新：{}", task.updated_by))
+                            RichText::new(format!("{}{}", crate::i18n::localize_str("· 最近更新："), task.updated_by))
                                 .size(11.5)
                                 .color(INK_MUTED),
                         );
@@ -655,7 +655,7 @@ fn render_shared_panel_tab(
 
         if all_panels.is_empty() {
             ui.label(
-                RichText::new("尚未收到玩家进度快照。启动星露谷并开启伴生 Mod 后，这里会实时展示同房各位农夫的位置、金钱、体力、升级中工具、收集包与完美度进度。")
+                RichText::new(crate::i18n::localize_str("尚未收到玩家进度快照。启动星露谷并开启伴生 Mod 后，这里会实时展示同房各位农夫的位置、金钱、体力、升级中工具、收集包与完美度进度。").as_ref())
                     .size(13.0)
                     .color(INK_MUTED),
             );
@@ -823,7 +823,7 @@ fn render_shared_panel_tab(
                 render_info_list_card(ui, "进行中的特别任务", &pdata.active_special_orders);
             } else {
                 ui.label(
-                    RichText::new("该玩家暂未共享 JunimoBOX 情报面板详情。")
+                    RichText::new(crate::i18n::localize_str("该玩家暂未共享 JunimoBOX 情报面板详情。").as_ref())
                         .size(13.0)
                         .color(INK_MUTED),
                 );
@@ -871,7 +871,7 @@ fn render_shared_panel_tab(
         keys.sort();
         if keys.is_empty() {
             ui.label(
-                RichText::new("暂无共享采购条目。勾选后队友界面会同步划掉，避免重复购买。")
+                RichText::new(crate::i18n::localize_str("暂无共享采购条目。勾选后队友界面会同步划掉，避免重复购买。").as_ref())
                     .size(12.5)
                     .color(INK_MUTED),
             );
@@ -991,7 +991,7 @@ fn render_anti_cheat_tab(
         });
         ui.add_space(4.0);
         ui.label(
-            RichText::new("自动检测房间内每位玩家是否安装了 CJB 作弊菜单、物品生成器、TimeSpeed、无限体力、骷髅洞穴电梯等作弊/辅助 Mod，以及是否触发过 JunimoBOX 内置上帝模式。")
+            RichText::new(crate::i18n::localize_str("自动检测房间内每位玩家是否安装了 CJB 作弊菜单、物品生成器、TimeSpeed、无限体力、骷髅洞穴电梯等作弊/辅助 Mod，以及是否触发过 JunimoBOX 内置上帝模式。").as_ref())
                 .size(12.5)
                 .color(INK_MUTED),
         );
@@ -1002,7 +1002,7 @@ fn render_anti_cheat_tab(
     if reports.is_empty() {
         stardew_card(ui, PARCHMENT_CARD, WOOD_OUTLINE, |ui| {
             ui.label(
-                RichText::new("暂无审计报告。点击右上角「重新扫描并广播审计」即可生成本机报告并与联机队友交换。")
+                RichText::new(crate::i18n::localize_str("暂无审计报告。点击右上角「重新扫描并广播审计」即可生成本机报告并与联机队友交换。").as_ref())
                     .size(13.0)
                     .color(INK_MUTED),
             );
@@ -1073,7 +1073,7 @@ fn render_anti_cheat_tab(
                 if !rep.junimobox_god_mode_used {
                     ui.add_space(3.0);
                     ui.label(
-                        RichText::new("未检测到已知作弊、上帝模式或强力辅助 Mod。")
+                        RichText::new(crate::i18n::localize_str("未检测到已知作弊、上帝模式或强力辅助 Mod。").as_ref())
                             .size(12.5)
                             .color(JUNIMO_LO),
                     );
@@ -1226,7 +1226,7 @@ fn render_presets_and_invites_tab(
 
         if runtime.store.presets.is_empty() {
             ui.label(
-                RichText::new("尚未保存固定联机档案。可将常用房间、存档、传输模式和当前分工清单打包成一个档案，下次一键开房或直连。")
+                RichText::new(crate::i18n::localize_str("尚未保存固定联机档案。可将常用房间、存档、传输模式和当前分工清单打包成一个档案，下次一键开房或直连。").as_ref())
                     .size(12.5)
                     .color(INK_MUTED),
             );
@@ -1334,7 +1334,7 @@ fn render_presets_and_invites_tab(
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("邀请附言：").size(12.5).color(INK_MUTED));
+            ui.label(RichText::new(crate::i18n::localize_str("邀请附言：").as_ref()).size(12.5).color(INK_MUTED));
             ui.add(
                 TextEdit::singleline(&mut state.invite_message)
                     .desired_width(280.0)
@@ -1346,7 +1346,7 @@ fn render_presets_and_invites_tab(
 
         if runtime.store.saved_peers.is_empty() {
             ui.label(
-                RichText::new("暂无收藏好友。可点击「扫描局域网在线好友」或手动填写好友的 Tailscale / 局域网 IP 后直接发送联机邀请。")
+                RichText::new(crate::i18n::localize_str("暂无收藏好友。可点击「扫描局域网在线好友」或手动填写好友的 Tailscale / 局域网 IP 后直接发送联机邀请。").as_ref())
                     .size(12.5)
                     .color(INK_MUTED),
             );

@@ -385,13 +385,13 @@ fn render_setup_view(
                 });
                 if !smapi_ready {
                     ui.label(
-                        RichText::new("请先配置游戏目录并安装 SMAPI")
+                        RichText::new(crate::i18n::localize_str("请先配置游戏目录并安装 SMAPI").as_ref())
                             .size(12.0)
                             .color(BERRY_LO),
                     );
                 } else if enabled_mods.len() < 2 {
                     ui.label(
-                        RichText::new("当前已启用 Mod 少于 2 个，无需二分排查")
+                        RichText::new(crate::i18n::localize_str("当前已启用 Mod 少于 2 个，无需二分排查").as_ref())
                             .size(12.0)
                             .color(INK_MUTED),
                     );

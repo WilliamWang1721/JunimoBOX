@@ -1475,7 +1475,7 @@ impl JunimoApp {
 
     fn add_game_folder_dialog(&mut self, kind: GameKind) {
         if let Some(folder) = rfd::FileDialog::new()
-            .set_title("选择 Stardew Valley.app 或游戏目录")
+            .set_title(crate::i18n::localize_str("选择 Stardew Valley.app 或游戏目录").as_ref())
             .pick_folder()
         {
             let game_dir = normalize_game_dir(folder);
@@ -1498,7 +1498,7 @@ impl JunimoApp {
 
     fn add_extra_save_dir_dialog(&mut self) {
         if let Some(folder) = rfd::FileDialog::new()
-            .set_title("选择额外的星露谷存档目录（Saves）")
+            .set_title(crate::i18n::localize_str("选择额外的星露谷存档目录（Saves）").as_ref())
             .pick_folder()
         {
             if !self.config.extra_save_dirs.contains(&folder) {
@@ -1512,7 +1512,7 @@ impl JunimoApp {
 
     fn add_library_dialog(&mut self) {
         if let Some(folder) = rfd::FileDialog::new()
-            .set_title("选择或新建 MOD 文档库目录")
+            .set_title(crate::i18n::localize_str("选择或新建 MOD 文档库目录").as_ref())
             .pick_folder()
         {
             let name = folder
@@ -3245,8 +3245,8 @@ impl JunimoApp {
 
     fn pick_and_install_archive(&mut self) {
         if let Some(files) = rfd::FileDialog::new()
-            .set_title("选择 Mod 压缩包")
-            .add_filter("Mod 压缩包", &["zip", "7z", "rar", "gz", "tgz", "xz", "tar"])
+            .set_title(crate::i18n::localize_str("选择 Mod 压缩包").as_ref())
+            .add_filter(crate::i18n::localize_str("Mod 压缩包").as_ref(), &["zip", "7z", "rar", "gz", "tgz", "xz", "tar"])
             .pick_files()
         {
             self.install_paths(&files);
@@ -3255,7 +3255,7 @@ impl JunimoApp {
 
     fn pick_and_install_folder(&mut self) {
         if let Some(folders) = rfd::FileDialog::new()
-            .set_title("选择已解压的 Mod 文件夹")
+            .set_title(crate::i18n::localize_str("选择已解压的 Mod 文件夹").as_ref())
             .pick_folders()
         {
             self.install_paths(&folders);
@@ -3613,7 +3613,7 @@ impl JunimoApp {
                             if !mod_entry.translations.is_empty() {
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new("已匹配汉化:").size(11.5).color(INK_MUTED));
+                                    ui.label(RichText::new(crate::i18n::localize_str("已匹配汉化:").as_ref()).size(11.5).color(INK_MUTED));
                                     for tr in &mod_entry.translations {
                                         pixel_badge(ui, tr, JUNIMO_SOFT, JUNIMO_LO);
                                     }
@@ -6447,7 +6447,7 @@ impl JunimoApp {
                                 changed |= pixel_checkbox(ui, &mut self.config.backup.periodic_enabled, "定时").changed();
                                 if self.config.backup.periodic_enabled {
                                     changed |= ui
-                                        .add(egui::DragValue::new(&mut self.config.backup.periodic_minutes).range(5..=60).suffix("分"))
+                                        .add(egui::DragValue::new(&mut self.config.backup.periodic_minutes).range(5..=60).suffix(crate::i18n::localize_str("分").as_ref()))
                                         .changed();
                                 }
                             });
@@ -6506,7 +6506,7 @@ impl JunimoApp {
                                 ui.label(RichText::new(format!("预计占用 ≈ {}", format_bytes(est_total))).size(12.5).color(INK_MUTED));
                             });
                             ui.add_space(6.0);
-                            if ui.add(egui::Slider::new(&mut keep, 3..=30).suffix(" 份")).changed() {
+                            if ui.add(egui::Slider::new(&mut keep, 3..=30).suffix(crate::i18n::localize_str(" 份").as_ref())).changed() {
                                 self.config.backup.max_keep = keep as usize;
                                 self.config.save();
                             }
@@ -8708,7 +8708,7 @@ impl JunimoApp {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if pixel_chip_button(ui, "更改目录", PixelBtnStyle::Green).clicked() {
                                         if let Some(dir) = rfd::FileDialog::new()
-                                            .set_title("选择 JunimoBox 默认保存目录")
+                                            .set_title(crate::i18n::localize_str("选择 JunimoBox 默认保存目录").as_ref())
                                             .pick_folder()
                                         {
                                             self.config.default_save_dir = Some(dir);
@@ -8932,7 +8932,7 @@ impl JunimoApp {
                                     let resp = ui.add(
                                         egui::TextEdit::singleline(&mut self.config.wiki_proxy_url)
                                             .desired_width(280.0)
-                                            .hint_text("留空则自动使用系统代理，如 http://127.0.0.1:7890"),
+                                            .hint_text(crate::i18n::localize_str("留空则自动使用系统代理，如 http://127.0.0.1:7890").as_ref()),
                                     );
                                     if resp.lost_focus() || resp.changed() {
                                         self.config.save();
@@ -9077,13 +9077,13 @@ impl JunimoApp {
                             ui.add_space(6.0);
                             stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new("名称：").size(12.0).color(INK_PRIMARY));
+                                    ui.label(RichText::new(crate::i18n::localize_str("名称：").as_ref()).size(12.0).color(INK_PRIMARY));
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.custom_wiki_name)
                                             .desired_width(130.0)
-                                            .hint_text("如：星露谷灰机维基"),
+                                            .hint_text(crate::i18n::localize_str("如：星露谷灰机维基").as_ref()),
                                     );
-                                    ui.label(RichText::new("API 地址：").size(12.0).color(INK_PRIMARY));
+                                    ui.label(RichText::new(crate::i18n::localize_str("API 地址：").as_ref()).size(12.0).color(INK_PRIMARY));
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.custom_wiki_api)
                                             .desired_width(240.0)
@@ -9092,13 +9092,13 @@ impl JunimoApp {
                                 });
                                 ui.add_space(4.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new("词条前缀（可选）：").size(12.0).color(INK_PRIMARY));
+                                    ui.label(RichText::new(crate::i18n::localize_str("词条前缀（可选）：").as_ref()).size(12.0).color(INK_PRIMARY));
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.custom_wiki_base)
                                             .desired_width(220.0)
-                                            .hint_text("留空自动推断，如 https://.../wiki"),
+                                            .hint_text(crate::i18n::localize_str("留空自动推断，如 https://.../wiki").as_ref()),
                                     );
-                                    ui.label(RichText::new("语言：").size(12.0).color(INK_PRIMARY));
+                                    ui.label(RichText::new(crate::i18n::localize_str("语言：").as_ref()).size(12.0).color(INK_PRIMARY));
                                     for code in ["zh", "en"] {
                                         let active = self.custom_wiki_lang == code;
                                         if pixel_chip_button(
@@ -9367,8 +9367,8 @@ impl JunimoApp {
                                 {
                                     if pixel_button(ui, "导入 .exe 覆盖更新", PixelBtnStyle::Green).clicked() {
                                         if let Some(exe) = rfd::FileDialog::new()
-                                            .set_title("选择新版 JunimoBox.exe")
-                                            .add_filter("Windows 可执行文件", &["exe"])
+                                            .set_title(crate::i18n::localize_str("选择新版 JunimoBox.exe").as_ref())
+                                            .add_filter(crate::i18n::localize_str("Windows 可执行文件").as_ref(), &["exe"])
                                             .pick_file()
                                         {
                                             if let Err(e) = apply_overwrite_update(&exe) {
@@ -9378,8 +9378,8 @@ impl JunimoApp {
                                     }
                                     if pixel_button(ui, "导入 .zip 便携包覆盖更新", PixelBtnStyle::Gold).clicked() {
                                         if let Some(zip_pkg) = rfd::FileDialog::new()
-                                            .set_title("选择新版 JunimoBox Windows 便携压缩包 (.zip)")
-                                            .add_filter("ZIP 压缩包", &["zip"])
+                                            .set_title(crate::i18n::localize_str("选择新版 JunimoBox Windows 便携压缩包 (.zip)").as_ref())
+                                            .add_filter(crate::i18n::localize_str("ZIP 压缩包").as_ref(), &["zip"])
                                             .pick_file()
                                         {
                                             if let Err(e) = apply_overwrite_update(&zip_pkg) {
@@ -9392,8 +9392,8 @@ impl JunimoApp {
                                 {
                                     if pixel_button(ui, "导入 .dmg 覆盖更新", PixelBtnStyle::Green).clicked() {
                                         if let Some(dmg) = rfd::FileDialog::new()
-                                            .set_title("选择新版 JunimoBOX (.dmg)")
-                                            .add_filter("macOS 磁盘镜像", &["dmg"])
+                                            .set_title(crate::i18n::localize_str("选择新版 JunimoBOX (.dmg)").as_ref())
+                                            .add_filter(crate::i18n::localize_str("macOS 磁盘镜像").as_ref(), &["dmg"])
                                             .pick_file()
                                         {
                                             if let Err(e) = apply_overwrite_update(&dmg) {
@@ -9403,7 +9403,7 @@ impl JunimoApp {
                                     }
                                     if pixel_button(ui, "导入 .app 应用包覆盖更新", PixelBtnStyle::Gold).clicked() {
                                         if let Some(app_pkg) = rfd::FileDialog::new()
-                                            .set_title("选择新版 JunimoBOX.app")
+                                            .set_title(crate::i18n::localize_str("选择新版 JunimoBOX.app").as_ref())
                                             .pick_folder()
                                         {
                                             if let Err(e) = apply_overwrite_update(&app_pkg) {
@@ -9416,7 +9416,7 @@ impl JunimoApp {
                                 {
                                     if pixel_button(ui, "导入 .AppImage 覆盖更新", PixelBtnStyle::Green).clicked() {
                                         if let Some(img) = rfd::FileDialog::new()
-                                            .set_title("选择新版 JunimoBOX (.AppImage)")
+                                            .set_title(crate::i18n::localize_str("选择新版 JunimoBOX (.AppImage)").as_ref())
                                             .add_filter("Linux AppImage", &["AppImage", "appimage"])
                                             .pick_file()
                                         {
@@ -9427,8 +9427,8 @@ impl JunimoApp {
                                     }
                                     if pixel_button(ui, "导入 .tar.gz 压缩包覆盖更新", PixelBtnStyle::Gold).clicked() {
                                         if let Some(tgz) = rfd::FileDialog::new()
-                                            .set_title("选择新版 JunimoBOX (.tar.gz)")
-                                            .add_filter("Linux 压缩包", &["gz", "tgz"])
+                                            .set_title(crate::i18n::localize_str("选择新版 JunimoBOX (.tar.gz)").as_ref())
+                                            .add_filter(crate::i18n::localize_str("Linux 压缩包").as_ref(), &["gz", "tgz"])
                                             .pick_file()
                                         {
                                             if let Err(e) = apply_overwrite_update(&tgz) {
@@ -11093,7 +11093,7 @@ impl JunimoApp {
                     ui.horizontal(|ui| {
                         if pixel_button(ui, "选择默认保存目录…", PixelBtnStyle::Green).clicked() {
                             if let Some(dir) = rfd::FileDialog::new()
-                                .set_title("选择 JunimoBox 默认保存目录")
+                                .set_title(crate::i18n::localize_str("选择 JunimoBox 默认保存目录").as_ref())
                                 .pick_folder()
                             {
                                 self.config.default_save_dir = Some(dir);
@@ -11387,7 +11387,7 @@ impl JunimoApp {
                                     self.version_mgr_list = list_stored_versions(&mkey);
                                     if let Some(files) = rfd::FileDialog::new()
                                         .set_title(format!("选择 {mname} 的新版压缩包"))
-                                        .add_filter("Mod 压缩包", &["zip", "7z", "rar", "gz", "tgz", "xz", "tar"])
+                                        .add_filter(crate::i18n::localize_str("Mod 压缩包").as_ref(), &["zip", "7z", "rar", "gz", "tgz", "xz", "tar"])
                                         .pick_files()
                                     {
                                         self.install_paths(&files);
@@ -11977,7 +11977,7 @@ impl JunimoApp {
                     }
                     if pixel_chip_button(ui, "安装主题 (.zip)", PixelBtnStyle::Gold).clicked() {
                         if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("JunimoBox 主题包", &["zip"])
+                            .add_filter(crate::i18n::localize_str("JunimoBox 主题包").as_ref(), &["zip"])
                             .pick_file()
                         {
                             match install_theme_from_path(&path) {
@@ -12397,7 +12397,7 @@ impl JunimoApp {
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new("以下维基源触发 CF 防护：")
+                                RichText::new(crate::i18n::localize_str("以下维基源触发 CF 防护：").as_ref())
                                     .size(11.5)
                                     .color(BERRY_WARN),
                             );
@@ -12637,7 +12637,7 @@ impl JunimoApp {
                                 if self.wiki.current_variants.len() > 1 {
                                     ui.add_space(4.0);
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new("切换维基版本：").size(12.0).color(INK_MUTED));
+                                        ui.label(RichText::new(crate::i18n::localize_str("切换维基版本：").as_ref()).size(12.0).color(INK_MUTED));
                                         for v in &self.wiki.current_variants {
                                             let is_cur = v.source_id == page.source_id;
                                             if pixel_chip_button(
@@ -13365,7 +13365,7 @@ impl JunimoApp {
                     );
                     if sum.recovered_dirty_session {
                         ui.label(
-                            RichText::new("已自动从上次异常退出会话中恢复配置并完成安全回写")
+                            RichText::new(crate::i18n::localize_str("已自动从上次异常退出会话中恢复配置并完成安全回写").as_ref())
                                 .size(11.5)
                                 .color(JUNIMO_GREEN),
                         );
@@ -15216,7 +15216,7 @@ impl JunimoApp {
                     SyncProtocol::ICloud | SyncProtocol::OneDrive | SyncProtocol::GoogleDrive | SyncProtocol::SmbFolder
                 )
                     && pixel_chip_button(ui, "选择目录", PixelBtnStyle::Parchment).clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().set_title("选择云同步目录").pick_folder() {
+                        if let Some(dir) = rfd::FileDialog::new().set_title(crate::i18n::localize_str("选择云同步目录").as_ref()).pick_folder() {
                             self.config.cloud_sync.target_path_or_url = dir.display().to_string();
                             self.config.save();
                         }
@@ -15416,8 +15416,8 @@ impl JunimoApp {
                     }
                     if pixel_chip_button(ui, "给本地图片加 JunimoBox 边框", PixelBtnStyle::Parchment).clicked() {
                         if let Some(file) = rfd::FileDialog::new()
-                            .set_title("选择要添加 JunimoBox 边框的图片")
-                            .add_filter("图片", &["png", "jpg", "jpeg"])
+                            .set_title(crate::i18n::localize_str("选择要添加 JunimoBox 边框的图片").as_ref())
+                            .add_filter(crate::i18n::localize_str("图片").as_ref(), &["png", "jpg", "jpeg"])
                             .pick_file()
                         {
                             match frame_existing_screenshot_to(&file, "STARDEW SNAP", self.config.default_save_dir.as_deref()) {
@@ -15711,7 +15711,7 @@ impl JunimoApp {
                 });
                 ui.add_space(6.0);
                 if self.skin_preview_textures.is_empty() {
-                    ui.label(RichText::new("该 Mod 中未找到可解码的 PNG/XNB 贴图。").color(INK_MUTED));
+                    ui.label(RichText::new(crate::i18n::localize_str("该 Mod 中未找到可解码的 PNG/XNB 贴图。").as_ref()).color(INK_MUTED));
                 } else {
                     egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -16169,7 +16169,7 @@ impl JunimoApp {
                     if pixel_chip_button(ui, "导出蓝图 PNG", PixelBtnStyle::Gold).clicked() {
                         if let Some(save_to) = rfd::FileDialog::new()
                             .set_file_name("JunimoBox-Farm-Blueprint.png")
-                            .add_filter("PNG 图片", &["png"])
+                            .add_filter(crate::i18n::localize_str("PNG 图片").as_ref(), &["png"])
                             .save_file()
                         {
                             match self.farm_planner.export_blueprint_png(&save_to) {

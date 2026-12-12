@@ -224,8 +224,8 @@ impl JunimoApp {
 
     fn ob_import_backup(&mut self) {
         let Some(file) = rfd::FileDialog::new()
-            .set_title("选择 JunimoBOX 备份配置 (config.json)")
-            .add_filter("配置文件", &["json"])
+            .set_title(crate::i18n::localize_str("选择 JunimoBOX 备份配置 (config.json)").as_ref())
+            .add_filter(crate::i18n::localize_str("配置文件").as_ref(), &["json"])
             .pick_file()
         else {
             return;

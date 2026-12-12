@@ -1228,7 +1228,7 @@ impl JunimoApp {
                                             ui.add_space(6.0);
                                         }
                                     } else {
-                                        ui.label("本 FOMOD 仅包含必需组件，点击确认即可完成装配。");
+                                        ui.label(crate::i18n::localize_str("本 FOMOD 仅包含必需组件，点击确认即可完成装配。").as_ref());
                                     }
                                 });
                         },

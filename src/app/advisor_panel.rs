@@ -118,7 +118,7 @@ pub fn render_right_now_panel(
                     PixelBtnStyle::Gold
                 };
                 if pixel_chip_button(ui, lbl, style)
-                    .on_hover_text("切换伴生 Mod 实时同步或手动模拟推演")
+                    .on_hover_text(crate::i18n::localize_str("切换伴生 Mod 实时同步或手动模拟推演").as_ref())
                     .clicked()
                 {
                     state.follow_live = !state.follow_live;
@@ -133,7 +133,7 @@ pub fn render_right_now_panel(
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new("季节:").size(12.5).color(INK_MUTED));
+            ui.label(RichText::new(crate::i18n::localize_str("季节:").as_ref()).size(12.5).color(INK_MUTED));
             for s in GameSeason::ALL {
                 let selected = state.season == s;
                 let style = if selected {
@@ -147,7 +147,7 @@ pub fn render_right_now_panel(
             }
 
             ui.add_space(8.0);
-            ui.label(RichText::new("天气:").size(12.5).color(INK_MUTED));
+            ui.label(RichText::new(crate::i18n::localize_str("天气:").as_ref()).size(12.5).color(INK_MUTED));
             for w in WeatherReq::ALL {
                 let selected = state.weather == w;
                 let style = if selected {
@@ -251,12 +251,12 @@ fn render_fish_subtab(
         if toggle_switch(ui, state.only_uncaught_fish).clicked() {
             state.only_uncaught_fish = !state.only_uncaught_fish;
         }
-        ui.label(RichText::new("仅看未钓图鉴").size(12.5).color(INK_PRIMARY));
+        ui.label(RichText::new(crate::i18n::localize_str("仅看未钓图鉴").as_ref()).size(12.5).color(INK_PRIMARY));
 
         if toggle_switch(ui, state.only_bundle_fish).clicked() {
             state.only_bundle_fish = !state.only_bundle_fish;
         }
-        ui.label(RichText::new("仅看献祭急需").size(12.5).color(INK_PRIMARY));
+        ui.label(RichText::new(crate::i18n::localize_str("仅看献祭急需").as_ref()).size(12.5).color(INK_PRIMARY));
     });
 
     ui.add_space(8.0);
@@ -264,7 +264,7 @@ fn render_fish_subtab(
     if fish_rows.is_empty() {
         stardew_card(ui, PARCHMENT_CARD, WOOD_OUTLINE, |ui| {
             ui.label(
-                RichText::new("当前筛选条件下没有可钓鱼类，可以尝试放宽地点或天气条件。")
+                RichText::new(crate::i18n::localize_str("当前筛选条件下没有可钓鱼类，可以尝试放宽地点或天气条件。").as_ref())
                     .size(13.0)
                     .color(INK_MUTED),
             );
@@ -349,7 +349,7 @@ fn render_crop_countdown_subtab(
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new("肥料加速:").size(12.5).color(INK_MUTED));
+        ui.label(RichText::new(crate::i18n::localize_str("肥料加速:").as_ref()).size(12.5).color(INK_MUTED));
         for (pct, lbl) in [
             (0u32, "无肥料"),
             (10, "生长激素 -10%"),
@@ -369,12 +369,12 @@ fn render_crop_countdown_subtab(
         if toggle_switch(ui, state.agriculturist).clicked() {
             state.agriculturist = !state.agriculturist;
         }
-        ui.label(RichText::new("农业学家 (+10%)").size(12.5).color(INK_PRIMARY));
+        ui.label(RichText::new(crate::i18n::localize_str("农业学家 (+10%)").as_ref()).size(12.5).color(INK_PRIMARY));
 
         if toggle_switch(ui, state.hide_too_late_crops).clicked() {
             state.hide_too_late_crops = !state.hide_too_late_crops;
         }
-        ui.label(RichText::new("隐藏来不及的作物").size(12.5).color(INK_PRIMARY));
+        ui.label(RichText::new(crate::i18n::localize_str("隐藏来不及的作物").as_ref()).size(12.5).color(INK_PRIMARY));
     });
 
     ui.add_space(8.0);
@@ -382,7 +382,7 @@ fn render_crop_countdown_subtab(
     if crop_rows.is_empty() {
         stardew_card(ui, PARCHMENT_CARD, WOOD_OUTLINE, |ui| {
             ui.label(
-                RichText::new("当前日期下已没有可来得及收获的露天作物（可考虑温室或姜岛种植）。")
+                RichText::new(crate::i18n::localize_str("当前日期下已没有可来得及收获的露天作物（可考虑温室或姜岛种植）。").as_ref())
                     .size(13.0)
                     .color(INK_MUTED),
             );
@@ -567,7 +567,7 @@ pub fn render_shopping_list_panel(
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new("季节筛选:").size(12.5).color(INK_MUTED));
+        ui.label(RichText::new(crate::i18n::localize_str("季节筛选:").as_ref()).size(12.5).color(INK_MUTED));
         if pixel_chip_button(
             ui,
             "全部",
@@ -602,12 +602,12 @@ pub fn render_shopping_list_panel(
         if toggle_switch(ui, state.shopping.only_miss_wait_year).clicked() {
             state.shopping.only_miss_wait_year = !state.shopping.only_miss_wait_year;
         }
-        ui.label(RichText::new("只看错过等一年").size(12.5).color(BERRY_WARN));
+        ui.label(RichText::new(crate::i18n::localize_str("只看错过等一年").as_ref()).size(12.5).color(BERRY_WARN));
 
         if toggle_switch(ui, state.shopping.hide_checked).clicked() {
             state.shopping.hide_checked = !state.shopping.hide_checked;
         }
-        ui.label(RichText::new("隐藏已勾选").size(12.5).color(INK_PRIMARY));
+        ui.label(RichText::new(crate::i18n::localize_str("隐藏已勾选").as_ref()).size(12.5).color(INK_PRIMARY));
     });
 
     ui.add_space(8.0);
@@ -650,7 +650,7 @@ pub fn render_shopping_list_panel(
     if filtered.is_empty() {
         stardew_card(ui, PARCHMENT_CARD, WOOD_OUTLINE, |ui| {
             ui.label(
-                RichText::new("当前筛选条件下没有待办物品。")
+                RichText::new(crate::i18n::localize_str("当前筛选条件下没有待办物品。").as_ref())
                     .size(13.0)
                     .color(INK_MUTED),
             );

@@ -1308,7 +1308,7 @@ impl JunimoApp {
                         }
                     }
 
-                    ui.add(egui::DragValue::new(&mut self.afk_target_minutes).range(1..=600).suffix(" 分"));
+                    ui.add(egui::DragValue::new(&mut self.afk_target_minutes).range(1..=600).suffix(crate::i18n::localize_str(" 分").as_ref()));
 
                     if afk_inner.width() >= 340.0 {
                         for preset in [60u32, 30, 15] {
