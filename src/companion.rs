@@ -1515,8 +1515,11 @@ pub fn install_companion_to_game_dir(
     fs::create_dir_all(&dst).map_err(|e| format!("创建伴生模组目录失败: {e}"))?;
 
     let src = locate_companion_source_dir();
-    let has_dll = src.as_ref().is_some_and(|d| d.join(COMPANION_DLL).is_file());
-    let chosen_src = if has_dll {
+    let has_fresh_dll = src.as_ref().is_some_and(|d| {
+        let dll = d.join(COMPANION_DLL);
+        dll.is_file() && companion_dll_supports_latest(&dll)
+    });
+    let chosen_src = if has_fresh_dll {
         src
     } else {
         try_build_companion_on_demand(game_dir).or(src)
@@ -1559,11 +1562,20 @@ pub fn ensure_companion_in_profile(
     // Refresh the game-folder copy whenever it is missing, lacks the DLL, or differs from the
     // DLL bundled with this JunimoBox build (an older install must never shadow a newer one).
     let bundled = locate_companion_source_dir().filter(|d| d.join(COMPANION_DLL).is_file());
+    let installed_dll = game_companion.join(COMPANION_DLL);
+    let installed_ver = read_installed_companion_version(&game_companion);
+    let version_mismatch = installed_ver.as_deref() != Some(COMPANION_VERSION);
+    let missing_features = !companion_dll_supports_latest(&installed_dll);
     let stale = match &bundled {
-        Some(src) => companion_dll_differs(&src.join(COMPANION_DLL), &game_companion.join(COMPANION_DLL)),
+        Some(src) => companion_dll_differs(&src.join(COMPANION_DLL), &installed_dll),
         None => false,
     };
-    if !game_companion.join("manifest.json").is_file() || !game_companion.join(COMPANION_DLL).is_file() || stale {
+    if !game_companion.join("manifest.json").is_file()
+        || !installed_dll.is_file()
+        || version_mismatch
+        || missing_features
+        || stale
+    {
         install_companion_to_game_dir(game_dir, mode)?;
     }
     if !game_companion.join(COMPANION_DLL).is_file() {
@@ -1598,6 +1610,68 @@ pub fn ensure_companion_in_profile(
 }
 
 const COMPANION_DLL: &str = "JunimoBox.Companion.dll";
+
+/// Required gateway capabilities verified during launch handshake self-check.
+pub const REQUIRED_COMPANION_CAPABILITIES: &[&str] = &[
+    "livephoto",
+    "gmcm",
+    "hud",
+    "quick_sleep_exit",
+    "god",
+];
+
+/// Fast UTF-16LE marker scan inside a compiled .NET DLL to verify it actually contains
+/// the latest routes (e.g. `/v1/livephoto/start` and `/v1/handshake`) rather than a stale build.
+pub fn companion_dll_supports_latest(dll_path: &Path) -> bool {
+    let Ok(bytes) = fs::read(dll_path) else {
+        return false;
+    };
+    contains_utf16le_ascii(&bytes, "/v1/livephoto/start")
+        && contains_utf16le_ascii(&bytes, "/v1/handshake")
+}
+
+fn contains_utf16le_ascii(haystack: &[u8], ascii_needle: &str) -> bool {
+    let needle: Vec<u8> = ascii_needle.bytes().flat_map(|b| [b, 0u8]).collect();
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle.as_slice())
+}
+
+pub fn read_installed_companion_version(companion_dir: &Path) -> Option<String> {
+    let raw = fs::read_to_string(companion_dir.join("manifest.json")).ok()?;
+    let v: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    v.get("Version").and_then(|x| x.as_str()).map(|s| s.trim().to_string())
+}
+
+/// Silently checks the installed Companion Mod version & DLL capability markers on startup
+/// and updates in place if missing, outdated, or mismatched. Returns `Ok(true)` if updated.
+pub fn silent_sync_companion_if_outdated(
+    game_dir: &Path,
+    enabled: bool,
+    mode: Option<ConfigBridgeMode>,
+) -> Result<bool, String> {
+    if !enabled {
+        return Ok(false);
+    }
+    let dst = game_dir.join("Mods").join(COMPANION_MOD_FOLDER);
+    let dll = dst.join(COMPANION_DLL);
+    let ver = read_installed_companion_version(&dst);
+    let bundled = locate_companion_source_dir().filter(|d| d.join(COMPANION_DLL).is_file());
+    let dll_diff = bundled
+        .as_ref()
+        .is_some_and(|src| companion_dll_differs(&src.join(COMPANION_DLL), &dll));
+    let needs_update = !dst.join("manifest.json").is_file()
+        || !dll.is_file()
+        || ver.as_deref() != Some(COMPANION_VERSION)
+        || !companion_dll_supports_latest(&dll)
+        || dll_diff;
+    if needs_update {
+        install_companion_to_game_dir(game_dir, mode)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
 
 /// True when `installed` is missing or its bytes differ from the `bundled` DLL.
 fn companion_dll_differs(bundled: &Path, installed: &Path) -> bool {
@@ -1741,8 +1815,30 @@ pub fn inspect_companion_status(game_dir: Option<&Path>) -> CompanionInstallStat
 
 // ==================== Single-Channel Unified Gateway Client + Push Receiver ====================
 
+#[derive(Debug, Clone, Default)]
+pub struct CompanionHandshakeState {
+    pub completed: bool,
+    pub mod_version: String,
+    pub protocol_version: u32,
+    pub capabilities: Vec<String>,
+    pub missing_capabilities: Vec<String>,
+    pub version_mismatch: bool,
+    pub latency_ms: u32,
+}
+
+impl CompanionHandshakeState {
+    pub fn supports(&self, cap: &str) -> bool {
+        self.capabilities.iter().any(|c| c.eq_ignore_ascii_case(cap))
+    }
+
+    pub fn is_healthy_for_current(&self) -> bool {
+        self.completed && !self.version_mismatch && self.missing_capabilities.is_empty()
+    }
+}
+
 pub enum GatewayRequest {
     PollState { since_seq: u64 },
+    Handshake,
     TestConnection,
     ApplyGodEdit(Box<GodEditPayload>),
     GiveItem(GiveItemPayload),
@@ -1769,6 +1865,7 @@ pub enum CompanionEvent {
         latency_ms: u32,
     },
     Disconnected,
+    HandshakeDone(CompanionHandshakeState),
     TestResult(Result<String, String>),
     GodEditDone(Result<String, String>),
     GiveItemDone(Result<String, String>),
@@ -1798,6 +1895,7 @@ pub struct CompanionGatewayClient {
     pub last_poll_at: Instant,
     pub live_state: Option<RawGameState>,
     pub last_cached_seq: u64,
+    pub handshake: CompanionHandshakeState,
 }
 
 impl CompanionGatewayClient {
@@ -1826,6 +1924,56 @@ impl CompanionGatewayClient {
 
             while let Ok(req) = req_rx.recv() {
                 match req {
+                    GatewayRequest::Handshake => {
+                        let t0 = Instant::now();
+                        let resp = agent
+                            .get(&format!("{COMPANION_GATEWAY_BASE}/v1/handshake"))
+                            .call()
+                            .or_else(|_| agent.get(&format!("{COMPANION_GATEWAY_BASE}/v1/health")).call());
+                        if let Ok(r) = resp {
+                            let ms = t0.elapsed().as_millis().min(9999) as u32;
+                            let v: Value = r.into_json().unwrap_or(Value::Null);
+                            let mod_ver = v
+                                .get("modVersion")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("unknown")
+                                .to_string();
+                            let proto = v
+                                .get("protocolVersion")
+                                .and_then(|x| x.as_u64())
+                                .unwrap_or(1) as u32;
+                            let mut caps: Vec<String> = v
+                                .get("capabilities")
+                                .and_then(|x| x.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if caps.is_empty() {
+                                caps.extend(["health", "state", "gmcm", "hud", "god"].iter().map(|s| s.to_string()));
+                                if agent.get(&format!("{COMPANION_GATEWAY_BASE}/v1/livephoto/status")).call().is_ok() {
+                                    caps.push("livephoto".to_string());
+                                }
+                            }
+                            let missing: Vec<String> = REQUIRED_COMPANION_CAPABILITIES
+                                .iter()
+                                .filter(|req_cap| !caps.iter().any(|c| c.eq_ignore_ascii_case(req_cap)))
+                                .map(|s| s.to_string())
+                                .collect();
+                            let version_mismatch = mod_ver != COMPANION_VERSION || !missing.is_empty();
+                            let _ = evt_tx.send(CompanionEvent::HandshakeDone(CompanionHandshakeState {
+                                completed: true,
+                                mod_version: mod_ver,
+                                protocol_version: proto,
+                                capabilities: caps,
+                                missing_capabilities: missing,
+                                version_mismatch,
+                                latency_ms: ms,
+                            }));
+                        }
+                    }
                     GatewayRequest::TestConnection => {
                         let t0 = Instant::now();
                         match agent.get(&format!("{COMPANION_GATEWAY_BASE}/v1/health")).call() {
@@ -2045,7 +2193,16 @@ impl CompanionGatewayClient {
                         let res = agent
                             .post(&format!("{COMPANION_GATEWAY_BASE}/v1/livephoto/start"))
                             .send_json(serde_json::to_value(&req).unwrap_or(Value::Null))
-                            .map_err(|e| format!("启动 Live Photo 失败: {e}"))
+                            .map_err(|e| match e {
+                                ureq::Error::Status(404, _) => {
+                                    let _ = evt_tx.send(CompanionEvent::CommandNeedsRepair {
+                                        command: "livephoto/start".to_string(),
+                                        detail: "HTTP 404（运行中的伴生 MOD 版本过旧，缺少 Live Photo 接口）".to_string(),
+                                    });
+                                    "当前运行中的伴生 MOD 版本过旧，尚不支持 Live Photo；已在后台自动更新伴生 MOD，重启游戏即可使用。".to_string()
+                                }
+                                other => format!("启动 Live Photo 失败: {other}"),
+                            })
                             .and_then(|r| {
                                 let v: Value = r.into_json().unwrap_or(Value::Null);
                                 if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
@@ -2121,6 +2278,7 @@ impl CompanionGatewayClient {
             last_poll_at: Instant::now() - Duration::from_secs(5),
             live_state: None,
             last_cached_seq: 0,
+            handshake: CompanionHandshakeState::default(),
         }
     }
 
@@ -2191,8 +2349,13 @@ impl CompanionGatewayClient {
         let _ = self.req_tx.send(GatewayRequest::PollState { since_seq: 0 });
     }
 
+    pub fn request_handshake(&self) {
+        let _ = self.req_tx.send(GatewayRequest::Handshake);
+    }
+
     pub fn test_connection(&mut self) {
         self.last_poll_at = Instant::now();
+        let _ = self.req_tx.send(GatewayRequest::Handshake);
         let _ = self.req_tx.send(GatewayRequest::TestConnection);
     }
 
@@ -2287,6 +2450,10 @@ impl CompanionGatewayClient {
                 }
                 CompanionEvent::Disconnected => {
                     self.connected = false;
+                    self.handshake = CompanionHandshakeState::default();
+                }
+                CompanionEvent::HandshakeDone(ref hs) => {
+                    self.handshake = hs.clone();
                 }
                 _ => {}
             }

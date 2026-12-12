@@ -16,7 +16,7 @@ use crate::cp_preview::load_cp_skin_previews;
 use crate::diagnostics::{all_preset_bug_solutions, export_full_error_report, match_bug_solution, BugFixAction, BugSolution};
 use crate::macos_menu::{drain_menu_actions, install_native_macos_menu, switch_to_english_ime, MenuAction};
 use crate::companion::{
-    companion_cache_dir, diagnose_companion, ensure_companion_in_profile, inspect_companion_status,
+    companion_cache_dir, diagnose_companion, ensure_companion_in_profile, inspect_companion_status, silent_sync_companion_if_outdated, COMPANION_VERSION,
     locate_companion_source_dir, CompanionDiagnosis, CompanionFacts, COMPANION_MOD_FOLDER,
     install_companion_to_game_dir, load_all_cached_states, save_cached_state,
     uninstall_companion_from_game_dir, STANDALONE_CONFIG_MENU_ID, STANDALONE_CONFIG_MENU_NEXUS_ID, CacheFreshness, CachedCompanionRecord, CompanionEvent,
@@ -1084,9 +1084,10 @@ impl JunimoApp {
         };
         if app.config.enable_companion_mod {
             if let Some(gd) = app.paths.game_dir.clone() {
-                if matches!(inspect_companion_status(Some(&gd)), CompanionInstallStatus::NotInstalled { .. }) {
-                    let _ = install_companion_to_game_dir(&gd, app.config.config_bridge_mode);
-                }
+                let mode = app.config.config_bridge_mode;
+                std::thread::spawn(move || {
+                    let _ = silent_sync_companion_if_outdated(&gd, true, mode);
+                });
             }
         }
         app.refresh_companion_status_and_cache();
@@ -2853,6 +2854,9 @@ impl JunimoApp {
         for evt in comp_events {
             match evt {
                 CompanionEvent::StateUpdated { state, .. } => {
+                    if !self.companion.handshake.completed {
+                        self.companion.request_handshake();
+                    }
                     if state.is_loaded && !state.save_folder.is_empty() {
                         if state.snapshot_seq != self.companion.last_cached_seq {
                             self.companion.last_cached_seq = state.snapshot_seq;
@@ -2905,6 +2909,35 @@ impl JunimoApp {
                     self.gmcm_connected = false;
                     self.live_god_synced_once = false;
                     self.notifications.reset();
+                }
+                CompanionEvent::HandshakeDone(hs) => {
+                    if hs.is_healthy_for_current() {
+                        self.push_console_line(&format!(
+                            "[JunimoBox] 伴生 Mod 握手自检通过：v{}（协议 v{} · {}ms · 已确认 {} 项能力）",
+                            hs.mod_version,
+                            hs.protocol_version,
+                            hs.latency_ms,
+                            hs.capabilities.len()
+                        ));
+                    } else {
+                        let missing = if hs.missing_capabilities.is_empty() {
+                            "版本号不一致".to_string()
+                        } else {
+                            format!("缺少能力: {}", hs.missing_capabilities.join(", "))
+                        };
+                        self.push_console_line(&format!(
+                            "[JunimoBox] 伴生 Mod 握手自检发现版本不匹配：游戏端 v{}（预期 v{}，{}），正在后台静默更新…",
+                            hs.mod_version, COMPANION_VERSION, missing
+                        ));
+                        if self.config.enable_companion_mod {
+                            if let Some(gd) = self.paths.game_dir.clone() {
+                                let mode = self.config.config_bridge_mode;
+                                std::thread::spawn(move || {
+                                    let _ = silent_sync_companion_if_outdated(&gd, true, mode);
+                                });
+                            }
+                        }
+                    }
                 }
                 CompanionEvent::GodEditDone(res) => match res {
                     Ok(msg) => self.set_status(msg, false),
@@ -3017,7 +3050,11 @@ impl JunimoApp {
                         self.show_important_notice("伴生 Mod 连接检测", reason, true);
                     }
                 }
-                CompanionEvent::PollUnchanged { .. } => {}
+                CompanionEvent::PollUnchanged { .. } => {
+                    if self.companion.connected && !self.companion.handshake.completed {
+                        self.companion.request_handshake();
+                    }
+                }
             }
         }
         if (self.companion.connected || self.smapi_proc.is_some() || self.mod_settings_dir.is_some())

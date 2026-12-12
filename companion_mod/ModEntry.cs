@@ -36,7 +36,13 @@ namespace JunimoBox.Companion
     public sealed class ModEntry : Mod
     {
         private const int GatewayPort = 24649;
-        private const string ModVersion = "3.8.0";
+        private const string ModVersion = "3.9.0";
+        private const int GatewayProtocolVersion = 2;
+        private static readonly string[] SupportedCapabilities =
+        {
+            "health", "handshake", "state", "subscribe", "gmcm",
+            "god", "command", "screenshot", "livephoto", "quick_sleep_exit", "hud"
+        };
         private static readonly int[] SkillXpThresholds = { 0, 100, 380, 770, 1300, 2150, 3300, 4800, 6900, 10000, 15000 };
 
         private readonly GmcmBridgeApi _gmcm = new();
@@ -1691,14 +1697,16 @@ namespace JunimoBox.Companion
                 var method = ctx.Request.HttpMethod;
                 var path = ctx.Request.Url?.AbsolutePath ?? "/";
 
-                // 1. Fast Health Check
-                if (method == "GET" && path == "/v1/health")
+                // 1. Fast Health Check & Capability Handshake
+                if (method == "GET" && (path == "/v1/health" || path == "/v1/handshake"))
                 {
                     WriteJson(ctx.Response, 200, new
                     {
                         ok = true,
-                        protocolVersion = 1,
+                        protocolVersion = GatewayProtocolVersion,
                         modVersion = ModVersion,
+                        capabilities = SupportedCapabilities,
+                        configMode = _configMode,
                         saveLoaded = Context.IsWorldReady,
                         saveFolder = Constants.SaveFolderName ?? "",
                         snapshotSeq = Volatile.Read(ref _snapshotSeq),
