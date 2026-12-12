@@ -14205,7 +14205,7 @@ impl JunimoApp {
             ui,
             PixelIcon::Stardrop,
             "祝尼魔进度中心",
-            "自动监听本地存档 · 1.6 完美度与精通 · 农场产值精算师 · 未来运势与矿层预报",
+            "自动监听本地存档 · 1.6 完美度与精通 · 爷爷评价 · 农场产值精算师",
             |ui| {
                 if pixel_button(ui, "重新扫描存档", PixelBtnStyle::Gold).clicked() {
                     do_refresh = true;
@@ -14297,11 +14297,13 @@ impl JunimoApp {
                 // Sub-tabs
                 stardew_panel(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        if self.checkup_sub_tab > 2 {
+                            self.checkup_sub_tab = 0;
+                        }
                         for (idx, lbl) in [
                             (0, "100% 完美度与 1.6 精通"),
                             (1, "爷爷评价拆解"),
                             (2, "农场产值与加工精算师"),
-                            (3, "未来运势与矿层预报"),
                         ] {
                             let st = if self.checkup_sub_tab == idx { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment };
                             if pixel_button(ui, lbl, st).clicked() {
@@ -14378,57 +14380,6 @@ impl JunimoApp {
                                     });
                                 });
                                 ui.add_space(4.0);
-                            }
-                        }
-                        3 => {
-                            if let Some(pred) = &self.predictor_report {
-                                stardew_card(ui, CREAM_CARD, JUNIMO_GREEN, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        pixel_badge(ui, &format!("游戏种子 Seed: {}", pred.game_seed), JUNIMO_SOFT, JUNIMO_LO);
-                                        pixel_badge(ui, &format!("已游玩 {} 天", pred.current_days_played), HONEY_SOFT, WOOD_DARK);
-                                        ui.label(RichText::new(i18n::localize_str("基于存档 uniqueIDForThisGame 的确定性未来 14 天预报").as_ref()).size(12.0).color(INK_MUTED));
-                                    });
-                                });
-                                ui.add_space(6.0);
-                                for day in &pred.upcoming_days {
-                                    let lc = match day.luck_tier {
-                                        4 => JUNIMO_GREEN,
-                                        3 => Color32::from_rgb(66, 138, 66),
-                                        2 => WOOD_DARK,
-                                        1 => Color32::from_rgb(184, 96, 36),
-                                        _ => BERRY_WARN,
-                                    };
-                                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            pixel_bold_label(
-                                                ui,
-                                                &format!("第{}年 {}月{}日 ({})", day.year, day.season_cn, day.day, day.weekday_cn),
-                                                13.0,
-                                                INK_PRIMARY,
-                                            );
-                                            pixel_badge(
-                                                ui,
-                                                &format!("{} ({:+.1}%)", day.luck_label, day.daily_luck * 100.0),
-                                                PARCHMENT_BG,
-                                                lc,
-                                            );
-                                            if !day.mushroom_floors.is_empty() {
-                                                let mf: Vec<String> = day.mushroom_floors.iter().map(|l| format!("{l}层")).collect();
-                                                pixel_badge(ui, &format!("蘑菇层: {}", mf.join("/")), JUNIMO_SOFT, JUNIMO_LO);
-                                            }
-                                            if !day.infested_floors.is_empty() {
-                                                let inf: Vec<String> = day.infested_floors.iter().map(|l| format!("{l}层")).collect();
-                                                pixel_badge(ui, &format!("怪物层: {}", inf.join("/")), BERRY_SOFT, BERRY_LO);
-                                            }
-                                            if !day.special_note.is_empty() {
-                                                ui.label(RichText::new(&day.special_note).size(11.5).color(INK_MUTED));
-                                            }
-                                        });
-                                    });
-                                    ui.add_space(4.0);
-                                }
-                            } else {
-                                ui.label(RichText::new(i18n::localize_str("正在读取存档游戏种子，请点击右上角「重新扫描存档」。").as_ref()).size(12.5).color(INK_MUTED));
                             }
                         }
                         _ => {

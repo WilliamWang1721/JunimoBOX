@@ -216,35 +216,12 @@ pub fn render_right_now_panel(
         .filter(|r| r.status != PlantUrgency::TooLate)
         .count();
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let fish_lbl = format!("此刻可钓 ({})", fish_rows.len());
-        if pixel_button(
-            ui,
-            &fish_lbl,
-            if state.right_now_sub_tab == 0 {
-                PixelBtnStyle::Green
-            } else {
-                PixelBtnStyle::Parchment
-            },
-        )
-        .clicked()
-        {
-            state.right_now_sub_tab = 0;
-        }
-        let crop_lbl = format!("作物倒计时 ({plantable_crops} 种可种)");
-        if pixel_button(
-            ui,
-            &crop_lbl,
-            if state.right_now_sub_tab == 1 {
-                PixelBtnStyle::Green
-            } else {
-                PixelBtnStyle::Parchment
-            },
-        )
-        .clicked()
-        {
-            state.right_now_sub_tab = 1;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if state.right_now_sub_tab == 0 {
+            pixel_badge(ui, &format!("当前可钓 {} 种鱼类", fish_rows.len()), JUNIMO_SOFT, JUNIMO_GREEN);
+        } else {
+            pixel_badge(ui, &format!("本季可种 {} 种作物", plantable_crops), JUNIMO_SOFT, JUNIMO_GREEN);
         }
     });
 

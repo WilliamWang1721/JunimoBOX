@@ -91,6 +91,7 @@ impl JunimoApp {
                     Some(raw.geodes.total_cracked.max(0) as u32),
                 );
                 self.predictor_panel.active_tab = predictor_panel::PredictorSubTab::Geodes;
+                self.predictor_panel.follow_live = true;
                 self.view = ActiveView::Predictor;
                 self.view_switched_at = Instant::now();
             }
@@ -314,10 +315,11 @@ impl JunimoApp {
             None => format!("{} +{}", i18n::localize_str("运气加成"), raw.luck_level),
         };
         let r = kpi_tile(ui, cols[1], luck_color, "今日运势", &d.luck_percent_label, luck_color, d.luck_label, &tomorrow, true)
-            .on_hover_text(i18n::localize_str("查看未来 14 天运势预测"));
+            .on_hover_text(i18n::localize_str("前往「运势与预测」查看未来每日运势与矿层预报"));
         if r.clicked() {
-            self.view = ActiveView::Checkup;
-            self.checkup_sub_tab = 3;
+            self.predictor_panel.active_tab = predictor_panel::PredictorSubTab::Daily;
+            self.predictor_panel.follow_live = true;
+            self.view = ActiveView::Predictor;
             self.view_switched_at = Instant::now();
         }
 

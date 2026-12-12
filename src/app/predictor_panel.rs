@@ -35,7 +35,7 @@ impl PredictorSubTab {
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::Daily => "每日运势",
+            Self::Daily => "运势与矿层",
             Self::Geodes => "晶球开箱",
             Self::Cart => "旅行货车",
             Self::NightEvents => "夜间事件",
@@ -70,6 +70,7 @@ pub struct PredictorPanelState {
     pub lookahead_days: u32,
     pub geode_count: u32,
     pub daily_luck_override: f64,
+    pub follow_live: bool,
 
     seed_input: String,
     cache_key: Option<PredictorCacheKey>,
@@ -96,6 +97,7 @@ impl Default for PredictorPanelState {
             lookahead_days: 56,
             geode_count: 30,
             daily_luck_override: 0.0,
+            follow_live: true,
             seed_input: default_seed.to_string(),
             cache_key: None,
             cached_daily: Vec::new(),
@@ -207,25 +209,51 @@ pub fn render_predictor_panel(
 ) {
     let has_live = live_seed.is_some() || live_days_played.is_some() || live_geodes_cracked.is_some();
 
+    if has_live && state.follow_live {
+        let mut changed = false;
+        if let Some(seed) = live_seed {
+            if state.game_seed != seed {
+                state.game_seed = seed;
+                state.seed_input = seed.to_string();
+                changed = true;
+            }
+        }
+        if let Some(days) = live_days_played {
+            let d = days.max(1);
+            if state.days_played != d {
+                state.days_played = d;
+                changed = true;
+            }
+        }
+        if let Some(cracked) = live_geodes_cracked {
+            if state.geodes_cracked != cracked {
+                state.geodes_cracked = cracked;
+                changed = true;
+            }
+        }
+        if changed {
+            state.invalidate_cache();
+        }
+    }
+
     page_header_banner(
         ui,
         PixelIcon::Sparkle,
-        "存档种子预测器",
-        "星露谷 1.6 确定性 RNG 预测 · 运势 · 晶球开箱 · 猪车商品 · 夜间事件 · 垃圾桶",
+        "运势与种子预测",
+        "自动同步当前存档 · 每日运势与矿层预报 · 晶球开箱 · 旅行货车 · 夜间事件 · 垃圾桶",
         |ui| {
-            let btn_style = if has_live {
-                PixelBtnStyle::Gold
-            } else {
-                PixelBtnStyle::Parchment
-            };
-            let resp = pixel_button(ui, "同步当前存档", btn_style);
-            if resp.clicked() {
-                if has_live {
+            if has_live {
+                let (lbl, btn_style) = if state.follow_live {
+                    ("已同步当前存档", PixelBtnStyle::Green)
+                } else {
+                    ("恢复同步存档", PixelBtnStyle::Gold)
+                };
+                if pixel_button(ui, lbl, btn_style).clicked() {
+                    state.follow_live = true;
                     state.sync_from_live(live_seed, live_days_played, live_geodes_cracked);
                 }
-            }
-            if !has_live {
-                resp.on_hover_text("未检测到实时存档，可手动输入种子与天数进行预测");
+            } else {
+                pixel_badge(ui, "离线推演模式", HONEY_SOFT, GOLD_LO);
             }
         },
     );
@@ -243,6 +271,7 @@ pub fn render_predictor_panel(
             if seed_edit.changed() {
                 if let Ok(parsed) = state.seed_input.trim().parse::<i64>() {
                     state.game_seed = parsed;
+                    state.follow_live = false;
                     state.invalidate_cache();
                 }
             }
@@ -256,6 +285,7 @@ pub fn render_predictor_panel(
                 )
                 .changed()
             {
+                state.follow_live = false;
                 state.invalidate_cache();
             }
 
@@ -271,6 +301,7 @@ pub fn render_predictor_panel(
                 )
                 .changed()
             {
+                state.follow_live = false;
                 state.invalidate_cache();
             }
 

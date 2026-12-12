@@ -12,25 +12,27 @@ use egui::{Align2, FontFamily, FontId, Pos2, Rect, Sense};
 impl JunimoApp {
     /// 「农场看板」: live companion dashboard + offline save checkup in one place.
     pub(super) fn render_farm_board(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Normalize legacy ShoppingList view into unified 「今日助手」 tab (sub-tab 2).
+        if self.view == ActiveView::ShoppingList {
+            self.advisor.right_now_sub_tab = 2;
+            self.view = ActiveView::RightNow;
+        }
         let tabs = [
-            (PixelIcon::Calendar, "实时看板", "工具升级、晶球、特殊订单与实时数据"),
-            (PixelIcon::Parsnip, "此刻可做", "此刻可钓鱼类与作物种植倒计时"),
-            (PixelIcon::Scroll, "购物清单", "献祭与完美度统一可勾选清单"),
-            (PixelIcon::Heart, "存档体检", "完美度、爷爷评价与收益精算"),
-            (PixelIcon::Sparkle, "种子预测", "运势、晶球序列、货车、夜间事件与垃圾桶"),
+            (PixelIcon::Calendar, "实时看板", "今日运势、农活、晶球与实时状态"),
+            (PixelIcon::Parsnip, "今日助手", "此刻可钓、作物倒计时与献祭购物清单"),
+            (PixelIcon::Heart, "存档体检", "完美度、1.6 精通、爷爷评价与产值精算"),
+            (PixelIcon::Sparkle, "运势与预测", "每日运势与矿层预报、晶球、货车与事件"),
         ];
         let active = match self.view {
-            ActiveView::RightNow => 1,
-            ActiveView::ShoppingList => 2,
-            ActiveView::Checkup => 3,
-            ActiveView::Predictor => 4,
+            ActiveView::RightNow | ActiveView::ShoppingList => 1,
+            ActiveView::Checkup => 2,
+            ActiveView::Predictor => 3,
             _ => 0,
         };
         if let Some(i) = folder_tabs(ui, &tabs, active) {
             let v = [
                 ActiveView::Dashboard,
                 ActiveView::RightNow,
-                ActiveView::ShoppingList,
                 ActiveView::Checkup,
                 ActiveView::Predictor,
             ][i];
@@ -40,8 +42,7 @@ impl JunimoApp {
             }
         }
         match self.view {
-            ActiveView::RightNow => self.render_right_now_view(ui),
-            ActiveView::ShoppingList => self.render_shopping_list_view(ui),
+            ActiveView::RightNow | ActiveView::ShoppingList => self.render_today_assistant_view(ui),
             ActiveView::Checkup => self.render_checkup_view(ui),
             ActiveView::Predictor => self.render_predictor_view(ui),
             _ => self.render_dashboard_view(ui, ctx),
@@ -60,6 +61,32 @@ impl JunimoApp {
                 .or_else(|| self.cached_dashboards.first())
                 .map(|(rec, _)| &rec.state);
             (false, pick)
+        }
+    }
+
+    fn render_today_assistant_view(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (idx, lbl) in [
+                (0usize, "此刻可钓"),
+                (1usize, "作物倒计时"),
+                (2usize, "献祭与购物清单"),
+            ] {
+                let st = if self.advisor.right_now_sub_tab == idx {
+                    PixelBtnStyle::Green
+                } else {
+                    PixelBtnStyle::Parchment
+                };
+                if pixel_button(ui, lbl, st).clicked() {
+                    self.advisor.right_now_sub_tab = idx;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        if self.advisor.right_now_sub_tab == 2 {
+            self.render_shopping_list_view(ui);
+        } else {
+            self.render_right_now_view(ui);
         }
     }
 
