@@ -101,6 +101,7 @@ pub fn render_right_now_panel(
 
     // 顶部情境控制栏：实时同步 / 离线模拟
     stardew_panel(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             draw_pixel_icon(ui, PixelIcon::Calendar, 2.0);
             pixel_bold_label(ui, "当前游戏情境", 15.0, INK_PRIMARY);
