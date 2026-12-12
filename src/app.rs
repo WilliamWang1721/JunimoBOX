@@ -93,7 +93,7 @@ use crate::theme::{
     draw_pixel_junimo, metro_tile, metro_tile_interactive, stardew_mod_card_interactive, PARCHMENT_INPUT, page_header_banner, paint_desk_pattern, paint_sidebar_wood_grain,
     paint_pixel_check, paint_pixel_flag, pixel_badge, pixel_bold_label, pixel_button, pixel_button_sized, pixel_checkbox, pixel_chip_button,
     pixel_perf_bars, pixel_pie_chart, pixel_progress_bar, format_gold_compact, pixel_search_box, truncate_ellipsis,
-    show_pixel_toast_at, notched_fill, pixel_box, wood_frame, PixelShapes, GOLD_COIN, WOOD_OUTLINE, sidebar_calendar_hud, sidebar_garden_strip, sidebar_pixel_tab_with_icon, stardew_card, stardew_gold_coin_bar,
+    show_pixel_toast_at, notched_fill, pixel_box, wood_frame, PixelShapes, GOLD_COIN, WOOD_OUTLINE, sidebar_quick_search_bar, paint_custom_shortcut_badge_right, sidebar_garden_strip, sidebar_pixel_tab_with_icon, stardew_card, stardew_gold_coin_bar,
     stardew_hero_button, stardew_panel, stardew_stage_flowchart, toggle_switch, PixelBtnStyle, BERRY_SOFT, BERRY_WARN,
     DESK_BG, GOLD_COIN as HONEY_GOLD, HONEY_SOFT, INK_MUTED, INK_PRIMARY, JUNIMO_GREEN, JUNIMO_LO, BERRY_LO,
     JUNIMO_SOFT, PARCHMENT_BG, PARCHMENT_CARD as CREAM_CARD, PARCHMENT_DIM, PARCHMENT_HI,
@@ -654,6 +654,8 @@ pub struct JunimoApp {
     live_photo_custom_android: bool,
     live_photo_custom_mp4: bool,
     live_photo_custom_caption: String,
+    show_live_photo_settings_modal: bool,
+    show_notify_settings_modal: bool,
 }
 
 /// Unified modal backdrop helper: paints a dimmed overlay that closes on Esc or outside click.
@@ -1085,6 +1087,8 @@ impl JunimoApp {
             live_photo_custom_android: true,
             live_photo_custom_mp4: true,
             live_photo_custom_caption: String::new(),
+            show_live_photo_settings_modal: false,
+            show_notify_settings_modal: false,
         };
         if app.config.enable_companion_mod {
             if let Some(gd) = app.paths.game_dir.clone() {
@@ -4078,40 +4082,28 @@ impl eframe::App for JunimoApp {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 pixel_bold_label(ui, crate::i18n::tr("祝尼魔盒子", "祝尼魔盒子", "JunimoBOX"), 16.5, PARCHMENT_HI);
-                                ui.label(RichText::new(crate::i18n::tr("星露谷物语助手", "星露谷物語助手", "Stardew Companion")).size(11.5).color(WARM_SURFACE));
+                                ui.label(
+                                    RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                        .size(11.5)
+                                        .color(GOLD_COIN),
+                                );
                             });
                         });
 
-                        ui.add_space(8.0);
-                        let cmd_k_lbl = if cfg!(target_os = "macos") {
-                            "🔍 快速搜索  ⌘K"
-                        } else {
-                            "🔍 快速搜索  Ctrl+K"
-                        };
-                        if pixel_button_sized(
-                            ui,
-                            cmd_k_lbl,
-                            PixelBtnStyle::Parchment,
-                            Vec2::new(ui.available_width(), 28.0),
-                        )
-                        .on_hover_text(i18n::localize_str("全局命令面板：同时搜索 Mod、村民、物品、Wiki 词条和功能入口").as_ref())
-                        .clicked()
-                        {
+                        ui.add_space(12.0);
+                        let cmd_k_key = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" };
+                        let search_resp = sidebar_quick_search_bar(ui, cmd_k_key);
+                        if search_resp.clicked() {
                             self.command_palette.open_now();
                         }
-
-                        // Seasonal calendar & clock HUD (hidden on short windows so nav tabs never overlap)
-                        if ctx.screen_rect().height() >= 700.0 {
-                            ui.add_space(8.0);
-                            let hud = sidebar_calendar_hud(ui);
-                            self.tour_anchors.insert(TourAnchor::Calendar, hud);
-                            if self.tour_focus == Some(TourAnchor::Calendar) && !ui.clip_rect().contains_rect(hud) {
-                                ui.scroll_to_rect(hud, None);
-                            }
-                            ui.add_space(10.0);
-                        } else {
-                            ui.add_space(12.0);
+                        if self.config.show_hover_shortcuts && search_resp.hovered() {
+                            paint_custom_shortcut_badge_right(ctx, search_resp.rect, cmd_k_key);
                         }
+
+                        ui.add_space(14.0);
+                        let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), egui::Sense::hover());
+                        ui.painter().rect_filled(sep_rect, 0.0, Color32::from_rgba_unmultiplied(245, 224, 184, 38));
+                        ui.add_space(10.0);
 
                         let unresolved_cnt = self
                             .smart_alerts
@@ -4219,6 +4211,8 @@ impl eframe::App for JunimoApp {
         self.render_dep_board_modal(ctx);
         self.render_bg_tasks_modal(ctx);
         self.render_changelog_modal(ctx);
+        self.render_live_photo_settings_modal(ctx);
+        self.render_notify_settings_modal(ctx);
         self.render_save_dir_modal(ctx);
         self.render_mod_org_modals(ctx);
         self.render_mod_version_manager_modal(ctx);
@@ -4646,8 +4640,10 @@ impl JunimoApp {
     fn nav_tab(&mut self, ui: &mut egui::Ui, target: ActiveView, icon: PixelIcon, label: String, shortcut_digit: &str) {
         // Merged sections: one sidebar tab stays lit for every sub-page it owns.
         let active = self.view.section() == target;
-        let resp = sidebar_pixel_tab_with_icon(ui, icon, &label, active)
-            .on_hover_text(shortcut_hint(shortcut_digit));
+        let resp = sidebar_pixel_tab_with_icon(ui, icon, &label, active);
+        if self.config.show_hover_shortcuts && resp.hovered() {
+            paint_custom_shortcut_badge_right(ui.ctx(), resp.rect, &shortcut_hint(shortcut_digit));
+        }
         self.tour_anchors.insert(TourAnchor::Nav(target), resp.rect);
         // Keep the tab the feature tour is pointing at scrolled into view.
         if self.tour_focus == Some(TourAnchor::Nav(target)) && !ui.clip_rect().contains_rect(resp.rect) {
@@ -8319,6 +8315,28 @@ impl JunimoApp {
                                     if pixel_chip_button(ui, "试听祝尼魔音效", PixelBtnStyle::Gold).clicked() {
                                         play_sfx(Sfx::JunimoChirp);
                                     }
+                                });
+                            });
+                        });
+                        ui.add_space(gap);
+
+                        uniform_card(ui, &mut |ui| {
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "鼠标悬浮按钮显示快捷键", 15.5, INK_PRIMARY);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if toggle_switch(ui, self.config.show_hover_shortcuts).clicked() {
+                                        self.config.show_hover_shortcuts = !self.config.show_hover_shortcuts;
+                                        self.config.save();
+                                    }
+                                    ui.label(
+                                        RichText::new(if self.config.show_hover_shortcuts {
+                                            "已开启（显示在标签右侧）"
+                                        } else {
+                                            "已关闭"
+                                        })
+                                        .size(12.5)
+                                        .color(INK_MUTED),
+                                    );
                                 });
                             });
                         });
@@ -13206,21 +13224,40 @@ impl JunimoApp {
     }
 
     /// System Settings control card for JunimoBox.Companion (hidden from MOD Library).
+    /// Clean, structured row layout with distinct action hierarchy and secondary modals for Live Photo & Notifications.
     fn render_companion_settings_panel(&mut self, ui: &mut egui::Ui) {
         stardew_panel(ui, |ui| {
+            // ── Header: Title + Gateway Status + Master Toggle ──
             ui.horizontal(|ui| {
                 pixel_bold_label(ui, "JunimoBox 伴生 MOD 与统一网关", 15.5, INK_PRIMARY);
                 if self.companion.connected {
                     pixel_badge(
                         ui,
-                        &format!("● 网关在线 · {}ms", self.companion.latency_ms),
+                        &format!("● 在线 · {}ms", self.companion.latency_ms),
                         JUNIMO_SOFT,
                         JUNIMO_GREEN,
                     );
                 } else if self.smapi_proc.is_some() {
-                    pixel_badge(ui, "游戏运行中 · 网关未连通", BERRY_SOFT, BERRY_LO);
+                    pixel_badge(ui, "运行中 · 未连通", BERRY_SOFT, BERRY_LO);
                 } else {
-                    pixel_badge(ui, "网关待机（游戏未运行）", PARCHMENT_DIM, INK_MUTED);
+                    pixel_badge(ui, "待机（游戏未运行）", PARCHMENT_DIM, INK_MUTED);
+                }
+                if self.companion.handshake.completed {
+                    if self.companion.handshake.is_healthy_for_current() {
+                        pixel_badge(
+                            ui,
+                            &format!("握手通过 v{}", self.companion.handshake.mod_version),
+                            JUNIMO_SOFT,
+                            JUNIMO_LO,
+                        );
+                    } else {
+                        pixel_badge(
+                            ui,
+                            &format!("版本偏旧 v{}", self.companion.handshake.mod_version),
+                            BERRY_SOFT,
+                            BERRY_WARN,
+                        );
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if toggle_switch(ui, self.config.enable_companion_mod).clicked() {
@@ -13229,115 +13266,116 @@ impl JunimoApp {
                         self.apply_companion_install_toggle();
                     }
                     ui.label(
-                        RichText::new(if self.config.enable_companion_mod {
-                            "已启用"
-                        } else {
-                            "已禁用"
-                        })
-                        .size(12.5)
-                        .color(INK_MUTED),
+                        RichText::new(if self.config.enable_companion_mod { "已启用" } else { "已禁用" })
+                            .size(12.5)
+                            .color(INK_MUTED),
                     );
                 });
             });
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(i18n::localize_str("唯一直接安装在星露谷游戏目录（Mods/JunimoBox.Companion）的伴生模组，不出现在「MOD 库」中；统一承载实时看板、游戏内浮屏、祝尼魔设置中心、截图与实时上帝编辑（全部计算在 Rust 端执行）。").as_ref())
-                    .size(12.0)
-                    .color(INK_MUTED),
-            );
+
             ui.add_space(6.0);
 
-            match &self.companion_install_status {
-                CompanionInstallStatus::Installed {
-                    path,
-                    version,
-                    has_dll,
-                    bridge_mode,
-                } => {
-                    ui.horizontal_wrapped(|ui| {
-                        pixel_badge(
-                            ui,
-                            &format!(
-                                "v{version} · {}",
-                                if *has_dll { "DLL 就绪" } else { "仅清单（需 dotnet 构建）" }
-                            ),
-                            if *has_dll { JUNIMO_SOFT } else { HONEY_SOFT },
-                            if *has_dll { JUNIMO_GREEN } else { WOOD_DARK },
-                        );
-                        let chosen = self.config.config_bridge_mode;
-                        let bridge_label = match (chosen, bridge_mode.as_str()) {
-                            (None, _) => "祝尼魔设置中心：待选择".to_string(),
-                            (Some(ConfigBridgeMode::Standalone), "sync") => {
-                                "祝尼魔设置中心：检测到独立设置菜单，已自动用同步模式".to_string()
+            // ── Compact Install Info + High-Contrast Action Bar ──
+            let mut open_companion_dir: Option<PathBuf> = None;
+            stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                ui.horizontal(|ui| {
+                    match &self.companion_install_status {
+                        CompanionInstallStatus::Installed { path, version, has_dll, .. } => {
+                            let dll_fresh = *has_dll && crate::companion::companion_dll_supports_latest(&path.join("JunimoBox.Companion.dll"));
+                            let (badge_txt, bg, fg) = if dll_fresh {
+                                (format!("v{version} · 就绪"), JUNIMO_SOFT, JUNIMO_LO)
+                            } else if *has_dll {
+                                (format!("v{version} · 待更新"), HONEY_SOFT, WOOD_DARK)
+                            } else {
+                                (format!("v{version} · 缺少 DLL"), BERRY_SOFT, BERRY_WARN)
+                            };
+                            pixel_badge(ui, &badge_txt, bg, fg);
+                            let short_path = crate::theme::truncate_ellipsis(&path.display().to_string(), 42);
+                            ui.label(RichText::new(short_path).size(11.5).color(INK_MUTED))
+                                .on_hover_text(path.display().to_string());
+                            open_companion_dir = Some(path.clone());
+                        }
+                        CompanionInstallStatus::NotInstalled { .. } => {
+                            pixel_badge(ui, "未安装", BERRY_SOFT, BERRY_WARN);
+                            ui.label(RichText::new(i18n::localize_str("点击右侧按钮安装到游戏目录")).size(12.0).color(INK_MUTED));
+                        }
+                        CompanionInstallStatus::NoGameDir => {
+                            pixel_badge(ui, "未设置游戏目录", BERRY_SOFT, BERRY_WARN);
+                            ui.label(RichText::new(i18n::localize_str("请先在「文件与路径」中设置星露谷目录")).size(12.0).color(INK_MUTED));
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(ref p) = open_companion_dir {
+                            if pixel_chip_button(ui, "打开目录", PixelBtnStyle::Parchment).clicked() {
+                                Self::open_in_finder(p);
                             }
-                            (Some(m), _) => m.label().to_string(),
-                        };
-                        pixel_badge(
-                            ui,
-                            &bridge_label,
-                            HONEY_SOFT,
-                            WOOD_DARK,
-                        );
-                        pixel_badge(
-                            ui,
-                            &format!(
-                                "单通道 {COMPANION_GATEWAY_BASE} · 推送 {}",
-                                self.companion.push_events_count
-                            ),
-                            CREAM_CARD,
-                            INK_MUTED,
-                        );
+                        }
                     });
-                    ui.add_space(4.0);
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if pixel_button(ui, "安装 / 修复伴生 MOD", PixelBtnStyle::Gold).clicked() {
+                        self.config.enable_companion_mod = true;
+                        self.config.save();
+                        self.apply_companion_install_toggle();
+                    }
+                    if pixel_button(ui, "检测网关连接", PixelBtnStyle::Wood).clicked() {
+                        self.refresh_companion_status_and_cache();
+                        self.companion.test_connection();
+                        self.set_status("正在检测伴生网关连接并执行握手自检…", false);
+                    }
+                    if self.companion.connected
+                        && pixel_button(ui, "游戏内截图", PixelBtnStyle::Parchment).clicked()
+                    {
+                        self.trigger_save_action(PendingSaveAction::CompanionScreenshot);
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // ── Uniform Settings Rows (Left: Label + Subtitle, Right: Clean Control) ──
+            let row_divider = |ui: &mut egui::Ui| {
+                ui.add_space(6.0);
+                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(r, 0.0, WOOD_BORDER.gamma_multiply(0.35));
+                ui.add_space(6.0);
+            };
+
+            // Row 1: Junimo Config Bridge Mode
+            let mut bridge_choice: Option<ConfigBridgeMode> = None;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    pixel_bold_label(ui, "祝尼魔设置中心模式", 13.5, INK_PRIMARY);
                     ui.label(
-                        RichText::new(format!("安装位置：{}", path.display()))
+                        RichText::new(i18n::localize_str("同步模式与游戏内设置菜单共存；独立模式由伴生 MOD 直接接管"))
                             .size(11.5)
                             .color(INK_MUTED),
                     );
-                }
-                CompanionInstallStatus::NotInstalled { target_path } => {
-                    ui.label(
-                        RichText::new(format!("尚未安装（目标位置：{}）", target_path.display()))
-                            .size(12.0)
-                            .color(BERRY_WARN),
-                    );
-                }
-                CompanionInstallStatus::NoGameDir => {
-                    ui.label(
-                        RichText::new(i18n::localize_str("请先在下方设置星露谷游戏目录后再安装伴生 MOD。").as_ref())
-                            .size(12.0)
-                            .color(BERRY_WARN),
-                    );
-                }
-            }
-
-            // Junimo Config: sync with an installed config menu, run standalone, or off
-            ui.add_space(8.0);
-            let mut bridge_choice: Option<ConfigBridgeMode> = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(i18n::localize_str("祝尼魔设置中心：").as_ref()).size(12.5).color(INK_PRIMARY));
-                let cur = self.config.config_bridge_mode;
-                let pick = |m: ConfigBridgeMode| if cur == Some(m) { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment };
-                if pixel_chip_button(ui, "同步模式", pick(ConfigBridgeMode::Sync)).clicked() {
-                    bridge_choice = Some(ConfigBridgeMode::Sync);
-                }
-                if pixel_chip_button(ui, "独立模式", pick(ConfigBridgeMode::Standalone)).clicked() {
-                    bridge_choice = Some(ConfigBridgeMode::Standalone);
-                }
-                if pixel_chip_button(ui, "关闭", pick(ConfigBridgeMode::Off)).clicked() {
-                    bridge_choice = Some(ConfigBridgeMode::Off);
-                }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let cur = self.config.config_bridge_mode;
+                    let pick = |m: ConfigBridgeMode| if cur == Some(m) { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment };
+                    if pixel_chip_button(ui, "关闭", pick(ConfigBridgeMode::Off)).clicked() {
+                        bridge_choice = Some(ConfigBridgeMode::Off);
+                    }
+                    if pixel_chip_button(ui, "独立", pick(ConfigBridgeMode::Standalone)).clicked() {
+                        bridge_choice = Some(ConfigBridgeMode::Standalone);
+                    }
+                    if pixel_chip_button(ui, "同步", pick(ConfigBridgeMode::Sync)).clicked() {
+                        bridge_choice = Some(ConfigBridgeMode::Sync);
+                    }
+                });
             });
-            ui.label(
-                RichText::new(i18n::localize_str("同步：安装独立设置菜单，游戏里照常用它，伴生 MOD 复制一份到 JunimoBox 读写。独立：不装独立设置菜单，由伴生 MOD 直接接收其他 Mod 的设置。").as_ref())
-                    .size(11.5)
-                    .color(INK_MUTED),
-            );
             if !self.config_bridge_conflict.is_empty()
                 && self.config.config_bridge_mode == Some(ConfigBridgeMode::Standalone)
             {
                 ui.label(
-                    RichText::new(i18n::localize_str("已启用独立设置菜单，独立模式会自动改用同步模式。").as_ref())
+                    RichText::new(i18n::localize_str("已检测到独立设置菜单，将自动回退为同步模式。"))
                         .size(11.5)
                         .color(BERRY_WARN),
                 );
@@ -13346,202 +13384,298 @@ impl JunimoApp {
                 self.apply_config_bridge_choice(mode);
             }
 
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                if pixel_chip_button(ui, "安装 / 修复伴生 MOD", PixelBtnStyle::Green).clicked() {
-                    self.config.enable_companion_mod = true;
-                    self.config.save();
-                    self.apply_companion_install_toggle();
-                }
-                if pixel_chip_button(ui, "检测网关连接", PixelBtnStyle::Parchment).clicked() {
-                    self.refresh_companion_status_and_cache();
-                    self.companion.test_connection();
-                    self.set_status("正在检测伴生网关连接…", false);
-                }
-                if self.companion.connected
-                    && pixel_chip_button(ui, "游戏内截图", PixelBtnStyle::Gold).clicked() {
-                        self.trigger_save_action(PendingSaveAction::CompanionScreenshot);
+            row_divider(ui);
+
+            // Row 2: In-game Floating HUD (F7)
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    pixel_bold_label(ui, "游戏内实时浮屏 HUD（F7）", 13.5, INK_PRIMARY);
+                    ui.label(
+                        RichText::new(i18n::localize_str("在游戏画面角落显示运势、天气与快捷信息"))
+                            .size(11.5)
+                            .color(INK_MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if toggle_switch(ui, self.config.companion_ingame_hud).clicked() {
+                        self.config.companion_ingame_hud = !self.config.companion_ingame_hud;
+                        self.config.save();
+                        self.companion
+                            .send_command("set_hud", Some(self.config.companion_ingame_hud));
                     }
-                ui.add_space(10.0);
-                ui.label(RichText::new(i18n::localize_str("游戏内实时浮屏 HUD（F7）:").as_ref()).size(12.5).color(INK_PRIMARY));
-                if toggle_switch(ui, self.config.companion_ingame_hud).clicked() {
-                    self.config.companion_ingame_hud = !self.config.companion_ingame_hud;
-                    self.config.save();
-                    self.companion
-                        .send_command("set_hud", Some(self.config.companion_ingame_hud));
-                }
+                });
             });
 
-            // Companion Mod Live Photo settings (enable, in-game hotkey, default export format & brand border)
-            ui.add_space(10.0);
-            let mut lp_cfg_dirty = false;
-            ui.horizontal_wrapped(|ui| {
-                pixel_bold_label(ui, "伴生 MOD Live Photo 实况截图", 13.5, INK_PRIMARY);
-                ui.add_space(6.0);
-                if toggle_switch(ui, self.config.enable_companion_live_photo).clicked() {
-                    self.config.enable_companion_live_photo = !self.config.enable_companion_live_photo;
-                    lp_cfg_dirty = true;
-                }
-                ui.label(
-                    RichText::new(if self.config.enable_companion_live_photo { "已启用" } else { "已关闭" })
-                        .size(12.0)
+            row_divider(ui);
+
+            // Row 3: Live Photo (Single Toggle + Compact Gear Icon Modal)
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    pixel_bold_label(ui, "伴生 MOD Live Photo 实况截图", 13.5, INK_PRIMARY);
+                    ui.label(
+                        RichText::new(format!(
+                            "快捷键 {} · {} · {}",
+                            self.config.live_photo_hotkey,
+                            self.config.live_photo_default_format.label(),
+                            if self.config.live_photo_add_frame { "默认边框" } else { "无边框" }
+                        ))
+                        .size(11.5)
                         .color(INK_MUTED),
-                );
-                ui.add_space(12.0);
-                ui.label(RichText::new("游戏内快捷键：").size(12.5).color(INK_PRIMARY));
-                for key in ["F6", "F8", "F9", "F10", "F11", "F12"] {
-                    let sel = self.config.live_photo_hotkey.eq_ignore_ascii_case(key);
-                    if pixel_chip_button(
-                        ui,
-                        key,
-                        if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
-                    )
-                    .clicked()
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if pixel_button_sized(ui, "⚙", PixelBtnStyle::Parchment, Vec2::new(30.0, 26.0))
+                        .on_hover_text(i18n::localize_str("配置 Live Photo 快捷键、导出格式与边框"))
+                        .clicked()
                     {
-                        self.config.live_photo_hotkey = key.to_string();
-                        lp_cfg_dirty = true;
+                        self.show_live_photo_settings_modal = true;
                     }
-                }
-            });
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("默认导出格式：").size(12.5).color(INK_PRIMARY));
-                for fmt in [
-                    crate::live_photo::LivePhotoDefaultFormat::AllPlatforms,
-                    crate::live_photo::LivePhotoDefaultFormat::IosLivePhoto,
-                    crate::live_photo::LivePhotoDefaultFormat::AndroidMotionPhoto,
-                    crate::live_photo::LivePhotoDefaultFormat::DesktopMp4,
-                ] {
-                    let sel = self.config.live_photo_default_format == fmt;
-                    if pixel_chip_button(
-                        ui,
-                        fmt.label(),
-                        if sel { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                    )
-                    .clicked()
-                    {
-                        self.config.live_photo_default_format = fmt;
-                        lp_cfg_dirty = true;
+                    if toggle_switch(ui, self.config.enable_companion_live_photo).clicked() {
+                        self.config.enable_companion_live_photo = !self.config.enable_companion_live_photo;
+                        self.config.save();
+                        self.sync_live_photo_config_to_companion();
                     }
-                }
+                });
             });
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("默认叠加 JunimoBOX 边框：").size(12.5).color(INK_PRIMARY));
-                if toggle_switch(ui, self.config.live_photo_add_frame).clicked() {
-                    self.config.live_photo_add_frame = !self.config.live_photo_add_frame;
-                    lp_cfg_dirty = true;
-                }
-                ui.add_space(8.0);
-                if pixel_chip_button(ui, "前往工具棚 → Live Photo", PixelBtnStyle::Parchment).clicked() {
-                    self.view = ActiveView::LivePhoto;
-                    self.view_switched_at = Instant::now();
-                }
-            });
-            if lp_cfg_dirty {
-                self.config.save();
-                self.sync_live_photo_config_to_companion();
-            }
 
-            // Desktop OS notifications & in-game HUD alerts
-            ui.add_space(12.0);
-            let mut notify_dirty = false;
-            ui.horizontal_wrapped(|ui| {
-                pixel_bold_label(ui, "桌面系统通知与游戏内提醒", 13.5, INK_PRIMARY);
-                ui.add_space(6.0);
-                if toggle_switch(ui, self.config.notify_desktop_enabled).clicked() {
-                    self.config.notify_desktop_enabled = !self.config.notify_desktop_enabled;
-                    notify_dirty = true;
-                }
-                ui.label(RichText::new(i18n::localize_str("桌面系统通知")).size(12.0).color(INK_PRIMARY));
-                ui.add_space(8.0);
-                if toggle_switch(ui, self.config.notify_ingame_enabled).clicked() {
-                    self.config.notify_ingame_enabled = !self.config.notify_ingame_enabled;
-                    notify_dirty = true;
-                }
-                ui.label(RichText::new(i18n::localize_str("游戏内提醒")).size(12.0).color(INK_PRIMARY));
-                ui.add_space(8.0);
-                if pixel_chip_button(ui, "测试通知", PixelBtnStyle::Parchment).clicked() {
-                    let is_zh = i18n::active_lang().is_chinese();
-                    let (t, b) = if is_zh {
-                        ("通知测试", "桌面系统通知已就绪，挂机或冻结游戏时也会及时提醒。")
-                    } else {
-                        ("Notification Test", "Desktop alerts are active for AFK and frozen-game sessions.")
-                    };
-                    self.notifications.record_alert(if is_zh { "测试" } else { "Test" }, t, b, false);
-                    crate::notifications::send_desktop_notification(t, b, false);
-                    if self.companion.is_live_save_loaded() && self.config.notify_ingame_enabled {
-                        self.companion.send_hud_notify(format!("JunimoBox: {t} — {b}"), false);
+            row_divider(ui);
+
+            // Row 4: Notifications (Consolidated into Secondary Modal)
+            let enabled_notify_cnt = [
+                self.config.notify_desktop_enabled,
+                self.config.notify_ingame_enabled,
+                self.config.notify_crops_and_machines,
+                self.config.notify_late_night_and_vitals,
+                self.config.notify_tomorrow_preview,
+            ]
+            .into_iter()
+            .filter(|b| *b)
+            .count();
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    pixel_bold_label(ui, "桌面系统通知与游戏内提醒", 13.5, INK_PRIMARY);
+                    ui.label(
+                        RichText::new(format!(
+                            "已开启 {enabled_notify_cnt}/5 项提醒 · 低血警戒 {}%",
+                            self.config.notify_low_vital_pct
+                        ))
+                        .size(11.5)
+                        .color(INK_MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if pixel_chip_button(ui, "配置通知 ›", PixelBtnStyle::Wood).clicked() {
+                        self.show_notify_settings_modal = true;
                     }
-                    self.set_status("已发送测试通知", false);
-                }
+                });
             });
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                if toggle_switch(ui, self.config.notify_crops_and_machines).clicked() {
-                    self.config.notify_crops_and_machines = !self.config.notify_crops_and_machines;
-                    notify_dirty = true;
-                }
-                ui.label(RichText::new(i18n::localize_str("作物待浇水 / 换季枯萎 / 机器完工")).size(12.0).color(INK_PRIMARY));
-                ui.add_space(8.0);
-                if toggle_switch(ui, self.config.notify_late_night_and_vitals).clicked() {
-                    self.config.notify_late_night_and_vitals = !self.config.notify_late_night_and_vitals;
-                    notify_dirty = true;
-                }
-                ui.label(RichText::new(i18n::localize_str("01:50 快晕倒 / 低血量与体力")).size(12.0).color(INK_PRIMARY));
-                ui.add_space(8.0);
-                if toggle_switch(ui, self.config.notify_tomorrow_preview).clicked() {
-                    self.config.notify_tomorrow_preview = !self.config.notify_tomorrow_preview;
-                    notify_dirty = true;
-                }
-                ui.label(RichText::new(i18n::localize_str("明日预告（雨天/猪车/生日）")).size(12.0).color(INK_PRIMARY));
-            });
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(i18n::localize_str("出货箱满多少提醒：")).size(12.0).color(INK_MUTED));
-                for (val, lbl) in [
-                    (0i64, "关闭"),
-                    (5_000, "5千g"),
-                    (10_000, "1万g"),
-                    (50_000, "5万g"),
-                    (100_000, "10万g"),
-                ] {
-                    let sel = self.config.notify_shipping_threshold == val;
-                    if pixel_chip_button(
-                        ui,
-                        lbl,
-                        if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
-                    )
-                    .clicked()
-                    {
-                        self.config.notify_shipping_threshold = val;
-                        notify_dirty = true;
-                    }
-                }
-                ui.add_space(10.0);
-                ui.label(RichText::new(i18n::localize_str("低血/体力警戒线：")).size(12.0).color(INK_MUTED));
-                for pct in [15i32, 20, 30] {
-                    let sel = self.config.notify_low_vital_pct == pct;
-                    if pixel_chip_button(
-                        ui,
-                        &format!("{pct}%"),
-                        if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
-                    )
-                    .clicked()
-                    {
-                        self.config.notify_low_vital_pct = pct;
-                        notify_dirty = true;
-                    }
-                }
-            });
-            if notify_dirty {
-                self.config.save();
-            }
         });
     }
 
-}
+    fn render_live_photo_settings_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_live_photo_settings_modal {
+            return;
+        }
+        if stardew_modal_backdrop(ctx, "lp_settings_dim", 170) {
+            self.show_live_photo_settings_modal = false;
+        }
+        egui::Area::new(egui::Id::new("lp_settings_modal_card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                stardew_panel(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_pixel_icon(ui, PixelIcon::Camera, 2.2);
+                        pixel_bold_label(ui, "Live Photo 实况截图设置", 16.5, INK_PRIMARY);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pixel_chip_button(ui, "完成", PixelBtnStyle::Gold).clicked() {
+                                self.show_live_photo_settings_modal = false;
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    let mut dirty = false;
 
+                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                        pixel_bold_label(ui, "游戏内触发快捷键", 13.0, INK_PRIMARY);
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for key in ["F6", "F8", "F9", "F10", "F11", "F12"] {
+                                let sel = self.config.live_photo_hotkey.eq_ignore_ascii_case(key);
+                                if pixel_chip_button(
+                                    ui,
+                                    key,
+                                    if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
+                                )
+                                .clicked()
+                                {
+                                    self.config.live_photo_hotkey = key.to_string();
+                                    dirty = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(12.0);
+                        pixel_bold_label(ui, "默认导出格式", 13.0, INK_PRIMARY);
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for fmt in [
+                                crate::live_photo::LivePhotoDefaultFormat::AllPlatforms,
+                                crate::live_photo::LivePhotoDefaultFormat::IosLivePhoto,
+                                crate::live_photo::LivePhotoDefaultFormat::AndroidMotionPhoto,
+                                crate::live_photo::LivePhotoDefaultFormat::DesktopMp4,
+                            ] {
+                                let sel = self.config.live_photo_default_format == fmt;
+                                if pixel_chip_button(
+                                    ui,
+                                    fmt.label(),
+                                    if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
+                                )
+                                .clicked()
+                                {
+                                    self.config.live_photo_default_format = fmt;
+                                    dirty = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            pixel_bold_label(ui, "默认叠加 JunimoBOX 边框", 13.0, INK_PRIMARY);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if toggle_switch(ui, self.config.live_photo_add_frame).clicked() {
+                                    self.config.live_photo_add_frame = !self.config.live_photo_add_frame;
+                                    dirty = true;
+                                }
+                            });
+                        });
+                    });
+
+                    if dirty {
+                        self.config.save();
+                        self.sync_live_photo_config_to_companion();
+                    }
+                });
+            });
+    }
+
+    fn render_notify_settings_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_notify_settings_modal {
+            return;
+        }
+        if stardew_modal_backdrop(ctx, "notify_settings_dim", 170) {
+            self.show_notify_settings_modal = false;
+        }
+        egui::Area::new(egui::Id::new("notify_settings_modal_card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(500.0);
+                stardew_panel(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_pixel_icon(ui, PixelIcon::Sparkle, 2.2);
+                        pixel_bold_label(ui, "桌面系统通知与游戏内提醒", 16.5, INK_PRIMARY);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pixel_chip_button(ui, "完成", PixelBtnStyle::Gold).clicked() {
+                                self.show_notify_settings_modal = false;
+                            }
+                            if pixel_chip_button(ui, "测试通知", PixelBtnStyle::Wood).clicked() {
+                                let is_zh = i18n::active_lang().is_chinese();
+                                let (t, b) = if is_zh {
+                                    ("通知测试", "桌面系统通知已就绪，挂机或冻结游戏时也会及时提醒。")
+                                } else {
+                                    ("Notification Test", "Desktop alerts are active for AFK and frozen-game sessions.")
+                                };
+                                self.notifications.record_alert(if is_zh { "测试" } else { "Test" }, t, b, false);
+                                crate::notifications::send_desktop_notification(t, b, false);
+                                if self.companion.is_live_save_loaded() && self.config.notify_ingame_enabled {
+                                    self.companion.send_hud_notify(format!("JunimoBox: {t} — {b}"), false);
+                                }
+                                self.set_status("已发送测试通知", false);
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    let mut dirty = false;
+
+                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                        let mut toggle_row = |ui: &mut egui::Ui, label: &str, val: &mut bool| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(i18n::localize_str(label)).size(13.0).color(INK_PRIMARY));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if toggle_switch(ui, *val).clicked() {
+                                        *val = !*val;
+                                        dirty = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                        };
+
+                        toggle_row(ui, "桌面系统通知", &mut self.config.notify_desktop_enabled);
+                        toggle_row(ui, "游戏内浮屏提醒", &mut self.config.notify_ingame_enabled);
+                        toggle_row(ui, "作物待浇水 / 换季枯萎 / 机器完工", &mut self.config.notify_crops_and_machines);
+                        toggle_row(ui, "01:50 快晕倒 / 低血量与体力提醒", &mut self.config.notify_late_night_and_vitals);
+                        toggle_row(ui, "明日预告（雨天 / 猪车 / 村民生日）", &mut self.config.notify_tomorrow_preview);
+
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(i18n::localize_str("出货箱提醒阈值：")).size(12.5).color(INK_MUTED));
+                            for (val, lbl) in [
+                                (0i64, "关闭"),
+                                (5_000, "5千g"),
+                                (10_000, "1万g"),
+                                (50_000, "5万g"),
+                                (100_000, "10万g"),
+                            ] {
+                                let sel = self.config.notify_shipping_threshold == val;
+                                if pixel_chip_button(
+                                    ui,
+                                    lbl,
+                                    if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
+                                )
+                                .clicked()
+                                {
+                                    self.config.notify_shipping_threshold = val;
+                                    dirty = true;
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(i18n::localize_str("低血/体力警戒线：")).size(12.5).color(INK_MUTED));
+                            for pct in [15i32, 20, 30] {
+                                let sel = self.config.notify_low_vital_pct == pct;
+                                if pixel_chip_button(
+                                    ui,
+                                    &format!("{pct}%"),
+                                    if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
+                                )
+                                .clicked()
+                                {
+                                    self.config.notify_low_vital_pct = pct;
+                                    dirty = true;
+                                }
+                            }
+                        });
+                    });
+
+                    if dirty {
+                        self.config.save();
+                    }
+                });
+            });
+    }
+
+}
 impl JunimoApp {
     /// Renders a structured visual step-flow card for a matched BugSolution, returning an optional clicked action.
     fn render_visual_bug_solution_card(

@@ -70,16 +70,7 @@ struct TourStop {
     body: (&'static str, &'static str),
 }
 
-const TOUR_STOPS: [TourStop; 12] = [
-    TourStop {
-        anchor: TourAnchor::Calendar,
-        icon: PixelIcon::Calendar,
-        title: ("农场日历", "Farm calendar"),
-        body: (
-            "显示现实里的季节和时间。界面上的花草、落叶和积雪都会跟着季节变。",
-            "Shows the real-world season and time. Flowers, leaves and snow around the app follow the season.",
-        ),
-    },
+const TOUR_STOPS: [TourStop; 11] = [
     TourStop {
         anchor: TourAnchor::Nav(ActiveView::Home),
         icon: PixelIcon::Home,

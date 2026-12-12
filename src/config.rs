@@ -362,6 +362,9 @@ pub struct AppConfig {
     pub notify_low_vital_pct: i32,
     #[serde(default = "default_true")]
     pub notify_tomorrow_preview: bool,
+    /// Whether hovering sidebar tabs and shortcut-bearing buttons displays custom shortcut badges.
+    #[serde(default = "default_true")]
+    pub show_hover_shortcuts: bool,
 }
 
 fn default_shipping_alert_gold() -> i64 {

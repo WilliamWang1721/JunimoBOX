@@ -2414,3 +2414,116 @@ mod contrast_tests {
         assert_eq!(accessible_fg_for_bg(GOLD_COIN, Color32::WHITE), INK_PRIMARY);
     }
 }
+
+
+/// Redesigned recessed pixel quick-search bar for the top-left sidebar.
+pub fn sidebar_quick_search_bar(ui: &mut Ui, shortcut_text: &str) -> Response {
+    let desired = Vec2::new(ui.available_width(), 34.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let pressed = response.is_pointer_button_down_on();
+        let fill = if pressed {
+            Color32::from_rgb(64, 30, 14)
+        } else if hovered {
+            Color32::from_rgb(82, 40, 20)
+        } else {
+            Color32::from_rgb(70, 33, 16)
+        };
+        let border = if hovered { GOLD_COIN } else { Color32::from_rgb(42, 18, 8) };
+        let mut sh = PixelShapes::new();
+        pixel_box(&mut sh, rect, fill, border, 2.0, 2.0);
+        let inner = rect.shrink(2.0);
+        // Subtle recessed inner top shadow
+        sh.rect(
+            Rect::from_min_max(inner.min, Pos2::new(inner.right(), inner.top() + 2.0)),
+            Color32::from_rgba_unmultiplied(18, 6, 2, 120),
+        );
+        // Crisp pixel magnifying glass icon on the left
+        let cx = (rect.left() + 14.0).floor();
+        let cy = (rect.center().y - 1.0).floor();
+        let ic = if hovered { GOLD_HI } else { PARCHMENT_HI };
+        sh.xywh(cx - 4.0, cy - 5.0, 6.0, 2.0, ic);
+        sh.xywh(cx - 4.0, cy + 1.0, 6.0, 2.0, ic);
+        sh.xywh(cx - 6.0, cy - 3.0, 2.0, 4.0, ic);
+        sh.xywh(cx + 2.0, cy - 3.0, 2.0, 4.0, ic);
+        sh.xywh(cx + 2.0, cy + 2.0, 2.0, 2.0, ic);
+        sh.xywh(cx + 4.0, cy + 4.0, 2.0, 2.0, ic);
+
+        // Right-aligned keycap badge
+        let p = ui.painter();
+        let kf = FontId::new(10.5, FontFamily::Monospace);
+        let kgal = p.layout_no_wrap(shortcut_text.to_string(), kf, if hovered { INK_PRIMARY } else { PARCHMENT_HI });
+        let kw = (kgal.size().x + 10.0).max(26.0);
+        let kh = 18.0;
+        let krect = Rect::from_min_size(
+            Pos2::new(rect.right() - kw - 7.0, rect.center().y - kh * 0.5),
+            Vec2::new(kw, kh),
+        );
+        let kfill = if hovered { GOLD_COIN } else { Color32::from_rgb(98, 52, 26) };
+        let kborder = if hovered { GOLD_LO } else { WOOD_OUTLINE };
+        pixel_box(&mut sh, krect, kfill, kborder, 1.0, 1.0);
+        sh.paint(p);
+
+        let placeholder = crate::i18n::localize_str("快速搜索…");
+        p.text(
+            Pos2::new(rect.left() + 26.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            placeholder.as_ref(),
+            FontId::new(12.5, FontFamily::Proportional),
+            if hovered { PARCHMENT_HI } else { PARCHMENT_DIM },
+        );
+        p.galley(
+            Pos2::new(krect.center().x - kgal.size().x * 0.5, krect.center().y - kgal.size().y * 0.5),
+            kgal,
+            Color32::WHITE,
+        );
+    }
+    response
+}
+
+/// Custom-designed pixel-art shortcut keycap floating cleanly to the RIGHT of a sidebar tab
+/// (replaces ugly default OS/egui cursor tooltips).
+pub fn paint_custom_shortcut_badge_right(ctx: &egui::Context, anchor_rect: Rect, shortcut_text: &str) {
+    let pos = Pos2::new(anchor_rect.right() + 10.0, anchor_rect.center().y);
+    egui::Area::new(egui::Id::new(("custom_tab_shortcut", anchor_rect.top().round() as i32)))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .fixed_pos(Pos2::new(pos.x, pos.y - 14.0))
+        .show(ctx, |ui| {
+            let font = FontId::new(12.0, FontFamily::Monospace);
+            let galley = ui.painter().layout_no_wrap(shortcut_text.to_string(), font, GOLD_HI);
+            let box_w = (galley.size().x + 18.0).max(40.0);
+            let box_h = 28.0;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(box_w + 6.0, box_h), Sense::hover());
+            let p = ui.painter();
+            let body = Rect::from_min_size(Pos2::new(rect.left() + 6.0, rect.top()), Vec2::new(box_w, box_h));
+            let mut sh = PixelShapes::new();
+            // Drop shadow
+            notched_fill(&mut sh, body.translate(Vec2::new(2.0, 2.0)), Color32::from_rgba_unmultiplied(15, 6, 2, 130), 2.0);
+            // Outer dark-wood pixel keycap frame with gold rim
+            pixel_box(&mut sh, body, Color32::from_rgb(56, 28, 14), GOLD_COIN, 2.0, 2.0);
+            let inner = body.shrink(2.0);
+            sh.rect(
+                Rect::from_min_max(inner.min, Pos2::new(inner.right(), inner.top() + 2.0)),
+                Color32::from_rgb(92, 48, 24),
+            );
+            sh.rect(
+                Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - 2.0), inner.max),
+                Color32::from_rgb(36, 16, 7),
+            );
+            // Left-pointing pixel triangle pointer connecting to the tab
+            let cy = body.center().y.floor();
+            sh.xywh(body.left() - 2.0, cy - 4.0, 2.0, 8.0, GOLD_COIN);
+            sh.xywh(body.left() - 4.0, cy - 2.0, 2.0, 4.0, GOLD_COIN);
+            sh.xywh(body.left() - 2.0, cy - 2.0, 2.0, 4.0, Color32::from_rgb(56, 28, 14));
+            sh.paint(p);
+
+            p.galley(
+                Pos2::new(body.center().x - galley.size().x * 0.5, body.center().y - galley.size().y * 0.5),
+                galley,
+                GOLD_HI,
+            );
+        });
+}
