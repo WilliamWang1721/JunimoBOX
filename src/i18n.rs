@@ -212,6 +212,8 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
     let map = EN_MAP.get_or_init(|| {
         const ENTRIES: &[(&str, &str)] = &[
         ("首页", "Home"),
+        ("错位地形与残留资源清理（Reset Terrain / bushreset）", "Misplaced Terrain & Leftover Cleanup (Reset Terrain / bushreset)"),
+        ("移除地图或大型扩展模组后，一键扫描并清理飘在地图外/错位的灌木、树木、树桩与残留物体，支持预览与 SMAPI debug bushreset", "After removing a map or large expansion mod, scan and clear bushes, trees, stumps and objects left floating outside the map or misplaced. Supports preview and SMAPI debug bushreset"),
         ("N 网合集", "Nexus Collections"),
         ("导入 Nexus 合集", "Import Nexus Collection"),
         ("Nexus 会员 · 一键自动安装", "Nexus Premium · Auto Batch Install"),
@@ -1598,6 +1600,8 @@ fn lookup_regional_exact(lang: AppLang, s: &str) -> Option<&'static str> {
 
 fn lookup_fr_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "错位地形与残留资源清理（Reset Terrain / bushreset）" => "Nettoyage du terrain décalé et des résidus (Reset Terrain / bushreset)",
+        "移除地图或大型扩展模组后，一键扫描并清理飘在地图外/错位的灌木、树木、树桩与残留物体，支持预览与 SMAPI debug bushreset" => "Après la suppression d'une carte ou d'un gros mod d'extension, analyse et supprime en un clic les buissons, arbres, souches et objets résiduels flottant hors de la carte ou mal placés. Aperçu et SMAPI debug bushreset pris en charge",
         "首页" => "Accueil",
         "农场看板" => "Tableau de ferme",
         "游戏实时看板" => "Tableau en direct",
@@ -1722,6 +1726,8 @@ fn lookup_fr_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ru_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "错位地形与残留资源清理（Reset Terrain / bushreset）" => "Очистка смещённого ландшафта и остатков (Reset Terrain / bushreset)",
+        "移除地图或大型扩展模组后，一键扫描并清理飘在地图外/错位的灌木、树木、树桩与残留物体，支持预览与 SMAPI debug bushreset" => "После удаления карты или крупного мода-расширения одним щелчком находит и убирает кусты, деревья, пни и остаточные объекты, висящие за пределами карты или смещённые. Есть предпросмотр и SMAPI debug bushreset",
         "首页" => "Главная",
         "农场看板" => "Ферма",
         "游戏实时看板" => "Монитор фермы",
@@ -1846,6 +1852,8 @@ fn lookup_ru_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_es_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "错位地形与残留资源清理（Reset Terrain / bushreset）" => "Limpieza de terreno desplazado y restos (Reset Terrain / bushreset)",
+        "移除地图或大型扩展模组后，一键扫描并清理飘在地图外/错位的灌木、树木、树桩与残留物体，支持预览与 SMAPI debug bushreset" => "Tras quitar un mapa o un mod de expansión grande, busca y elimina con un clic arbustos, árboles, tocones y objetos residuales fuera del mapa o mal colocados. Admite vista previa y SMAPI debug bushreset",
         "首页" => "Inicio",
         "农场看板" => "Panel granja",
         "游戏实时看板" => "Panel en vivo",
@@ -1970,6 +1978,8 @@ fn lookup_es_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ja_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "错位地形与残留资源清理（Reset Terrain / bushreset）" => "ずれた地形と残留オブジェクトの整理（Reset Terrain / bushreset）",
+        "移除地图或大型扩展模组后，一键扫描并清理飘在地图外/错位的灌木、树木、树桩与残留物体，支持预览与 SMAPI debug bushreset" => "マップや大型拡張 Mod を削除した後、マップ外に浮いたりずれたりした茂み・木・切り株・残留オブジェクトをワンクリックでスキャンして整理します。プレビューと SMAPI debug bushreset に対応",
         "首页" => "ホーム",
         "农场看板" => "牧場ボード",
         "MOD 库" => "MOD管理",
@@ -2071,6 +2081,8 @@ fn lookup_ja_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ko_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "错位地形与残留资源清理（Reset Terrain / bushreset）" => "어긋난 지형 및 잔여 오브젝트 정리 (Reset Terrain / bushreset)",
+        "移除地图或大型扩展模组后，一键扫描并清理飘在地图外/错位的灌木、树木、树桩与残留物体，支持预览与 SMAPI debug bushreset" => "맵이나 대형 확장 모드를 제거한 뒤 맵 밖에 떠 있거나 위치가 어긋난 덤불, 나무, 그루터기, 잔여 오브젝트를 한 번에 검색하고 정리합니다. 미리보기와 SMAPI debug bushreset 지원",
         "首页" => "홈",
         "农场看板" => "농장 보드",
         "MOD 库" => "모드 라이브러리",
@@ -2172,6 +2184,8 @@ fn lookup_ko_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_de_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "错位地形与残留资源清理（Reset Terrain / bushreset）" => "Bereinigung verschobenen Geländes und Überresten (Reset Terrain / bushreset)",
+        "移除地图或大型扩展模组后，一键扫描并清理飘在地图外/错位的灌木、树木、树桩与残留物体，支持预览与 SMAPI debug bushreset" => "Nach dem Entfernen einer Karte oder großen Erweiterungsmods werden Büsche, Bäume, Baumstümpfe und Überreste, die außerhalb der Karte schweben oder verschoben sind, mit einem Klick gesucht und bereinigt. Mit Vorschau und SMAPI debug bushreset",
         "首页" => "Startseite",
         "农场看板" => "Hof-Übersicht",
         "MOD 库" => "Mods",
@@ -2273,6 +2287,8 @@ fn lookup_de_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_pt_br_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "错位地形与残留资源清理（Reset Terrain / bushreset）" => "Limpeza de terreno deslocado e restos (Reset Terrain / bushreset)",
+        "移除地图或大型扩展模组后，一键扫描并清理飘在地图外/错位的灌木、树木、树桩与残留物体，支持预览与 SMAPI debug bushreset" => "Após remover um mapa ou mod de expansão grande, verifica e limpa com um clique arbustos, árvores, tocos e objetos residuais fora do mapa ou mal posicionados. Compatível com pré-visualização e SMAPI debug bushreset",
         "首页" => "Início",
         "农场看板" => "Painel da Fazenda",
         "MOD 库" => "Mods",

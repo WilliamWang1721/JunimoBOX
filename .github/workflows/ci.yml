@@ -11,6 +11,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  i18n:
+    name: i18n coverage (new strings must be fully translated)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Resolve change range
+        id: range
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          RANGE=""
+          if [[ "$EVENT" == "pull_request" ]]; then
+            RANGE="${PR_BASE}...HEAD"
+          elif [[ "$EVENT" == "push" ]]; then
+            if [[ -n "$PUSH_BEFORE" && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]] \
+               && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              RANGE="${PUSH_BEFORE}..HEAD"
+            elif git rev-parse -q --verify HEAD~1 >/dev/null; then
+              RANGE="HEAD~1..HEAD"
+            fi
+          fi
+          echo "range=${RANGE}" >> "$GITHUB_OUTPUT"
+          echo "i18n change range: '${RANGE}' (empty = static audit only)"
+      - name: i18n audit
+        env:
+          RANGE: ${{ steps.range.outputs.range }}
+        run: |
+          if [[ -n "$RANGE" ]]; then
+            python3 scripts/audit_i18n.py --range "$RANGE"
+          else
+            python3 scripts/audit_i18n.py
+          fi
+
   test:
     name: Build & test (${{ matrix.os }})
     strategy:
@@ -31,8 +68,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --locked --all-targets
-      - name: i18n static audit
-        run: python3 scripts/audit_i18n.py
       - name: Unit tests
         run: cargo test --locked
 
