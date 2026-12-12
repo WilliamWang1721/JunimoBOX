@@ -4116,109 +4116,6 @@ impl eframe::App for JunimoApp {
             }
         }
 
-        // Native in-window Top Menu Bar for Windows & Linux (macOS uses native system NSMenu instead!)
-        #[cfg(not(target_os = "macos"))]
-        egui::TopBottomPanel::top("win_top_menu_bar")
-            .frame(
-                Frame::new()
-                    .fill(WOOD_BAR_BG)
-                    .inner_margin(Margin::symmetric(10, 3))
-                    .stroke(Stroke::new(2.0_f32, WOOD_BORDER)),
-            )
-            .show(ctx, |ui| {
-                egui::menu::bar(ui, |ui| {
-                    ui.visuals_mut().override_text_color = Some(PARCHMENT_HI);
-                    ui.menu_button(i18n::localize_str("文件").as_ref(), |ui| {
-                        ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
-                        if ui.button(menu_label_with_shortcut("添加 Mod 压缩包…", "I")).clicked() {
-                            self.pick_and_install_archive();
-                            ui.close_menu();
-                        }
-                        if ui.button(i18n::localize_str("添加 Mod 文件夹…").as_ref()).clicked() {
-                            self.pick_and_install_folder();
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button(menu_label_with_shortcut("立即备份存档", "B")).clicked() {
-                            self.run_save_backup("菜单备份");
-                            ui.close_menu();
-                        }
-                        if ui.button(i18n::localize_str("打开 MOD 库目录").as_ref()).clicked() {
-                            Self::open_in_finder(&self.library_dir);
-                            ui.close_menu();
-                        }
-                    });
-                    ui.menu_button(i18n::localize_str("操作").as_ref(), |ui| {
-                        ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
-                        if ui.button(menu_label_with_shortcut("启动星露谷", "Enter")).clicked() {
-                            self.start_embedded_smapi();
-                            ui.close_menu();
-                        }
-                        if ui.button(i18n::localize_str("一键双开游戏").as_ref()).clicked() {
-                            self.start_dual_embedded_smapi();
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button(menu_label_with_shortcut("后台查更新", "R")).clicked() {
-                            self.start_silent_batch_update_check();
-                            ui.close_menu();
-                        }
-                    });
-                    ui.menu_button(i18n::localize_str("视图").as_ref(), |ui| {
-                        ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
-                        for spec in NAV_SHORTCUTS {
-                            if ui.button(menu_label_with_shortcut(spec.menu_label, spec.key_digit)).clicked() {
-                                if matches!(spec.view, ActiveView::Backup | ActiveView::Editor) {
-                                    self.refresh_backups();
-                                }
-                                self.view = spec.view;
-                                self.view_switched_at = Instant::now();
-                                ui.close_menu();
-                            }
-                            if spec.view == ActiveView::Dashboard {
-                                if ui.button(i18n::localize_str("农场看板 · 存档体检").as_ref()).clicked() {
-                                    self.view = ActiveView::Checkup;
-                                    self.view_switched_at = Instant::now();
-                                    ui.close_menu();
-                                }
-                            }
-                        }
-                    });
-                    ui.menu_button(i18n::localize_str("帮助").as_ref(), |ui| {
-                        ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
-                        if ui.button(i18n::localize_str("重新打开开机引导").as_ref()).clicked() {
-                            self.open_onboarding();
-                            ui.close_menu();
-                        }
-                        if ui.button(i18n::localize_str("功能导览").as_ref()).clicked() {
-                            self.start_feature_tour();
-                            ui.close_menu();
-                        }
-                        if ui.button(i18n::localize_str("导出全量诊断报告").as_ref()).clicked() {
-                            let prof = self.profiles.active().name.clone();
-                            if let Ok(p) = export_full_error_report(
-                                self.paths.game_dir.as_deref(),
-                                self.paths.smapi_version.as_deref(),
-                                &self.library_dir,
-                                &prof,
-                                AppConfig::is_portable_active(),
-                                &self.mods,
-                                &self.conflicts,
-                                &self.runtime_status,
-                                &self.smart_alerts,
-                                &self.console_logs,
-                                &self.profiler_data,
-                                self.config.enable_debug_mode,
-                            ) {
-                                Self::open_in_finder(&p);
-                                self.set_status("已导出全量诊断报告", false);
-                            }
-                            ui.close_menu();
-                        }
-                    });
-                });
-            });
-
         // Clean Left Stardew Wooden Sidebar (SMAPI moved out to Home Bento!)
         egui::SidePanel::left("stardew_sidebar")
             .resizable(false)
@@ -4302,6 +4199,114 @@ impl eframe::App for JunimoApp {
                                         .size(11.5)
                                         .color(GOLD_COIN),
                                 );
+                            });
+                            #[cfg(not(target_os = "macos"))]
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let menu_id = ui.make_persistent_id("sidebar_main_menu_btn");
+                                let (btn_rect, btn_resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), egui::Sense::click());
+                                let bg = if btn_resp.hovered() { Color32::from_rgb(104, 64, 36) } else { Color32::from_rgb(76, 46, 26) };
+                                let mut sh = PixelShapes::new();
+                                pixel_box(&mut sh, btn_rect, bg, WOOD_OUTLINE, 2.0, 2.0);
+                                ui.painter().add(sh.into_shape());
+                                for dy in [-4.5_f32, 0.0, 4.5] {
+                                    let bar = egui::Rect::from_center_size(
+                                        btn_rect.center() + Vec2::new(0.0, dy),
+                                        Vec2::new(11.0, 2.0),
+                                    );
+                                    ui.painter().rect_filled(bar, 0.0, PARCHMENT_HI);
+                                }
+                                if btn_resp.clicked() {
+                                    ui.memory_mut(|m| m.toggle_popup(menu_id));
+                                }
+                                btn_resp.clone().on_hover_text(i18n::localize_str("主菜单（文件 / 操作 / 视图 / 帮助）").as_ref());
+                                egui::popup_below_widget(ui, menu_id, &btn_resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                                    ui.set_min_width(132.0);
+                                    ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
+                                    ui.menu_button(i18n::localize_str("文件").as_ref(), |ui| {
+                                        if ui.button(menu_label_with_shortcut("添加 Mod 压缩包…", "I")).clicked() {
+                                            self.pick_and_install_archive();
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(i18n::localize_str("添加 Mod 文件夹…").as_ref()).clicked() {
+                                            self.pick_and_install_folder();
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui.button(menu_label_with_shortcut("立即备份存档", "B")).clicked() {
+                                            self.run_save_backup("菜单备份");
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(i18n::localize_str("打开 MOD 库目录").as_ref()).clicked() {
+                                            Self::open_in_finder(&self.library_dir);
+                                            ui.close_menu();
+                                        }
+                                    });
+                                    ui.menu_button(i18n::localize_str("操作").as_ref(), |ui| {
+                                        if ui.button(menu_label_with_shortcut("启动星露谷", "Enter")).clicked() {
+                                            self.start_embedded_smapi();
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(i18n::localize_str("一键双开游戏").as_ref()).clicked() {
+                                            self.start_dual_embedded_smapi();
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui.button(menu_label_with_shortcut("后台查更新", "R")).clicked() {
+                                            self.start_silent_batch_update_check();
+                                            ui.close_menu();
+                                        }
+                                    });
+                                    ui.menu_button(i18n::localize_str("视图").as_ref(), |ui| {
+                                        for spec in NAV_SHORTCUTS {
+                                            if ui.button(menu_label_with_shortcut(spec.menu_label, spec.key_digit)).clicked() {
+                                                if matches!(spec.view, ActiveView::Backup | ActiveView::Editor) {
+                                                    self.refresh_backups();
+                                                }
+                                                self.view = spec.view;
+                                                self.view_switched_at = Instant::now();
+                                                ui.close_menu();
+                                            }
+                                            if spec.view == ActiveView::Dashboard {
+                                                if ui.button(i18n::localize_str("农场看板 · 存档体检").as_ref()).clicked() {
+                                                    self.view = ActiveView::Checkup;
+                                                    self.view_switched_at = Instant::now();
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        }
+                                    });
+                                    ui.menu_button(i18n::localize_str("帮助").as_ref(), |ui| {
+                                        if ui.button(i18n::localize_str("重新打开开机引导").as_ref()).clicked() {
+                                            self.open_onboarding();
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(i18n::localize_str("功能导览").as_ref()).clicked() {
+                                            self.start_feature_tour();
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(i18n::localize_str("导出全量诊断报告").as_ref()).clicked() {
+                                            let prof = self.profiles.active().name.clone();
+                                            if let Ok(p) = export_full_error_report(
+                                                self.paths.game_dir.as_deref(),
+                                                self.paths.smapi_version.as_deref(),
+                                                &self.library_dir,
+                                                &prof,
+                                                AppConfig::is_portable_active(),
+                                                &self.mods,
+                                                &self.conflicts,
+                                                &self.runtime_status,
+                                                &self.smart_alerts,
+                                                &self.console_logs,
+                                                &self.profiler_data,
+                                                self.config.enable_debug_mode,
+                                            ) {
+                                                Self::open_in_finder(&p);
+                                                self.set_status("已导出全量诊断报告", false);
+                                            }
+                                            ui.close_menu();
+                                        }
+                                    });
+                                });
                             });
                         });
 

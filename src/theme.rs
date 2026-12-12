@@ -1087,9 +1087,9 @@ pub fn show_pixel_toast_at(
         (right_pane_w - 32.0).clamp(240.0, 620.0)
     };
     let (anchor, offset) = if center_screen {
-        (Align2::CENTER_CENTER, Vec2::ZERO)
+        (Align2::CENTER_TOP, Vec2::new(0.0, 14.0))
     } else {
-        (Align2::CENTER_TOP, Vec2::new(x_offset, 34.0))
+        (Align2::CENTER_TOP, Vec2::new(x_offset, 14.0))
     };
     let area_resp = egui::Area::new(egui::Id::new("junimo_pixel_toast"))
         .order(egui::Order::Debug)
