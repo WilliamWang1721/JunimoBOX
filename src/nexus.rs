@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::mods::install_archive;
+use crate::mods::{install_archive, install_nexus_archive};
 use serde::Deserialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -280,10 +280,11 @@ pub fn spawn_nxm_download_with_cookie(
     api_key: String,
     session_cookie: String,
     mods_dir: PathBuf,
+    keep_old_version: bool,
 ) -> Receiver<NexusEvent> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        if let Err(err) = download_nxm_inner(&link, &api_key, &session_cookie, &mods_dir, &tx) {
+        if let Err(err) = download_nxm_inner(&link, &api_key, &session_cookie, &mods_dir, (keep_old_version, false), &tx) {
             let _ = tx.send(NexusEvent::Failed(err));
         }
     });
@@ -351,6 +352,7 @@ pub fn spawn_mod_update_by_id_with_cookie(
     api_key: String,
     session_cookie: String,
     mods_dir: PathBuf,
+    keep_old_version: bool,
 ) -> Receiver<NexusEvent> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -368,7 +370,7 @@ pub fn spawn_mod_update_by_id_with_cookie(
                         key: None,
                         expires: None,
                     };
-                    if let Err(err) = download_nxm_inner(&link, "", &session_cookie, &mods_dir, &tx) {
+                    if let Err(err) = download_nxm_inner(&link, "", &session_cookie, &mods_dir, (keep_old_version, true), &tx) {
                         let _ = tx.send(NexusEvent::Failed(err));
                     }
                     return;
@@ -438,7 +440,7 @@ pub fn spawn_mod_update_by_id_with_cookie(
             expires: None,
         };
 
-        if let Err(err) = download_nxm_inner(&link, &api_key, &session_cookie, &mods_dir, &tx) {
+        if let Err(err) = download_nxm_inner(&link, &api_key, &session_cookie, &mods_dir, (keep_old_version, true), &tx) {
             if err.contains("403") || err.contains("Premium") {
                 let _ = tx.send(NexusEvent::OpenBrowserFallback {
                     url: nexus_mod_files_url(mod_id),
@@ -457,6 +459,7 @@ fn download_nxm_inner(
     api_key: &str,
     session_cookie: &str,
     mods_dir: &Path,
+    (keep_old_version, is_update): (bool, bool),
     tx: &Sender<NexusEvent>,
 ) -> Result<(), String> {
     if api_key.trim().is_empty() && session_cookie.trim().is_empty() {
@@ -589,7 +592,7 @@ fn download_nxm_inner(
         ratio: 0.90,
     });
 
-    let installed = install_archive(&tmp_zip, mods_dir)?;
+    let installed = install_nexus_archive(&tmp_zip, mods_dir, link.mod_id, keep_old_version, is_update)?;
     let _ = fs::remove_file(&tmp_zip);
 
     let _ = tx.send(NexusEvent::Installed {

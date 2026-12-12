@@ -110,6 +110,14 @@ impl WeatherReq {
         }
     }
 
+    pub fn label_en(self) -> &'static str {
+        match self {
+            WeatherReq::Any => "Any weather",
+            WeatherReq::Sunny => "Sunny",
+            WeatherReq::Rainy => "Rain or thunderstorms",
+        }
+    }
+
     pub fn from_live_str(raw: &str) -> Self {
         let s = raw.trim().to_ascii_lowercase();
         if s.contains("rain")
@@ -144,11 +152,19 @@ impl WeatherReq {
 
 /// 格式化星露谷时间整数（600..=2600）为可读时钟字符串，如 `06:00`、`18:30`、`次日02:00`。
 pub fn format_game_time(time_of_day: u32) -> String {
+    format_game_time_with_next_day(time_of_day, "次日")
+}
+
+pub fn format_game_time_en(time_of_day: u32) -> String {
+    format_game_time_with_next_day(time_of_day, "Next day ")
+}
+
+fn format_game_time_with_next_day(time_of_day: u32, next_day: &str) -> String {
     let clamped = time_of_day.clamp(600, 2600);
     let hour = clamped / 100;
     let min = (clamped % 100).min(59);
     if hour >= 24 {
-        format!("次日{:02}:{:02}", hour - 24, min)
+        format!("{next_day}{:02}:{:02}", hour - 24, min)
     } else {
         format!("{:02}:{:02}", hour, min)
     }
@@ -168,6 +184,7 @@ pub struct FishEntry {
     pub time_start: u32,
     pub time_end: u32,
     pub locations_zh: &'static str,
+    pub locations_en: &'static str,
     pub difficulty: u8,
     pub bundle_zh: Option<&'static str>,
     pub is_legendary: bool,
@@ -199,76 +216,76 @@ const SPRING_SUMMER_WINTER: &[GameSeason] =
 /// 星露谷物语 1.6 完整鱼类数据库（64 种：四季水域、矿井、沙漠、下水道、虫穴、沼泽、夜市、姜岛、1.6 瀑布与果冻、经典鱼王及齐先生大家族）。
 pub const FISH_DB: &[FishEntry] = &[
     // --- 海洋 / 河流 / 湖泊常规鱼 ---
-    FishEntry { id: "128", name_zh: "河豚", name_en: "Pufferfish", seasons: SUMMER, weather: WeatherReq::Sunny, time_start: 1200, time_end: 1600, locations_zh: "海洋 · 姜岛海洋", difficulty: 80, bundle_zh: Some("特色鱼类收集包"), is_legendary: false },
-    FishEntry { id: "129", name_zh: "鳀鱼", name_en: "Anchovy", seasons: SPRING_FALL, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "海洋", difficulty: 30, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "130", name_zh: "金枪鱼", name_en: "Tuna", seasons: SUMMER_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "海洋 · 姜岛海洋", difficulty: 70, bundle_zh: Some("海洋鱼类收集包"), is_legendary: false },
-    FishEntry { id: "131", name_zh: "沙丁鱼", name_en: "Sardine", seasons: SPRING_FALL_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "海洋", difficulty: 30, bundle_zh: Some("海洋鱼类收集包"), is_legendary: false },
-    FishEntry { id: "132", name_zh: "鲷鱼", name_en: "Bream", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 1800, time_end: 2600, locations_zh: "河流（小镇/煤矿森林）", difficulty: 35, bundle_zh: Some("夜间垂钓收集包"), is_legendary: false },
-    FishEntry { id: "136", name_zh: "大嘴鲈鱼", name_en: "Largemouth Bass", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "深山湖泊", difficulty: 50, bundle_zh: Some("湖鱼收集包"), is_legendary: false },
-    FishEntry { id: "137", name_zh: "小嘴鲈鱼", name_en: "Smallmouth Bass", seasons: SPRING_FALL, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "小镇河流 · 煤矿森林池塘", difficulty: 28, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "138", name_zh: "虹鳟鱼", name_en: "Rainbow Trout", seasons: SUMMER, weather: WeatherReq::Sunny, time_start: 600, time_end: 1900, locations_zh: "河流 · 深山湖泊", difficulty: 45, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "139", name_zh: "鲑鱼", name_en: "Salmon", seasons: FALL, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "河流（小镇/煤矿森林）", difficulty: 50, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "140", name_zh: "大眼鱼", name_en: "Walleye", seasons: FALL_WINTER, weather: WeatherReq::Rainy, time_start: 1200, time_end: 2600, locations_zh: "河流 · 深山湖泊 · 森林池塘（冬需雨水图腾）", difficulty: 45, bundle_zh: Some("夜间垂钓收集包"), is_legendary: false },
-    FishEntry { id: "141", name_zh: "河鲈", name_en: "Perch", seasons: WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "河流 · 深山湖泊 · 森林池塘", difficulty: 35, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "142", name_zh: "鲤鱼", name_en: "Carp", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "深山湖泊 · 秘密森林 · 下水道", difficulty: 15, bundle_zh: Some("湖鱼收集包"), is_legendary: false },
-    FishEntry { id: "143", name_zh: "鲶鱼", name_en: "Catfish", seasons: SPRING_FALL, weather: WeatherReq::Rainy, time_start: 600, time_end: 2400, locations_zh: "河流 · 秘密森林（夏雨也可）· 女巫沼泽", difficulty: 75, bundle_zh: Some("河鱼收集包"), is_legendary: false },
-    FishEntry { id: "144", name_zh: "狗鱼", name_en: "Pike", seasons: SUMMER_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "河流 · 森林池塘", difficulty: 60, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "145", name_zh: "太阳鱼", name_en: "Sunfish", seasons: SPRING_SUMMER, weather: WeatherReq::Sunny, time_start: 600, time_end: 1900, locations_zh: "河流（小镇/煤矿森林）", difficulty: 30, bundle_zh: Some("河鱼收集包"), is_legendary: false },
-    FishEntry { id: "146", name_zh: "红鲻鱼", name_en: "Red Mullet", seasons: SUMMER_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "海洋", difficulty: 55, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "147", name_zh: "鲱鱼", name_en: "Herring", seasons: SPRING_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "海洋", difficulty: 25, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "148", name_zh: "鳗鱼", name_en: "Eel", seasons: SPRING_FALL, weather: WeatherReq::Rainy, time_start: 1600, time_end: 2600, locations_zh: "海洋", difficulty: 70, bundle_zh: Some("夜间垂钓收集包"), is_legendary: false },
-    FishEntry { id: "149", name_zh: "章鱼", name_en: "Octopus", seasons: SUMMER, weather: WeatherReq::Any, time_start: 600, time_end: 1300, locations_zh: "海洋 · 夜市潜艇", difficulty: 95, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "150", name_zh: "红鲷鱼", name_en: "Red Snapper", seasons: SUMMER_FALL, weather: WeatherReq::Rainy, time_start: 600, time_end: 1900, locations_zh: "海洋", difficulty: 40, bundle_zh: Some("海洋鱼类收集包"), is_legendary: false },
-    FishEntry { id: "151", name_zh: "鱿鱼", name_en: "Squid", seasons: WINTER, weather: WeatherReq::Any, time_start: 1800, time_end: 2600, locations_zh: "海洋", difficulty: 75, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "154", name_zh: "海参", name_en: "Sea Cucumber", seasons: FALL_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "海洋 · 夜市潜艇", difficulty: 40, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "155", name_zh: "大海参", name_en: "Super Cucumber", seasons: SUMMER_FALL, weather: WeatherReq::Any, time_start: 1800, time_end: 2600, locations_zh: "海洋 · 姜岛海洋 · 夜市潜艇", difficulty: 80, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "267", name_zh: "比目鱼", name_en: "Flounder", seasons: SPRING_SUMMER, weather: WeatherReq::Any, time_start: 600, time_end: 2000, locations_zh: "海洋 · 姜岛海洋", difficulty: 50, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "269", name_zh: "午夜鲤鱼", name_en: "Midnight Carp", seasons: FALL_WINTER, weather: WeatherReq::Any, time_start: 2200, time_end: 2600, locations_zh: "深山湖泊 · 森林池塘 · 姜岛河流", difficulty: 55, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "698", name_zh: "鲟鱼", name_en: "Sturgeon", seasons: SUMMER_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "深山湖泊", difficulty: 78, bundle_zh: Some("湖鱼收集包"), is_legendary: false },
-    FishEntry { id: "699", name_zh: "虎纹鳟鱼", name_en: "Tiger Trout", seasons: FALL_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "河流（小镇/煤矿森林）", difficulty: 60, bundle_zh: Some("河鱼收集包"), is_legendary: false },
-    FishEntry { id: "700", name_zh: "大头鱼", name_en: "Bullhead", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "深山湖泊", difficulty: 46, bundle_zh: Some("湖鱼收集包"), is_legendary: false },
-    FishEntry { id: "701", name_zh: "罗非鱼", name_en: "Tilapia", seasons: SUMMER_FALL, weather: WeatherReq::Any, time_start: 600, time_end: 1400, locations_zh: "海洋 · 姜岛河流", difficulty: 50, bundle_zh: Some("海洋鱼类收集包"), is_legendary: false },
-    FishEntry { id: "702", name_zh: "鲢鱼", name_en: "Chub", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "煤矿森林河流 · 深山湖泊", difficulty: 35, bundle_zh: Some("实地研究收集包"), is_legendary: false },
-    FishEntry { id: "704", name_zh: "麻哈脂鲤", name_en: "Dorado", seasons: SUMMER, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "煤矿森林河流", difficulty: 78, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "705", name_zh: "青花鱼", name_en: "Albacore", seasons: FALL_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1100, locations_zh: "海洋（06:00-11:00 / 18:00-02:00）", difficulty: 60, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "706", name_zh: "西鲱", name_en: "Shad", seasons: SPRING_SUMMER_FALL, weather: WeatherReq::Rainy, time_start: 900, time_end: 2600, locations_zh: "河流（小镇/煤矿森林）", difficulty: 45, bundle_zh: Some("河鱼收集包"), is_legendary: false },
-    FishEntry { id: "707", name_zh: "蛇齿单线鱼", name_en: "Lingcod", seasons: WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "河流 · 深山湖泊", difficulty: 85, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "708", name_zh: "大比目鱼", name_en: "Halibut", seasons: SPRING_SUMMER_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1100, locations_zh: "海洋（06:00-11:00 / 19:00-02:00）", difficulty: 50, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "128", name_zh: "河豚", name_en: "Pufferfish", seasons: SUMMER, weather: WeatherReq::Sunny, time_start: 1200, time_end: 1600, locations_zh: "海洋 · 姜岛海洋", locations_en: "Ocean · Ginger Island ocean", difficulty: 80, bundle_zh: Some("特色鱼类收集包"), is_legendary: false },
+    FishEntry { id: "129", name_zh: "鳀鱼", name_en: "Anchovy", seasons: SPRING_FALL, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "海洋", locations_en: "Ocean", difficulty: 30, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "130", name_zh: "金枪鱼", name_en: "Tuna", seasons: SUMMER_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "海洋 · 姜岛海洋", locations_en: "Ocean · Ginger Island ocean", difficulty: 70, bundle_zh: Some("海洋鱼类收集包"), is_legendary: false },
+    FishEntry { id: "131", name_zh: "沙丁鱼", name_en: "Sardine", seasons: SPRING_FALL_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "海洋", locations_en: "Ocean", difficulty: 30, bundle_zh: Some("海洋鱼类收集包"), is_legendary: false },
+    FishEntry { id: "132", name_zh: "鲷鱼", name_en: "Bream", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 1800, time_end: 2600, locations_zh: "河流（小镇/煤矿森林）", locations_en: "River (Town/Cindersap Forest)", difficulty: 35, bundle_zh: Some("夜间垂钓收集包"), is_legendary: false },
+    FishEntry { id: "136", name_zh: "大嘴鲈鱼", name_en: "Largemouth Bass", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "深山湖泊", locations_en: "Mountain lake", difficulty: 50, bundle_zh: Some("湖鱼收集包"), is_legendary: false },
+    FishEntry { id: "137", name_zh: "小嘴鲈鱼", name_en: "Smallmouth Bass", seasons: SPRING_FALL, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "小镇河流 · 煤矿森林池塘", locations_en: "Town river · Cindersap Forest pond", difficulty: 28, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "138", name_zh: "虹鳟鱼", name_en: "Rainbow Trout", seasons: SUMMER, weather: WeatherReq::Sunny, time_start: 600, time_end: 1900, locations_zh: "河流 · 深山湖泊", locations_en: "River · Mountain lake", difficulty: 45, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "139", name_zh: "鲑鱼", name_en: "Salmon", seasons: FALL, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "河流（小镇/煤矿森林）", locations_en: "River (Town/Cindersap Forest)", difficulty: 50, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "140", name_zh: "大眼鱼", name_en: "Walleye", seasons: FALL_WINTER, weather: WeatherReq::Rainy, time_start: 1200, time_end: 2600, locations_zh: "河流 · 深山湖泊 · 森林池塘（冬需雨水图腾）", locations_en: "River · Mountain lake · Forest pond (Rain Totem required in winter)", difficulty: 45, bundle_zh: Some("夜间垂钓收集包"), is_legendary: false },
+    FishEntry { id: "141", name_zh: "河鲈", name_en: "Perch", seasons: WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "河流 · 深山湖泊 · 森林池塘", locations_en: "River · Mountain lake · Forest pond", difficulty: 35, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "142", name_zh: "鲤鱼", name_en: "Carp", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "深山湖泊 · 秘密森林 · 下水道", locations_en: "Mountain lake · Secret Woods · Sewers", difficulty: 15, bundle_zh: Some("湖鱼收集包"), is_legendary: false },
+    FishEntry { id: "143", name_zh: "鲶鱼", name_en: "Catfish", seasons: SPRING_FALL, weather: WeatherReq::Rainy, time_start: 600, time_end: 2400, locations_zh: "河流 · 秘密森林（夏雨也可）· 女巫沼泽", locations_en: "River · Secret Woods (also in summer when raining) · Witch’s Swamp", difficulty: 75, bundle_zh: Some("河鱼收集包"), is_legendary: false },
+    FishEntry { id: "144", name_zh: "狗鱼", name_en: "Pike", seasons: SUMMER_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "河流 · 森林池塘", locations_en: "River · Forest pond", difficulty: 60, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "145", name_zh: "太阳鱼", name_en: "Sunfish", seasons: SPRING_SUMMER, weather: WeatherReq::Sunny, time_start: 600, time_end: 1900, locations_zh: "河流（小镇/煤矿森林）", locations_en: "River (Town/Cindersap Forest)", difficulty: 30, bundle_zh: Some("河鱼收集包"), is_legendary: false },
+    FishEntry { id: "146", name_zh: "红鲻鱼", name_en: "Red Mullet", seasons: SUMMER_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "海洋", locations_en: "Ocean", difficulty: 55, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "147", name_zh: "鲱鱼", name_en: "Herring", seasons: SPRING_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "海洋", locations_en: "Ocean", difficulty: 25, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "148", name_zh: "鳗鱼", name_en: "Eel", seasons: SPRING_FALL, weather: WeatherReq::Rainy, time_start: 1600, time_end: 2600, locations_zh: "海洋", locations_en: "Ocean", difficulty: 70, bundle_zh: Some("夜间垂钓收集包"), is_legendary: false },
+    FishEntry { id: "149", name_zh: "章鱼", name_en: "Octopus", seasons: SUMMER, weather: WeatherReq::Any, time_start: 600, time_end: 1300, locations_zh: "海洋 · 夜市潜艇", locations_en: "Ocean · Night Market submarine", difficulty: 95, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "150", name_zh: "红鲷鱼", name_en: "Red Snapper", seasons: SUMMER_FALL, weather: WeatherReq::Rainy, time_start: 600, time_end: 1900, locations_zh: "海洋", locations_en: "Ocean", difficulty: 40, bundle_zh: Some("海洋鱼类收集包"), is_legendary: false },
+    FishEntry { id: "151", name_zh: "鱿鱼", name_en: "Squid", seasons: WINTER, weather: WeatherReq::Any, time_start: 1800, time_end: 2600, locations_zh: "海洋", locations_en: "Ocean", difficulty: 75, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "154", name_zh: "海参", name_en: "Sea Cucumber", seasons: FALL_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "海洋 · 夜市潜艇", locations_en: "Ocean · Night Market submarine", difficulty: 40, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "155", name_zh: "大海参", name_en: "Super Cucumber", seasons: SUMMER_FALL, weather: WeatherReq::Any, time_start: 1800, time_end: 2600, locations_zh: "海洋 · 姜岛海洋 · 夜市潜艇", locations_en: "Ocean · Ginger Island ocean · Night Market submarine", difficulty: 80, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "267", name_zh: "比目鱼", name_en: "Flounder", seasons: SPRING_SUMMER, weather: WeatherReq::Any, time_start: 600, time_end: 2000, locations_zh: "海洋 · 姜岛海洋", locations_en: "Ocean · Ginger Island ocean", difficulty: 50, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "269", name_zh: "午夜鲤鱼", name_en: "Midnight Carp", seasons: FALL_WINTER, weather: WeatherReq::Any, time_start: 2200, time_end: 2600, locations_zh: "深山湖泊 · 森林池塘 · 姜岛河流", locations_en: "Mountain lake · Forest pond · Ginger Island river", difficulty: 55, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "698", name_zh: "鲟鱼", name_en: "Sturgeon", seasons: SUMMER_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "深山湖泊", locations_en: "Mountain lake", difficulty: 78, bundle_zh: Some("湖鱼收集包"), is_legendary: false },
+    FishEntry { id: "699", name_zh: "虎纹鳟鱼", name_en: "Tiger Trout", seasons: FALL_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "河流（小镇/煤矿森林）", locations_en: "River (Town/Cindersap Forest)", difficulty: 60, bundle_zh: Some("河鱼收集包"), is_legendary: false },
+    FishEntry { id: "700", name_zh: "大头鱼", name_en: "Bullhead", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "深山湖泊", locations_en: "Mountain lake", difficulty: 46, bundle_zh: Some("湖鱼收集包"), is_legendary: false },
+    FishEntry { id: "701", name_zh: "罗非鱼", name_en: "Tilapia", seasons: SUMMER_FALL, weather: WeatherReq::Any, time_start: 600, time_end: 1400, locations_zh: "海洋 · 姜岛河流", locations_en: "Ocean · Ginger Island river", difficulty: 50, bundle_zh: Some("海洋鱼类收集包"), is_legendary: false },
+    FishEntry { id: "702", name_zh: "鲢鱼", name_en: "Chub", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "煤矿森林河流 · 深山湖泊", locations_en: "Cindersap Forest river · Mountain lake", difficulty: 35, bundle_zh: Some("实地研究收集包"), is_legendary: false },
+    FishEntry { id: "704", name_zh: "麻哈脂鲤", name_en: "Dorado", seasons: SUMMER, weather: WeatherReq::Any, time_start: 600, time_end: 1900, locations_zh: "煤矿森林河流", locations_en: "Cindersap Forest river", difficulty: 78, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "705", name_zh: "青花鱼", name_en: "Albacore", seasons: FALL_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1100, locations_zh: "海洋（06:00-11:00 / 18:00-02:00）", locations_en: "Ocean (06:00–11:00 / 18:00–02:00)", difficulty: 60, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "706", name_zh: "西鲱", name_en: "Shad", seasons: SPRING_SUMMER_FALL, weather: WeatherReq::Rainy, time_start: 900, time_end: 2600, locations_zh: "河流（小镇/煤矿森林）", locations_en: "River (Town/Cindersap Forest)", difficulty: 45, bundle_zh: Some("河鱼收集包"), is_legendary: false },
+    FishEntry { id: "707", name_zh: "蛇齿单线鱼", name_en: "Lingcod", seasons: WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "河流 · 深山湖泊", locations_en: "River · Mountain lake", difficulty: 85, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "708", name_zh: "大比目鱼", name_en: "Halibut", seasons: SPRING_SUMMER_WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 1100, locations_zh: "海洋（06:00-11:00 / 19:00-02:00）", locations_en: "Ocean (06:00–11:00 / 19:00–02:00)", difficulty: 50, bundle_zh: None, is_legendary: false },
     // --- 秘密森林 / 矿井 / 沙漠 / 沼泽 / 虫穴 ---
-    FishEntry { id: "734", name_zh: "木跃鱼", name_en: "Woodskip", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "秘密森林池塘 · 森林农场", difficulty: 50, bundle_zh: Some("特色鱼类收集包"), is_legendary: false },
-    FishEntry { id: "156", name_zh: "鬼鱼", name_en: "Ghostfish", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "矿井 20/60 层", difficulty: 50, bundle_zh: Some("特色鱼类收集包"), is_legendary: false },
-    FishEntry { id: "158", name_zh: "石鱼", name_en: "Stonefish", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "矿井 20 层（需钓鱼3级）", difficulty: 65, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "161", name_zh: "冰柱鱼", name_en: "Ice Pip", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "矿井 60 层（需钓鱼5级）", difficulty: 85, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "162", name_zh: "岩浆鳗鱼", name_en: "Lava Eel", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "矿井 100 层 · 姜岛火山口（需钓鱼7级）", difficulty: 90, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "164", name_zh: "沙鱼", name_en: "Sandfish", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2000, locations_zh: "卡利科沙漠池塘", difficulty: 65, bundle_zh: Some("特色鱼类收集包"), is_legendary: false },
-    FishEntry { id: "165", name_zh: "蝎鲤鱼", name_en: "Scorpion Carp", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2000, locations_zh: "卡利科沙漠池塘（需钓鱼4级）", difficulty: 90, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "795", name_zh: "虚空鲑鱼", name_en: "Void Salmon", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "女巫沼泽", difficulty: 80, bundle_zh: Some("遗失的收集包"), is_legendary: false },
-    FishEntry { id: "796", name_zh: "史莱姆鱼", name_en: "Slimejack", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "突变虫穴", difficulty: 55, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "734", name_zh: "木跃鱼", name_en: "Woodskip", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "秘密森林池塘 · 森林农场", locations_en: "Secret Woods pond · Forest Farm", difficulty: 50, bundle_zh: Some("特色鱼类收集包"), is_legendary: false },
+    FishEntry { id: "156", name_zh: "鬼鱼", name_en: "Ghostfish", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "矿井 20/60 层", locations_en: "Mines, floors 20/60", difficulty: 50, bundle_zh: Some("特色鱼类收集包"), is_legendary: false },
+    FishEntry { id: "158", name_zh: "石鱼", name_en: "Stonefish", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "矿井 20 层（需钓鱼3级）", locations_en: "Mines, floor 20 (Fishing 3 required)", difficulty: 65, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "161", name_zh: "冰柱鱼", name_en: "Ice Pip", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "矿井 60 层（需钓鱼5级）", locations_en: "Mines, floor 60 (Fishing 5 required)", difficulty: 85, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "162", name_zh: "岩浆鳗鱼", name_en: "Lava Eel", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "矿井 100 层 · 姜岛火山口（需钓鱼7级）", locations_en: "Mines, floor 100 · Ginger Island volcano (Fishing 7 required)", difficulty: 90, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "164", name_zh: "沙鱼", name_en: "Sandfish", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2000, locations_zh: "卡利科沙漠池塘", locations_en: "Calico Desert pond", difficulty: 65, bundle_zh: Some("特色鱼类收集包"), is_legendary: false },
+    FishEntry { id: "165", name_zh: "蝎鲤鱼", name_en: "Scorpion Carp", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2000, locations_zh: "卡利科沙漠池塘（需钓鱼4级）", locations_en: "Calico Desert pond (Fishing 4 required)", difficulty: 90, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "795", name_zh: "虚空鲑鱼", name_en: "Void Salmon", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "女巫沼泽", locations_en: "Witch’s Swamp", difficulty: 80, bundle_zh: Some("遗失的收集包"), is_legendary: false },
+    FishEntry { id: "796", name_zh: "史莱姆鱼", name_en: "Slimejack", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "突变虫穴", locations_en: "Mutant Bug Lair", difficulty: 55, bundle_zh: None, is_legendary: false },
     // --- 夜市潜艇 (冬 15-17) ---
-    FishEntry { id: "798", name_zh: "午夜鱿鱼", name_en: "Midnight Squid", seasons: WINTER, weather: WeatherReq::Any, time_start: 1700, time_end: 2600, locations_zh: "夜市潜艇（冬季 15-17 日）", difficulty: 55, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "799", name_zh: "幽灵鱼", name_en: "Spook Fish", seasons: WINTER, weather: WeatherReq::Any, time_start: 1700, time_end: 2600, locations_zh: "夜市潜艇（冬季 15-17 日）", difficulty: 60, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "800", name_zh: "水滴鱼", name_en: "Blobfish", seasons: WINTER, weather: WeatherReq::Any, time_start: 1700, time_end: 2600, locations_zh: "夜市潜艇（冬季 15-17 日）", difficulty: 75, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "798", name_zh: "午夜鱿鱼", name_en: "Midnight Squid", seasons: WINTER, weather: WeatherReq::Any, time_start: 1700, time_end: 2600, locations_zh: "夜市潜艇（冬季 15-17 日）", locations_en: "Night Market submarine (Winter 15–17)", difficulty: 55, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "799", name_zh: "幽灵鱼", name_en: "Spook Fish", seasons: WINTER, weather: WeatherReq::Any, time_start: 1700, time_end: 2600, locations_zh: "夜市潜艇（冬季 15-17 日）", locations_en: "Night Market submarine (Winter 15–17)", difficulty: 60, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "800", name_zh: "水滴鱼", name_en: "Blobfish", seasons: WINTER, weather: WeatherReq::Any, time_start: 1700, time_end: 2600, locations_zh: "夜市潜艇（冬季 15-17 日）", locations_en: "Night Market submarine (Winter 15–17)", difficulty: 75, bundle_zh: None, is_legendary: false },
     // --- 姜岛专属 ---
-    FishEntry { id: "836", name_zh: "黄貂鱼", name_en: "Stingray", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "姜岛海盗湾", difficulty: 80, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "837", name_zh: "狮子鱼", name_en: "Lionfish", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "姜岛海洋（南/西）", difficulty: 50, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "838", name_zh: "蓝铁饼鱼", name_en: "Blue Discus", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "姜岛河流与池塘", difficulty: 60, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "836", name_zh: "黄貂鱼", name_en: "Stingray", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "姜岛海盗湾", locations_en: "Ginger Island Pirate Cove", difficulty: 80, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "837", name_zh: "狮子鱼", name_en: "Lionfish", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "姜岛海洋（南/西）", locations_en: "Ginger Island ocean (south/west)", difficulty: 50, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "838", name_zh: "蓝铁饼鱼", name_en: "Blue Discus", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "姜岛河流与池塘", locations_en: "Ginger Island river and pond", difficulty: 60, bundle_zh: None, is_legendary: false },
     // --- 1.6 新增 ---
-    FishEntry { id: "Goby", name_zh: "虾虎鱼", name_en: "Goby", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "煤矿森林瀑布底部（1.6新增）", difficulty: 55, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "CaveJelly", name_zh: "洞穴果冻", name_en: "Cave Jelly", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "矿井 20/60/100 层（1.6熏鱼机材料）", difficulty: 25, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "RiverJelly", name_zh: "河水冻", name_en: "River Jelly", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "河流 · 姜岛河流（1.6熏鱼机材料）", difficulty: 25, bundle_zh: None, is_legendary: false },
-    FishEntry { id: "SeaJelly", name_zh: "海水冻", name_en: "Sea Jelly", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "海洋 · 姜岛海洋（1.6熏鱼机材料）", difficulty: 25, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "Goby", name_zh: "虾虎鱼", name_en: "Goby", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "煤矿森林瀑布底部（1.6新增）", locations_en: "Base of the Cindersap Forest waterfall (added in 1.6)", difficulty: 55, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "CaveJelly", name_zh: "洞穴果冻", name_en: "Cave Jelly", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "矿井 20/60/100 层（1.6熏鱼机材料）", locations_en: "Mines, floors 20/60/100 (Fish Smoker ingredient)", difficulty: 25, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "RiverJelly", name_zh: "河水冻", name_en: "River Jelly", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "河流 · 姜岛河流（1.6熏鱼机材料）", locations_en: "River · Ginger Island river (Fish Smoker ingredient)", difficulty: 25, bundle_zh: None, is_legendary: false },
+    FishEntry { id: "SeaJelly", name_zh: "海水冻", name_en: "Sea Jelly", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "海洋 · 姜岛海洋（1.6熏鱼机材料）", locations_en: "Ocean · Ginger Island ocean (Fish Smoker ingredient)", difficulty: 25, bundle_zh: None, is_legendary: false },
     // --- 五大经典鱼王 ---
-    FishEntry { id: "163", name_zh: "传说之鱼", name_en: "Legend", seasons: SPRING, weather: WeatherReq::Rainy, time_start: 600, time_end: 2600, locations_zh: "深山湖泊原木旁（需钓鱼10级）", difficulty: 110, bundle_zh: None, is_legendary: true },
-    FishEntry { id: "159", name_zh: "绯红鱼", name_en: "Crimsonfish", seasons: SUMMER, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "海滩东侧码头（需钓鱼5级）", difficulty: 95, bundle_zh: None, is_legendary: true },
-    FishEntry { id: "160", name_zh: "鮟鱇鱼", name_en: "Angler", seasons: FALL, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "Joja超市北侧木桥（需钓鱼3级）", difficulty: 85, bundle_zh: None, is_legendary: true },
-    FishEntry { id: "775", name_zh: "冰川鱼", name_en: "Glacierfish", seasons: WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "煤矿森林箭头岛南端（需钓鱼6级）", difficulty: 100, bundle_zh: None, is_legendary: true },
-    FishEntry { id: "682", name_zh: "变种鲤鱼", name_en: "Mutant Carp", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "下水道", difficulty: 80, bundle_zh: None, is_legendary: true },
+    FishEntry { id: "163", name_zh: "传说之鱼", name_en: "Legend", seasons: SPRING, weather: WeatherReq::Rainy, time_start: 600, time_end: 2600, locations_zh: "深山湖泊原木旁（需钓鱼10级）", locations_en: "Mountain lake near the log (Fishing 10 required)", difficulty: 110, bundle_zh: None, is_legendary: true },
+    FishEntry { id: "159", name_zh: "绯红鱼", name_en: "Crimsonfish", seasons: SUMMER, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "海滩东侧码头（需钓鱼5级）", locations_en: "East beach pier (Fishing 5 required)", difficulty: 95, bundle_zh: None, is_legendary: true },
+    FishEntry { id: "160", name_zh: "鮟鱇鱼", name_en: "Angler", seasons: FALL, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "Joja超市北侧木桥（需钓鱼3级）", locations_en: "Wooden bridge north of JojaMart (Fishing 3 required)", difficulty: 85, bundle_zh: None, is_legendary: true },
+    FishEntry { id: "775", name_zh: "冰川鱼", name_en: "Glacierfish", seasons: WINTER, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "煤矿森林箭头岛南端（需钓鱼6级）", locations_en: "South tip of Arrowhead Island in Cindersap Forest (Fishing 6 required)", difficulty: 100, bundle_zh: None, is_legendary: true },
+    FishEntry { id: "682", name_zh: "变种鲤鱼", name_en: "Mutant Carp", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "下水道", locations_en: "Sewers", difficulty: 80, bundle_zh: None, is_legendary: true },
     // --- 齐先生「大家族」五条二代鱼王 ---
-    FishEntry { id: "900", name_zh: "传说之鱼二代", name_en: "Legend II", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "深山湖泊原木旁（齐先生大家族任务）", difficulty: 110, bundle_zh: None, is_legendary: true },
-    FishEntry { id: "898", name_zh: "绯红鱼之子", name_en: "Son of Crimsonfish", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "海滩东侧码头（齐先生大家族任务）", difficulty: 95, bundle_zh: None, is_legendary: true },
-    FishEntry { id: "899", name_zh: "雌鮟鱇鱼", name_en: "Ms. Angler", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "Joja超市北侧木桥（齐先生大家族任务）", difficulty: 85, bundle_zh: None, is_legendary: true },
-    FishEntry { id: "902", name_zh: "小冰川鱼", name_en: "Glacierfish Jr.", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "煤矿森林箭头岛南端（齐先生大家族任务）", difficulty: 100, bundle_zh: None, is_legendary: true },
-    FishEntry { id: "901", name_zh: "放射性鲤鱼", name_en: "Radioactive Carp", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "下水道（齐先生大家族任务）", difficulty: 80, bundle_zh: None, is_legendary: true },
+    FishEntry { id: "900", name_zh: "传说之鱼二代", name_en: "Legend II", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "深山湖泊原木旁（齐先生大家族任务）", locations_en: "Mountain lake near the log (Mr. Qi’s Extended Family quest)", difficulty: 110, bundle_zh: None, is_legendary: true },
+    FishEntry { id: "898", name_zh: "绯红鱼之子", name_en: "Son of Crimsonfish", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "海滩东侧码头（齐先生大家族任务）", locations_en: "East beach pier (Mr. Qi’s Extended Family quest)", difficulty: 95, bundle_zh: None, is_legendary: true },
+    FishEntry { id: "899", name_zh: "雌鮟鱇鱼", name_en: "Ms. Angler", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "Joja超市北侧木桥（齐先生大家族任务）", locations_en: "Wooden bridge north of JojaMart (Mr. Qi’s Extended Family quest)", difficulty: 85, bundle_zh: None, is_legendary: true },
+    FishEntry { id: "902", name_zh: "小冰川鱼", name_en: "Glacierfish Jr.", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "煤矿森林箭头岛南端（齐先生大家族任务）", locations_en: "South tip of Arrowhead Island in Cindersap Forest (Mr. Qi’s Extended Family quest)", difficulty: 100, bundle_zh: None, is_legendary: true },
+    FishEntry { id: "901", name_zh: "放射性鲤鱼", name_en: "Radioactive Carp", seasons: ALL_SEASONS, weather: WeatherReq::Any, time_start: 600, time_end: 2600, locations_zh: "下水道（齐先生大家族任务）", locations_en: "Sewers (Mr. Qi’s Extended Family quest)", difficulty: 80, bundle_zh: None, is_legendary: true },
 ];
 
 #[derive(Debug, Clone)]
@@ -361,7 +378,9 @@ pub fn query_fish_right_now(
             continue;
         }
         if !kw.is_empty() {
-            let loc_match = fish.locations_zh.to_ascii_lowercase().contains(&kw);
+            // Search the same bilingual location descriptions used by the results.
+            let loc_match = fish.locations_zh.to_ascii_lowercase().contains(&kw)
+                || fish.locations_en.to_ascii_lowercase().contains(&kw);
             let name_match = fish.name_zh.to_ascii_lowercase().contains(&kw)
                 || fish.name_en.to_ascii_lowercase().contains(&kw);
             if !loc_match && !name_match {
@@ -637,6 +656,31 @@ mod tests {
         assert!(FISH_DB.iter().any(|f| f.id == "Goby"));
         assert!(FISH_DB.iter().any(|f| f.id == "163" && f.is_legendary));
         assert!(FISH_DB.iter().any(|f| f.id == "836")); // Stingray (Ginger Island)
+    }
+
+    #[test]
+    fn fish_location_examples_select_the_same_rows_in_english_and_chinese() {
+        let ids_for = |keyword: &str| {
+            let query = FishFilterQuery {
+                location_keyword: keyword.to_string(),
+                ..Default::default()
+            };
+            query_fish_right_now(&query, &[], &[])
+                .into_iter()
+                .map(|row| row.fish.id)
+                .collect::<Vec<_>>()
+        };
+        for (zh, en) in [("海洋", " Ocean "), ("河流", "River"), ("矿井", "Mines"), ("姜岛", "GINGER ISLAND")] {
+            let zh_ids = ids_for(zh);
+            assert!(!zh_ids.is_empty(), "expected matches for {zh}");
+            assert_eq!(ids_for(en), zh_ids, "{en} should use the same records as {zh}");
+        }
+        for fish in FISH_DB {
+            assert!(!fish.locations_en.is_empty(), "missing English location for {}", fish.id);
+            assert!(!fish.locations_en.chars().any(|ch| matches!(ch, '\u{3400}'..='\u{9fff}')));
+        }
+        assert_eq!(WeatherReq::Rainy.label_en(), "Rain or thunderstorms");
+        assert_eq!(format_game_time_en(2600), "Next day 02:00");
     }
 
     #[test]

@@ -2,3 +2,6 @@ target/
 dist/
 .DS_Store
 *.dmg
+
+node_modules/
+*.tsbuildinfo

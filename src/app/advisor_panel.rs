@@ -5,7 +5,7 @@
 use crate::checkup::CheckupReport;
 use crate::pixel_icons::{draw_pixel_icon, PixelIcon};
 use crate::right_now::{
-    compute_crop_countdowns, format_game_time, query_fish_right_now, CropCountdownQuery,
+    compute_crop_countdowns, format_game_time, format_game_time_en, query_fish_right_now, CropCountdownQuery,
     FishFilterQuery, GameSeason, PlantUrgency, WeatherReq,
 };
 use crate::shopping_list::{
@@ -176,7 +176,7 @@ pub fn render_right_now_panel(
 
             ui.add_space(8.0);
             ui.label(
-                RichText::new(if crate::i18n::active_lang().is_chinese() { format!("时间: {}", format_game_time(state.time_of_day)) } else { format!("Time: {}", format_game_time(state.time_of_day)) })
+                RichText::new(if crate::i18n::active_lang().is_chinese() { format!("时间: {}", format_game_time(state.time_of_day)) } else { format!("Time: {}", format_game_time_en(state.time_of_day)) })
                     .size(12.5)
                     .color(INK_PRIMARY),
             );
@@ -336,10 +336,10 @@ fn render_fish_subtab(
                             } else {
                                 format!(
                                     "Location: {}  ·  Time: {}-{}  ·  Weather: {}  ·  Diff: {}",
-                                    row.fish.locations_zh,
-                                    format_game_time(row.fish.time_start),
-                                    format_game_time(row.fish.time_end),
-                                    row.fish.weather.label_zh(),
+                                    row.fish.locations_en,
+                                    format_game_time_en(row.fish.time_start),
+                                    format_game_time_en(row.fish.time_end),
+                                    row.fish.weather.label_en(),
                                     row.fish.difficulty
                                 )
                             })

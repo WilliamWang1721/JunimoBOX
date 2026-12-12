@@ -3,7 +3,7 @@
 // zero root privileges, zero TUN driver / Network Extension required.
 //
 // Build (optional):
-//   cd tsnet_helper && go mod tidy && go build -ldflags="-s -w" -o ../dist/junimobox-tsnet .
+//   cd tsnet_helper && go build -mod=readonly -trimpath -ldflags="-s -w" -o ../dist/junimobox-tsnet .
 package main
 
 import (

@@ -44,8 +44,15 @@ impl JunimoApp {
             .map(|(_, icon, label, hint, _)| (*icon, *label, *hint))
             .collect();
         ui.horizontal(|ui| {
-            let gear_w = 104.0;
-            let tabs_w = (ui.available_width() - gear_w - 8.0).max(200.0);
+            let available = ui.available_width();
+            let spacing = ui.spacing().item_spacing.x;
+            let customize_label = i18n::localize_str("定制标签");
+            let customize_width = customize_chip_width(ui.painter(), customize_label.as_ref());
+            // Use the compact gear on especially narrow layouts, before the
+            // customization chip can consume the space needed for the tabs.
+            let icon_only = available < customize_width + spacing + 46.0 * tab_specs.len() as f32;
+            let gear_w = if icon_only { 26.0 } else { customize_width };
+            let tabs_w = (available - gear_w - spacing).max(0.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(tabs_w, 46.0),
                 Layout::top_down(Align::LEFT),
@@ -61,8 +68,15 @@ impl JunimoApp {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let popup_id = ui.make_persistent_id("farm_board_tab_customize_popup");
-                let btn = pixel_chip_button(ui, "定制标签", PixelBtnStyle::Parchment)
-                    .on_hover_text(i18n::localize_str("隐藏不需要的子标签页以减少视觉干扰").as_ref());
+                let btn = if icon_only {
+                    pixel_icon_chip_button(ui, PixelIcon::Gear, PixelBtnStyle::Parchment)
+                } else {
+                    pixel_button_sized(ui, "定制标签", PixelBtnStyle::Parchment, Vec2::new(gear_w, 28.0))
+                }
+                .on_hover_ui(|ui| {
+                    ui.strong(customize_label.as_ref());
+                    ui.label(i18n::localize_str("隐藏不需要的子标签页以减少视觉干扰").as_ref());
+                });
                 if btn.clicked() {
                     ui.memory_mut(|m| m.toggle_popup(popup_id));
                 }
@@ -431,25 +445,65 @@ impl JunimoApp {
 
 const DROP_SHADOW_C: Color32 = Color32::from_rgba_premultiplied(40, 18, 6, 70);
 
+const TAB_SPACING: f32 = 6.0;
+const TAB_TEXT_LEFT: f32 = 40.0;
+const TAB_TEXT_RIGHT: f32 = 6.0;
+
+fn customize_chip_width(painter: &egui::Painter, localized_label: &str) -> f32 {
+    let font = FontId::new(13.5, FontFamily::Proportional);
+    (painter.layout_no_wrap(localized_label.to_owned(), font, Color32::WHITE).size().x + 18.0).ceil()
+}
+
+fn folder_tab_width(available: f32, n_tabs: usize) -> f32 {
+    if n_tabs == 0 {
+        return 0.0;
+    }
+    let all_gaps = (n_tabs - 1) as f32 * TAB_SPACING;
+    ((available - all_gaps) / n_tabs as f32).clamp(0.0, 230.0).floor()
+}
+
+fn folder_title_galley(
+    painter: &egui::Painter,
+    title: &str,
+    max_width: f32,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        title.to_owned(),
+        FontId::new(15.0, FontFamily::Proportional),
+        color,
+    );
+    job.wrap.max_width = max_width;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    painter.layout_job(job)
+}
+
 /// Pixel folder tabs sitting on top of the page; returns the clicked index.
 pub(super) fn folder_tabs(ui: &mut egui::Ui, tabs: &[(PixelIcon, &str, &str)], active: usize) -> Option<usize> {
     let mut clicked = None;
     let h = 44.0;
     let w = ui.available_width();
-    let tab_w = ((w - 6.0 * (tabs.len() as f32 - 1.0)) / tabs.len() as f32).min(230.0).floor();
+    let tab_w = folder_tab_width(w, tabs.len());
+    if tab_w <= 0.0 {
+        return None;
+    }
     let (strip, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     // Shelf line the tabs stand on
     let mut sh = PixelShapes::new();
     sh.xywh(strip.left(), strip.bottom() - 3.0, w, 3.0, WOOD_OUTLINE);
     sh.paint(ui.painter());
     for (i, (icon, label, hint)) in tabs.iter().enumerate() {
-        let x = strip.left() + i as f32 * (tab_w + 6.0);
+        let x = strip.left() + i as f32 * (tab_w + TAB_SPACING);
         let is_active = i == active;
         let r = Rect::from_min_size(Pos2::new(x, strip.top() + if is_active { 0.0 } else { 5.0 }), Vec2::new(tab_w, h - if is_active { 0.0 } else { 5.0 }));
-        let resp = ui
-            .interact(r, ui.id().with(("folder_tab", i)), Sense::click())
+        let label = i18n::localize_str(label);
+        let resp = ui.interact(r, ui.id().with(("folder_tab", i)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(i18n::localize_str(hint).as_ref());
+            .on_hover_ui(|ui| {
+                ui.strong(label.as_ref());
+                ui.label(i18n::localize_str(hint).as_ref());
+            });
         let hovered = resp.hovered();
         let fill = if is_active {
             PARCHMENT_BG
@@ -476,18 +530,21 @@ pub(super) fn folder_tabs(ui: &mut egui::Ui, tabs: &[(PixelIcon, &str, &str)], a
             );
         }
         sh.paint(ui.painter());
-        let p = ui.painter();
-        paint_pixel_icon_at(p, *icon, Pos2::new(r.left() + 12.0, r.center().y - 10.0), 2.0);
-        let label = i18n::localize_str(label);
-        let f = FontId::new(15.0, FontFamily::Proportional);
-        let fg = if is_active || hovered { INK_PRIMARY } else { PARCHMENT_HI };
-        let pos = Pos2::new(r.left() + 40.0, r.center().y);
-        if !is_active && !hovered {
-            p.text(pos + Vec2::new(1.0, 1.0), Align2::LEFT_CENTER, label.as_ref(), f.clone(), WOOD_OUTLINE);
-        }
-        p.text(pos, Align2::LEFT_CENTER, label.as_ref(), f.clone(), fg);
-        if is_active {
-            p.text(pos + Vec2::new(0.9, 0.0), Align2::LEFT_CENTER, label.as_ref(), f, fg);
+        let clipped = ui.painter().with_clip_rect(r.shrink(2.0));
+        paint_pixel_icon_at(&clipped, *icon, Pos2::new(r.left() + 12.0, r.center().y - 10.0), 2.0);
+        let text_width = r.width() - TAB_TEXT_LEFT - TAB_TEXT_RIGHT;
+        if text_width >= 8.0 {
+            let fg = if is_active || hovered { INK_PRIMARY } else { PARCHMENT_HI };
+            // Keep a pixel for the optional shadow/bold pass.
+            let galley = folder_title_galley(&clipped, label.as_ref(), text_width - 1.0, fg);
+            let pos = Pos2::new(r.left() + TAB_TEXT_LEFT, r.center().y - galley.size().y * 0.5);
+            if !is_active && !hovered {
+                clipped.galley_with_override_text_color(pos + Vec2::splat(1.0), galley.clone(), WOOD_OUTLINE);
+            }
+            clipped.galley(pos, galley.clone(), fg);
+            if is_active {
+                clipped.galley(pos + Vec2::new(0.9, 0.0), galley, fg);
+            }
         }
         if resp.clicked() && !is_active {
             clicked = Some(i);
@@ -499,4 +556,29 @@ pub(super) fn folder_tabs(ui: &mut egui::Ui, tabs: &[(PixelIcon, &str, &str)], a
 
 pub(super) fn folder_tabs_pub(ui: &mut egui::Ui, tabs: &[(PixelIcon, &str, &str)], active: usize) -> Option<usize> {
     folder_tabs(ui, tabs, active)
+}
+
+#[cfg(test)]
+mod folder_tab_tests {
+    use super::*;
+
+    #[test]
+    fn farm_board_tabs_elide_at_minimum_width_and_fit_at_normal_width() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_stardew_theme(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            let customize = customize_chip_width(&painter, "Customize Tabs");
+            assert!(customize > 104.0, "reserve enough room for the English chip");
+            let available = |window: f32| window - 184.0 - 2.0 * 16.0 - customize - 8.0;
+            let title_width = |window| folder_tab_width(available(window), 4) - TAB_TEXT_LEFT - TAB_TEXT_RIGHT - 1.0;
+            for label in ["Today's Assistant", "Luck & Predictor"] {
+                let narrow = folder_title_galley(&painter, label, title_width(860.0), INK_PRIMARY);
+                assert!(narrow.elided, "should elide {label} at the minimum width");
+                assert!(narrow.size().x <= title_width(860.0) + 1.0);
+                let regular = folder_title_galley(&painter, label, title_width(1120.0), INK_PRIMARY);
+                assert!(!regular.elided, "should fit {label} at the normal width");
+            }
+        });
+    }
 }

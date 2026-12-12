@@ -447,7 +447,20 @@ impl JunimoApp {
             });
         }
         if do_save_offline {
-            self.run_save_backup("编辑前保护");
+            if self.is_game_running_any() {
+                self.set_status("Close the game before editing the save on disk.", true);
+                return;
+            }
+            let Some(save_root) = fields.xml_path.parent().and_then(|farm| farm.parent()) else {
+                self.set_status("Cannot identify the save root.", true);
+                return;
+            };
+            if let Err(error) = create_save_backup(
+                save_root, &self.config.backup_root_dir(), "编辑前保护", &self.config.backup,
+            ) {
+                self.set_status(error, true);
+                return;
+            }
             match save_god_fields(&fields) {
                 Ok(_) => self.set_status("存档修改已保存", false),
                 Err(e) => self.set_status(e, true),

@@ -33,6 +33,8 @@ pub struct VfsFileEntry {
     pub mtime_secs: u64,
     /// Projection mode used: "hardlink" | "symlink" | "copy".
     pub link_mode: String,
+    #[serde(default)]
+    pub copied_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +236,7 @@ fn scan_layer_into_tree(
                     source_path: path,
                     size_bytes: meta.len(),
                     mtime_secs: mtime_secs_of(&meta),
+                    copied_digest: None,
                     link_mode: String::new(),
                 };
                 if let Some(prev) = winners.insert(key.clone(), new_entry) {
@@ -262,22 +265,8 @@ pub fn materialize_vfs_with_options(
     fs::create_dir_all(profile_mods_dir).map_err(|e| format!("创建 VFS 隔离目录失败: {e}"))?;
 
     let manifest_path = profile_mods_dir.join(VFS_MANIFEST_FILE);
-    let mut prev_manifest: Option<VfsManifest> = fs::read_to_string(&manifest_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<VfsManifest>(&raw).ok());
-
-    let mut recovered_dirty_session = false;
-    if let (Some(prev), Some(ov_dir)) = (&prev_manifest, overwrite_dir) {
-        if prev.session_active {
-            if sync_vfs_overwrite_on_exit(profile_mods_dir, ov_dir).is_ok() {
-                recovered_dirty_session = true;
-            }
-            // Reload manifest after crash recovery sync
-            prev_manifest = fs::read_to_string(&manifest_path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<VfsManifest>(&raw).ok());
-        }
-    }
+    let recovered_dirty_session = recover_pending_session(profile_mods_dir, overwrite_dir)?;
+    let prev_manifest = read_manifest(&manifest_path)?;
 
     // If switching from Classic Folder Isolation (top-level directory symlinks/junctions)
     // or if no valid manifest exists yet, safely strip top-level symlinks/stale entries without traversing into library.
@@ -351,9 +340,9 @@ pub fn materialize_vfs_with_options(
                 && prev.source_path == entry.source_path
                 && prev.size_bytes == entry.size_bytes
                 && prev.mtime_secs == entry.mtime_secs
-                && (!is_mutable || prev.link_mode == "copy");
+                && !is_mutable;
 
-            if same_identity && projected_target_is_intact(&dst, &prev.link_mode) {
+            if same_identity && projected_target_is_intact(&dst, &entry.source_path, &prev.link_mode) {
                 entry.link_mode = prev.link_mode.clone();
                 if prev.link_mode == "copy" {
                     if let Ok(dst_meta) = fs::metadata(&dst) {
@@ -395,6 +384,8 @@ pub fn materialize_vfs_with_options(
                 entry.size_bytes = dst_meta.len();
             }
             entry.link_mode = "copy".into();
+            let bytes = fs::read(&dst).map_err(|e| format!("读取 VFS 配置失败: {e}"))?;
+            entry.copied_digest = Some(config_digest(&bytes));
             summary.copied_files += 1;
         } else if !skip_hardlink {
             match fs::hard_link(&entry.source_path, &dst) {
@@ -430,9 +421,7 @@ pub fn materialize_vfs_with_options(
         session_active: mark_session_active,
         entries: manifest_map,
     };
-    if let Ok(json) = serde_json::to_string(&manifest) {
-        let _ = crate::config::atomic_write(&manifest_path, json);
-    }
+    save_manifest(&manifest_path, &manifest)?;
 
     summary.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(summary)
@@ -481,14 +470,17 @@ fn is_privilege_error(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314)
 }
 
-fn projected_target_is_intact(dst: &Path, link_mode: &str) -> bool {
+fn projected_target_is_intact(dst: &Path, source: &Path, link_mode: &str) -> bool {
     let Ok(sym_meta) = fs::symlink_metadata(dst) else {
         return false;
     };
-    if link_mode == "symlink" {
-        crate::util::is_symlink_or_reparse_point(&sym_meta) && fs::metadata(dst).is_ok()
-    } else {
-        !crate::util::is_symlink_or_reparse_point(&sym_meta) && sym_meta.is_file()
+    let linked = crate::util::is_symlink_or_reparse_point(&sym_meta);
+    match link_mode {
+        "symlink" => linked && same_file::is_same_file(dst, source).unwrap_or(false),
+        "hardlink" => !linked && sym_meta.is_file()
+            && same_file::is_same_file(dst, source).unwrap_or(false),
+        "copy" => !linked && sym_meta.is_file(),
+        _ => false,
     }
 }
 
@@ -601,6 +593,33 @@ fn atomic_copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     crate::config::atomic_write(dst, bytes)
 }
 
+fn config_digest(bytes: &[u8]) -> String {
+    use ring::digest::{digest, SHA256};
+    digest(&SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn read_manifest(path: &Path) -> Result<Option<VfsManifest>, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).map(Some).map_err(|e| format!("解析 VFS 清单失败: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("读取 VFS 清单失败: {e}")),
+    }
+}
+
+fn save_manifest(path: &Path, manifest: &VfsManifest) -> Result<(), String> {
+    let data = serde_json::to_vec(manifest).map_err(|e| format!("序列化 VFS 清单失败: {e}"))?;
+    crate::config::atomic_write(path, data).map_err(|e| format!("写入 VFS 清单失败: {e}"))
+}
+
+pub fn recover_pending_session(profile: &Path, overwrite: Option<&Path>) -> Result<bool, String> {
+    if !read_manifest(&profile.join(VFS_MANIFEST_FILE))?.is_some_and(|m| m.session_active) {
+        return Ok(false);
+    }
+    let overwrite = overwrite.ok_or("VFS write-back is pending; Overwrite directory required.")?;
+    sync_vfs_overwrite_on_exit(profile, overwrite)?;
+    Ok(true)
+}
+
 /// Sync runtime-modified configs back to their owning mod (atomically) and capture
 /// brand-new runtime files into `Overwrite/`. Marks the VFS session as cleanly exited.
 pub fn sync_vfs_overwrite_on_exit(
@@ -608,13 +627,12 @@ pub fn sync_vfs_overwrite_on_exit(
     overwrite_dir: &Path,
 ) -> Result<VfsSyncReport, String> {
     let manifest_path = profile_mods_dir.join(VFS_MANIFEST_FILE);
-    if !manifest_path.is_file() {
+    let Some(mut manifest) = read_manifest(&manifest_path)? else {
+        return Ok(VfsSyncReport::default());
+    };
+    if !manifest.session_active {
         return Ok(VfsSyncReport::default());
     }
-    let raw = fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("读取 VFS 清单失败: {e}"))?;
-    let mut manifest: VfsManifest =
-        serde_json::from_str(&raw).map_err(|e| format!("解析 VFS 清单失败: {e}"))?;
 
     let mut report = VfsSyncReport::default();
     let mut stack: Vec<(PathBuf, String, usize)> =
@@ -622,12 +640,11 @@ pub fn sync_vfs_overwrite_on_exit(
 
     while let Some((cur_dir, rel_prefix, depth)) = stack.pop() {
         if depth > MAX_SCAN_DEPTH {
-            continue;
+            return Err(format!("VFS 目录层级过深: {}", cur_dir.display()));
         }
-        let Ok(rd) = fs::read_dir(&cur_dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
+        let rd = fs::read_dir(&cur_dir).map_err(|e| format!("读取 VFS 目录失败: {e}"))?;
+        for entry in rd {
+            let entry = entry.map_err(|e| format!("读取 VFS 目录条目失败: {e}"))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if name == VFS_MANIFEST_FILE || name == ".DS_Store" {
                 continue;
@@ -636,9 +653,7 @@ pub fn sync_vfs_overwrite_on_exit(
                 continue;
             }
             let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
+            let meta = fs::symlink_metadata(&path).map_err(|e| format!("读取 VFS 文件失败: {e}"))?;
             if crate::util::is_symlink_or_reparse_point(&meta) {
                 continue;
             }
@@ -657,23 +672,38 @@ pub fn sync_vfs_overwrite_on_exit(
                     if orig.link_mode == "copy"
                         && (orig.owner_mod == VFS_OVERWRITE_OWNER || is_mutable_rel_path(&orig.rel_path))
                     {
-                        let cur_mtime = mtime_secs_of(&meta);
-                        let cur_size = meta.len();
-                        if (cur_mtime > orig.mtime_secs || cur_size != orig.size_bytes)
-                            && orig.source_path.parent().map(|p| p.is_dir()).unwrap_or(false)
-                            && atomic_copy_file(&path, &orig.source_path).is_ok()
-                        {
-                            orig.mtime_secs = cur_mtime;
-                            orig.size_bytes = cur_size;
-                            report.written_back_configs += 1;
+                        let runtime = fs::read(&path).map_err(|e| format!("读取运行时配置失败: {e}"))?;
+                        let source = fs::read(&orig.source_path)
+                            .map_err(|e| format!("读取原始配置失败 ({}): {e}", orig.rel_path))?;
+                        let runtime_digest = config_digest(&runtime);
+                        if runtime != source && orig.copied_digest.as_ref() != Some(&runtime_digest) {
+                            if let Some(baseline) = &orig.copied_digest {
+                                if &config_digest(&source) != baseline {
+                                    return Err(format!("Both VFS and library changed {}; runtime data is retained.", orig.rel_path));
+                                }
+                                crate::config::atomic_write(&orig.source_path, &runtime)
+                                    .map_err(|e| format!("写回 VFS 配置失败 ({}): {e}", orig.rel_path))?;
+                                report.written_back_configs += 1;
+                            } else {
+                                // Older manifests do not tell us whether the library
+                                // file changed too. Preserve the runtime copy instead
+                                // of risking an overwrite of the installed config.
+                                let dst = overwrite_dir.join(&rel_path);
+                                if dst.exists() && fs::read(&dst).ok().as_deref() != Some(runtime.as_slice()) {
+                                    return Err(format!("Unresolved legacy VFS conflict ({}).", orig.rel_path));
+                                }
+                                crate::config::atomic_write(&dst, &runtime)
+                                    .map_err(|e| format!("收集旧版 VFS 配置失败 ({}): {e}", orig.rel_path))?;
+                                report.captured_overwrite_files += 1;
+                            }
                         }
                     }
                 } else {
                     // Brand-new file generated at runtime -> collect atomically into Overwrite/
                     let dst = overwrite_dir.join(&rel_path);
-                    if atomic_copy_file(&path, &dst).is_ok() {
-                        report.captured_overwrite_files += 1;
-                    }
+                    atomic_copy_file(&path, &dst)
+                        .map_err(|e| format!("收集 Overwrite 文件失败 ({rel_path}): {e}"))?;
+                    report.captured_overwrite_files += 1;
                 }
             }
         }
@@ -681,10 +711,7 @@ pub fn sync_vfs_overwrite_on_exit(
 
     manifest.session_active = false;
     manifest.version = VFS_MANIFEST_VERSION;
-    if let Ok(json) = serde_json::to_string(&manifest) {
-        let _ = crate::config::atomic_write(&manifest_path, json);
-    }
-
+    save_manifest(&manifest_path, &manifest)?;
     Ok(report)
 }
 
@@ -809,6 +836,44 @@ fn create_file_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardlink_stops_matching_after_source_is_replaced() {
+        let root = crate::util::unique_temp_path("junimobox-vfs-replaced", "");
+        fs::create_dir(&root).unwrap();
+        let _guard = crate::util::TempPathGuard::new(root.clone());
+        let asset = root.join("asset");
+        let projected = root.join("projected");
+        fs::write(&asset, b"old").unwrap();
+        fs::hard_link(&asset, &projected).unwrap();
+        assert!(projected_target_is_intact(&projected, &asset, "hardlink"));
+        fs::remove_file(&asset).unwrap();
+        fs::write(&asset, b"new").unwrap();
+        assert!(!projected_target_is_intact(&projected, &asset, "hardlink"));
+    }
+
+    #[test]
+    fn same_size_edit_and_failed_capture_keep_the_session_recoverable() {
+        let root = crate::util::unique_temp_path("junimobox-vfs-review", "");
+        let _guard = crate::util::TempPathGuard::new(root.clone());
+        let mods = root.join("mods");
+        let library = root.join("library");
+        let overwrite = root.join("overwrite");
+        fs::create_dir_all(library.join("Example")).unwrap();
+        let source = library.join("Example/config.json");
+        fs::write(&source, b"one").unwrap();
+        materialize_vfs_with_options(&library, &mods, &["Example".to_string()], Some(&overwrite), true).unwrap();
+        fs::write(mods.join("Example/config.json"), b"two").unwrap();
+        fs::write(mods.join("Example/session.txt"), b"extra").unwrap();
+        fs::write(&overwrite, b"ordinary file prevents creation").unwrap();
+        assert!(sync_vfs_overwrite_on_exit(&mods, &overwrite).is_err());
+        assert!(read_manifest(&mods.join(VFS_MANIFEST_FILE)).unwrap().unwrap().session_active);
+        fs::remove_file(&overwrite).unwrap();
+        assert!(recover_pending_session(&mods, Some(&overwrite)).unwrap());
+        assert_eq!(fs::read(&source).unwrap(), b"two");
+        assert_eq!(fs::read(overwrite.join("Example/session.txt")).unwrap(), b"extra");
+        assert!(!read_manifest(&mods.join(VFS_MANIFEST_FILE)).unwrap().unwrap().session_active);
+    }
 
     #[test]
     fn vfs_projects_files_and_syncs_overwrite_safely() {

@@ -768,39 +768,72 @@ impl CoopSessionCipher {
     }
 }
 
-/// Fast deterministic content hash for a Mod directory (manifest.json + sorted top-level entry sizes).
+/// Deterministic fingerprint of regular files, including nested content pack assets.
 pub fn compute_mod_content_hash(mod_dir: &Path) -> String {
-    let mut h = Sha256::new();
-    let manifest = mod_dir.join("manifest.json");
-    if let Ok(bytes) = fs::read(&manifest) {
-        h.update(b"manifest:");
-        h.update(&bytes);
-    }
-    if let Ok(rd) = fs::read_dir(mod_dir) {
-        let mut entries: Vec<(String, u64)> = rd
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name == ".DS_Store" || name == "__MACOSX" {
-                    return None;
-                }
-                let len = e.metadata().map(|m| if m.is_file() { m.len() } else { 0 }).unwrap_or(0);
-                Some((name, len))
-            })
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, len) in entries {
-            h.update(name.as_bytes());
-            h.update(&len.to_le_bytes());
+    use std::io::{self, Read};
+    fn walk(root: &Path, current: &Path, h: &mut Sha256, depth: usize) -> io::Result<()> {
+        if depth > 64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "mod tree too deep"));
         }
+        let mut entries = fs::read_dir(current)?.collect::<io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name();
+            if name == ".DS_Store" || name == "__MACOSX" {
+                continue;
+            }
+            let p = e.path();
+            let meta = fs::symlink_metadata(&p)?;
+            if crate::util::is_symlink_or_reparse_point(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(root, &p, h, depth + 1)?;
+            } else if meta.is_file() {
+                let relative = p.strip_prefix(root).expect("descendant of mod root")
+                    .components().map(|part| part.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>().join("/");
+                let mut file = fs::File::open(&p)?;
+                let mut file_hash = Sha256::new();
+                let mut buf = [0; 16 * 1024];
+                loop {
+                    let count = file.read(&mut buf)?;
+                    if count == 0 { break; }
+                    file_hash.update(&buf[..count]);
+                }
+                h.update(&(relative.len() as u64).to_le_bytes());
+                h.update(relative.as_bytes());
+                h.update(&file_hash.finalize());
+            }
+        }
+        Ok(())
     }
-    let digest = h.finalize();
-    hex_encode(&digest[..6])
+
+    let mut h = Sha256::new();
+    h.update(b"JunimoBOX mod files v2");
+    if walk(mod_dir, mod_dir, &mut h, 0).is_err() {
+        return String::new();
+    }
+    hex_encode(&h.finalize())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digest_changes_with_same_length_nested_asset() {
+        let root = crate::util::unique_temp_path("junimobox-mod-hash", "");
+        let _guard = crate::util::TempPathGuard::new(root.clone());
+        let assets = root.join("assets/pack");
+        fs::create_dir_all(&assets).unwrap();
+        let path = assets.join("note.txt");
+        fs::write(&path, b"first").unwrap();
+        let original = compute_mod_content_hash(&root);
+        assert_eq!(original.len(), 64);
+        fs::write(&path, b"later").unwrap();
+        assert_ne!(compute_mod_content_hash(&root), original);
+    }
 
     #[test]
     fn rfc7748_x25519_test_vector() {

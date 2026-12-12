@@ -240,7 +240,7 @@ impl JunimoApp {
                                 ui.label(RichText::new(format!("{} ≈ {}", crate::i18n::localize_str("预计占用"), format_bytes(est_total))).size(12.5).color(INK_MUTED));
                             });
                             ui.add_space(6.0);
-                            if ui.add(egui::Slider::new(&mut keep, 3..=30).suffix(crate::i18n::localize_str(" 份").as_ref())).changed() {
+                            if ui.add(egui::Slider::new(&mut keep, 1..=30).suffix(crate::i18n::localize_str(" 份").as_ref())).changed() {
                                 self.config.backup.max_keep = keep as usize;
                                 self.config.save();
                             }

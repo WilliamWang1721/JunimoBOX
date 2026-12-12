@@ -1,13 +1,26 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <Version>1.17.4</Version>
     <RootNamespace>Pathoschild.Stardew.DebugMode</RootNamespace>
+    <TargetFramework>net6.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <EnableModDeploy>false</EnableModDeploy>
+    <EnableModZip>false</EnableModZip>
+    <StardewModsSource Condition="'$(StardewModsSource)' == ''">$(STARDEW_MODS_SOURCE)</StardewModsSource>
+    <CommonProject Condition="'$(StardewModsSource)' != ''">$(StardewModsSource)/Common/Common.projitems</CommonProject>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Pathoschild.Stardew.ModBuildConfig" />
-    <PackageReference Include="Pathoschild.Stardew.ModTranslationClassBuilder" />
+    <!-- Versions from Pathoschild/StardewMods debug-mode/1.17.4. -->
+    <PackageReference Include="Pathoschild.Stardew.ModBuildConfig" Version="4.4.0" />
+    <PackageReference Include="Pathoschild.Stardew.ModTranslationClassBuilder" Version="2.2.1" />
   </ItemGroup>
 
-  <Import Project="..\Common\Common.projitems" Label="Shared" />
+  <Import Project="$(CommonProject)" Condition="'$(CommonProject)' != '' and Exists('$(CommonProject)')" Label="Shared" />
+  <Target Name="RequirePinnedStardewModsSource" BeforeTargets="PrepareForBuild"
+          Condition="'$(CommonProject)' == '' or !Exists('$(CommonProject)')">
+    <Error Text="DebugMode requires the pinned upstream Common source. Set STARDEW_MODS_SOURCE as documented in BUILDING.md." />
+  </Target>
 </Project>

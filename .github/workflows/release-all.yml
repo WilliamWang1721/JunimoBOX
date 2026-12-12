@@ -33,6 +33,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: themes/minimal-shadcn/package-lock.json
+      - name: Build bundled Minimal Shadcn theme
+        working-directory: themes/minimal-shadcn
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache-dependency-path: tsnet_helper/go.sum
+      - name: Build-check experimental tsnet sidecar (not included in release)
+        working-directory: tsnet_helper
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go mod verify
+          go test -mod=readonly ./...
       - name: Generate bundled changelog from git commits
         run: python3 scripts/generate_changelog.py
       - name: Build macOS Apple Silicon DMG
@@ -63,6 +84,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: themes/minimal-shadcn/package-lock.json
+      - name: Build bundled Minimal Shadcn theme
+        working-directory: themes/minimal-shadcn
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
       - name: Generate bundled changelog from git commits
         shell: pwsh
         run: python scripts/generate_changelog.py
@@ -106,6 +137,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: themes/minimal-shadcn/package-lock.json
+      - name: Build bundled Minimal Shadcn theme
+        working-directory: themes/minimal-shadcn
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache-dependency-path: tsnet_helper/go.sum
+      - name: Build-check experimental tsnet sidecar (not included in release)
+        working-directory: tsnet_helper
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go mod verify
+          go test -mod=readonly ./...
       - name: Generate bundled changelog from git commits
         run: python3 scripts/generate_changelog.py
       - name: Build Linux x86_64 tar.gz & AppImage

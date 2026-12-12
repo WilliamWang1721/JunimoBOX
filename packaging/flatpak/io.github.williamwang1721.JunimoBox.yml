@@ -42,11 +42,19 @@ modules:
       - cargo build --release --locked
       - install -Dm755 target/release/junimobox /app/bin/junimobox
       - |
-        if [ -f companion_mod/prebuilt/JunimoBox.Companion.dll ]; then
-          install -Dm644 companion_mod/prebuilt/JunimoBox.Companion.dll /app/bin/Companion/JunimoBox.Companion.dll
-          install -Dm644 companion_mod/manifest.json /app/bin/Companion/manifest.json
-          install -Dm644 companion_mod/THIRD_PARTY_NOTICES.md /app/bin/Companion/THIRD_PARTY_NOTICES.md
+        for file in JunimoBox.Companion.csproj ModEntry.cs IGenericModConfigMenuApi.cs manifest.json THIRD_PARTY_NOTICES.md; do
+          install -Dm644 "companion_mod/$file" "/app/bin/Companion/src/$file"
+        done
+        install -Dm644 companion_mod/manifest.json /app/bin/Companion/manifest.json
+        install -Dm644 companion_mod/THIRD_PARTY_NOTICES.md /app/bin/Companion/THIRD_PARTY_NOTICES.md
+        candidate=companion_mod/prebuilt/JunimoBox.Companion.dll
+        if [ -f "$candidate" ] && command -v python3 >/dev/null && python3 scripts/check_companion_dll.py "$candidate"; then
+          install -Dm644 "$candidate" /app/bin/Companion/JunimoBox.Companion.dll
+        else
+          printf '%s\n' 'Companion: no verified DLL; packaging source only.' >&2
         fi
+      - install -Dm644 LICENSE /app/share/doc/junimobox/LICENSE
+      - install -Dm644 THIRD_PARTY_NOTICES.md /app/share/doc/junimobox/THIRD_PARTY_NOTICES.md
       - |
         if [ -d themes/minimal-shadcn/dist ]; then
           mkdir -p /app/bin/themes/minimal-shadcn

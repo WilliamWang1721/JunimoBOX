@@ -21,6 +21,7 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUN
 
 cp "target/release/$BIN_NAME" "$APP_BUNDLE/Contents/MacOS/$BIN_NAME"
 cp "assets/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+cp LICENSE THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/"
 APP_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
 # macOS bundle versions must be plain dotted numbers, so drop a -preview.N style suffix here
 PLIST_VERSION="${APP_VERSION%%-*}"
@@ -91,16 +92,15 @@ if [ -n "$DOTNET_BIN" ] && [ -f "companion_mod/JunimoBox.Companion.csproj" ]; th
   done
   echo "Building unified JunimoBox.Companion..."
   if "$DOTNET_BIN" build companion_mod/JunimoBox.Companion.csproj -c Release ${GAME_PATH_ARG:+"$GAME_PATH_ARG"}; then
-    if [ -f "companion_mod/bin/Release/net6.0/JunimoBox.Companion.dll" ]; then
-      COMPANION_DLL_SRC="companion_mod/bin/Release/net6.0/JunimoBox.Companion.dll"
-    fi
+    candidate=companion_mod/bin/Release/net6.0/JunimoBox.Companion.dll
+    if python3 scripts/check_companion_dll.py "$candidate"; then COMPANION_DLL_SRC="$candidate"; fi
   else
     echo "Warning: live dotnet build of JunimoBox.Companion failed (Stardew Valley not found on build host); checking prebuilt DLL..."
   fi
 fi
-if [ -z "$COMPANION_DLL_SRC" ] && [ -f "companion_mod/prebuilt/JunimoBox.Companion.dll" ]; then
-  echo "Using checked-in prebuilt JunimoBox.Companion.dll"
-  COMPANION_DLL_SRC="companion_mod/prebuilt/JunimoBox.Companion.dll"
+if [ -z "$COMPANION_DLL_SRC" ]; then
+  candidate=companion_mod/prebuilt/JunimoBox.Companion.dll
+  if [ -f "$candidate" ] && python3 scripts/check_companion_dll.py "$candidate"; then COMPANION_DLL_SRC="$candidate"; fi
 fi
 mkdir -p "$APP_BUNDLE/Contents/Resources/Companion/src"
 cp companion_mod/JunimoBox.Companion.csproj companion_mod/ModEntry.cs companion_mod/IGenericModConfigMenuApi.cs companion_mod/manifest.json companion_mod/THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/Companion/src/" 2>/dev/null || true
@@ -108,8 +108,11 @@ cp companion_mod/manifest.json "$APP_BUNDLE/Contents/Resources/Companion/"
 cp companion_mod/THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/Companion/"
 if [ -n "$COMPANION_DLL_SRC" ]; then
   cp "$COMPANION_DLL_SRC" "$APP_BUNDLE/Contents/Resources/Companion/JunimoBox.Companion.dll"
+elif [ "${REQUIRE_COMPANION:-0}" = "1" ]; then
+  echo "error: required compatible Companion DLL not found (set STARDEW_GAME_PATH for source build)" >&2
+  exit 1
 else
-  echo "WARNING: JunimoBox.Companion.dll was NOT bundled! Run 'dotnet build companion_mod/JunimoBox.Companion.csproj -c Release' on a machine with Stardew Valley and commit companion_mod/prebuilt/JunimoBox.Companion.dll." >&2
+  echo "Warning: Companion source included, but no compatible DLL (bundled file was rejected or unavailable)." >&2
 fi
 
 if [ -n "$DOTNET_BIN" ] && [ -f "embedded_mods/Profiler/Profiler.csproj" ]; then
@@ -121,18 +124,26 @@ if [ -n "$DOTNET_BIN" ] && [ -f "embedded_mods/Profiler/Profiler.csproj" ]; then
   fi
 fi
 
-if [ -n "$DOTNET_BIN" ] && [ -f "embedded_mods/DebugMode/DebugMode.csproj" ]; then
-  echo "Building embedded MIT DebugMode..."
-  if "$DOTNET_BIN" build embedded_mods/DebugMode/DebugMode.csproj -c Release; then
+# DebugMode depends on upstream Common source; use only the matching revision.
+if [ -n "$DOTNET_BIN" ] && [ -n "${STARDEW_MODS_SOURCE:-}" ]; then
+  DEBUG_UPSTREAM_REV="b2d750f944dff2c0a540a02dd2af653b09e378c4"
+  if [ "$(git -C "$STARDEW_MODS_SOURCE" rev-parse HEAD 2>/dev/null)" != "$DEBUG_UPSTREAM_REV" ] ||      [ -n "$(git -C "$STARDEW_MODS_SOURCE" status --porcelain -- Common)" ]; then
+    echo "Warning: wanted a clean Pathoschild/StardewMods $DEBUG_UPSTREAM_REV checkout for DebugMode; skipped." >&2
+  elif "$DOTNET_BIN" build embedded_mods/DebugMode/DebugMode.csproj -c Release ${GAME_PATH_ARG:+"$GAME_PATH_ARG"} &&        [ -f "embedded_mods/DebugMode/bin/Release/net6.0/DebugMode.dll" ]; then
     mkdir -p "$APP_BUNDLE/Contents/Resources/DebugMode"
-    cp -R embedded_mods/DebugMode/bin/Release/net6.0/* "$APP_BUNDLE/Contents/Resources/DebugMode/" 2>/dev/null || true
-    cp embedded_mods/DebugMode/manifest.json "$APP_BUNDLE/Contents/Resources/DebugMode/"
+    cp -R embedded_mods/DebugMode/bin/Release/net6.0/. "$APP_BUNDLE/Contents/Resources/DebugMode/"
+    cp -R embedded_mods/DebugMode/{manifest.json,assets,i18n} "$APP_BUNDLE/Contents/Resources/DebugMode/"
+    cp "$STARDEW_MODS_SOURCE/LICENSE" "$APP_BUNDLE/Contents/Resources/DebugMode/LICENSE"
+  else
+    echo "Warning: DebugMode build failed; see embedded_mods/DebugMode/BUILDING.md." >&2
   fi
 fi
 
-if command -v go >/dev/null && [ -f "tsnet_helper/main.go" ]; then
+if [ "${INCLUDE_EXPERIMENTAL_TSNET:-0}" = "1" ] && [[ "$(go env GOVERSION 2>/dev/null || true)" == go1.* ]]; then
   echo "Building optional embedded Tailscale tsnet sidecar..."
-  (cd tsnet_helper && go build -ldflags="-s -w" -o "$APP_BUNDLE/Contents/MacOS/junimobox-tsnet" .) || true
+  if ! (cd tsnet_helper && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" -o "$APP_BUNDLE/Contents/MacOS/junimobox-tsnet" .); then
+    echo "Warning: optional tsnet helper did not build; system Tailscale remains available." >&2
+  fi
 fi
 
 if [ -d "themes/minimal-shadcn/dist" ]; then

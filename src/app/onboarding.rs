@@ -698,7 +698,7 @@ impl JunimoApp {
         }
         ui.add_space(10.0);
         // Portable Mode choice upfront before data/mods accumulate
-        let portable = AppConfig::is_portable_active();
+        let portable = AppConfig::is_portable_selected();
         stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
             ui.horizontal_wrapped(|ui| {
                 draw_pixel_icon(ui, PixelIcon::Chest, 1.8);
@@ -731,9 +731,7 @@ impl JunimoApp {
                 {
                     match AppConfig::disable_portable_mode() {
                         Ok(()) => {
-                            self.config.save();
-                            self.reload_mods();
-                            self.set_status(t("已切换为标准本机存储模式", "Switched to Standard Local Mode"), false);
+                            self.set_status("Storage mode changes after restart. Previous data is kept in place.", false);
                         }
                         Err(e) => self.set_status(e, true),
                     }
@@ -748,9 +746,7 @@ impl JunimoApp {
                 {
                     match AppConfig::enable_portable_mode() {
                         Ok(_) => {
-                            self.config.save();
-                            self.reload_mods();
-                            self.set_status(t("已启用便携模式，数据将保存在程序目录", "Portable Mode enabled"), false);
+                            self.set_status("Storage mode changes after restart. Previous data is kept in place.", false);
                         }
                         Err(e) => self.set_status(e, true),
                     }

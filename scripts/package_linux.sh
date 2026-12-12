@@ -4,6 +4,8 @@
 # Environment toggles (optional):
 #   SKIP_CARGO_BUILD=1   Reuse existing target/release/junimobox binary
 #   REQUIRE_APPIMAGE=1   Fail if appimagetool is unavailable (used in CI)
+#   REQUIRE_COMPANION=1  Fail if a compatible Companion DLL cannot be included
+#   INCLUDE_EXPERIMENTAL_TSNET=1  Bundle the login/status-only test sidecar
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -34,25 +36,38 @@ cp "target/release/$BIN_NAME" "$STAGE_DIR/$APP_NAME"
 chmod +x "$STAGE_DIR/$APP_NAME"
 [ -f "assets/AppIcon.png" ] && cp "assets/AppIcon.png" "$STAGE_DIR/AppIcon.png"
 [ -f "CHANGELOG.md" ] && cp "CHANGELOG.md" "$STAGE_DIR/CHANGELOG.md"
+cp LICENSE THIRD_PARTY_NOTICES.md "$STAGE_DIR/"
 
-if [ -d "tsnet_helper" ] && command -v go >/dev/null 2>&1; then
-  (cd tsnet_helper && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$STAGE_DIR/junimobox-tsnet" .) || true
-fi
-
-COMPANION_DLL_SRC=""
-if command -v dotnet >/dev/null 2>&1 && [ -f "companion_mod/JunimoBox.Companion.csproj" ]; then
-  if dotnet build companion_mod/JunimoBox.Companion.csproj -c Release; then
-    [ -f "companion_mod/bin/Release/net6.0/JunimoBox.Companion.dll" ] && COMPANION_DLL_SRC="companion_mod/bin/Release/net6.0/JunimoBox.Companion.dll"
+if [ "${INCLUDE_EXPERIMENTAL_TSNET:-0}" = "1" ] && [[ "$(go env GOVERSION 2>/dev/null || true)" == go1.* ]]; then
+  if ! (cd tsnet_helper && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" -o "$STAGE_DIR/junimobox-tsnet" .); then
+    echo "Warning: optional tsnet helper did not build; system Tailscale remains available." >&2
   fi
 fi
-if [ -z "$COMPANION_DLL_SRC" ] && [ -f "companion_mod/prebuilt/JunimoBox.Companion.dll" ]; then
-  COMPANION_DLL_SRC="companion_mod/prebuilt/JunimoBox.Companion.dll"
+
+COMPANION_STAGE="$STAGE_DIR/Companion"
+mkdir -p "$COMPANION_STAGE/src"
+cp companion_mod/{JunimoBox.Companion.csproj,ModEntry.cs,IGenericModConfigMenuApi.cs,manifest.json,THIRD_PARTY_NOTICES.md} "$COMPANION_STAGE/src/"
+cp companion_mod/{manifest.json,THIRD_PARTY_NOTICES.md} "$COMPANION_STAGE/"
+COMPANION_DLL_SRC=""
+COMPANION_BUILD_ARGS=()
+if [ -n "${STARDEW_GAME_PATH:-}" ]; then
+  COMPANION_BUILD_ARGS+=("-p:GamePath=$STARDEW_GAME_PATH")
+fi
+if command -v dotnet >/dev/null 2>&1 && dotnet build companion_mod/JunimoBox.Companion.csproj -c Release "${COMPANION_BUILD_ARGS[@]}"; then
+  candidate=companion_mod/bin/Release/net6.0/JunimoBox.Companion.dll
+  if python3 scripts/check_companion_dll.py "$candidate"; then COMPANION_DLL_SRC="$candidate"; fi
+fi
+if [ -z "$COMPANION_DLL_SRC" ]; then
+  candidate=companion_mod/prebuilt/JunimoBox.Companion.dll
+  if [ -f "$candidate" ] && python3 scripts/check_companion_dll.py "$candidate"; then COMPANION_DLL_SRC="$candidate"; fi
 fi
 if [ -n "$COMPANION_DLL_SRC" ]; then
-  mkdir -p "$STAGE_DIR/Companion"
-  cp "$COMPANION_DLL_SRC" "$STAGE_DIR/Companion/JunimoBox.Companion.dll"
-  cp companion_mod/manifest.json "$STAGE_DIR/Companion/"
-  cp companion_mod/THIRD_PARTY_NOTICES.md "$STAGE_DIR/Companion/"
+  cp "$COMPANION_DLL_SRC" "$COMPANION_STAGE/JunimoBox.Companion.dll"
+elif [ "${REQUIRE_COMPANION:-0}" = "1" ]; then
+  echo "error: required compatible Companion DLL not found (set STARDEW_GAME_PATH for source build)" >&2
+  exit 1
+else
+  echo "Warning: Companion source included, but no compatible DLL (bundled file was rejected or unavailable)." >&2
 fi
 
 if [ -d "themes/minimal-shadcn/dist" ]; then
@@ -87,6 +102,8 @@ BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 mkdir -p "$BIN_DIR" "$DATA_HOME/applications" "$DATA_HOME/icons/hicolor/256x256/apps"
 install -m 755 "$DIR/JunimoBOX" "$BIN_DIR/JunimoBOX"
+mkdir -p "$DATA_HOME/junimobox"
+install -m 644 "$DIR/LICENSE" "$DIR/THIRD_PARTY_NOTICES.md" "$DATA_HOME/junimobox/"
 [ -f "$DIR/junimobox-tsnet" ] && install -m 755 "$DIR/junimobox-tsnet" "$BIN_DIR/junimobox-tsnet"
 if [ -d "$DIR/Companion" ]; then
   mkdir -p "$BIN_DIR/Companion" "$DATA_HOME/junimobox/Companion"
@@ -112,6 +129,8 @@ if command -v appimagetool >/dev/null 2>&1; then
     "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
     "$APPDIR/usr/share/metainfo"
 
+  mkdir -p "$APPDIR/usr/share/doc/junimobox"
+  cp "$STAGE_DIR/LICENSE" "$STAGE_DIR/THIRD_PARTY_NOTICES.md" "$APPDIR/usr/share/doc/junimobox/"
   cp "$STAGE_DIR/$APP_NAME" "$APPDIR/usr/bin/$APP_NAME"
   chmod +x "$APPDIR/usr/bin/$APP_NAME"
   [ -f "$STAGE_DIR/junimobox-tsnet" ] && cp "$STAGE_DIR/junimobox-tsnet" "$APPDIR/usr/bin/junimobox-tsnet"

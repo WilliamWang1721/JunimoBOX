@@ -299,6 +299,7 @@ impl ProfileStore {
     pub fn materialize_active_profile(&self, library_dir: &Path) -> Result<PathBuf, String> {
         let profile = self.active();
         let mods_dir = Self::profile_mods_dir(&profile.id);
+        crate::vfs::recover_pending_session(&mods_dir, Some(&Self::profile_overwrite_dir(&profile.id)))?;
         materialize_profile_links(library_dir, &mods_dir, &profile.enabled_mods)?;
         Ok(mods_dir)
     }
@@ -322,8 +323,7 @@ impl ProfileStore {
             )?;
             Ok((mods_dir, Some(summary)))
         } else {
-            materialize_profile_links(library_dir, &mods_dir, &profile.enabled_mods)?;
-            Ok((mods_dir, None))
+            self.materialize_active_profile(library_dir).map(|dir| (dir, None))
         }
     }
 }
@@ -375,8 +375,17 @@ pub fn materialize_profile_links(
         let dst = profile_mods_dir.join(mod_dir_name);
         if let Ok(meta) = fs::symlink_metadata(&dst) {
             if crate::util::is_symlink_or_reparse_point(&meta) {
-                continue;
-            }
+                if dst.canonicalize().ok().zip(src.canonicalize().ok())
+                    .is_some_and(|(actual, expected)| actual == expected)
+                {
+                    continue;
+                }
+                #[cfg(unix)]
+                fs::remove_file(&dst).map_err(|e| format!("移除旧模组链接失败: {e}"))?;
+                #[cfg(target_os = "windows")]
+                fs::remove_dir(&dst).or_else(|_| fs::remove_file(&dst))
+                    .map_err(|e| format!("移除旧模组链接失败: {e}"))?;
+            } else {
             // Stale real directory/file left behind (e.g. switching back from File-Level VFS)
             if meta.is_dir() {
                 let _ = crate::vfs::clean_dir_entries_safely(&dst);
@@ -384,10 +393,11 @@ pub fn materialize_profile_links(
             } else {
                 let _ = fs::remove_file(&dst);
             }
+            }
         }
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&src, &dst)
+            std::os::unix::fs::symlink(src.canonicalize().map_err(|e| format!("读取模组目录失败: {e}"))?, &dst)
                 .map_err(|e| format!("链接模组「{mod_dir_name}」失败: {e}"))?;
         }
         #[cfg(target_os = "windows")]
@@ -439,6 +449,26 @@ pub fn create_windows_junction_or_copy(src: &Path, dst: &Path) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn same_named_classic_mod_is_relinked_when_library_changes() {
+        let base = crate::util::unique_temp_path("junimobox-profile-libraries", "");
+        let _guard = crate::util::TempPathGuard::new(base.clone());
+        let first = base.join("first");
+        let second = base.join("second");
+        let profile = base.join("profile");
+        for (dir, label) in [(&first, "first"), (&second, "second")] {
+            fs::create_dir_all(dir.join("Example")).unwrap();
+            fs::write(dir.join("Example/value.txt"), label).unwrap();
+        }
+        let enabled = ["Example".to_owned()];
+        materialize_profile_links(&first, &profile, &enabled).unwrap();
+        assert_eq!(fs::read_to_string(profile.join("Example/value.txt")).unwrap(), "first");
+        materialize_profile_links(&second, &profile, &enabled).unwrap();
+        assert_eq!(fs::read_to_string(profile.join("Example/value.txt")).unwrap(), "second");
+        assert_eq!(fs::read_to_string(first.join("Example/value.txt")).unwrap(), "first");
+    }
 
     #[test]
     fn isolates_profiles_via_zero_copy_symlinks() {

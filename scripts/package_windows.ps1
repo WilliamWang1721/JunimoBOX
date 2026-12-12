@@ -10,40 +10,47 @@ if (!(Test-Path $DistRoot)) { New-Item -ItemType Directory -Path $DistRoot | Out
 $SingleExe = Join-Path $DistRoot "JunimoBox.exe"
 Copy-Item (Join-Path $PSScriptRoot "..\target\release\junimobox.exe") $SingleExe -Force
 
-# Build unified Companion Mod DLL if .NET SDK is available (placed in companion_mod/bin/Release/net6.0 for auto-install into Stardew Valley Mods/)
-$CompBuildOk = $false
+# Ship buildable sources, but do not install a known-incompatible prebuilt DLL.
+$CompSource = Join-Path $PSScriptRoot "..\companion_mod"
+$CompStage = Join-Path $DistRoot "Companion"
+if (Test-Path $CompStage) { Remove-Item $CompStage -Recurse -Force }
+$CompStageSrc = Join-Path $CompStage "src"
+New-Item -ItemType Directory -Path $CompStageSrc -Force | Out-Null
+foreach ($File in @("JunimoBox.Companion.csproj", "ModEntry.cs", "IGenericModConfigMenuApi.cs", "manifest.json", "THIRD_PARTY_NOTICES.md")) {
+    Copy-Item (Join-Path $CompSource $File) $CompStageSrc -Force
+}
+Copy-Item (Join-Path $CompSource "manifest.json") $CompStage -Force
+Copy-Item (Join-Path $CompSource "THIRD_PARTY_NOTICES.md") $CompStage -Force
+$CompCandidates = @()
 if (Get-Command dotnet -ErrorAction SilentlyContinue) {
-    $CompProj = Join-Path $PSScriptRoot "..\companion_mod\JunimoBox.Companion.csproj"
-    if (Test-Path $CompProj) {
-        Write-Host "Building unified JunimoBox.Companion.dll..." -ForegroundColor Cyan
-        dotnet build $CompProj -c Release
+    $CompArgs = @("build", (Join-Path $CompSource "JunimoBox.Companion.csproj"), "-c", "Release")
+    if ($env:STARDEW_GAME_PATH) { $CompArgs += "-p:GamePath=$env:STARDEW_GAME_PATH" }
+    & dotnet @CompArgs
+    if ($LASTEXITCODE -eq 0) {
+        $CompCandidates += (Join-Path $CompSource "bin\Release\net6.0\JunimoBox.Companion.dll")
+    }
+}
+$CompCandidates += (Join-Path $CompSource "prebuilt\JunimoBox.Companion.dll")
+$CompBundled = $false
+if (Get-Command python -ErrorAction SilentlyContinue) {
+    foreach ($Candidate in $CompCandidates) {
+        if (!(Test-Path $Candidate -PathType Leaf)) { continue }
+        & python (Join-Path $PSScriptRoot "check_companion_dll.py") $Candidate
         if ($LASTEXITCODE -eq 0) {
-            $CompBuildOk = $true
-        } else {
-            Write-Warning "Companion mod build skipped (Stardew Valley game folder not found); checking prebuilt DLL..."
+            Copy-Item $Candidate (Join-Path $CompStage "JunimoBox.Companion.dll") -Force
+            $CompBundled = $true
+            break
         }
     }
+}
+if (!$CompBundled) {
+    if ($env:REQUIRE_COMPANION -eq "1") { throw "Required compatible Companion DLL not found." }
+    Write-Warning "Companion source included, but no compatible DLL (bundled file was rejected or unavailable)."
 }
 
 $ZipPath = Join-Path $DistRoot "JunimoBox-Windows-x64.zip"
 if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
-$ZipItems = @($SingleExe)
-$CompStage = Join-Path $DistRoot "Companion"
-if (Test-Path $CompStage) { Remove-Item $CompStage -Recurse -Force }
-$CompDll = Join-Path $PSScriptRoot "..\companion_mod\bin\Release\net6.0\JunimoBox.Companion.dll"
-$PrebuiltDll = Join-Path $PSScriptRoot "..\companion_mod\prebuilt\JunimoBox.Companion.dll"
-if ($CompBuildOk -and (Test-Path $CompDll)) {
-    New-Item -ItemType Directory -Path $CompStage -Force | Out-Null
-    Copy-Item (Join-Path $PSScriptRoot "..\companion_mod\bin\Release\net6.0\*") $CompStage -Recurse -Force
-    $ZipItems += $CompStage
-} elseif (Test-Path $PrebuiltDll) {
-    Write-Host "Using checked-in prebuilt JunimoBox.Companion.dll" -ForegroundColor Cyan
-    New-Item -ItemType Directory -Path $CompStage -Force | Out-Null
-    Copy-Item $PrebuiltDll (Join-Path $CompStage "JunimoBox.Companion.dll") -Force
-    Copy-Item (Join-Path $PSScriptRoot "..\companion_mod\manifest.json") $CompStage -Force
-    Copy-Item (Join-Path $PSScriptRoot "..\companion_mod\THIRD_PARTY_NOTICES.md") $CompStage -Force
-    $ZipItems += $CompStage
-}
+$ZipItems = @($SingleExe, $CompStage, (Join-Path $PSScriptRoot "..\LICENSE"), (Join-Path $PSScriptRoot "..\THIRD_PARTY_NOTICES.md"))
 $ThemeDist = Join-Path $PSScriptRoot "..\themes\minimal-shadcn\dist"
 if (Test-Path $ThemeDist) {
     $ThemeStage = Join-Path $DistRoot "themes\minimal-shadcn"

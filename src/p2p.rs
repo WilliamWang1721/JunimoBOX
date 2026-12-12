@@ -316,9 +316,9 @@ pub fn compute_mod_diff(local: &[PeerModSummary], remote: &[PeerModSummary]) -> 
                     && lm.version != rm.version
                 {
                     diff.version_mismatch.push(((*rm).clone(), lm.version.clone()));
-                } else if !lm.content_hash.is_empty()
-                    && !rm.content_hash.is_empty()
-                    && lm.content_hash != rm.content_hash
+                } else if lm.content_hash.is_empty()
+                    || rm.content_hash.is_empty()
+                    || lm.content_hash != rm.content_hash
                 {
                     diff.content_mismatch.push(((*rm).clone(), lm.content_hash.clone()));
                 }

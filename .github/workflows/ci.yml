@@ -40,6 +40,8 @@ jobs:
           echo "i18n change range: '${RANGE}' (empty = static audit only)"
       - name: SECURITY.md audit index is current (every outbound host documented)
         run: python3 scripts/audit_security_md.py
+      - name: Packaging metadata matches Cargo
+        run: python3 scripts/check_package_metadata.py
       - name: i18n audit
         env:
           RANGE: ${{ steps.range.outputs.range }}

@@ -129,6 +129,76 @@ fn match_score(q: &str, primary: &str, secondary: &str) -> Option<i32> {
     None
 }
 
+struct PaletteFeature {
+    title_zh: &'static str,
+    title_en: &'static str,
+    keywords_zh: &'static str,
+    keywords_en: &'static str,
+    icon: PixelIcon,
+    shortcut: &'static str,
+    action: PaletteAction,
+}
+
+const fn feature(
+    title_zh: &'static str,
+    title_en: &'static str,
+    keywords_zh: &'static str,
+    keywords_en: &'static str,
+    icon: PixelIcon,
+    shortcut: &'static str,
+    action: PaletteAction,
+) -> PaletteFeature {
+    PaletteFeature { title_zh, title_en, keywords_zh, keywords_en, icon, shortcut, action }
+}
+
+// Titles, search keywords and actions share one list. Every action has an
+// explicit English title, even where the general UI strings do not translate it.
+const PALETTE_FEATURES: [PaletteFeature; 30] = [
+    feature("首页", "Home", "Home 仪表盘 磁贴 启动游戏", "Dashboard · Bento tiles · Launch game", PixelIcon::Home, "1", PaletteAction::GoView(ActiveView::Home)),
+    feature("星露谷百科", "Stardew Valley Wiki", "Wiki 词条 搜索 攻略", "Wiki articles · Search · Guides", PixelIcon::Book, "2", PaletteAction::GoView(ActiveView::Wiki)),
+    feature("实时看板", "Live Dashboard", "农场看板 Dashboard 运势 天气 村民送礼", "Farm Board · Luck, weather & villager gifts", PixelIcon::Calendar, "3", PaletteAction::GoView(ActiveView::Dashboard)),
+    feature("今日助手", "Today’s Assistant", "农场看板 RightNow 此刻可做 钓鱼 作物 倒计时", "Farm Board · Fish, crops & deadlines right now", PixelIcon::Parsnip, "", PaletteAction::GoView(ActiveView::RightNow)),
+    feature("购物清单", "Shopping List", "农场看板 ShoppingList 献祭 完美度 清单", "Farm Board · Bundles, Perfection & shopping list", PixelIcon::Scroll, "", PaletteAction::GoView(ActiveView::ShoppingList)),
+    feature("存档体检", "Save Checkup", "农场看板 Checkup 完美度 爷爷评价 收益精算", "Farm Board · Perfection, Grandpa & profit audit", PixelIcon::Heart, "", PaletteAction::GoView(ActiveView::Checkup)),
+    feature("运势与预测", "Luck & Predictor", "农场看板 Predictor 种子预测 运势 矿层 晶球 猪车 垃圾桶", "Farm Board · Luck, mines, geodes & cart predictor", PixelIcon::Sparkle, "", PaletteAction::GoView(ActiveView::Predictor)),
+    feature("MOD 库", "Mod Library", "Mods 模组管理 启用 禁用 冲突", "Mod Library · Enable, disable & resolve conflicts", PixelIcon::Chest, "4", PaletteAction::GoView(ActiveView::Mods)),
+    feature("MOD 预设方案", "Mod Presets", "Presets 方案切换 模组包", "Mod Presets · Switch & share mod packs", PixelIcon::Chest, "", PaletteAction::GoModSubTab(1)),
+    feature("多语言校验 (I18N)", "Translation Audit", "翻译检查 汉化 校验", "I18N Audit · Check missing keys & placeholders", PixelIcon::Book, "", PaletteAction::GoModSubTab(2)),
+    feature("二分排错向导", "Mod Bisect Wizard", "Bisect 崩溃定位 二分法 VFS 排错", "Mod Bisect Wizard · Isolate crashing mods fast", PixelIcon::Alert, "", PaletteAction::GoModSubTab(3)),
+    feature("N 网合集", "Nexus Collections", "Nexus Collections 整合包 FOMOD 队列", "Nexus Collections · FOMOD & download queue", PixelIcon::Sparkle, "", PaletteAction::GoModSubTab(4)),
+    feature("联机", "Co-op", "Co-op P2P Tailscale 好友同玩 联机码", "Co-op P2P · LAN, STUN & Tailscale multiplayer", PixelIcon::Coop, "5", PaletteAction::GoView(ActiveView::P2p)),
+    feature("存档备份", "Save Backups", "Backup 快照 恢复 自动备份", "Save Backups · Snapshots, rollback & slimming", PixelIcon::SaveBox, "6", PaletteAction::GoView(ActiveView::Backup)),
+    feature("上帝编辑", "Save Editor", "Editor 金币 技能 背包 刷物品 实时修改", "Save Editor · Gold, skills, time & spawn items", PixelIcon::Coin, "7", PaletteAction::GoView(ActiveView::Editor)),
+    feature("延迟摄影与布局", "Time-lapse & Layout", "工具棚 Studio Timelapse 农场全景 摄影", "Tool Shed · Farm planner & timelapse studio", PixelIcon::Camera, "8", PaletteAction::GoView(ActiveView::Studio)),
+    feature("Live Photo 实况照片", "Live Photo", "工具棚 实况 照片 相框 小红书 导出 截屏", "Tool Shed · Live Photo capture & framed export", PixelIcon::Sparkle, "", PaletteAction::GoView(ActiveView::LivePhoto)),
+    feature("快捷键热力图", "Keyboard Heatmap", "工具棚 Keybinds 按键占用 冲突 热力图", "Tool Shed · Keybind heatmap & conflict finder", PixelIcon::Keyboard, "", PaletteAction::GoView(ActiveView::Keybinds)),
+    feature("排障工具 · 错位地形清理", "Diagnostics & Terrain Reset", "工具棚 Tools 日志短链 故障方案 诊断 错位地形 bushreset reset terrain", "Tool Shed · Diagnostics, logs & Reset Terrain", PixelIcon::Alert, "", PaletteAction::GoView(ActiveView::Tools)),
+    feature("SMAPI 终端", "SMAPI Console", "Console 日志 控制台 报错 实时输出", "SMAPI Console · Live log & error output", PixelIcon::Keyboard, "", PaletteAction::GoView(ActiveView::SmapiTerminal)),
+    feature("系统设置", "Settings", "Settings 主题 伴生Mod VFS 语言 关于", "Settings · Themes, Companion Mod, VFS & language", PixelIcon::Gear, "9", PaletteAction::GoView(ActiveView::Guide)),
+    feature("启动星露谷游戏", "Launch Stardew Valley", "Launch Start SMAPI 运行游戏", "Launch Stardew Valley via SMAPI", PixelIcon::Junimo, "Enter", PaletteAction::LaunchGame),
+    feature("立即备份存档", "Back Up Save Now", "Backup Now 快照", "Create an immediate save snapshot", PixelIcon::SaveBox, "B", PaletteAction::BackupNow),
+    feature("添加 / 导入 Mod", "Add / Import Mod", "Install Add Mod 压缩包 Nexus 链接", "Import archives, folders or Nexus links", PixelIcon::Chest, "I", PaletteAction::OpenAddMod),
+    feature("后台检查 Mod 更新", "Check Mod Updates", "Check Updates 刷新 兼容性", "Check mod updates & SMAPI compatibility", PixelIcon::Sparkle, "R", PaletteAction::CheckUpdates),
+    feature("常见故障方案库", "Troubleshooting Guides", "Bug Solutions 闪退 白屏 排查", "Troubleshooting guides for crashes & errors", PixelIcon::Alert, "", PaletteAction::OpenBugSolutions),
+    feature("解析 smapi.io 网页日志", "Parse SMAPI Web Log", "Web Log Parser 诊断评分", "Parse smapi.io/log links & score mod health", PixelIcon::Search, "", PaletteAction::OpenWebLogParser),
+    feature("自定义首页布局", "Edit Home Layout", "Edit Home Layout 拖拽 隐藏 磁贴", "Drag, resize & toggle Home Bento tiles", PixelIcon::Gear, "", PaletteAction::ToggleHomeEdit),
+    feature("切换界面语言", "Switch UI Language", "Language 简体 繁体 English 日本語", "Switch UI language", PixelIcon::Book, "", PaletteAction::OpenLangModal),
+    feature("查看更新日志", "View Changelog", "Changelog 版本记录", "View release notes & changelog", PixelIcon::Scroll, "", PaletteAction::OpenChangelog),
+];
+
+fn feature_title(feature: &PaletteFeature, lang: AppLang) -> std::borrow::Cow<'static, str> {
+    if lang == AppLang::En {
+        std::borrow::Cow::Borrowed(feature.title_en)
+    } else {
+        i18n::tr_pair(feature.title_zh, feature.title_en)
+    }
+}
+
+fn feature_score(feature: &PaletteFeature, query: &str, title: &str) -> Option<i32> {
+    let keywords = format!("{} {} {} {}", feature.title_zh, feature.title_en, feature.keywords_zh, feature.keywords_en);
+    match_score(query, title, &keywords)
+}
+
 impl JunimoApp {
     fn build_palette_entries(&self, q_raw: &str, filter: PaletteKind) -> Vec<PaletteEntry> {
         let q = q_raw.trim().to_lowercase();
@@ -139,50 +209,17 @@ impl JunimoApp {
         if matches!(filter, PaletteKind::All | PaletteKind::Feature) {
             let sc_or_empty = |k: &str| if k.is_empty() { String::new() } else { super::shortcut_hint(k) };
             let is_en = !i18n::active_lang().is_chinese();
-            let features: &[(&str, &str, &str, PixelIcon, &'static str, PaletteAction)] = &[
-                ("首页", "Home 仪表盘 磁贴 启动游戏", "Dashboard · Bento tiles · Launch game", PixelIcon::Home, "1", PaletteAction::GoView(ActiveView::Home)),
-                ("星露谷百科", "Wiki 词条 搜索 攻略", "Wiki articles · Search · Guides", PixelIcon::Book, "2", PaletteAction::GoView(ActiveView::Wiki)),
-                ("实时看板", "农场看板 Dashboard 运势 天气 村民送礼", "Farm Board · Luck, weather & villager gifts", PixelIcon::Calendar, "3", PaletteAction::GoView(ActiveView::Dashboard)),
-                ("今日助手", "农场看板 RightNow 此刻可做 钓鱼 作物 倒计时", "Farm Board · Fish, crops & deadlines right now", PixelIcon::Parsnip, "", PaletteAction::GoView(ActiveView::RightNow)),
-                ("购物清单", "农场看板 ShoppingList 献祭 完美度 清单", "Farm Board · Bundles, Perfection & shopping list", PixelIcon::Scroll, "", PaletteAction::GoView(ActiveView::ShoppingList)),
-                ("存档体检", "农场看板 Checkup 完美度 爷爷评价 收益精算", "Farm Board · Perfection, Grandpa & profit audit", PixelIcon::Heart, "", PaletteAction::GoView(ActiveView::Checkup)),
-                ("运势与预测", "农场看板 Predictor 种子预测 运势 矿层 晶球 猪车 垃圾桶", "Farm Board · Luck, mines, geodes & cart predictor", PixelIcon::Sparkle, "", PaletteAction::GoView(ActiveView::Predictor)),
-                ("MOD 库", "Mods 模组管理 启用 禁用 冲突", "Mod Library · Enable, disable & resolve conflicts", PixelIcon::Chest, "4", PaletteAction::GoView(ActiveView::Mods)),
-                ("MOD 预设方案", "Presets 方案切换 模组包", "Mod Presets · Switch & share mod packs", PixelIcon::Chest, "", PaletteAction::GoModSubTab(1)),
-                ("多语言校验 (I18N)", "翻译检查 汉化 校验", "I18N Audit · Check missing keys & placeholders", PixelIcon::Book, "", PaletteAction::GoModSubTab(2)),
-                ("二分排错向导", "Bisect 崩溃定位 二分法 VFS 排错", "Mod Bisect Wizard · Isolate crashing mods fast", PixelIcon::Alert, "", PaletteAction::GoModSubTab(3)),
-                ("N 网合集", "Nexus Collections 整合包 FOMOD 队列", "Nexus Collections · FOMOD & download queue", PixelIcon::Sparkle, "", PaletteAction::GoModSubTab(4)),
-                ("联机", "Co-op P2P Tailscale 好友同玩 联机码", "Co-op P2P · LAN, STUN & Tailscale multiplayer", PixelIcon::Coop, "5", PaletteAction::GoView(ActiveView::P2p)),
-                ("存档备份", "Backup 快照 恢复 自动备份", "Save Backups · Snapshots, rollback & slimming", PixelIcon::SaveBox, "6", PaletteAction::GoView(ActiveView::Backup)),
-                ("上帝编辑", "Editor 金币 技能 背包 刷物品 实时修改", "Save Editor · Gold, skills, time & spawn items", PixelIcon::Coin, "7", PaletteAction::GoView(ActiveView::Editor)),
-                ("延迟摄影与布局", "工具棚 Studio Timelapse 农场全景 摄影", "Tool Shed · Farm planner & timelapse studio", PixelIcon::Camera, "8", PaletteAction::GoView(ActiveView::Studio)),
-                ("Live Photo 实况照片", "工具棚 实况 照片 相框 小红书 导出 截屏", "Tool Shed · Live Photo capture & framed export", PixelIcon::Sparkle, "", PaletteAction::GoView(ActiveView::LivePhoto)),
-                ("快捷键热力图", "工具棚 Keybinds 按键占用 冲突 热力图", "Tool Shed · Keybind heatmap & conflict finder", PixelIcon::Keyboard, "", PaletteAction::GoView(ActiveView::Keybinds)),
-                ("排障工具 · 错位地形清理", "工具棚 Tools 日志短链 故障方案 诊断 错位地形 bushreset reset terrain", "Tool Shed · Diagnostics, logs & Reset Terrain", PixelIcon::Alert, "", PaletteAction::GoView(ActiveView::Tools)),
-                ("SMAPI 终端", "Console 日志 控制台 报错 实时输出", "SMAPI Console · Live log & error output", PixelIcon::Keyboard, "", PaletteAction::GoView(ActiveView::SmapiTerminal)),
-                ("系统设置", "Settings 主题 伴生Mod VFS 语言 关于", "Settings · Themes, Companion Mod, VFS & language", PixelIcon::Gear, "9", PaletteAction::GoView(ActiveView::Guide)),
-                ("启动星露谷游戏", "Launch Start SMAPI 运行游戏", "Launch Stardew Valley via SMAPI", PixelIcon::Junimo, "Enter", PaletteAction::LaunchGame),
-                ("立即备份存档", "Backup Now 快照", "Create an immediate save snapshot", PixelIcon::SaveBox, "B", PaletteAction::BackupNow),
-                ("添加 / 导入 Mod", "Install Add Mod 压缩包 Nexus 链接", "Import archives, folders or Nexus links", PixelIcon::Chest, "I", PaletteAction::OpenAddMod),
-                ("后台检查 Mod 更新", "Check Updates 刷新 兼容性", "Check mod updates & SMAPI compatibility", PixelIcon::Sparkle, "R", PaletteAction::CheckUpdates),
-                ("常见故障方案库", "Bug Solutions 闪退 白屏 排查", "Troubleshooting guides for crashes & errors", PixelIcon::Alert, "", PaletteAction::OpenBugSolutions),
-                ("解析 smapi.io 网页日志", "Web Log Parser 诊断评分", "Parse smapi.io/log links & score mod health", PixelIcon::Search, "", PaletteAction::OpenWebLogParser),
-                ("自定义首页布局", "Edit Home Layout 拖拽 隐藏 磁贴", "Drag, resize & toggle Home Bento tiles", PixelIcon::Gear, "", PaletteAction::ToggleHomeEdit),
-                ("切换界面语言", "Language 简体 繁体 English 日本語", "Switch UI language", PixelIcon::Book, "", PaletteAction::OpenLangModal),
-                ("查看更新日志", "Changelog 版本记录", "View release notes & changelog", PixelIcon::Scroll, "", PaletteAction::OpenChangelog),
-            ];
-            for (title, kw_zh, kw_en, icon, sc, act) in features {
-                let localized_title = i18n::localize_str(title);
-                let combined_kw = format!("{kw_zh} {kw_en} {localized_title}");
-                if let Some(score) = match_score(&q, title, &combined_kw) {
+            for feature in &PALETTE_FEATURES {
+                let title = feature_title(feature, i18n::active_lang());
+                if let Some(score) = feature_score(feature, &q, &title) {
                     out.push(PaletteEntry {
                         kind: PaletteKind::Feature,
-                        icon: *icon,
-                        title: localized_title.into_owned(),
-                        subtitle: if is_en { (*kw_en).to_string() } else { (*kw_zh).to_string() },
-                        shortcut: sc_or_empty(sc),
+                        icon: feature.icon,
+                        title: title.into_owned(),
+                        subtitle: if is_en { feature.keywords_en } else { feature.keywords_zh }.to_string(),
+                        shortcut: sc_or_empty(feature.shortcut),
                         score: score + if q.is_empty() { 20 } else { 15 },
-                        action: act.clone(),
+                        action: feature.action.clone(),
                     });
                 }
             }
@@ -638,6 +675,24 @@ impl JunimoApp {
             self.execute_palette_action(act);
         } else if close_req {
             self.command_palette.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod feature_tests {
+    use super::*;
+
+    #[test]
+    fn every_feature_has_a_specific_searchable_english_title() {
+        let mut titles = std::collections::HashSet::new();
+        for feature in &PALETTE_FEATURES {
+            let title = feature_title(feature, AppLang::En);
+            assert!(!title.trim().is_empty());
+            assert!(!title.chars().any(|ch| matches!(ch, '\u{3400}'..='\u{9fff}')));
+            assert!(titles.insert(title.to_string()), "duplicate English title: {title}");
+            assert_eq!(feature_score(feature, &title.to_lowercase(), &title), Some(120));
+            assert!(feature_score(feature, &feature.title_zh.to_lowercase(), &title).is_some());
         }
     }
 }

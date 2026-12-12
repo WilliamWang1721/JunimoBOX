@@ -328,6 +328,7 @@ pub struct JunimoApp {
 
     // Embedded SMAPI dual-instance terminal & diagnostics
     smapi_proc: Option<SmapiProcess>,
+    smapi_session_paths: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
     smapi_proc_second: Option<SmapiProcess>,
     pending_second_launch_at: Option<(Instant, PathBuf, PathBuf)>,
     runtime_status: RuntimeModStatus,
@@ -493,6 +494,7 @@ pub struct JunimoApp {
     // Embedded MIT Profiler & JunimoBox Coop Mod-Sync state
     profiler_data: ModProfilerData,
     peer_mods: Option<Vec<PeerModSummary>>,
+    local_peer_mods_cache: Option<Vec<PeerModSummary>>,
 
     // Built-in MediaWiki API Stardew Valley Wiki reader (zero browser engine)
     wiki: WikiManager,
@@ -533,7 +535,7 @@ pub struct JunimoApp {
     live_god_qi_gems: i64,
     live_god_weather_tomorrow: String,
     live_god_freeze_time: bool,
-    live_god_synced_once: bool,
+    live_god_synced_save: Option<String>,
     show_bug_solutions_modal: bool,
     show_terrain_reset_modal: bool,
     terrain_reset_req: crate::companion::TerrainResetRequest,
@@ -594,7 +596,7 @@ pub struct JunimoApp {
     predictor_panel: predictor_panel::PredictorPanelState,
     coop_hub: crate::coop_hub::CoopHubRuntime,
     coop_hub_panel: coop_hub_panel::CoopHubPanelState,
-    coop_invite_service: crate::p2p::CoopInviteService,
+    coop_invite_service: Option<crate::p2p::CoopInviteService>,
     coop_view_tab: usize,
     local_coop_integrity: Option<crate::coop_hub::PeerIntegrityReport>,
     coop_local_peer_id: String,
@@ -627,6 +629,7 @@ pub struct JunimoApp {
     custom_wiki_probe_rx: Option<std::sync::mpsc::Receiver<Result<(String, String), String>>>,
     // Multi-protocol Cloud Sync
     cloud_sync_rx: Option<Receiver<Result<String, String>>>,
+    cloud_sync_pulls_config: bool,
     cloud_sync_status: String,
     // Freeze Mode (0% CPU) & Timed AFK Mode
     game_frozen: bool,
@@ -820,6 +823,7 @@ impl JunimoApp {
             waiting_for_nxm_before_next_batch: false,
             last_nexus_result: None,
             smapi_proc: None,
+            smapi_session_paths: None,
             smapi_proc_second: None,
             pending_second_launch_at: None,
             runtime_status: RuntimeModStatus::default(),
@@ -954,6 +958,7 @@ impl JunimoApp {
                 .collect(),
             profiler_data: ModProfilerData::default(),
             peer_mods: None,
+            local_peer_mods_cache: None,
             wiki: initial_wiki,
             installed_themes,
             theme_bridge: None,
@@ -983,7 +988,7 @@ impl JunimoApp {
             live_god_qi_gems: 0,
             live_god_weather_tomorrow: "Sun".to_string(),
             live_god_freeze_time: false,
-            live_god_synced_once: false,
+            live_god_synced_save: None,
             show_bug_solutions_modal: false,
             show_terrain_reset_modal: false,
             terrain_reset_req: crate::companion::TerrainResetRequest::default(),
@@ -1040,12 +1045,7 @@ impl JunimoApp {
             predictor_panel: predictor_panel::PredictorPanelState::default(),
             coop_hub: crate::coop_hub::CoopHubRuntime::load(),
             coop_hub_panel: coop_hub_panel::CoopHubPanelState::default(),
-            coop_invite_service: crate::p2p::CoopInviteService::new(
-                coop_local_peer_id.clone(),
-                std::env::var("USER")
-                    .or_else(|_| std::env::var("USERNAME"))
-                    .unwrap_or_else(|_| "Farmer".into()),
-            ),
+            coop_invite_service: None,
             coop_view_tab: 0,
             local_coop_integrity: None,
             coop_local_peer_id,
@@ -1075,6 +1075,7 @@ impl JunimoApp {
             custom_wiki_probe_msg: None,
             custom_wiki_probe_rx: None,
             cloud_sync_rx: None,
+            cloud_sync_pulls_config: false,
             cloud_sync_status: String::new(),
             game_frozen: false,
             game_launched_at: None,
@@ -1196,12 +1197,12 @@ impl JunimoApp {
     }
 
     fn reload_mods(&mut self) {
+        self.local_peer_mods_cache = None;
         self.paths.refresh();
         self.library_dir = self.config.active_library_path();
         self.mods = scan_library_mods(&self.library_dir, &self.profiles.active().enabled_mods);
         self.cached_mod_load_weights = estimate_mod_load_weights(&self.mods, 8);
         self.conflicts = detect_mod_conflicts(&self.mods);
-        let _ = self.profiles.materialize_active_profile(&self.library_dir);
         self.confirm_delete = None;
         self.refresh_config_bridge_conflict();
 
@@ -1354,7 +1355,7 @@ impl JunimoApp {
     }
 
     fn start_embedded_smapi(&mut self) {
-        if self.smapi_proc.is_some() {
+        if self.is_game_running_any() || self.pending_second_launch_at.is_some() {
             self.view = ActiveView::Home;
             return;
         }
@@ -1417,6 +1418,9 @@ impl JunimoApp {
                 if self.config.auto_switch_english_ime {
                     switch_to_english_ime();
                 }
+                let overwrite = self.config.enable_vfs
+                    .then(|| ProfileStore::profile_overwrite_dir(&self.profiles.active().id));
+                self.smapi_session_paths = Some((game_dir.clone(), isolated_mods_dir, overwrite));
                 self.smapi_proc = Some(proc);
                 self.game_launched_at = Some(Instant::now());
                 if let Some(err) = self.companion_link_error.clone() {
@@ -1436,10 +1440,7 @@ impl JunimoApp {
         if self.smapi_proc.is_none() || self.smapi_proc_second.is_some() {
             return;
         }
-        let Some(game_dir) = self.paths.game_dir.clone() else {
-            return;
-        };
-        let Ok(isolated_mods_dir) = self.profiles.materialize_active_profile(&self.library_dir) else {
+        let Some((game_dir, isolated_mods_dir, _)) = self.smapi_session_paths.clone() else {
             return;
         };
         self.pending_second_launch_at = Some((
@@ -1463,8 +1464,29 @@ impl JunimoApp {
             stopped += 1;
         }
         if stopped > 0 {
+            self.finish_smapi_session_if_idle();
             self.push_console_line(&format!("[JunimoBox] 已停止 {stopped} 个游戏进程"));
             self.set_status(format!("已停止 {stopped} 个游戏进程"), false);
+        }
+    }
+
+    fn finish_smapi_session_if_idle(&mut self) {
+        if self.smapi_proc.is_some() || self.smapi_proc_second.is_some()
+            || self.pending_second_launch_at.is_some()
+        {
+            return;
+        }
+        if let Some((_, mods_dir, Some(overwrite))) = self.smapi_session_paths.take() {
+            match sync_vfs_overwrite_on_exit(&mods_dir, &overwrite) {
+                Ok(report) if report.written_back_configs > 0 || report.captured_overwrite_files > 0 => {
+                    self.set_status(format!(
+                        "VFS write-back: {} configs and {} new files.",
+                        report.written_back_configs, report.captured_overwrite_files
+                    ), false);
+                }
+                Ok(_) => {}
+                Err(error) => self.set_status(error, true),
+            }
         }
     }
 
@@ -1554,6 +1576,7 @@ impl JunimoApp {
             self.config.nexus_api_key.clone(),
             self.config.nexus_session_cookie.clone(),
             self.library_dir.clone(),
+            self.config.keep_old_mod_version,
         ));
     }
 
@@ -1582,6 +1605,7 @@ impl JunimoApp {
             self.config.nexus_api_key.clone(),
             self.config.nexus_session_cookie.clone(),
             self.library_dir.clone(),
+            self.config.keep_old_mod_version,
         ));
     }
 
@@ -2149,6 +2173,19 @@ fn shortcut_hint(key: &str) -> String {
 
 fn menu_label_with_shortcut(zh_label: &str, key: &str) -> String {
     format!("{} ({})", i18n::localize_str(zh_label), shortcut_hint(key))
+}
+
+impl Drop for JunimoApp {
+    fn drop(&mut self) {
+        if let Some(mut inhibitor) = self.sleep_inhibitor.take() {
+            inhibitor.release();
+        }
+        if self.game_frozen {
+            if let Some(proc) = self.smapi_proc.as_ref() {
+                let _ = resume_game_process(proc.pid(), true);
+            }
+        }
+    }
 }
 
 impl eframe::App for JunimoApp {
@@ -3201,24 +3238,37 @@ impl JunimoApp {
 
 
 
-    fn restart_application(ctx: &egui::Context) {
-        if let Ok(exe) = std::env::current_exe() {
+    fn restart_application(&mut self, ctx: &egui::Context) {
+        fn spawn_replacement() -> std::io::Result<()> {
+            let exe = std::env::current_exe()?;
             #[cfg(target_os = "macos")]
+            if let Some(bundle) = exe
+                .ancestors()
+                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
             {
-                if let Some(app_bundle) = exe
-                    .ancestors()
-                    .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
-                {
-                    let _ = Command::new("open").arg("-n").arg(app_bundle).spawn();
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    return;
+                let status = Command::new("/usr/bin/open").arg("-n").arg(bundle).status()?;
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other(status.to_string()))
+                };
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(image) = std::env::var_os("APPIMAGE").filter(|p| !p.is_empty()) {
+                // Relaunch the package, not the binary in its temporary mount.
+                let image = std::path::PathBuf::from(image);
+                if image.is_absolute() {
+                    return Command::new(image).spawn().map(|_| ());
                 }
             }
-            let _ = Command::new(exe).spawn();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            Command::new(exe).spawn().map(|_| ())
+        }
+
+        match spawn_replacement() {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(err) => self.set_status(format!("{}: {err}", crate::i18n::localize_str("无法自动重启 JunimoBOX，请手动重启")), true),
         }
     }
-
 
     fn request_open_changelog_modal(&mut self) {
         let mut texts: Vec<String> = Vec::new();

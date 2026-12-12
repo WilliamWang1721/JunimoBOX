@@ -288,6 +288,15 @@ fn add_dir_to_zip_depth<W: Write + std::io::Seek>(
     Ok(())
 }
 
+fn validate_sync_config(name: &str, bytes: &[u8]) -> Result<(), String> {
+    let result = match name {
+        "config.json" => serde_json::from_slice::<crate::config::AppConfig>(bytes).map(|_| ()),
+        "profiles.json" => serde_json::from_slice::<crate::profiles::ProfileStore>(bytes).map(|_| ()),
+        _ => return Ok(()),
+    };
+    result.map_err(|e| format!("同步配置 {name} 无效: {e}"))
+}
+
 fn unpack_sync_bundle_zip(
     zip_path: &Path,
     saves_dir: Option<&Path>,
@@ -324,8 +333,18 @@ fn unpack_sync_bundle_zip(
         if let Some(parent) = dst.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let mut out = fs::File::create(&dst).map_err(|e| format!("{e}"))?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| format!("{e}"))?;
+        if base == data_root {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).map_err(|e| format!("{e}"))?;
+            if let Some(name) = rel.to_str() {
+                validate_sync_config(name, &bytes)?;
+            }
+            crate::config::atomic_write_private(&dst, bytes).map_err(|e| format!("{e}"))?;
+        } else {
+            let mut out = fs::File::create(&dst).map_err(|e| format!("{e}"))?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| format!("{e}"))?;
+        }
         count += 1;
     }
     Ok(count)
@@ -367,11 +386,13 @@ pub fn run_sync_blocking(
                 SyncDirection::Upload => {
                     if cfg.sync_config {
                         let dst_cfg = remote_root.join("config");
-                        let _ = fs::create_dir_all(&dst_cfg);
+                        fs::create_dir_all(&dst_cfg).map_err(|e| format!("创建配置同步目录失败: {e}"))?;
                         for fname in ["config.json", "profiles.json"] {
                             let src = data_root.join(fname);
                             if src.is_file() {
-                                let _ = fs::copy(&src, dst_cfg.join(fname));
+                                let bytes = fs::read(&src).map_err(|e| format!("读取 {fname} 失败: {e}"))?;
+                                crate::config::atomic_write_private(&dst_cfg.join(fname), bytes)
+                                    .map_err(|e| format!("上传 {fname} 失败: {e}"))?;
                                 total_files += 1;
                             }
                         }
@@ -392,7 +413,10 @@ pub fn run_sync_blocking(
                         for fname in ["config.json", "profiles.json"] {
                             let s = src_cfg.join(fname);
                             if s.is_file() {
-                                let _ = fs::copy(&s, data_root.join(fname));
+                                let bytes = fs::read(&s).map_err(|e| format!("读取同步配置 {fname} 失败: {e}"))?;
+                                validate_sync_config(fname, &bytes)?;
+                                crate::config::atomic_write_private(&data_root.join(fname), bytes)
+                                    .map_err(|e| format!("下载 {fname} 失败: {e}"))?;
                                 total_files += 1;
                             }
                         }
@@ -459,6 +483,25 @@ pub fn run_sync_blocking(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_upload_reports_config_write_failure() {
+        let root = crate::util::unique_temp_path("junimobox-cloud-test", "");
+        let _guard = crate::util::TempPathGuard::new(root.clone());
+        let data = root.join("Data");
+        let remote = root.join("Remote");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(remote.join("config/config.json")).unwrap();
+        fs::write(data.join("config.json"), "{}").unwrap();
+        let cfg = CloudSyncConfig {
+            protocol: SyncProtocol::SmbFolder,
+            target_path_or_url: remote.display().to_string(),
+            sync_saves: false,
+            sync_mods: false,
+            ..Default::default()
+        };
+        assert!(run_sync_blocking(&cfg, SyncDirection::Upload, None, &data, &data).is_err());
+    }
 
     #[test]
     fn syncs_saves_mods_and_config_incrementally_via_folder_backend() {

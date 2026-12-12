@@ -397,6 +397,36 @@ pub fn user_home_dir() -> Option<PathBuf> {
     }
 }
 
+const NATIVE_MODE_MARKER: &str = ".junimobox-use-native";
+
+fn portable_selected(dir: &Path) -> bool {
+    dir.is_dir()
+        && matches!(
+            fs::symlink_metadata(dir.join(NATIVE_MODE_MARKER)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+}
+
+fn set_portable_selected(dir: &Path, enabled: bool) -> std::io::Result<()> {
+    let marker = dir.join(NATIVE_MODE_MARKER);
+    if enabled {
+        fs::create_dir_all(dir)?;
+        match fs::remove_file(marker) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    } else if dir.is_dir() {
+        // Keep the entire portable directory, including old external layouts.
+        match fs::OpenOptions::new().write(true).create_new(true).open(marker) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(e) => Err(e),
+        }
+    } else {
+        Ok(())
+    }
+}
+
 impl AppConfig {
     /// Portable data directory:
     /// - macOS: stored cleanly INSIDE `JunimoBox.app/Contents/MacOS/JunimoBoxData` (no external sibling folder!).
@@ -429,33 +459,40 @@ impl AppConfig {
         Some(base.join("JunimoBoxData"))
     }
 
+    /// The active root is fixed for the process so a mode change cannot split
+    /// writes between two stores while views and background jobs are still open.
+    fn active_portable_root() -> &'static Option<PathBuf> {
+        static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        ROOT.get_or_init(|| Self::portable_root_candidate().filter(|dir| portable_selected(dir)))
+    }
+
     pub fn is_portable_active() -> bool {
-        Self::portable_root_candidate()
-            .map(|p| p.is_dir())
-            .unwrap_or(false)
+        Self::active_portable_root().is_some()
+    }
+
+    pub fn is_portable_selected() -> bool {
+        Self::portable_root_candidate().is_some_and(|dir| portable_selected(&dir))
     }
 
     pub fn enable_portable_mode() -> Result<PathBuf, String> {
+        let _ = Self::active_portable_root();
         let dir = Self::portable_root_candidate()
             .ok_or_else(|| "无法确定程序所在目录".to_string())?;
-        fs::create_dir_all(&dir).map_err(|e| format!("创建便携数据目录失败: {e}"))?;
+        set_portable_selected(&dir, true).map_err(|e| format!("启用便携模式失败: {e}"))?;
         Ok(dir)
     }
 
     pub fn disable_portable_mode() -> Result<(), String> {
+        let _ = Self::active_portable_root();
         if let Some(dir) = Self::portable_root_candidate() {
-            if dir.is_dir() {
-                fs::remove_dir_all(&dir).map_err(|e| format!("移除便携目录失败: {e}"))?;
-            }
+            set_portable_selected(&dir, false).map_err(|e| format!("关闭便携模式失败: {e}"))?;
         }
         Ok(())
     }
 
     pub fn data_root_dir() -> PathBuf {
-        if let Some(portable) = Self::portable_root_candidate() {
-            if portable.is_dir() {
-                return portable;
-            }
+        if let Some(portable) = Self::active_portable_root() {
+            return portable.clone();
         }
         #[cfg(target_os = "windows")]
         {
@@ -558,7 +595,7 @@ impl AppConfig {
     pub fn save(&self) {
         let path = Self::config_path();
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = atomic_write(&path, json);
+            let _ = atomic_write_private(&path, json);
             restrict_to_owner(&path);
         }
     }
@@ -669,6 +706,16 @@ impl AppConfig {
         roots
     }
 
+    pub fn save_restore_roots(&self) -> Vec<PathBuf> {
+        let mut roots = crate::backup::known_save_roots_for_restore();
+        for path in &self.extra_save_dirs {
+            if !roots.contains(path) {
+                roots.push(path.clone());
+            }
+        }
+        roots
+    }
+
     pub fn import_from_backup_file(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path).map_err(|e| format!("读取备份配置失败: {e}"))?;
         let mut cfg: Self = serde_json::from_str(&raw).map_err(|e| format!("配置格式无效: {e}"))?;
@@ -737,7 +784,15 @@ fn restrict_to_owner(path: &std::path::Path) {
 #[cfg(not(unix))]
 fn restrict_to_owner(_path: &std::path::Path) {}
 
-pub fn atomic_write(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+pub fn atomic_write(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    atomic_write_with_privacy(path, bytes.as_ref(), false)
+}
+
+pub(crate) fn atomic_write_private(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
+    atomic_write_with_privacy(path, bytes.as_ref(), true)
+}
+
+fn atomic_write_with_privacy(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -753,12 +808,18 @@ pub fn atomic_write(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io:
         ".{file_name}.{}.{seq}.junimobox.tmp",
         std::process::id()
     ));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp_path)?;
-        f.write_all(bytes.as_ref())?;
-        f.sync_all()?;
-        Ok(())
-    })();
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if private { options.mode(0o600); }
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut file = options.open(&tmp_path)?;
+    let write_res = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
@@ -768,6 +829,14 @@ pub fn atomic_write(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io:
         Err(rename_err) => {
             #[cfg(target_os = "windows")]
             {
+                match fs::symlink_metadata(path) {
+                    Ok(meta) if meta.is_file() && !crate::util::is_symlink_or_reparse_point(&meta) => {}
+                    Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(rename_err);
+                    }
+                }
                 let bak_path = path.with_file_name(format!(
                     ".{file_name}.{}.{seq}.junimobox.bak",
                     std::process::id()
@@ -803,6 +872,26 @@ pub fn atomic_write(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io:
 #[cfg(test)]
 mod atomic_write_tests {
     use super::*;
+
+    #[test]
+    fn portable_mode_toggle_does_not_delete_old_backups_or_config() {
+        use super::*;
+        let dir = crate::util::unique_temp_path("junimobox-portable", "");
+        let _guard = crate::util::TempPathGuard::new(dir.clone());
+        assert!(!portable_selected(&dir));
+        set_portable_selected(&dir, true).unwrap();
+        fs::create_dir_all(dir.join("backups")).unwrap();
+        fs::write(dir.join("backups/farm.zip"), b"backup").unwrap();
+        fs::write(dir.join("config.json"), b"{}").unwrap();
+        set_portable_selected(&dir, false).unwrap();
+        set_portable_selected(&dir, false).unwrap();
+        assert!(!portable_selected(&dir));
+        assert_eq!(fs::read(dir.join("backups/farm.zip")).unwrap(), b"backup");
+        assert_eq!(fs::read(dir.join("config.json")).unwrap(), b"{}");
+        set_portable_selected(&dir, true).unwrap();
+        assert!(portable_selected(&dir));
+        assert!(dir.join("backups/farm.zip").is_file());
+    }
 
     #[test]
     fn atomic_write_creates_and_replaces_without_temp_leftover() {

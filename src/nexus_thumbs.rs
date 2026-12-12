@@ -1,12 +1,12 @@
 use crate::config::AppConfig;
 use egui::ColorImage;
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn thumb_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
@@ -36,21 +36,23 @@ impl ThumbFetched {
 
 pub struct ThumbManager {
     tx: Sender<(u64, String)>,
-    pub rx: Receiver<ThumbFetched>,
+    rx: Receiver<(u64, Option<ThumbFetched>)>,
     requested: HashSet<u64>,
+    failed: HashMap<u64, Instant>,
 }
 
 impl ThumbManager {
     pub fn new() -> Self {
         let (req_tx, req_rx) = mpsc::channel::<(u64, String)>();
-        let (res_tx, res_rx) = mpsc::channel::<ThumbFetched>();
+        let (res_tx, res_rx) = mpsc::channel();
         let cache_dir = AppConfig::data_root_dir().join("thumbs");
         let _ = fs::create_dir_all(&cache_dir);
 
         thread::spawn(move || {
             while let Ok((nexus_id, api_key)) = req_rx.recv() {
-                if let Some(fetched) = fetch_or_load_thumb(nexus_id, &api_key, &cache_dir) {
-                    let _ = res_tx.send(fetched);
+                let fetched = fetch_or_load_thumb(nexus_id, &api_key, &cache_dir);
+                if res_tx.send((nexus_id, fetched)).is_err() {
+                    break;
                 }
             }
         });
@@ -59,13 +61,33 @@ impl ThumbManager {
             tx: req_tx,
             rx: res_rx,
             requested: HashSet::new(),
+            failed: HashMap::new(),
         }
     }
 
     pub fn request(&mut self, nexus_id: u64, api_key: &str) {
-        if self.requested.insert(nexus_id) {
-            let _ = self.tx.send((nexus_id, api_key.to_string()));
+        if self.failed.get(&nexus_id).is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+            return;
         }
+        self.failed.remove(&nexus_id);
+        if self.requested.insert(nexus_id)
+            && self.tx.send((nexus_id, api_key.to_string())).is_err()
+        {
+            self.requested.remove(&nexus_id);
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Option<ThumbFetched> {
+        while let Ok((id, result)) = self.rx.try_recv() {
+            self.requested.remove(&id);
+            if let Some(result) = result {
+                return Some(result);
+            }
+            let now = Instant::now();
+            self.failed.retain(|_, t| now.duration_since(*t) < Duration::from_secs(30));
+            self.failed.insert(id, now);
+        }
+        None
     }
 }
 

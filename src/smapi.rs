@@ -490,12 +490,8 @@ impl SmapiProcess {
     }
 }
 
-impl Drop for SmapiProcess {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+// Dropping the manager's handle is not an explicit stop request. Only stop()
+// terminates the child; the two pipe readers keep draining until it exits.
 
 #[cfg(test)]
 mod semver_tests {

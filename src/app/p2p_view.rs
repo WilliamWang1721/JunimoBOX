@@ -3,6 +3,12 @@
 use super::*;
 
 impl JunimoApp {
+    pub(super) fn coop_invites(&mut self) -> &mut crate::p2p::CoopInviteService {
+        self.coop_invite_service.get_or_insert_with(|| crate::p2p::CoopInviteService::new(
+            self.coop_local_peer_id.clone(), self.coop_display_name.clone(),
+        ))
+    }
+
     /// Builds local enabled Mod manifest with SHA-256 content hashes for Co-op handshake.
     pub(super) fn build_local_peer_mods(&self) -> Vec<PeerModSummary> {
         self.mods
@@ -30,6 +36,7 @@ impl JunimoApp {
             return;
         }
         let local_mods = self.build_local_peer_mods();
+        self.local_peer_mods_cache = Some(local_mods.clone());
         let session_mode = match self.coop_session_mode {
             CoopSessionMode::Duo => CoopSessionMode::Duo,
             CoopSessionMode::Multiplayer { .. } => CoopSessionMode::Multiplayer {
@@ -215,14 +222,14 @@ impl JunimoApp {
                 }
                 CoopHubUiAction::SendInvite { target_endpoint, request } => {
                     let pkt = request.to_packet(&self.coop_local_peer_id, crate::p2p::CoopInvitePacketKind::Invite);
-                    match self.coop_invite_service.send_invite_packet(&target_endpoint, &pkt) {
+                    match self.coop_invites().send_invite_packet(&target_endpoint, &pkt) {
                         Ok(()) => self.set_status(format!("✓ 已向 {} 发送联机请求", target_endpoint), false),
                         Err(e) => self.set_status(format!("发送联机请求失败：{e}"), true),
                     }
                 }
                 CoopHubUiAction::AcceptInvite(req) => {
                     let pkt = req.to_packet(&self.coop_local_peer_id, crate::p2p::CoopInvitePacketKind::Accept);
-                    let _ = self.coop_invite_service.send_invite_packet(&req.from_endpoint, &pkt);
+                    let _ = self.coop_invites().send_invite_packet(&req.from_endpoint, &pkt);
                     if !req.join_token.is_empty() {
                         self.p2p_peer_input = req.join_token.clone();
                     }
@@ -238,7 +245,7 @@ impl JunimoApp {
                 CoopHubUiAction::DeclineInvite(req_id) => {
                     if let Some(req) = self.coop_hub.incoming_invites.iter().find(|r| r.request_id == req_id).cloned() {
                         let pkt = req.to_packet(&self.coop_local_peer_id, crate::p2p::CoopInvitePacketKind::Decline);
-                        let _ = self.coop_invite_service.send_invite_packet(&req.from_endpoint, &pkt);
+                        let _ = self.coop_invites().send_invite_packet(&req.from_endpoint, &pkt);
                     }
                     self.set_status("已婉拒该联机请求", false);
                 }
@@ -285,16 +292,17 @@ impl JunimoApp {
                     }
                 }
                 CoopHubUiAction::PingLanPeers => {
-                    self.coop_invite_service.ping_lan();
+                    self.coop_invites().ping_lan();
                     self.set_status("已向局域网发送在线 JunimoBOX 探测", false);
                 }
                 CoopHubUiAction::PingPeerEndpoint(ep) => {
-                    let _ = self.coop_invite_service.ping_endpoint(&ep);
+                    let _ = self.coop_invites().ping_endpoint(&ep);
                 }
                 CoopHubUiAction::SaveStore => {
                     let _ = self.coop_hub.save_store();
                 }
                 CoopHubUiAction::RefreshLocalAudit => {
+                    self.local_peer_mods_cache = None;
                     self.refresh_local_coop_integrity();
                     if let Some(rep) = &self.local_coop_integrity {
                         let msg = crate::coop_hub::CoopHubMessage::IntegrityReport(rep.clone());
@@ -980,7 +988,10 @@ impl JunimoApp {
             // Clean-room JunimoBox-to-JunimoBox Mod Consistency & Content-Hash Checker
             if let Some(remote_mods) = self.peer_mods.clone() {
                 ui.add_space(12.0);
-                let local_mods = self.build_local_peer_mods();
+                if self.local_peer_mods_cache.is_none() {
+                    self.local_peer_mods_cache = Some(self.build_local_peer_mods());
+                }
+                let local_mods = self.local_peer_mods_cache.clone().unwrap_or_default();
                 let diff = compute_mod_diff(&local_mods, &remote_mods);
                 let target_peer = self
                     .coop_selected_peer

@@ -23,6 +23,38 @@ fn read_xml_tag(xml: &str, tag: &str) -> Option<String> {
     crate::util::read_xml_tag(xml, tag).map(str::to_string)
 }
 
+fn decode_xml_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some((text, entity)) = rest.split_once('&') {
+        out.push_str(text);
+        let Some((name, tail)) = entity.split_once(';') else {
+            out.push('&');
+            rest = entity;
+            break;
+        };
+        let decoded = match name {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "apos" => Some(char::from(39)),
+            "quot" => Some('"'),
+            _ => name.strip_prefix("#x").and_then(|n| u32::from_str_radix(n, 16).ok()).and_then(char::from_u32)
+                .or_else(|| name.strip_prefix('#').and_then(|n| n.parse::<u32>().ok()).and_then(char::from_u32)),
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+        } else {
+            out.push('&');
+            out.push_str(name);
+            out.push(';');
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
+}
+
 fn replace_xml_tag_in_place(xml: &mut String, tag: &str, new_val: &str) {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
@@ -54,8 +86,8 @@ pub fn load_save_god_fields(saves_dir: &Path, save_folder: &str) -> Result<SaveG
 
     Ok(SaveGodFields {
         xml_path,
-        player_name: read_xml_tag(player_slice, "name").unwrap_or_default(),
-        farm_name: read_xml_tag(player_slice, "farmName").unwrap_or_default(),
+        player_name: read_xml_tag(player_slice, "name").map(|v| decode_xml_text(&v)).unwrap_or_default(),
+        farm_name: read_xml_tag(player_slice, "farmName").map(|v| decode_xml_text(&v)).unwrap_or_default(),
         money: parse_i64("money", 500),
         total_money_earned: parse_i64("totalMoneyEarned", 500),
         max_stamina: parse_i64("maxStamina", 270),
@@ -80,17 +112,19 @@ pub fn save_god_fields(fields: &SaveGodFields) -> Result<(), String> {
         return Err("存档 <player> 结构异常".into());
     }
 
-    // Best-effort pre-edit sibling backup (.junimobox.bak) so accidental edits remain recoverable
-    let _ = fs::copy(
-        &fields.xml_path,
-        fields.xml_path.with_extension("junimobox.bak"),
-    );
-
     let safe_player = crate::util::escape_xml_text(&fields.player_name);
     let safe_farm = crate::util::escape_xml_text(&fields.farm_name);
     let mut player_block = xml[a..b].to_string();
-    replace_xml_tag_in_place(&mut player_block, "name", &safe_player);
-    replace_xml_tag_in_place(&mut player_block, "farmName", &safe_farm);
+    let name_changed = read_xml_tag(&player_block, "name")
+        .is_some_and(|old| decode_xml_text(&old) != fields.player_name);
+    let farm_changed = read_xml_tag(&player_block, "farmName")
+        .is_some_and(|old| decode_xml_text(&old) != fields.farm_name);
+    if name_changed {
+        replace_xml_tag_in_place(&mut player_block, "name", &safe_player);
+    }
+    if farm_changed {
+        replace_xml_tag_in_place(&mut player_block, "farmName", &safe_farm);
+    }
     replace_xml_tag_in_place(&mut player_block, "money", &fields.money.to_string());
     replace_xml_tag_in_place(
         &mut player_block,
@@ -131,17 +165,33 @@ pub fn save_god_fields(fields: &SaveGodFields) -> Result<(), String> {
     updated.push_str(&player_block);
     updated.push_str(&xml[b..]);
 
-    crate::config::atomic_write(&fields.xml_path, updated).map_err(|e| format!("写回存档失败: {e}"))?;
+    let farm = fields.xml_path.parent().ok_or("Cannot identify the farm directory.")?;
+    let filename = fields.xml_path.file_name().ok_or("Cannot identify the save filename.")?;
+    let staged = crate::backup::stage_restore(farm)?;
+    let staged_save = staged.path().join(filename);
+    crate::config::atomic_write(&staged_save.with_extension("junimobox.bak"), xml.as_bytes())
+        .map_err(|e| format!("保存编辑前保护文件失败: {e}"))?;
+    crate::config::atomic_write(&staged_save, updated).map_err(|e| format!("写回存档失败: {e}"))?;
 
-    // Sync SaveGameInfo preview file if present
-    if let Some(ip) = fields.xml_path.parent().map(|p| p.join("SaveGameInfo")) {
-        if let Ok(mut info_xml) = fs::read_to_string(&ip) {
-            replace_xml_tag_in_place(&mut info_xml, "name", &safe_player);
-            replace_xml_tag_in_place(&mut info_xml, "farmName", &safe_farm);
+    // Validate and write the preview in the same transaction as the primary save.
+    let info_path = staged.path().join("SaveGameInfo");
+    match fs::read_to_string(&info_path) {
+        Ok(mut info_xml) => {
+            if name_changed {
+                replace_xml_tag_in_place(&mut info_xml, "name", &safe_player);
+            }
+            if farm_changed {
+                replace_xml_tag_in_place(&mut info_xml, "farmName", &safe_farm);
+            }
             replace_xml_tag_in_place(&mut info_xml, "money", &fields.money.to_string());
-            let _ = crate::config::atomic_write(&ip, info_xml);
+            crate::config::atomic_write(&info_path, info_xml)
+                .map_err(|e| format!("写回存档摘要失败: {e}"))?;
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("读取存档摘要失败: {e}")),
     }
+    crate::backup::commit_restore(staged.path(), farm)?;
+
     Ok(())
 }
 
@@ -304,5 +354,30 @@ mod tests {
         assert!(raw.contains("<NPC><name>Abigail</name></NPC>"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+
+#[cfg(test)]
+mod review_regressions {
+    use super::*;
+
+    #[test]
+    fn money_only_edit_does_not_reencode_the_saved_names() {
+        let saves = crate::util::unique_temp_path("junimobox-editor", "");
+        let _guard = crate::util::TempPathGuard::new(saves.clone());
+        let farm = saves.join("Farm_1");
+        fs::create_dir_all(&farm).unwrap();
+        let main = farm.join("Farm_1");
+        let original = "<SaveGame><player><name>A &amp; B</name><farmName>Hi &#x26; Bye</farmName><money>10</money></player></SaveGame>";
+        fs::write(&main, original).unwrap();
+        fs::write(farm.join("SaveGameInfo"), "<name>A &amp; B</name><money>10</money>").unwrap();
+        let mut fields = load_save_god_fields(&saves, "Farm_1").unwrap();
+        assert_eq!(fields.player_name, "A & B");
+        assert_eq!(fields.farm_name, "Hi & Bye");
+        fields.money = 11;
+        save_god_fields(&fields).unwrap();
+        assert_eq!(fs::read_to_string(&main).unwrap(), original.replace(">10<", ">11<"));
+        assert_eq!(fs::read_to_string(farm.join("SaveGameInfo")).unwrap(), "<name>A &amp; B</name><money>11</money>");
     }
 }

@@ -300,7 +300,7 @@ impl JunimoApp {
                         ui.add_space(gap);
 
                         uniform_card(ui, &mut |ui| {
-                            let portable = AppConfig::is_portable_active();
+                            let portable = AppConfig::is_portable_selected();
                             ui.horizontal(|ui| {
                                 pixel_bold_label(ui, "便携模式", 15.5, INK_PRIMARY);
                                 pixel_badge(ui, if portable { "已开启" } else { "本机模式" }, HONEY_SOFT, WOOD_DARK);
@@ -308,17 +308,16 @@ impl JunimoApp {
                                     if portable {
                                         if pixel_chip_button(ui, "关闭便携", PixelBtnStyle::Red).clicked() {
                                             match AppConfig::disable_portable_mode() {
-                                                Ok(_) => self.show_important_notice("已关闭便携模式", "数据目录已切回本机默认位置，重启 JunimoBox 后生效。", false),
+                                                Ok(_) => self.show_important_notice("已关闭便携模式", "重启 JunimoBox 后改用本机目录；现有便携数据保持原样，不会自动迁移。", false),
                                                 Err(e) => self.show_important_notice("关闭便携模式失败", e, true),
                                             }
                                         }
                                     } else if pixel_chip_button(ui, "开启便携", PixelBtnStyle::Green).clicked() {
                                         match AppConfig::enable_portable_mode() {
                                             Ok(dir) => {
-                                                self.config.save();
                                                 self.show_important_notice(
                                                     "已开启便携模式",
-                                                    format!("配置、方案与备份已保存在应用包内部：
+                                                    format!("重启后将使用此目录，现有本机数据保持原样：
 {}", dir.display()),
                                                     false,
                                                 );
@@ -1923,8 +1922,12 @@ impl JunimoApp {
             ui.horizontal_wrapped(|ui| {
                 if pixel_chip_button(ui, "回退最近存档备份", PixelBtnStyle::Gold).clicked() {
                     self.refresh_backups();
-                    if let Some(latest) = self.backups.first().cloned() {
-                        if let Some(saves_dir) = stardew_saves_dir() {
+                    if self.is_game_running_any() {
+                        self.set_status("Save recovery requires the game to be closed.", true);
+                    } else if let Some(latest) = self.backups.iter().find(|backup| backup.is_save_backup()).cloned() {
+                        if let Some(saves_dir) = crate::backup::locate_snapshot_root(
+                            &latest.path, &self.config.all_save_roots(),
+                        ) {
                             let broot = self.config.backup_root_dir();
                             match restore_save_backup(&latest.path, &saves_dir, &broot, &self.config.backup) {
                                 Ok(_) => {
@@ -1934,7 +1937,7 @@ impl JunimoApp {
                                 Err(e) => self.set_status(e, true),
                             }
                         } else {
-                            self.set_status("未检测到星露谷存档目录", true);
+                            self.set_status("Cannot identify the save root for this snapshot.", true);
                         }
                     } else {
                         self.set_status("暂无可回退的本地存档备份", true);
@@ -2062,6 +2065,7 @@ impl JunimoApp {
                 }
                 if clicked && !busy {
                     self.config.save();
+                    self.cloud_sync_pulls_config = false;
                     self.cloud_sync_rx = Some(spawn_cloud_sync(
                         self.config.cloud_sync.clone(),
                         SyncDirection::Upload,
@@ -2071,7 +2075,12 @@ impl JunimoApp {
                     ));
                 }
                 if pixel_chip_button(ui, "⬇ 从云端拉取", PixelBtnStyle::Gold).clicked() && !busy {
+                    if self.is_game_running_any() {
+                        self.set_status("Close the game before pulling cloud data.", true);
+                        return;
+                    }
                     self.config.save();
+                    self.cloud_sync_pulls_config = self.config.cloud_sync.sync_config;
                     self.cloud_sync_rx = Some(spawn_cloud_sync(
                         self.config.cloud_sync.clone(),
                         SyncDirection::Download,

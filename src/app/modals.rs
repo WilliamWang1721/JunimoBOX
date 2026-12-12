@@ -126,7 +126,7 @@ impl JunimoApp {
                             ui.label(RichText::new(&fname).size(13.0).strong().color(INK_PRIMARY));
                             ui.add_space(4.0);
                             let desc_key = if is_mod {
-                                "回滚前将自动备份当前 Mod 配置与数据，随后用此快照覆盖对应文件。"
+                                "回滚前将备份整个 Mod 库，再用此快照还原对应文件。"
                             } else {
                                 "回滚前将自动为当前存档创建保护快照，随后用此快照覆盖当前存档目录。"
                             };
@@ -169,7 +169,7 @@ impl JunimoApp {
                     );
                 } else if is_mod {
                     let r = self.config.backup_root_dir();
-                    if let Err(e) = create_mod_data_backup(&self.library_dir, &r, false) {
+                    if let Err(e) = create_mod_data_backup(&self.library_dir, &r, true) {
                         self.show_important_notice(
                             "回滚已中止",
                             format!("回滚前自动保护当前 Mod 数据失败：{e}"),
@@ -185,7 +185,9 @@ impl JunimoApp {
                             Err(e) => self.show_important_notice("Mod 数据回滚失败", e, true),
                         }
                     }
-                } else if let Some(saves_dir) = stardew_saves_dir() {
+                } else if let Some(saves_dir) = crate::backup::locate_snapshot_root(
+                    &path, &self.config.save_restore_roots(),
+                ) {
                     let r = self.config.backup_root_dir();
                     match restore_save_backup(&path, &saves_dir, &r, &self.config.backup) {
                         Ok(()) => {
@@ -195,7 +197,7 @@ impl JunimoApp {
                         Err(e) => self.show_important_notice("存档回滚失败", e, true),
                     }
                 } else {
-                    self.show_important_notice("存档回滚失败", "未找到星露谷存档目录，无法执行回滚。", true);
+                    self.show_important_notice("存档回滚失败", "Cannot identify the save root for this snapshot.", true);
                 }
             }
         }
@@ -475,8 +477,6 @@ impl JunimoApp {
         }
         let mut close_now = stardew_modal_backdrop(ctx, "bg_tasks_dim", 175);
         let mut clear_done = false;
-        let mut toggle_pause_id: Option<u64> = None;
-        let mut terminate_id: Option<u64> = None;
 
         egui::Area::new(egui::Id::new("bg_tasks_modal"))
             .order(egui::Order::Foreground)
@@ -514,22 +514,6 @@ impl JunimoApp {
                                         };
                                         pixel_badge(ui, task.status.label(), bg, fg);
                                         pixel_bold_label(ui, &task.title, 13.5, INK_PRIMARY);
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if matches!(task.status, BgTaskStatus::Running | BgTaskStatus::Paused) {
-                                                if pixel_chip_button(ui, "终止", PixelBtnStyle::Red).clicked() {
-                                                    terminate_id = Some(task.id);
-                                                }
-                                                if pixel_chip_button(
-                                                    ui,
-                                                    if task.status == BgTaskStatus::Paused { "继续" } else { "暂停" },
-                                                    PixelBtnStyle::Parchment,
-                                                )
-                                                .clicked()
-                                                {
-                                                    toggle_pause_id = Some(task.id);
-                                                }
-                                            }
-                                        });
                                     });
                                     if !task.detail.is_empty() {
                                         ui.label(RichText::new(&task.detail).size(11.5).color(INK_MUTED));
@@ -548,17 +532,6 @@ impl JunimoApp {
 
         if clear_done {
             self.bg_tasks.retain(|t| matches!(t.status, BgTaskStatus::Running | BgTaskStatus::Paused));
-        }
-        if let Some(tid) = toggle_pause_id {
-            if let Some(t) = self.bg_tasks.iter_mut().find(|x| x.id == tid) {
-                t.status = if t.status == BgTaskStatus::Paused { BgTaskStatus::Running } else { BgTaskStatus::Paused };
-            }
-        }
-        if let Some(tid) = terminate_id {
-            if let Some(t) = self.bg_tasks.iter_mut().find(|x| x.id == tid) {
-                t.status = BgTaskStatus::Terminated;
-                t.detail = "已由用户手动终止".into();
-            }
         }
         if close_now {
             self.show_bg_tasks_modal = false;
@@ -989,8 +962,8 @@ impl JunimoApp {
                                     }
                                     self.config.save();
                                     self.show_lang_modal = false;
-                                    if changed && !self.show_onboarding {
-                                        Self::restart_application(ctx);
+                                    if changed && !self.show_onboarding && !self.is_game_running_any() {
+                                        self.restart_application(ctx);
                                     }
                                 }
                             }

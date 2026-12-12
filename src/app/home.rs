@@ -1450,6 +1450,10 @@ impl JunimoApp {
             self.game_frozen = true;
             self.freeze_started_at = Some(Instant::now());
             self.afk_active = false;
+            self.afk_started_at = None;
+            if let Some(mut inhibitor) = self.sleep_inhibitor.take() {
+                inhibitor.release();
+            }
             self.set_status("已冻结星露谷并隐藏窗口（CPU 归零）", false);
         }
     }

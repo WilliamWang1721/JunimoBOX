@@ -76,7 +76,7 @@ impl JunimoApp {
             }
         }
         // Upload any fetched Nexus cover thumbnails to GPU textures
-        while let Ok(fetched) = self.thumb_mgr.rx.try_recv() {
+        while let Some(fetched) = self.thumb_mgr.try_recv() {
             if !self.thumb_textures.contains_key(&fetched.nexus_id) {
                 while self.thumb_textures.len() >= 96 {
                     if let Some(evict_id) = self.thumb_texture_order.pop_front() {
@@ -204,6 +204,15 @@ impl JunimoApp {
                     match res {
                         Ok(msg) => {
                             self.cloud_sync_status = msg.clone();
+                            if self.cloud_sync_pulls_config {
+                                self.config = AppConfig::load();
+                                self.profiles = ProfileStore::load();
+                                if let Some(game_dir) = self.config.game_dir.clone() {
+                                    self.paths = GamePaths::from_game_dir(game_dir);
+                                } else {
+                                    self.paths = GamePaths::default();
+                                }
+                            }
                             self.reload_mods();
                             self.refresh_backups();
                             self.set_status(msg, false);
@@ -214,9 +223,11 @@ impl JunimoApp {
                         }
                     }
                     self.cloud_sync_rx = None;
+                    self.cloud_sync_pulls_config = false;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.cloud_sync_rx = None;
+                    self.cloud_sync_pulls_config = false;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -232,6 +243,10 @@ impl JunimoApp {
                         self.game_frozen = true;
                         self.freeze_started_at = Some(Instant::now());
                         self.afk_active = false;
+                        self.afk_started_at = None;
+                        if let Some(mut inhibitor) = self.sleep_inhibitor.take() {
+                            inhibitor.release();
+                        }
                         self.show_important_notice(
                             "定时挂机已到点",
                             format!("已挂机满 {} 分钟，JunimoBox 已自动冻结星露谷进程（CPU 归零）并隐藏窗口。需要继续游玩时点击首页「恢复游戏」即可。", self.afk_target_minutes),
@@ -450,24 +465,8 @@ impl JunimoApp {
                 self.afk_active = false;
                 self.afk_started_at = None;
             }
-            if self.smapi_launched_for_bisect {
-                self.smapi_launched_for_bisect = false;
-            } else if self.config.enable_vfs {
-                let prof_id = self.profiles.active().id.clone();
-                let mods_dir = ProfileStore::profile_mods_dir(&prof_id);
-                let ov_dir = ProfileStore::profile_overwrite_dir(&prof_id);
-                if let Ok(rep) = sync_vfs_overwrite_on_exit(&mods_dir, &ov_dir) {
-                    if rep.written_back_configs > 0 || rep.captured_overwrite_files > 0 {
-                        self.set_status(
-                            format!(
-                                "VFS 退出回写完成：{} 份配置已同步回库，{} 个新增文件已收入 Overwrite",
-                                rep.written_back_configs, rep.captured_overwrite_files
-                            ),
-                            false,
-                        );
-                    }
-                }
-            }
+            self.smapi_launched_for_bisect = false;
+            self.pending_second_launch_at = None;
             let note = match code {
                 Some(0) | None => "[JunimoBox] 主游戏进程已退出".to_string(),
                 Some(c) => format!("[JunimoBox] 主游戏进程已退出 ({c})"),
@@ -512,6 +511,8 @@ impl JunimoApp {
             };
             self.push_console_line(&note);
         }
+
+        self.finish_smapi_session_if_idle();
 
         if let Some(rx) = &self.self_update_rx {
             let evs: Vec<UpdateCheckEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
@@ -625,26 +626,25 @@ impl JunimoApp {
             }
         }
 
-        let active_save_name = self
-            .companion
-            .live_state
-            .as_ref()
-            .map(|r| r.farm_name.clone())
-            .unwrap_or_default();
-        self.coop_invite_service.update_local_status(
-            self.coop_display_name.clone(),
-            self.p2p_handle.is_some(),
-            self.coop_room_name.clone(),
-            active_save_name,
-        );
-        for inv_ev in self.coop_invite_service.poll() {
-            if let crate::p2p::CoopInviteEvent::InviteReceived { packet: ref pkt, .. } = inv_ev {
-                self.set_status(
-                    format!("收到来自 {}（{}）的联机请求（{}），请前往「联机 · 协作中心」查看", pkt.from_peer_name, pkt.from_endpoint, pkt.room_name),
-                    false,
-                );
+        if self.view == ActiveView::P2p || self.p2p_handle.is_some() {
+            let active_save_name = self.companion.live_state.as_ref()
+                .map(|r| r.farm_name.clone()).unwrap_or_default();
+            let peer_name = self.coop_display_name.clone();
+            let room_active = self.p2p_handle.is_some();
+            let room_name = self.coop_room_name.clone();
+            let service = self.coop_invites();
+            service.update_local_status(peer_name, room_active, room_name, active_save_name);
+            for inv_ev in service.poll() {
+                if let crate::p2p::CoopInviteEvent::InviteReceived { packet: ref pkt, .. } = inv_ev {
+                    self.set_status(
+                        format!("收到来自 {}（{}）的联机请求（{}），请前往「联机 · 协作中心」查看", pkt.from_peer_name, pkt.from_endpoint, pkt.room_name),
+                        false,
+                    );
+                }
+                self.coop_hub.apply_invite_event(inv_ev);
             }
-            self.coop_hub.apply_invite_event(inv_ev);
+        } else {
+            self.coop_invite_service = None;
         }
         if self.p2p_handle.is_some() {
             let events: Vec<P2pEvent> = self
@@ -699,7 +699,12 @@ impl JunimoApp {
                     P2pEvent::PeerDisconnected { peer, reason } => {
                         self.coop_peers.retain(|p| p.peer_addr != peer);
                         if self.coop_selected_peer == Some(peer) {
-                            self.coop_selected_peer = self.coop_peers.first().map(|p| p.peer_addr);
+                            let next = self.coop_peers.first();
+                            self.coop_selected_peer = next.map(|p| p.peer_addr);
+                            self.peer_mods = next.and_then(|p| p.remote_mods.clone());
+                        }
+                        if self.p2p_incoming_sync_req.as_ref().is_some_and(|(addr, _)| *addr == peer) {
+                            self.p2p_incoming_sync_req = None;
                         }
                         self.p2p_status = format!("成员 {peer} 已断开：{reason}");
                     }
@@ -719,8 +724,15 @@ impl JunimoApp {
                     }
                     P2pEvent::PeerModsReceived { peer, mods } => {
                         let cnt = mods.len();
-                        self.peer_mods = Some(mods);
-                        self.coop_selected_peer = Some(peer);
+                        if let Some(snapshot) = self.coop_peers.iter_mut().find(|p| p.peer_addr == peer) {
+                            snapshot.remote_mods = Some(mods.clone());
+                        }
+                        if self.coop_selected_peer.is_none() {
+                            self.coop_selected_peer = Some(peer);
+                        }
+                        if self.coop_selected_peer == Some(peer) {
+                            self.peer_mods = Some(mods);
+                        }
                         self.set_status(format!("已收到 {peer} 的 {cnt} 个 Mod 清单与内容哈希"), false);
                     }
                     P2pEvent::SyncRequestedByPeer { peer, unique_ids } => {
@@ -940,9 +952,9 @@ impl JunimoApp {
                                 self.cached_dashboards.insert(0, (rec, CacheFreshness::Live));
                             }
                         }
-                        if !self.live_god_synced_once {
+                        if self.live_god_synced_save.as_deref() != Some(state.save_folder.as_str()) {
                             self.sync_god_fields_from_live(&state);
-                            self.live_god_synced_once = true;
+                            self.live_god_synced_save = Some(state.save_folder.clone());
                         }
                         self.live_god_freeze_time = state.time_frozen;
                         let is_zh = i18n::active_lang().is_chinese();
@@ -963,12 +975,14 @@ impl JunimoApp {
                                     .send_hud_notify(format!("JunimoBox: {} — {}", ev.title, ev.body), ev.urgent);
                             }
                         }
+                    } else {
+                        self.live_god_synced_save = None;
                     }
                     ctx.request_repaint();
                 }
                 CompanionEvent::Disconnected => {
                     self.gmcm_connected = false;
-                    self.live_god_synced_once = false;
+                    self.live_god_synced_save = None;
                     self.notifications.reset();
                 }
                 CompanionEvent::HandshakeDone(hs) => {

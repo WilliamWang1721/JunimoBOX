@@ -1291,9 +1291,8 @@ pub fn locate_companion_source_dir() -> Option<PathBuf> {
     candidates.push(PathBuf::from("dist/Companion"));
     candidates.push(PathBuf::from("companion_mod"));
 
-    // Prefer any directory that already contains the compiled DLL
-    // (manifest.json is always written/refreshed by write_companion_manifest).
-    if let Some(found) = candidates.iter().find(|p| p.join(COMPANION_DLL).is_file()) {
+    // A stale earlier candidate must not shadow a compatible build later in the list.
+    if let Some(found) = candidates.iter().find(|p| companion_dll_supports_latest(&p.join(COMPANION_DLL))) {
         return Some(found.clone());
     }
     // Fallback to source/manifest directory so installation status & packaging remain transparent
@@ -1304,7 +1303,7 @@ pub fn locate_companion_source_dir() -> Option<PathBuf> {
 
 /// Best-effort on-demand build when running from a source tree without a prebuilt DLL
 /// and the user has the .NET SDK + Stardew Valley installed locally.
-fn try_build_companion_on_demand(game_dir: &Path) -> Option<PathBuf> {
+fn try_build_companion_on_demand(game_dir: &Path) -> Option<(PathBuf, crate::util::TempPathGuard)> {
     let mut src_candidates = vec![PathBuf::from("companion_mod")];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(contents) = exe.parent().and_then(|p| p.parent()) {
@@ -1329,8 +1328,9 @@ fn try_build_companion_on_demand(game_dir: &Path) -> Option<PathBuf> {
         })?;
 
     // Copy C# source into a writable temp directory so building works even inside a read-only .app bundle
-    let build_dir = std::env::temp_dir().join("junimobox_companion_build");
-    let _ = fs::create_dir_all(&build_dir);
+    let build_dir = crate::util::unique_temp_path("junimobox_companion_build", "");
+    fs::create_dir(&build_dir).ok()?;
+    let guard = crate::util::TempPathGuard::new(build_dir.clone());
     for fname in [
         "JunimoBox.Companion.csproj",
         "ModEntry.cs",
@@ -1339,9 +1339,7 @@ fn try_build_companion_on_demand(game_dir: &Path) -> Option<PathBuf> {
         "THIRD_PARTY_NOTICES.md",
     ] {
         let from = src_dir.join(fname);
-        if from.is_file() {
-            let _ = fs::copy(&from, build_dir.join(fname));
-        }
+        fs::copy(&from, build_dir.join(fname)).ok()?;
     }
     let csproj = build_dir.join("JunimoBox.Companion.csproj");
     let game_arg = format!("-p:GamePath={}", game_dir.display());
@@ -1352,8 +1350,8 @@ fn try_build_companion_on_demand(game_dir: &Path) -> Option<PathBuf> {
         .unwrap_or(false);
     if ok {
         let out_dir = build_dir.join("bin/Release/net6.0");
-        if out_dir.join(COMPANION_DLL).is_file() {
-            return Some(out_dir);
+        if companion_dll_supports_latest(&out_dir.join(COMPANION_DLL)) {
+            return Some((out_dir, guard));
         }
     }
     None
@@ -1480,7 +1478,7 @@ fn remove_path_safely(p: &Path) -> Result<(), String> {
     let Ok(meta) = fs::symlink_metadata(p) else {
         return Ok(());
     };
-    if meta.file_type().is_symlink() {
+    if crate::util::is_symlink_or_reparse_point(&meta) {
         #[cfg(target_os = "windows")]
         {
             fs::remove_dir(p)
@@ -1505,32 +1503,66 @@ pub fn install_companion_to_game_dir(
     mode: Option<ConfigBridgeMode>,
 ) -> Result<CompanionInstallStatus, String> {
     let mods_dir = game_dir.join("Mods");
-    fs::create_dir_all(&mods_dir).map_err(|e| format!("无法创建游戏 Mods 目录: {e}"))?;
-
-    // Clean up legacy JunimoBox.GmcmBridge if present
-    let _ = remove_path_safely(&mods_dir.join("JunimoBox.GmcmBridge"));
-
     let dst = mods_dir.join(COMPANION_MOD_FOLDER);
-    let _ = remove_path_safely(&dst);
-    fs::create_dir_all(&dst).map_err(|e| format!("创建伴生模组目录失败: {e}"))?;
-
-    let src = locate_companion_source_dir();
-    let has_fresh_dll = src.as_ref().is_some_and(|d| {
-        let dll = d.join(COMPANION_DLL);
-        dll.is_file() && companion_dll_supports_latest(&dll)
-    });
-    let chosen_src = if has_fresh_dll {
-        src
+    let available = locate_companion_source_dir()
+        .filter(|dir| companion_dll_supports_latest(&dir.join(COMPANION_DLL)));
+    // Preserve a working installed copy if this package contains source only.
+    let installed = companion_dll_supports_latest(&dst.join(COMPANION_DLL))
+        && read_installed_companion_version(&dst).as_deref() == Some(COMPANION_VERSION);
+    let built = if available.is_none() && !installed {
+        try_build_companion_on_demand(game_dir)
     } else {
-        try_build_companion_on_demand(game_dir).or(src)
+        None
     };
-    if let Some(src_dir) = chosen_src {
-        copy_dir_contents(&src_dir, &dst)?;
+    let chosen = available.as_deref()
+        .or_else(|| built.as_ref().map(|(dir, _)| dir.as_path()))
+        .or_else(|| installed.then_some(dst.as_path()))
+        .ok_or_else(|| "未找到兼容的伴生模组 DLL。请安装 .NET SDK 并从包含 SMAPI 的游戏目录构建伴生模组；现有模组未被修改。".to_string())?;
+    install_companion_from_source(game_dir, mode, chosen)
+}
+
+fn install_companion_from_source(
+    game_dir: &Path,
+    mode: Option<ConfigBridgeMode>,
+    source: &Path,
+) -> Result<CompanionInstallStatus, String> {
+    if !companion_dll_supports_latest(&source.join(COMPANION_DLL)) {
+        return Err("伴生模组 DLL 缺少必要功能，现有模组未被修改。".into());
     }
+    let mods_dir = game_dir.join("Mods");
+    fs::create_dir_all(&mods_dir).map_err(|e| format!("无法创建游戏 Mods 目录: {e}"))?;
+    let token = format!("{}-{}", std::process::id(), crate::util::next_unique_seq());
+    let dst = mods_dir.join(COMPANION_MOD_FOLDER);
+    let stage = mods_dir.join(format!(".junimobox-companion-stage-{token}"));
+    let previous = mods_dir.join(format!(".junimobox-companion-previous-{token}"));
+    fs::create_dir(&stage).map_err(|e| format!("创建伴生模组暂存目录失败: {e}"))?;
+    let _stage_guard = crate::util::TempPathGuard::new(stage.clone());
+    copy_dir_contents(source, &stage)?;
+    if !companion_dll_supports_latest(&stage.join(COMPANION_DLL)) {
+        return Err("暂存伴生模组 DLL 校验失败。".into());
+    }
+    write_companion_manifest(&stage, mode, !find_standalone_config_menu(&mods_dir).is_empty())?;
 
-    let standalone_present = !find_standalone_config_menu(&mods_dir).is_empty();
-    write_companion_manifest(&dst, mode, standalone_present)?;
-
+    let had_previous = match fs::symlink_metadata(&dst) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("无法读取现有伴生模组目录: {e}")),
+    };
+    if had_previous {
+        fs::rename(&dst, &previous).map_err(|e| format!("保留现有伴生模组失败: {e}"))?;
+    }
+    if let Err(e) = fs::rename(&stage, &dst) {
+        if had_previous {
+            fs::rename(&previous, &dst).map_err(|restore| {
+                format!("安装伴生模组失败: {e}；恢复原目录失败: {restore}；原目录保存在 {}", previous.display())
+            })?;
+        }
+        return Err(format!("安装伴生模组失败: {e}"));
+    }
+    if had_previous {
+        let _ = remove_path_safely(&previous);
+    }
+    let _ = remove_path_safely(&mods_dir.join("JunimoBox.GmcmBridge"));
     Ok(inspect_companion_status(Some(game_dir)))
 }
 
@@ -1561,7 +1593,7 @@ pub fn ensure_companion_in_profile(
     let game_companion = game_dir.join("Mods").join(COMPANION_MOD_FOLDER);
     // Refresh the game-folder copy whenever it is missing, lacks the DLL, or differs from the
     // DLL bundled with this JunimoBox build (an older install must never shadow a newer one).
-    let bundled = locate_companion_source_dir().filter(|d| d.join(COMPANION_DLL).is_file());
+    let bundled = locate_companion_source_dir().filter(|d| companion_dll_supports_latest(&d.join(COMPANION_DLL)));
     let installed_dll = game_companion.join(COMPANION_DLL);
     let installed_ver = read_installed_companion_version(&game_companion);
     let version_mismatch = installed_ver.as_deref() != Some(COMPANION_VERSION);
@@ -1576,7 +1608,12 @@ pub fn ensure_companion_in_profile(
         || missing_features
         || stale
     {
-        install_companion_to_game_dir(game_dir, mode)?;
+        if let Err(error) = install_companion_to_game_dir(game_dir, mode) {
+            // A failed upgrade must not let an earlier projected DLL shadow it
+            // on this launch; leave the original game-folder installation alone.
+            remove_path_safely(&profile_dst)?;
+            return Err(error);
+        }
     }
     if !game_companion.join(COMPANION_DLL).is_file() {
         // Don't break the SMAPI launch, but say why the companion is missing.
@@ -1626,7 +1663,8 @@ pub fn companion_dll_supports_latest(dll_path: &Path) -> bool {
     let Ok(bytes) = fs::read(dll_path) else {
         return false;
     };
-    contains_utf16le_ascii(&bytes, "/v1/livephoto/start")
+    bytes.starts_with(b"MZ")
+        && contains_utf16le_ascii(&bytes, "/v1/livephoto/start")
         && contains_utf16le_ascii(&bytes, "/v1/handshake")
 }
 
@@ -1657,7 +1695,7 @@ pub fn silent_sync_companion_if_outdated(
     let dst = game_dir.join("Mods").join(COMPANION_MOD_FOLDER);
     let dll = dst.join(COMPANION_DLL);
     let ver = read_installed_companion_version(&dst);
-    let bundled = locate_companion_source_dir().filter(|d| d.join(COMPANION_DLL).is_file());
+    let bundled = locate_companion_source_dir().filter(|d| companion_dll_supports_latest(&d.join(COMPANION_DLL)));
     let dll_diff = bundled
         .as_ref()
         .is_some_and(|src| companion_dll_differs(&src.join(COMPANION_DLL), &dll));
@@ -2758,7 +2796,16 @@ mod tests {
         let game_dir = base.join("StardewValley");
         fs::create_dir_all(&game_dir).unwrap();
 
-        let st = install_companion_to_game_dir(&game_dir, None).unwrap();
+        let source = base.join("component_fixture");
+        fs::create_dir(&source).unwrap();
+        // Synthetic file for testing the install transaction, not an executable fixture.
+        let mut fixture = b"MZ".to_vec();
+        for route in ["/v1/livephoto/start", "/v1/handshake"] {
+            fixture.extend(route.encode_utf16().flat_map(u16::to_le_bytes));
+        }
+        fs::write(source.join(COMPANION_DLL), fixture).unwrap();
+
+        let st = install_companion_from_source(&game_dir, None, &source).unwrap();
         match st {
             CompanionInstallStatus::Installed { path, bridge_mode, .. } => {
                 assert!(path.join("manifest.json").is_file());
@@ -2779,7 +2826,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(find_standalone_config_menu(&game_dir.join("Mods")), vec![nested.clone()]);
-        let st2 = install_companion_to_game_dir(&game_dir, None).unwrap();
+        let st2 = install_companion_from_source(&game_dir, None, &source).unwrap();
         match st2 {
             CompanionInstallStatus::Installed { bridge_mode, .. } => {
                 assert_eq!(bridge_mode, "sync");
@@ -2791,13 +2838,20 @@ mod tests {
         assert_eq!(fs::read_to_string(&mode_file).unwrap(), "sync");
 
         // Off mode: no dependency; sync mode: own UniqueID plus an optional dependency
-        install_companion_to_game_dir(&game_dir, Some(ConfigBridgeMode::Off)).unwrap();
+        install_companion_from_source(&game_dir, Some(ConfigBridgeMode::Off), &source).unwrap();
         assert_eq!(fs::read_to_string(&mode_file).unwrap(), "off");
-        install_companion_to_game_dir(&game_dir, Some(ConfigBridgeMode::Sync)).unwrap();
+        install_companion_from_source(&game_dir, Some(ConfigBridgeMode::Sync), &source).unwrap();
         assert_eq!(fs::read_to_string(&mode_file).unwrap(), "sync");
         let manifest = fs::read_to_string(game_dir.join("Mods").join(COMPANION_MOD_FOLDER).join("manifest.json")).unwrap();
         assert!(manifest.contains("\"JunimoBox.Companion\""));
         assert!(manifest.contains("\"IsRequired\": false"));
+
+        let installed_dll = game_dir.join("Mods").join(COMPANION_MOD_FOLDER).join(COMPANION_DLL);
+        let before = fs::read(&installed_dll).unwrap();
+        fs::write(source.join(COMPANION_DLL), b"MZ stale fixture").unwrap();
+        assert!(install_companion_from_source(&game_dir, None, &source).is_err());
+        assert_eq!(fs::read(&installed_dll).unwrap(), before);
+        assert_eq!(fs::read_to_string(&mode_file).unwrap(), "sync");
 
         uninstall_companion_from_game_dir(&game_dir).unwrap();
         assert!(!game_dir.join("Mods").join(COMPANION_MOD_FOLDER).exists());

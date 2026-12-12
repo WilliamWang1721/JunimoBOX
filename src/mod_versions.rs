@@ -28,7 +28,7 @@ fn sanitize_segment(raw: &str) -> String {
             }
         })
         .collect();
-    if out.is_empty() {
+    if out.is_empty() || out == "." || out == ".." {
         out = "unknown".into();
     }
     out
@@ -46,14 +46,15 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<u64, String> {
 
 fn copy_dir_recursive_depth(src: &Path, dst: &Path, depth: usize) -> Result<u64, String> {
     if depth > 64 {
-        return Ok(0);
+        return Err("Mod archive is too deeply nested.".into());
     }
     fs::create_dir_all(dst).map_err(|e| format!("创建目录失败: {e}"))?;
     let mut total = 0u64;
-    for entry in fs::read_dir(src).map_err(|e| format!("读取目录失败: {e}"))?.flatten() {
-        let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_symlink() {
-            continue;
+    for entry in fs::read_dir(src).map_err(|e| format!("读取目录失败: {e}"))? {
+        let entry = entry.map_err(|e| format!("读取目录条目失败: {e}"))?;
+        let ft = fs::symlink_metadata(entry.path()).map_err(|e| format!("读取文件类型失败: {e}"))?;
+        if crate::util::is_symlink_or_reparse_point(&ft) {
+            return Err("A Mod directory contains a link; it was left unchanged.".into());
         }
         let name = entry.file_name();
         if name == ".DS_Store" || name == "__MACOSX" {
@@ -78,8 +79,45 @@ fn current_timestamp_label() -> String {
     format!("ts-{secs}")
 }
 
+fn create_stage(parent: &Path) -> Result<crate::util::TempPathGuard, String> {
+    fs::create_dir_all(parent).map_err(|e| format!("准备版本目录失败: {e}"))?;
+    let path = parent.join(format!(
+        ".junimobox-version-stage-{}-{}", std::process::id(), crate::util::next_unique_seq()
+    ));
+    fs::create_dir(&path).map_err(|e| format!("创建版本暂存目录失败: {e}"))?;
+    Ok(crate::util::TempPathGuard::new(path))
+}
+
+fn replace_directory(staged: &Path, previous: &Path, destination: &Path) -> Result<(), String> {
+    let hold = staged.with_extension("previous");
+    let has_previous = fs::symlink_metadata(previous).is_ok();
+    if has_previous {
+        fs::rename(previous, &hold).map_err(|e| format!("保留原目录失败: {e}"))?;
+    }
+    if let Err(e) = fs::rename(staged, destination) {
+        if has_previous {
+            fs::rename(&hold, previous)
+                .map_err(|restore| format!("替换失败: {e}; 原目录保留在 {}: {restore}", hold.display()))?;
+        }
+        return Err(format!("提交版本目录失败: {e}"));
+    }
+    if has_previous {
+        let _ = fs::remove_dir_all(hold);
+    }
+    Ok(())
+}
+
 /// Archives an installed Mod folder into the local version vault without deleting the active copy.
 pub fn archive_mod_version(
+    mod_key: &str,
+    version: &str,
+    active_mod_dir: &Path,
+) -> Result<StoredModVersion, String> {
+    archive_at(&mod_vault_root(mod_key), mod_key, version, active_mod_dir)
+}
+
+fn archive_at(
+    root: &Path,
     mod_key: &str,
     version: &str,
     active_mod_dir: &Path,
@@ -92,14 +130,9 @@ pub fn archive_mod_version(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| sanitize_segment(mod_key));
     let ver_label = if version.trim().is_empty() { "unknown" } else { version.trim() };
-    let root = mod_vault_root(mod_key);
     let slot = root.join(sanitize_segment(ver_label));
-    if slot.exists() {
-        // Replace existing archive of the exact same version cleanly
-        let _ = fs::remove_dir_all(&slot);
-    }
-    let payload_dir = slot.join("payload");
-    let size_bytes = copy_dir_recursive(active_mod_dir, &payload_dir)?;
+    let stage = create_stage(root)?;
+    let size_bytes = copy_dir_recursive(active_mod_dir, &stage.path().join("payload"))?;
 
     let meta = StoredModVersion {
         version: ver_label.to_string(),
@@ -108,9 +141,10 @@ pub fn archive_mod_version(
         size_bytes,
         vault_dir: slot.clone(),
     };
-    if let Ok(json) = serde_json::to_string_pretty(&meta) {
-        let _ = crate::config::atomic_write(&slot.join("version_meta.json"), json);
-    }
+    let json = serde_json::to_vec_pretty(&meta).map_err(|e| format!("序列化版本信息失败: {e}"))?;
+    crate::config::atomic_write(&stage.path().join("version_meta.json"), json)
+        .map_err(|e| format!("写入版本信息失败: {e}"))?;
+    replace_directory(stage.path(), &slot, &slot)?;
     Ok(meta)
 }
 
@@ -159,16 +193,22 @@ pub fn switch_to_stored_version(
     target: &StoredModVersion,
     library_dir: &Path,
 ) -> Result<String, String> {
+    switch_at(
+        &mod_vault_root(mod_key), mod_key, current_version, current_active_dir, target, library_dir,
+    )
+}
+
+fn switch_at(
+    root: &Path,
+    mod_key: &str,
+    current_version: &str,
+    current_active_dir: &Path,
+    target: &StoredModVersion,
+    library_dir: &Path,
+) -> Result<String, String> {
     let payload = target.vault_dir.join("payload");
     if !payload.is_dir() {
         return Err("目标版本快照文件缺失".into());
-    }
-    // Preserve current active version first so switching is always reversible
-    if current_active_dir.is_dir() {
-        archive_mod_version(mod_key, current_version, current_active_dir)
-            .map_err(|e| format!("归档当前版本失败，已中止切换以防丢失: {e}"))?;
-        fs::remove_dir_all(current_active_dir)
-            .map_err(|e| format!("清理旧活动版本目录失败: {e}"))?;
     }
     let dst_name = if !target.dir_name.is_empty() {
         target.dir_name.clone()
@@ -178,11 +218,23 @@ pub fn switch_to_stored_version(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| sanitize_segment(mod_key))
     };
-    let dst_dir = library_dir.join(&dst_name);
-    if dst_dir.exists() {
-        let _ = fs::remove_dir_all(&dst_dir);
+    let mut components = Path::new(&dst_name).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_))) || components.next().is_some() {
+        return Err("Invalid stored Mod directory name.".into());
     }
-    copy_dir_recursive(&payload, &dst_dir)?;
+    let dst_dir = library_dir.join(&dst_name);
+    if dst_dir != current_active_dir && fs::symlink_metadata(&dst_dir).is_ok() {
+        return Err("Target Mod directory already exists and was left unchanged.".into());
+    }
+    // Copy the selected payload before archiving the current version: when
+    // their version labels match, the archive is the very same vault slot.
+    let stage = create_stage(library_dir)?;
+    copy_dir_recursive(&payload, stage.path())?;
+    if current_active_dir.is_dir() {
+        archive_at(root, mod_key, current_version, current_active_dir)
+            .map_err(|e| format!("归档当前版本失败，已中止切换以防丢失: {e}"))?;
+    }
+    replace_directory(stage.path(), current_active_dir, &dst_dir)?;
     Ok(dst_name)
 }
 
@@ -191,4 +243,26 @@ pub fn delete_stored_version(target: &StoredModVersion) -> Result<(), String> {
         fs::remove_dir_all(&target.vault_dir).map_err(|e| format!("删除存档版本失败: {e}"))?;
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn same_version_swap_preserves_selected_and_current_payloads() {
+        let base = crate::util::unique_temp_path("junimobox-version-swap", "");
+        let _guard = crate::util::TempPathGuard::new(base.clone());
+        let archive = base.join("archive");
+        let lib = base.join("library");
+        let active = lib.join("Example");
+        fs::create_dir_all(&active).unwrap();
+        fs::write(active.join("config.json"), "old config").unwrap();
+        let stored = archive_at(&archive, "example", "1.0", &active).unwrap();
+        fs::write(active.join("config.json"), "current config").unwrap();
+        switch_at(&archive, "example", "1.0", &active, &stored, &lib).unwrap();
+        assert_eq!(fs::read_to_string(active.join("config.json")).unwrap(), "old config");
+        assert_eq!(fs::read_to_string(stored.vault_dir.join("payload/config.json")).unwrap(), "current config");
+    }
 }

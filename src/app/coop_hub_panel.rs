@@ -1211,16 +1211,16 @@ fn render_presets_and_invites_tab(
                         .selected_text(transport_label(&state.preset_transport))
                         .width(120.0)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut state.preset_transport, "lan".into(), "局域网直连");
-                            ui.selectable_value(&mut state.preset_transport, "p2p".into(), "P2P 打洞");
-                            ui.selectable_value(&mut state.preset_transport, "tailscale".into(), "Tailscale 组网");
+                            ui.selectable_value(&mut state.preset_transport, "lan".into(), i18n::localize_str("局域网直连").as_ref());
+                            ui.selectable_value(&mut state.preset_transport, "p2p".into(), i18n::localize_str("P2P 打洞").as_ref());
+                            ui.selectable_value(&mut state.preset_transport, "tailscale".into(), i18n::localize_str("Tailscale 组网").as_ref());
                         });
                     ComboBox::from_id_salt("coop_preset_session")
                         .selected_text(session_label(&state.preset_session_mode))
                         .width(110.0)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut state.preset_session_mode, "one_v_one".into(), "双人 (1v1)");
-                            ui.selectable_value(&mut state.preset_session_mode, "multiplayer".into(), "多人 (最多8人)");
+                            ui.selectable_value(&mut state.preset_session_mode, "one_v_one".into(), i18n::localize_str("双人 (1v1)").as_ref());
+                            ui.selectable_value(&mut state.preset_session_mode, "multiplayer".into(), i18n::localize_str("多人 (最多8人)").as_ref());
                         });
                     ui.add(
                         TextEdit::singleline(&mut state.preset_target_addr)
