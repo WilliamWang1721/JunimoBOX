@@ -1,0 +1,1169 @@
+//! Extracted view/controller submodule `bg_tasks` from `src/app.rs`.
+
+use super::*;
+
+impl JunimoApp {
+    pub(super) fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        // Periodic auto-refresh of Mods directory (every 3s) to sync external manual add/remove
+        if self.last_mods_watch_at.elapsed() >= Duration::from_secs(3) {
+            self.last_mods_watch_at = Instant::now();
+            let watch_dir = if self.library_dir.is_dir() {
+                self.library_dir.clone()
+            } else if let Some(md) = self.paths.mods_dir.clone() {
+                md
+            } else {
+                PathBuf::new()
+            };
+            if watch_dir.is_dir() {
+                let fp = crate::mods::compute_mods_dir_fingerprint(&watch_dir);
+                if self.mods_dir_fingerprint != 0 && fp != self.mods_dir_fingerprint {
+                    self.mods_dir_fingerprint = fp;
+                    self.reload_mods();
+                } else if self.mods_dir_fingerprint == 0 {
+                    self.mods_dir_fingerprint = fp;
+                }
+            }
+        }
+        // Periodic SMAPI compatibility DB auto-sync based on user-configured interval
+        if self.compat_sync_rx.is_none() && self.config.compat_sync_interval_hours > 0 {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let interval = (self.config.compat_sync_interval_hours as u64) * 3600;
+            if now_secs.saturating_sub(self.config.last_compat_sync_epoch) >= interval {
+                self.start_compat_db_sync();
+            }
+        }
+        for act in drain_menu_actions() {
+            match act {
+                MenuAction::ImportArchive => self.pick_and_install_archive(),
+                MenuAction::ImportFolder => self.pick_and_install_folder(),
+                MenuAction::BackupNow => self.run_save_backup("菜单备份"),
+                MenuAction::OpenLibraryDir => Self::open_in_finder(&self.library_dir),
+                MenuAction::LaunchGame => self.start_embedded_smapi(),
+                MenuAction::DualLaunch => self.start_dual_embedded_smapi(),
+                MenuAction::CheckUpdates => self.start_silent_batch_update_check(),
+                MenuAction::SwitchHome => { self.view = ActiveView::Home; self.view_switched_at = Instant::now(); }
+                MenuAction::SwitchMods => { self.view = ActiveView::Mods; self.view_switched_at = Instant::now(); }
+                MenuAction::SwitchPresets => { self.view = ActiveView::Mods; self.mods_sub_tab = 1; self.view_switched_at = Instant::now(); }
+                MenuAction::SwitchCoop => { self.view = ActiveView::P2p; self.view_switched_at = Instant::now(); }
+                MenuAction::SwitchBackup => { self.refresh_backups(); self.view = ActiveView::Backup; self.view_switched_at = Instant::now(); }
+                MenuAction::SwitchEditor => { self.refresh_backups(); self.view = ActiveView::Editor; self.view_switched_at = Instant::now(); }
+                MenuAction::SwitchSettings => { self.view = ActiveView::Guide; self.view_switched_at = Instant::now(); }
+                MenuAction::OpenOnboarding => self.open_onboarding(),
+                MenuAction::OpenFeatureTour => self.start_feature_tour(),
+                MenuAction::ExportReport => {
+                    let prof = self.profiles.active().name.clone();
+                    if let Ok(p) = export_full_error_report(
+                        self.paths.game_dir.as_deref(),
+                        self.paths.smapi_version.as_deref(),
+                        &self.library_dir,
+                        &prof,
+                        AppConfig::is_portable_active(),
+                        &self.mods,
+                        &self.conflicts,
+                        &self.runtime_status,
+                        &self.smart_alerts,
+                        &self.console_logs,
+                        &self.profiler_data,
+                        self.config.enable_debug_mode,
+                    ) {
+                        Self::open_in_finder(&p);
+                        self.set_status("已导出全量诊断报告", false);
+                    }
+                }
+            }
+        }
+        // Upload any fetched Nexus cover thumbnails to GPU textures
+        while let Ok(fetched) = self.thumb_mgr.rx.try_recv() {
+            if !self.thumb_textures.contains_key(&fetched.nexus_id) {
+                while self.thumb_textures.len() >= 96 {
+                    if let Some(evict_id) = self.thumb_texture_order.pop_front() {
+                        self.thumb_textures.remove(&evict_id);
+                    } else {
+                        break;
+                    }
+                }
+                self.thumb_texture_order.push_back(fetched.nexus_id);
+            }
+            let tex = ctx.load_texture(
+                format!("nexus_thumb_{}", fetched.nexus_id),
+                fetched.to_color_image(),
+                egui::TextureOptions::LINEAR,
+            );
+            self.thumb_textures.insert(fetched.nexus_id, tex);
+        }
+
+        if let Some(rx) = &self.env_check_rx {
+            match rx.try_recv() {
+                Ok(report) => {
+                    self.env_check_rx = None;
+                    self.env_report = Some(report);
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.env_check_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.i18n_audit_rx {
+            match rx.try_recv() {
+                Ok(reports) => {
+                    self.i18n_audit_rx = None;
+                    self.i18n_audit_reports = reports;
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.i18n_audit_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.compat_sync_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.compat_sync_rx = None;
+                    match res {
+                        Ok(db) => {
+                            let cnt = db.fetched_count;
+                            self.compat_db = db;
+                            self.config.last_compat_sync_epoch = crate::util::now_unix_secs();
+                            self.config.save();
+                            self.finish_bg_task_by_kind("compat_sync", BgTaskStatus::Completed, "SMAPI 兼容性数据库同步完成".into());
+                            self.set_status(format!("已同步 SMAPI 官方兼容性数据库（收录 {cnt} 条预警）"), false);
+                        }
+                        Err(e) => self.set_status(e, true),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.compat_sync_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.web_log_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.web_log_rx = None;
+                    match res {
+                        Ok(parsed) => {
+                            self.web_log_error = None;
+                            self.web_log_result = Some(parsed);
+                        }
+                        Err(e) => {
+                            self.web_log_error = Some(e);
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.web_log_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.shortlink_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.shortlink_rx = None;
+                    match res {
+                        Ok(sl) => {
+                            ctx.copy_text(sl.url.clone());
+                            self.set_status(
+                                format!("已生成 SMAPI 日志短链并自动复制：{}", sl.url),
+                                false,
+                            );
+                            self.last_shortlink = Some(sl);
+                        }
+                        Err(e) => self.set_status(e, true),
+                    }
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.shortlink_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if self.config.backup.periodic_enabled && self.smapi_proc.is_some() {
+            let interval =
+                Duration::from_secs(u64::from(self.config.backup.periodic_minutes.max(5)) * 60);
+            if self.last_periodic_backup.elapsed() >= interval {
+                self.run_save_backup("定时备份");
+            }
+        }
+
+        // Poll Cloud Sync background task
+        if let Some(rx) = &self.cloud_sync_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    match res {
+                        Ok(msg) => {
+                            self.cloud_sync_status = msg.clone();
+                            self.reload_mods();
+                            self.refresh_backups();
+                            self.set_status(msg, false);
+                        }
+                        Err(err) => {
+                            self.cloud_sync_status = format!("✕ {err}");
+                            self.set_status(err, true);
+                        }
+                    }
+                    self.cloud_sync_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.cloud_sync_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Timed AFK Mode auto-freeze check
+        if self.afk_active && !self.game_frozen {
+            if let (Some(started), Some(proc)) = (self.afk_started_at, &self.smapi_proc) {
+                let target_secs = (self.afk_target_minutes as u64) * 60;
+                if target_secs > 0 && started.elapsed().as_secs() >= target_secs {
+                    let pid = proc.pid();
+                    if freeze_game_process(pid, true).is_ok() {
+                        self.game_frozen = true;
+                        self.freeze_started_at = Some(Instant::now());
+                        self.afk_active = false;
+                        self.show_important_notice(
+                            "定时挂机已到点",
+                            format!("已挂机满 {} 分钟，JunimoBox 已自动冻结星露谷进程（CPU 归零）并隐藏窗口。需要继续游玩时点击首页「恢复游戏」即可。", self.afk_target_minutes),
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Keep lightweight 500ms repaint heartbeat so background nxm:// Vortex jumps wake immediately!
+        ctx.request_repaint_after(Duration::from_millis(500));
+        if self.last_nxm_poll.elapsed() >= Duration::from_millis(350) {
+            self.last_nxm_poll = Instant::now();
+            for incoming in drain_nxm_queue() {
+                self.nxm_pending_queue.push_back(incoming);
+            }
+        }
+        self.poll_collection_events();
+        if self.nexus_rx.is_none() && self.external_import_modal.is_none() {
+            if let Some(next_nxm) = self.nxm_pending_queue.pop_front() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                if crate::collections::is_collection_nxm_url(&next_nxm) {
+                    self.start_collection_import_from_url(&next_nxm);
+                } else if let Some(link) = parse_nxm_url(&next_nxm) {
+                    if !self.try_intercept_nxm_for_collection(&link) {
+                        self.open_nxm_import_modal(&next_nxm);
+                    }
+                } else {
+                    self.open_nxm_import_modal(&next_nxm);
+                }
+            }
+        }
+
+        if let Some(rx) = &self.release_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    if let Ok(rel) = res {
+                        self.latest_smapi = Some(rel);
+                    }
+                    self.release_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.release_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.update_check_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    match res {
+                        Ok(map) => {
+                            let cnt = map.len();
+                            self.available_updates = map;
+                            if cnt > 0 {
+                                self.set_status(format!("发现 {cnt} 个 Mod 可更新"), false);
+                            }
+                        }
+                        Err(e) => self.set_status(e, true),
+                    }
+                    self.update_check_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_check_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.install_rx {
+            let events: Vec<InstallEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            let mut finished = false;
+            for ev in events {
+                match ev {
+                    InstallEvent::Progress { stage, ratio } => {
+                        self.install_stage = stage;
+                        self.install_progress = ratio;
+                    }
+                    InstallEvent::Log(line) => self.install_logs.push(line),
+                    InstallEvent::Done(ver) => {
+                        self.install_progress = 1.0;
+                        self.install_stage = format!("SMAPI {ver} 已就绪");
+                        self.set_status(format!("SMAPI {ver} 安装/更新成功"), false);
+                        finished = true;
+                    }
+                    InstallEvent::Failed(err) => {
+                        self.install_stage = format!("安装失败: {err}");
+                        self.set_status(err, true);
+                        finished = true;
+                    }
+                }
+            }
+            if finished {
+                self.install_rx = None;
+                self.reload_mods();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
+        }
+
+        if let Some(rx) = &self.nexus_rx {
+            let events: Vec<NexusEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            let mut finished = false;
+            let mut opened_browser_fallback = false;
+            let mut installed_name: Option<String> = None;
+            for ev in events {
+                match ev {
+                    NexusEvent::Progress { label, ratio } => {
+                        self.nexus_stage = label.clone();
+                        self.nexus_progress = ratio;
+                        let parsed_name = label
+                            .split('「')
+                            .nth(1)
+                            .and_then(|rest| rest.split('」').next())
+                            .filter(|n| !n.trim().is_empty())
+                            .map(|n| format!("下载 Mod：{n}"));
+                        if let Some(t) = self.bg_tasks.iter_mut().find(|t| t.kind == "nexus_dl" && t.status == BgTaskStatus::Running) {
+                            t.progress = ratio;
+                            t.detail = label;
+                            if let Some(new_title) = parsed_name {
+                                t.title = new_title;
+                            }
+                        } else {
+                            let title = parsed_name.unwrap_or_else(|| "下载 Mod".into());
+                            self.register_bg_task("nexus_dl", title, label);
+                        }
+                    }
+                    NexusEvent::Installed { mod_name } => {
+                        self.nexus_progress = 1.0;
+                        self.nexus_stage.clear();
+                        self.waiting_for_nxm_before_next_batch = false;
+                        self.last_nexus_result = Some(Ok(mod_name.clone()));
+                        self.profiles.set_enabled_in_active(&mod_name, true);
+                        self.available_updates.remove(&mod_name);
+                        self.finish_bg_task_by_kind("nexus_dl", BgTaskStatus::Completed, format!("已自动下载并启用「{mod_name}」"));
+                        self.set_status(format!("已入库并启用「{mod_name}」"), false);
+                        installed_name = Some(mod_name);
+                        finished = true;
+                    }
+                    NexusEvent::OpenBrowserFallback { url, reason } => {
+                        open_url_in_browser(&url);
+                        self.nexus_stage.clear();
+                        self.finish_bg_task_by_kind("nexus_dl", BgTaskStatus::Paused, reason.clone());
+                        if !self.config.nexus_open_all_at_once && !self.batch_update_queue.is_empty() {
+                            self.waiting_for_nxm_before_next_batch = true;
+                            let rem = self.batch_update_queue.len();
+                            self.set_status(
+                                format!("{reason}（剩余 {rem} 个将在本 Mod 下载完成后自动依次打开）"),
+                                false,
+                            );
+                        } else {
+                            self.set_status(reason, false);
+                        }
+                        opened_browser_fallback = true;
+                        finished = true;
+                    }
+                    NexusEvent::Failed(err) => {
+                        self.nexus_stage.clear();
+                        self.last_nexus_result = Some(Err(err.clone()));
+                        self.finish_bg_task_by_kind("nexus_dl", BgTaskStatus::Error, err.clone());
+                        self.set_status(err, true);
+                        finished = true;
+                    }
+                }
+            }
+            if finished {
+                self.nexus_rx = None;
+                self.reload_mods();
+                if let Some(ref inst) = installed_name {
+                    let low = inst.to_lowercase();
+                    let matching_dirs: Vec<String> = self
+                        .mods
+                        .iter()
+                        .filter(|m| m.dir_name.to_lowercase() == low || m.name.to_lowercase() == low)
+                        .map(|m| m.dir_name.clone())
+                        .collect();
+                    if !matching_dirs.is_empty() {
+                        for d in matching_dirs {
+                            self.profiles.set_enabled_in_active(&d, true);
+                        }
+                        self.reload_mods();
+                    }
+                }
+                if let Some(next_nxm) = self.pending_nxm_queue.pop_front() {
+                    self.handle_nxm_url(&next_nxm);
+                } else if !(opened_browser_fallback && !self.config.nexus_open_all_at_once) {
+                    self.pump_batch_update_queue();
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
+        }
+
+        let mut pending_lines = Vec::new();
+        let mut exited_code: Option<Option<i32>> = None;
+        if let Some(proc) = self.smapi_proc.as_mut() {
+            while let Ok(ev) = proc.rx.try_recv() {
+                match ev {
+                    RunnerEvent::Line(line) => pending_lines.push(line),
+                }
+            }
+            exited_code = proc.try_poll_exit();
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+        for line in pending_lines {
+            self.push_console_line(&line);
+        }
+        if let Some(code) = exited_code {
+            self.smapi_proc = None;
+            if self.afk_active || self.sleep_inhibitor.is_some() {
+                if let Some(mut inh) = self.sleep_inhibitor.take() {
+                    inh.release();
+                }
+                self.afk_active = false;
+                self.afk_started_at = None;
+            }
+            if self.smapi_launched_for_bisect {
+                self.smapi_launched_for_bisect = false;
+            } else if self.config.enable_vfs {
+                let prof_id = self.profiles.active().id.clone();
+                let mods_dir = ProfileStore::profile_mods_dir(&prof_id);
+                let ov_dir = ProfileStore::profile_overwrite_dir(&prof_id);
+                if let Ok(rep) = sync_vfs_overwrite_on_exit(&mods_dir, &ov_dir) {
+                    if rep.written_back_configs > 0 || rep.captured_overwrite_files > 0 {
+                        self.set_status(
+                            format!(
+                                "VFS 退出回写完成：{} 份配置已同步回库，{} 个新增文件已收入 Overwrite",
+                                rep.written_back_configs, rep.captured_overwrite_files
+                            ),
+                            false,
+                        );
+                    }
+                }
+            }
+            let note = match code {
+                Some(0) | None => "[JunimoBox] 主游戏进程已退出".to_string(),
+                Some(c) => format!("[JunimoBox] 主游戏进程已退出 ({c})"),
+            };
+            self.push_console_line(&note);
+        }
+
+        if let Some((when, game_dir, mods_dir)) = self.pending_second_launch_at.clone() {
+            if Instant::now() >= when {
+                self.pending_second_launch_at = None;
+                match SmapiProcess::spawn(&game_dir, Some(&mods_dir)) {
+                    Ok(proc2) => {
+                        self.smapi_proc_second = Some(proc2);
+                        self.push_console_line("[JunimoBox] 副窗口 (#2) 已启动，输入 127.0.0.1 加入");
+                    }
+                    Err(err) => self.set_status(format!("启动副窗口失败: {err}"), true),
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+
+        let mut pending_lines_2 = Vec::new();
+        let mut exited_code_2: Option<Option<i32>> = None;
+        if let Some(proc2) = self.smapi_proc_second.as_mut() {
+            while let Ok(ev) = proc2.rx.try_recv() {
+                match ev {
+                    RunnerEvent::Line(line) => pending_lines_2.push(line),
+                }
+            }
+            exited_code_2 = proc2.try_poll_exit();
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+        for line in pending_lines_2 {
+            self.push_console_line(&format!("[分身#2] {line}"));
+        }
+        if let Some(code) = exited_code_2 {
+            self.smapi_proc_second = None;
+            let note = match code {
+                Some(0) | None => "[JunimoBox] 副窗口 (#2) 已退出".to_string(),
+                Some(c) => format!("[JunimoBox] 副窗口 (#2) 已退出 ({c})"),
+            };
+            self.push_console_line(&note);
+        }
+
+        if let Some(rx) = &self.self_update_rx {
+            let evs: Vec<UpdateCheckEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            let mut done = false;
+            for ev in evs {
+                match ev {
+                    UpdateCheckEvent::UpToDate { current, channel } => {
+                        self.self_update_status = format!("✓ 已是最新 v{current}（{}）", channel.label());
+                        self.self_update_available = None;
+                        done = true;
+                    }
+                    UpdateCheckEvent::UpdateAvailable(rel) => {
+                        let ch = if rel.prerelease { "Preview" } else { "Stable" };
+                        let lines = extract_markdown_translatable_lines(&rel.body);
+                        let (tr_done, tr_total) = self
+                            .translator
+                            .enqueue_batch(lines.iter().map(|l| l.as_str()));
+                        self.self_update_available = Some(rel.clone());
+                        if tr_done >= tr_total {
+                            self.self_update_status = format!("发现新版本 v{} [{ch}]", rel.version);
+                            self.pending_auto_update_modal = None;
+                            self.show_auto_update_modal = true;
+                        } else {
+                            self.self_update_status = format!("发现新版本 v{} [{ch}]，正在翻译更新内容…", rel.version);
+                            self.pending_auto_update_modal = Some(Instant::now());
+                            self.show_auto_update_modal = false;
+                        }
+                        done = true;
+                    }
+                    UpdateCheckEvent::CheckFailed(err) => {
+                        self.self_update_status = err;
+                        done = true;
+                    }
+                    UpdateCheckEvent::DownloadProgress { downloaded, total } => {
+                        self.self_update_progress = Some((downloaded, total));
+                    }
+                    UpdateCheckEvent::DownloadReady { path, release } => {
+                        self.self_update_downloading = false;
+                        self.self_update_progress = None;
+                        self.config.save();
+                        self.self_update_status = format!("已下载 v{}，正在保留数据并替换重启…", release.version);
+                        done = true;
+                        if let Err(e) = apply_overwrite_update(&path) {
+                            self.show_important_notice("自动替换更新失败", e, true);
+                        }
+                    }
+                    UpdateCheckEvent::DownloadFailed(err) => {
+                        self.self_update_downloading = false;
+                        self.self_update_progress = None;
+                        self.self_update_status = err.clone();
+                        self.show_important_notice("下载更新失败", err, true);
+                        done = true;
+                    }
+                }
+            }
+            if done {
+                self.self_update_rx = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+
+        if let Some(since) = self.pending_auto_update_modal {
+            let timed_out = since.elapsed() >= Duration::from_secs(12);
+            let all_ready = if let Some(rel) = &self.self_update_available {
+                let lines = extract_markdown_translatable_lines(&rel.body);
+                let (d, t) = self.translator.enqueue_batch(lines.iter().map(|l| l.as_str()));
+                d >= t || !self.translator.has_inflight()
+            } else {
+                true
+            };
+            if all_ready || timed_out {
+                self.pending_auto_update_modal = None;
+                if let Some(rel) = &self.self_update_available {
+                    let ch = if rel.prerelease { "Preview" } else { "Stable" };
+                    self.self_update_status = format!("发现新版本 v{} [{ch}]", rel.version);
+                    self.show_auto_update_modal = true;
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+
+        if let Some(since) = self.pending_changelog_modal {
+            let timed_out = since.elapsed() >= Duration::from_secs(10);
+            if !self.translator.has_inflight() || timed_out {
+                self.pending_changelog_modal = None;
+                self.show_changelog_modal = true;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+
+        if self.view != ActiveView::P2p {
+            self.coop_lan_scanner.stop();
+        }
+        if self.view == ActiveView::P2p {
+            self.coop_lan_scanner.poll();
+            if self.tailscale.poll() {
+                if let TailscaleState::WaitingForSignIn { ref auth_url } = self.tailscale.snapshot.state {
+                    if !auth_url.is_empty() && self.tailscale_opened_url != *auth_url {
+                        self.tailscale_opened_url = auth_url.clone();
+                        open_url_in_browser(auth_url);
+                    }
+                }
+            }
+            if matches!(self.tailscale.snapshot.state, TailscaleState::WaitingForSignIn { .. })
+                || self.tailscale.busy
+            {
+                ctx.request_repaint_after(Duration::from_millis(400));
+            }
+        }
+
+        let active_save_name = self
+            .companion
+            .live_state
+            .as_ref()
+            .map(|r| r.farm_name.clone())
+            .unwrap_or_default();
+        self.coop_invite_service.update_local_status(
+            self.coop_display_name.clone(),
+            self.p2p_handle.is_some(),
+            self.coop_room_name.clone(),
+            active_save_name,
+        );
+        for inv_ev in self.coop_invite_service.poll() {
+            if let crate::p2p::CoopInviteEvent::InviteReceived { packet: ref pkt, .. } = inv_ev {
+                self.set_status(
+                    format!("收到来自 {}（{}）的联机请求（{}），请前往「联机 · 协作中心」查看", pkt.from_peer_name, pkt.from_endpoint, pkt.room_name),
+                    false,
+                );
+            }
+            self.coop_hub.apply_invite_event(inv_ev);
+        }
+        if self.p2p_handle.is_some() {
+            let events: Vec<P2pEvent> = self
+                .p2p_handle
+                .as_ref()
+                .map(|h| std::iter::from_fn(|| h.rx.try_recv().ok()).collect())
+                .unwrap_or_default();
+            let mut hub_broadcasts: Vec<Vec<u8>> = Vec::new();
+            let mut hub_sends: Vec<(String, Vec<u8>)> = Vec::new();
+            let mut failed = false;
+            for ev in events {
+                match ev {
+                    P2pEvent::EndpointReady {
+                        bind_addr,
+                        share_code,
+                        nat_type,
+                        local_game_port,
+                        transport,
+                    } => {
+                        self.p2p_my_code = share_code;
+                        self.p2p_nat_label = format!("{} ({bind_addr})", nat_type.label());
+                        self.p2p_nat_hard = nat_type == NatType::SymmetricHard;
+                        self.p2p_status = match (self.p2p_role, transport) {
+                            (Some(P2pRole::Host), CoopTransportMode::Lan) => {
+                                "局域网房间已广播，同网段好友可直接发现加入，或复制联机码".into()
+                            }
+                            (Some(P2pRole::Host), CoopTransportMode::Tailscale) => {
+                                "Tailscale 房间已就绪，发给好友联机码即可直连并自动握手".into()
+                            }
+                            (Some(P2pRole::Host), CoopTransportMode::StunP2p) => {
+                                "已生成打洞房主码，发给好友并填入对方回传码".into()
+                            }
+                            (_, CoopTransportMode::StunP2p) => {
+                                format!("已生成好友码（本地端口 {local_game_port}），互换后点开始直连")
+                            }
+                            _ => format!("好友端点已就绪（本地端口 {local_game_port}），请选择房间或填入房主码"),
+                        };
+                    }
+                    P2pEvent::Status(s) => self.p2p_status = s,
+                    P2pEvent::PeerUpdated(snap) => {
+                        let snap = *snap;
+                        let addr = snap.peer_addr;
+                        if let Some(existing) = self.coop_peers.iter_mut().find(|p| p.peer_addr == addr) {
+                            *existing = snap;
+                        } else {
+                            self.coop_peers.push(snap);
+                        }
+                        if self.coop_selected_peer.is_none() {
+                            self.coop_selected_peer = Some(addr);
+                        }
+                    }
+                    P2pEvent::PeerDisconnected { peer, reason } => {
+                        self.coop_peers.retain(|p| p.peer_addr != peer);
+                        if self.coop_selected_peer == Some(peer) {
+                            self.coop_selected_peer = self.coop_peers.first().map(|p| p.peer_addr);
+                        }
+                        self.p2p_status = format!("成员 {peer} 已断开：{reason}");
+                    }
+                    P2pEvent::Connected {
+                        peer,
+                        rtt_ms,
+                        local_join_hint,
+                    } => {
+                        play_sfx(Sfx::CoopConnect);
+                        self.p2p_status = format!("✓ 握手通过，加密隧道已放行 · {peer} ({rtt_ms} ms)");
+                        self.p2p_connected_hint = Some(local_join_hint);
+                        if let Ok(bytes) = crate::coop_hub::CoopHubMessage::RequestFullSync.encode() {
+                            hub_broadcasts.push(bytes);
+                        }
+                        self.coop_last_panel_broadcast = Instant::now() - Duration::from_secs(10);
+                        self.coop_last_broadcast_seq = 0;
+                    }
+                    P2pEvent::PeerModsReceived { peer, mods } => {
+                        let cnt = mods.len();
+                        self.peer_mods = Some(mods);
+                        self.coop_selected_peer = Some(peer);
+                        self.set_status(format!("已收到 {peer} 的 {cnt} 个 Mod 清单与内容哈希"), false);
+                    }
+                    P2pEvent::SyncRequestedByPeer { peer, unique_ids } => {
+                        let cnt = unique_ids.len();
+                        self.p2p_incoming_sync_req = Some((peer, unique_ids));
+                        self.set_status(format!("成员 {peer} 请求加密直连同步 {cnt} 个缺失 Mod，请在「联机」页确认"), false);
+                    }
+                    P2pEvent::SyncRejectedByPeer(_peer) => {
+                        self.p2p_transfer_progress = None;
+                        self.set_status("对方拒绝了本次 Mod 传输请求", true);
+                    }
+                    P2pEvent::ModTransferProgress { peer, mod_name, ratio, sending } => {
+                        self.p2p_transfer_progress = Some((peer, mod_name, ratio, sending));
+                    }
+                    P2pEvent::ModTransferReceived { peer: _, mod_name, zip_bytes } => {
+                        self.p2p_transfer_progress = None;
+                        let tmp_zip = std::env::temp_dir().join(format!(
+                            "junimobox_p2p_{}.zip",
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0)
+                        ));
+                        if fs::write(&tmp_zip, &zip_bytes).is_ok() {
+                            match install_archive(&tmp_zip, &self.library_dir) {
+                                Ok(installed_dir) => {
+                                    self.profiles.set_enabled_in_active(&installed_dir, true);
+                                    self.reload_mods();
+                                    self.set_status(format!("✓ 已通过加密直连接收并自动安装启用：{mod_name}"), false);
+                                }
+                                Err(e) => self.set_status(format!("P2P 解压安装 {mod_name} 失败: {e}"), true),
+                            }
+                            let _ = fs::remove_file(&tmp_zip);
+                        }
+                    }
+                    P2pEvent::HubPayload { peer_id, payload } => {
+                        if let Ok(msg) = crate::coop_hub::CoopHubMessage::decode(&payload) {
+                            if let crate::coop_hub::CoopHubMessage::ShoppingCheckSync {
+                                ref item_key,
+                                checked,
+                                ..
+                            } = msg
+                            {
+                                if checked {
+                                    self.advisor.shopping.checked_keys.insert(item_key.clone());
+                                } else {
+                                    self.advisor.shopping.checked_keys.remove(item_key);
+                                }
+                                crate::shopping_list::save_checked_keys(
+                                    &AppConfig::data_root_dir(),
+                                    &self.advisor.shopping.checked_keys,
+                                );
+                            }
+                            if let Some(reply) = self.coop_hub.apply_message(&peer_id, msg) {
+                                if let Ok(bytes) = reply.encode() {
+                                    hub_sends.push((peer_id, bytes));
+                                }
+                            }
+                        }
+                    }
+                    P2pEvent::Failed(err) => {
+                        self.p2p_status = format!("✕ {err}");
+                        self.p2p_connected_hint = None;
+                        failed = true;
+                    }
+                }
+            }
+            if let Some(h) = &self.p2p_handle {
+                for b in hub_broadcasts {
+                    h.broadcast_hub_payload(b);
+                }
+                for (p, b) in hub_sends {
+                    h.send_hub_payload(p, b);
+                }
+            }
+            if failed {
+                self.p2p_handle = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+
+        // Unified Single-Channel Companion Gateway: state telemetry, push receiver, GMCM, screenshots & live commands
+        self.companion.poll_if_due(self.smapi_proc.is_some());
+        if self.p2p_handle.is_some() && !self.coop_peers.is_empty() {
+            let cur_seq = self
+                .companion
+                .live_state
+                .as_ref()
+                .map(|r| r.snapshot_seq)
+                .unwrap_or(1);
+            let due = self.coop_last_panel_broadcast.elapsed() >= Duration::from_secs(5)
+                && (cur_seq != self.coop_last_broadcast_seq || self.coop_last_broadcast_seq == 0);
+            if due {
+                self.coop_last_panel_broadcast = Instant::now();
+                self.coop_last_broadcast_seq = cur_seq;
+                if self.coop_hub.store.share_settings.share_player_progress
+                    || self.coop_hub.store.share_settings.share_junimobox_panel
+                {
+                    let panel = self.build_local_coop_panel();
+                    if let (Some(handle), Ok(bytes)) = (
+                        &self.p2p_handle,
+                        crate::coop_hub::CoopHubMessage::PeerPanelUpdate(panel).encode(),
+                    ) {
+                        handle.broadcast_hub_payload(bytes);
+                    }
+                }
+                if self.coop_hub.store.share_settings.share_mod_integrity {
+                    self.refresh_local_coop_integrity();
+                    if let Some(rep) = &self.local_coop_integrity {
+                        if let (Some(handle), Ok(bytes)) = (
+                            &self.p2p_handle,
+                            crate::coop_hub::CoopHubMessage::IntegrityReport(rep.clone()).encode(),
+                        ) {
+                            handle.broadcast_hub_payload(bytes);
+                        }
+                    }
+                }
+            }
+        }
+        self.companion_watchdog();
+
+        // Synchronize Live Photo config on connect & poll countdown/recording/ready status
+        if self.companion.connected {
+            if !self.live_photo_config_synced {
+                self.sync_live_photo_config_to_companion();
+                self.live_photo_config_synced = true;
+            }
+            let poll_interval = if self.live_photo_status.is_busy() {
+                Duration::from_millis(120)
+            } else if self.view == ActiveView::LivePhoto {
+                Duration::from_millis(500)
+            } else if self.config.enable_companion_live_photo {
+                Duration::from_millis(1200)
+            } else {
+                Duration::from_secs(10)
+            };
+            if self.live_photo_last_poll.elapsed() >= poll_interval {
+                self.live_photo_last_poll = Instant::now();
+                self.companion.poll_live_photo_status();
+            }
+        } else {
+            self.live_photo_config_synced = false;
+            if self.live_photo_status.is_busy() {
+                self.live_photo_status.phase = "idle".to_string();
+            }
+        }
+
+        // Drain background Live Photo export result
+        if let Some(rx) = &self.live_photo_export_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.live_photo_export_rx = None;
+                    match res {
+                        Ok(exported) => {
+                            if let Ok(img) = image::open(&exported.preview_path) {
+                                let rgba = img.to_rgba8();
+                                let sz = [rgba.width() as usize, rgba.height() as usize];
+                                let ci = egui::ColorImage::from_rgba_unmultiplied(sz, rgba.as_raw());
+                                self.live_photo_preview_tex = Some(ctx.load_texture(
+                                    format!("lp_preview_{}", exported.job.job_id),
+                                    ci,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                            let cnt = exported.outputs.len();
+                            let first_path = exported.outputs.first().map(|o| o.path.clone());
+                            self.live_photo_last_msg = format!(
+                                "✓ Live Photo 导出完成，共生成 {cnt} 个文件（{}×{} · {} 帧）",
+                                exported.job.width, exported.job.height, exported.job.frame_count
+                            );
+                            self.set_status(self.live_photo_last_msg.clone(), false);
+                            self.live_photo_last_result = Some(exported);
+                            if let Some(p) = first_path {
+                                Self::open_in_finder(&p);
+                            }
+                        }
+                        Err(e) => {
+                            self.live_photo_last_msg = format!("导出失败：{e}");
+                            self.set_status(e, true);
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.live_photo_export_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let comp_events = self.companion.drain_events();
+        for evt in comp_events {
+            match evt {
+                CompanionEvent::StateUpdated { state, .. } => {
+                    if !self.companion.handshake.completed {
+                        self.companion.request_handshake();
+                    }
+                    if state.is_loaded && !state.save_folder.is_empty() {
+                        if state.snapshot_seq != self.companion.last_cached_seq {
+                            self.companion.last_cached_seq = state.snapshot_seq;
+                            let roots = self.config.all_save_roots();
+                            let _ = save_cached_state(&companion_cache_dir(), &roots, &state);
+                            let rec = CachedCompanionRecord {
+                                save_folder: state.save_folder.clone(),
+                                save_mtime_secs: 0,
+                                cached_at_unix: crate::util::now_unix_secs(),
+                                state: (*state).clone(),
+                            };
+                            if let Some(existing) = self
+                                .cached_dashboards
+                                .iter_mut()
+                                .find(|(r, _)| r.save_folder == state.save_folder)
+                            {
+                                existing.0 = rec;
+                                existing.1 = CacheFreshness::Live;
+                            } else {
+                                self.cached_dashboards.insert(0, (rec, CacheFreshness::Live));
+                            }
+                        }
+                        if !self.live_god_synced_once {
+                            self.sync_god_fields_from_live(&state);
+                            self.live_god_synced_once = true;
+                        }
+                        self.live_god_freeze_time = state.time_frozen;
+                        let is_zh = i18n::active_lang().is_chinese();
+                        let alerts = self.notifications.evaluate(
+                            &state,
+                            &self.config,
+                            &self.gift_guide.catalog,
+                            is_zh,
+                        );
+                        for ev in alerts {
+                            let t_lbl = format!("{:02}:{:02}", (state.time_of_day / 100) % 24, state.time_of_day % 100);
+                            self.notifications.record_alert(&t_lbl, &ev.title, &ev.body, ev.urgent);
+                            if self.config.notify_desktop_enabled {
+                                crate::notifications::send_desktop_notification(&ev.title, &ev.body, ev.urgent);
+                            }
+                            if self.config.notify_ingame_enabled {
+                                self.companion
+                                    .send_hud_notify(format!("JunimoBox: {} — {}", ev.title, ev.body), ev.urgent);
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                CompanionEvent::Disconnected => {
+                    self.gmcm_connected = false;
+                    self.live_god_synced_once = false;
+                    self.notifications.reset();
+                }
+                CompanionEvent::HandshakeDone(hs) => {
+                    if hs.is_healthy_for_current() {
+                        self.push_console_line(&format!(
+                            "[JunimoBox] 伴生 Mod 握手自检通过：v{}（协议 v{} · {}ms · 已确认 {} 项能力）",
+                            hs.mod_version,
+                            hs.protocol_version,
+                            hs.latency_ms,
+                            hs.capabilities.len()
+                        ));
+                    } else {
+                        let missing = if hs.missing_capabilities.is_empty() {
+                            "版本号不一致".to_string()
+                        } else {
+                            format!("缺少能力: {}", hs.missing_capabilities.join(", "))
+                        };
+                        self.push_console_line(&format!(
+                            "[JunimoBox] 伴生 Mod 握手自检发现版本不匹配：游戏端 v{}（预期 v{}，{}），正在后台静默更新…",
+                            hs.mod_version, COMPANION_VERSION, missing
+                        ));
+                        if self.config.enable_companion_mod {
+                            if let Some(gd) = self.paths.game_dir.clone() {
+                                let mode = self.config.config_bridge_mode;
+                                std::thread::spawn(move || {
+                                    let _ = silent_sync_companion_if_outdated(&gd, true, mode);
+                                });
+                            }
+                        }
+                    }
+                }
+                CompanionEvent::GodEditDone(res) => match res {
+                    Ok(msg) => self.set_status(msg, false),
+                    Err(err) => self.set_status(err, true),
+                },
+                CompanionEvent::GiveItemDone(res) => match res {
+                    Ok(msg) => self.set_status(msg, false),
+                    Err(err) => self.set_status(err, true),
+                },
+                CompanionEvent::GameItemsLoaded(items) => {
+                    let mut merged = builtin_stardew_items();
+                    let mut seen: HashSet<String> = merged.iter().map(|i| i.qualified_id.clone()).collect();
+                    for it in items {
+                        if seen.insert(it.qualified_id.clone()) {
+                            merged.push(it);
+                        }
+                    }
+                    let cnt = merged.len();
+                    self.god_item_catalog = merged;
+                    self.set_status(format!("已同步游戏内全部物品目录（共 {cnt} 种，含 Mod 物品）"), false);
+                },
+                CompanionEvent::CommandDone(res) => match res {
+                    Ok(msg) => self.set_status(msg, false),
+                    Err(err) => self.set_status(err, true),
+                },
+                CompanionEvent::StatusSynced { hud_enabled, time_frozen } => {
+                    if self.config.companion_ingame_hud != hud_enabled {
+                        self.config.companion_ingame_hud = hud_enabled;
+                    }
+                    self.live_god_freeze_time = time_frozen;
+                },
+                CompanionEvent::CommandNeedsRepair { command, detail } => {
+                    // Auto-recover by syncing the latest bundled JunimoBox.Companion DLL into Mods/
+                    self.apply_companion_install_toggle();
+                    self.set_status(
+                        format!(
+                            "指令「{command}」被游戏端返回 400（{detail}）：已自动更新本地伴生 MOD 文件，重启星露谷后即可生效。"
+                        ),
+                        true,
+                    );
+                },
+                CompanionEvent::ScreenshotDone(res) => match res {
+                    Ok(path) => {
+                        if self.timelapse_auto_frame_border {
+                            match frame_existing_screenshot_to(Path::new(&path), "IN-GAME SHOT", self.config.default_save_dir.as_deref()) {
+                                Ok(framed) => self.set_status(format!("已保存带 JunimoBox 边框的纯净截图：{}", framed.display()), false),
+                                Err(_) => self.set_status(format!("游戏截图已保存：{path}"), false),
+                            }
+                        } else {
+                            self.set_status(format!("游戏截图已保存：{path}"), false);
+                        }
+                    }
+                    Err(err) => self.set_status(err, true),
+                },
+                CompanionEvent::LivePhotoStartResult(res) => match res {
+                    Ok(()) => {
+                        self.live_photo_last_msg = "已通知伴生 MOD，游戏界面与工具棚同步倒计时中…".to_string();
+                        self.companion.poll_live_photo_status();
+                    }
+                    Err(err) => {
+                        self.live_photo_last_msg = format!("启动失败：{err}");
+                        self.set_status(err, true);
+                    }
+                },
+                CompanionEvent::LivePhotoStatusUpdated(st) => {
+                    if let Some(err) = st.error.clone() {
+                        if st.phase == "error" && self.live_photo_status.phase != "error" {
+                            self.set_status(err, true);
+                        }
+                    }
+                    if st.phase == "ready" {
+                        if let Some(job) = st.ready_job.clone() {
+                            if !job.job_id.is_empty() && job.job_id != self.live_photo_handled_job_id {
+                                self.live_photo_handled_job_id = job.job_id.clone();
+                                self.companion.ack_live_photo_job(job.job_id.clone());
+                                self.spawn_live_photo_export(job);
+                            }
+                        }
+                    }
+                    self.live_photo_status = st;
+                    if self.live_photo_status.is_busy() {
+                        ctx.request_repaint();
+                    }
+                },
+                CompanionEvent::GmcmMods(res) => match res {
+                    Ok(mods) => {
+                        self.gmcm_connected = true;
+                        if self.gmcm_selected_mod_id.is_none() {
+                            self.gmcm_selected_mod_id = mods.first().map(|m| m.mod_id.clone());
+                        }
+                        self.gmcm_mods = mods;
+                    }
+                    Err(_) => {
+                        self.gmcm_connected = false;
+                    }
+                },
+                CompanionEvent::TerrainResetResult(res) => {
+                    self.terrain_reset_busy = false;
+                    match &res {
+                        Ok(r) => self.set_status(r.summary.clone(), false),
+                        Err(e) => self.set_status(format!("地形清理失败: {e}"), true),
+                    }
+                    self.terrain_reset_last = Some(res);
+                }
+                CompanionEvent::TestResult(res) => match res {
+                    Ok(msg) => {
+                        self.set_status(msg, false);
+                        self.companion.force_poll();
+                    }
+                    Err(err) => {
+                        let diag = self.diagnose_companion_now();
+                        let mut reason = diag.message();
+                        if diag.repairable() {
+                            self.raise_companion_alert(&diag);
+                            reason.push_str("\n\n首页「诊断提醒」里已经放好了「修复」按钮。");
+                        }
+                        reason.push_str(&format!("\n\n（连接错误：{err}）"));
+                        self.show_important_notice("伴生 Mod 连接检测", reason, true);
+                    }
+                }
+                CompanionEvent::PollUnchanged { .. } => {
+                    if self.companion.connected && !self.companion.handshake.completed {
+                        self.companion.request_handshake();
+                    }
+                }
+            }
+        }
+        if (self.companion.connected || self.smapi_proc.is_some() || self.mod_settings_dir.is_some())
+            && self.gmcm_last_poll.elapsed() >= Duration::from_secs(3)
+        {
+            self.gmcm_last_poll = Instant::now();
+            self.companion.request_gmcm_mods();
+        }
+
+        // Live CPU% & RAM polling while SMAPI is running
+        let mut running_pids = Vec::new();
+        if let Some(p) = &self.smapi_proc {
+            running_pids.push(p.pid());
+        }
+        if let Some(p2) = &self.smapi_proc_second {
+            running_pids.push(p2.pid());
+        }
+        if let Some(rx) = &self.perf_rx {
+            match rx.try_recv() {
+                Ok(sample) => {
+                    if !running_pids.is_empty() {
+                        self.perf_history.push(sample);
+                    }
+                    self.perf_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.perf_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        } else if !running_pids.is_empty()
+            && self.perf_last_poll.elapsed() >= Duration::from_millis(1200)
+        {
+            self.perf_last_poll = Instant::now();
+            self.perf_rx = Some(spawn_perf_sample(running_pids));
+        } else if running_pids.is_empty() && !self.perf_history.cpu_points.is_empty() {
+            self.perf_history.reset();
+        }
+
+        self.translator.poll();
+        ctx.request_repaint_after(Duration::from_millis(450));
+    }
+}

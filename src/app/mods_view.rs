@@ -1,0 +1,2518 @@
+//! Extracted view/controller submodule `mods_view` from `src/app.rs`.
+
+use super::*;
+
+impl JunimoApp {
+    pub(super) fn render_mod_settings_modal(&mut self, ctx: &egui::Context, target_dir: &str) {
+        let direct_gmcm_id = target_dir.strip_prefix("gmcm::");
+        let mod_entry_opt = if direct_gmcm_id.is_none() {
+            self.mods.iter().find(|m| m.dir_name == target_dir).cloned()
+        } else {
+            None
+        };
+
+        // Match live GMCM schema by direct ID, UniqueID, or Name if game is running
+        let live_gmcm_idx = if self.gmcm_connected {
+            if let Some(gid) = direct_gmcm_id {
+                self.gmcm_mods.iter().position(|g| g.mod_id.eq_ignore_ascii_case(gid))
+            } else if let Some(me) = &mod_entry_opt {
+                self.gmcm_mods.iter().position(|g| {
+                    me.unique_ids.iter().any(|u| u.eq_ignore_ascii_case(&g.mod_id))
+                        || g.name.eq_ignore_ascii_case(&me.name)
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mod_entry = if let Some(me) = mod_entry_opt {
+            me
+        } else if let Some(idx) = live_gmcm_idx {
+            let g = &self.gmcm_mods[idx];
+            ModEntry {
+                dir_name: target_dir.to_string(),
+                path: PathBuf::new(),
+                enabled: true,
+                name: g.name.clone(),
+                author: String::new(),
+                version: String::new(),
+                description: String::new(),
+                unique_ids: vec![g.mod_id.clone()],
+                required_deps: Vec::new(),
+                missing_deps: Vec::new(),
+                nexus_id: None,
+                category: ModCategory::Other,
+                translations: Vec::new(),
+                attached_translations: Vec::new(),
+                is_unmatched_translation: false,
+                search_haystack: String::new(),
+                has_config_json: true,
+                has_previewable_skins: false,
+                modified_unix: 0,
+            }
+        } else {
+            self.mod_settings_dir = None;
+            return;
+        };
+
+        let mut close_modal = stardew_modal_backdrop(ctx, "mod_settings_dim", 175);
+        let mut pending_gmcm_sets: Vec<(String, String, Value)> = Vec::new();
+        let mut reset_gmcm_id: Option<String> = None;
+        let mut save_cfg_now = false;
+        // Collect ALL strings across GMCM options & nested config.json (including collapsed sections)
+        let mut all_translatable: Vec<String> = vec![mod_entry.name.clone()];
+        if let Some(g_idx) = live_gmcm_idx {
+            for opt in &self.gmcm_mods[g_idx].options {
+                all_translatable.push(opt.name.clone());
+                if !opt.tooltip.is_empty() {
+                    all_translatable.push(opt.tooltip.clone());
+                }
+            }
+        }
+        if let Some(val) = &self.mod_settings_cfg_val {
+            fn collect_json_keys(v: &Value, out: &mut Vec<String>) {
+                if let Some(map) = v.as_object() {
+                    for (k, child) in map {
+                        out.push(k.clone());
+                        collect_json_keys(child, out);
+                    }
+                }
+            }
+            collect_json_keys(val, &mut all_translatable);
+        }
+        let (tr_done, tr_total) = if self.gmcm_show_translated {
+            self.translator.enqueue_batch(all_translatable.iter().map(String::as_str))
+        } else {
+            (0, all_translatable.len())
+        };
+        let auto_tr = self.gmcm_show_translated;
+        if auto_tr && tr_done < tr_total {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+
+        let has_interactive_gmcm = live_gmcm_idx
+            .map(|i| {
+                self.gmcm_mods[i]
+                    .options
+                    .iter()
+                    .any(|o| matches!(o.kind.as_str(), "bool" | "int" | "float" | "text" | "keybind"))
+            })
+            .unwrap_or(false);
+        let use_live_gmcm = live_gmcm_idx.is_some() && has_interactive_gmcm && !self.mod_settings_force_json;
+        let gmcm_section_count = if use_live_gmcm {
+            let idx = live_gmcm_idx.unwrap();
+            let mut cnt = 0usize;
+            let mut cur_has_ctrl = false;
+            for o in &self.gmcm_mods[idx].options {
+                if o.kind == "section" {
+                    if cur_has_ctrl { cnt += 1; }
+                    cur_has_ctrl = false;
+                } else if matches!(o.kind.as_str(), "bool" | "int" | "float" | "text" | "keybind") {
+                    cur_has_ctrl = true;
+                }
+            }
+            if cur_has_ctrl { cnt += 1; }
+            cnt
+        } else {
+            0
+        };
+        let modal_w = if use_live_gmcm && gmcm_section_count >= 2 { 760.0 } else { 640.0 };
+
+        egui::Area::new(egui::Id::new("unified_mod_settings_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(modal_w);
+                stardew_panel(ui, |ui| {
+                    let title_zh = self.translator.get_or_request(&mod_entry.name, auto_tr).to_string();
+                    ui.horizontal(|ui| {
+                        draw_pixel_icon(ui, PixelIcon::Gear, 2.4);
+                        pixel_bold_label(ui, &format!("{} · {title_zh}", crate::i18n::localize_str("模组详情")), 17.5, INK_PRIMARY);
+                        if use_live_gmcm {
+                            pixel_badge(ui, "● 游戏运行中 · 实时生效", JUNIMO_SOFT, JUNIMO_LO);
+                        } else if self.mod_settings_cfg_path.is_some() {
+                            pixel_badge(ui, "config.json 本地配置", HONEY_SOFT, WOOD_DARK);
+                        } else if live_gmcm_idx.is_some() {
+                            pixel_badge(ui, "无标准可编辑控件", BERRY_SOFT, BERRY_LO);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
+                                close_modal = true;
+                            }
+                            if tr_total > 0 {
+                                let (pill_lbl, pill_style, pill_tip) = if !self.gmcm_show_translated {
+                                    ("翻译设置".to_string(), PixelBtnStyle::Parchment, "点击异步全量翻译并本地缓存")
+                                } else if tr_done < tr_total {
+                                    (format!("翻译中 {tr_done}/{tr_total}"), PixelBtnStyle::Gold, "正在异步翻译全部设置项（含折叠项），点击可切回原文")
+                                } else {
+                                    ("翻译完成".to_string(), PixelBtnStyle::Green, "已全量翻译并持久化缓存，再次点击一键恢复原文")
+                                };
+                                if pixel_chip_button(ui, &pill_lbl, pill_style)
+                                    .on_hover_text(pill_tip)
+                                    .clicked()
+                                {
+                                    self.gmcm_show_translated = !self.gmcm_show_translated;
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add_space(10.0);
+
+                    // Integrated Mod Details quick bar: Versions & Dependencies always visible inside Details!
+                    if !mod_entry.dir_name.is_empty() && !mod_entry.dir_name.starts_with("gmcm::") {
+                        let mkey = mod_entry
+                            .unique_ids
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| mod_entry.dir_name.clone());
+                        let archived_cnt = match &self.mod_details_archived_cache {
+                            Some((k, c)) if k == &mkey => *c,
+                            _ => {
+                                let c = list_stored_versions(&mkey).len();
+                                self.mod_details_archived_cache = Some((mkey.clone(), c));
+                                c
+                            }
+                        };
+                        let dep_cnt = mod_entry.required_deps.len();
+                        let miss_cnt = mod_entry.missing_deps.len();
+                        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if !mod_entry.version.is_empty() {
+                                    pixel_badge(ui, &format!("v{}", mod_entry.version), HONEY_SOFT, WOOD_DARK);
+                                }
+                                if !mod_entry.author.is_empty() {
+                                    ui.label(RichText::new(&mod_entry.author).size(12.0).color(INK_MUTED));
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let ver_lbl = format!("{} ({archived_cnt})", crate::i18n::localize_str("版本管理"));
+                                    if pixel_chip_button(ui, &ver_lbl, PixelBtnStyle::Parchment).clicked() {
+                                        self.version_mgr_list = list_stored_versions(&mkey);
+                                        self.mod_details_archived_cache = Some((mkey.clone(), self.version_mgr_list.len()));
+                                        self.version_mgr_mod = Some((
+                                            mkey.clone(),
+                                            mod_entry.name.clone(),
+                                            mod_entry.version.clone(),
+                                            mod_entry.path.clone(),
+                                        ));
+                                    }
+                                    let dep_lbl = if miss_cnt > 0 {
+                                        format!("{} ({dep_cnt} · {miss_cnt}!)", crate::i18n::localize_str("依赖关系"))
+                                    } else {
+                                        format!("{} ({dep_cnt})", crate::i18n::localize_str("依赖关系"))
+                                    };
+                                    if pixel_chip_button(
+                                        ui,
+                                        &dep_lbl,
+                                        if miss_cnt > 0 { PixelBtnStyle::Red } else { PixelBtnStyle::Parchment },
+                                    ).clicked() {
+                                        self.dep_board_mod_dir = Some(mod_entry.dir_name.clone());
+                                    }
+                                });
+                            });
+                            if !mod_entry.required_deps.is_empty() {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(format!("{}:", crate::i18n::localize_str("依赖关系"))).size(11.5).color(INK_MUTED));
+                                    for dep in &mod_entry.required_deps {
+                                        let is_missing = mod_entry.missing_deps.iter().any(|md| md.eq_ignore_ascii_case(dep));
+                                        pixel_badge(
+                                            ui,
+                                            dep,
+                                            if is_missing { BERRY_SOFT } else { JUNIMO_SOFT },
+                                            if is_missing { BERRY_LO } else { JUNIMO_LO },
+                                        );
+                                    }
+                                });
+                            }
+                            if !mod_entry.translations.is_empty() {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(crate::i18n::localize_str("已匹配汉化:").as_ref()).size(11.5).color(INK_MUTED));
+                                    for tr in &mod_entry.translations {
+                                        pixel_badge(ui, tr, JUNIMO_SOFT, JUNIMO_LO);
+                                    }
+                                });
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+
+                    if use_live_gmcm {
+                        let g_idx = live_gmcm_idx.unwrap();
+                        let m = &mut self.gmcm_mods[g_idx];
+                        let mid = m.mod_id.clone();
+
+                        // Group options into navigable sections, keeping only sections with interactive controls
+                        struct GmcmSec {
+                            title: String,
+                            indices: Vec<usize>,
+                            ctrl_count: usize,
+                        }
+                        let mut sections: Vec<GmcmSec> = Vec::new();
+                        let mut cur_title = i18n::localize_str("常规设置").into_owned();
+                        let mut cur_indices: Vec<usize> = Vec::new();
+                        let mut cur_ctrls = 0usize;
+                        for (idx, opt) in m.options.iter().enumerate() {
+                            if opt.kind == "section" {
+                                if cur_ctrls > 0 {
+                                    sections.push(GmcmSec { title: cur_title, indices: std::mem::take(&mut cur_indices), ctrl_count: cur_ctrls });
+                                    cur_ctrls = 0;
+                                } else {
+                                    cur_indices.clear();
+                                }
+                                let t = self.translator.get_or_request(&opt.name, auto_tr).to_string();
+                                cur_title = if t.trim().is_empty() { i18n::localize_str("常规设置").into_owned() } else { t };
+                            } else {
+                                if matches!(opt.kind.as_str(), "bool" | "int" | "float" | "text" | "keybind") {
+                                    cur_ctrls += 1;
+                                }
+                                cur_indices.push(idx);
+                            }
+                        }
+                        if cur_ctrls > 0 {
+                            sections.push(GmcmSec { title: cur_title, indices: cur_indices, ctrl_count: cur_ctrls });
+                        }
+                        let total_ctrls: usize = sections.iter().map(|sec| sec.ctrl_count).sum();
+                        if self.mod_settings_section_idx > sections.len() {
+                            self.mod_settings_section_idx = 0;
+                        }
+
+                        let render_option_row = |ui: &mut egui::Ui,
+                                                 opt: &mut crate::gmcm::GmcmOption,
+                                                 translator: &mut TranslateManager,
+                                                 pending: &mut Vec<(String, String, Value)>| {
+                            let opt_label = translator.get_or_request(&opt.name, auto_tr).to_string();
+                            let tip = if opt.tooltip.is_empty() {
+                                opt.name.clone()
+                            } else {
+                                format!("{}
+{}", opt.name, opt.tooltip)
+                            };
+                            match opt.kind.as_str() {
+                                "paragraph" => {
+                                    ui.label(RichText::new(&opt_label).size(12.0).color(INK_MUTED));
+                                    ui.add_space(2.0);
+                                }
+                                "bool" => {
+                                    let mut cur = opt.value.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&opt_label).size(13.0).color(INK_PRIMARY)).on_hover_text(&tip);
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if toggle_switch(ui, cur).clicked() {
+                                                cur = !cur;
+                                                opt.value = Some(Value::Bool(cur));
+                                                pending.push((mid.clone(), opt.field_id.clone(), Value::Bool(cur)));
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(3.0);
+                                }
+                                "int" => {
+                                    let mut cur = opt.value.as_ref().and_then(|v| v.as_i64()).unwrap_or(0);
+                                    let min = opt.min.unwrap_or(-9999.0) as i64;
+                                    let max = opt.max.unwrap_or(9999.0) as i64;
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&opt_label).size(13.0).color(INK_PRIMARY)).on_hover_text(&tip);
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let ch = if opt.min.is_some() && opt.max.is_some() {
+                                                ui.add(egui::Slider::new(&mut cur, min..=max)).changed()
+                                            } else {
+                                                ui.add(egui::DragValue::new(&mut cur)).changed()
+                                            };
+                                            if ch {
+                                                opt.value = Some(Value::from(cur));
+                                                pending.push((mid.clone(), opt.field_id.clone(), Value::from(cur)));
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(3.0);
+                                }
+                                "float" => {
+                                    let mut cur = opt.value.as_ref().and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                    let min = opt.min.unwrap_or(-999.0);
+                                    let max = opt.max.unwrap_or(999.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&opt_label).size(13.0).color(INK_PRIMARY)).on_hover_text(&tip);
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let ch = if opt.min.is_some() && opt.max.is_some() {
+                                                ui.add(egui::Slider::new(&mut cur, min..=max)).changed()
+                                            } else {
+                                                ui.add(egui::DragValue::new(&mut cur).speed(0.1)).changed()
+                                            };
+                                            if ch {
+                                                if let Some(num) = serde_json::Number::from_f64(cur) {
+                                                    opt.value = Some(Value::Number(num.clone()));
+                                                    pending.push((mid.clone(), opt.field_id.clone(), Value::Number(num)));
+                                                }
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(3.0);
+                                }
+                                "text" | "keybind" => {
+                                    let mut cur = opt.value.as_ref().and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&opt_label).size(13.0).color(INK_PRIMARY)).on_hover_text(&tip);
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if let Some(allowed) = &opt.allowed_values {
+                                                egui::ComboBox::from_id_salt(("m_gmcm", &mid, &opt.field_id))
+                                                    .selected_text(&cur)
+                                                    .show_ui(ui, |ui| {
+                                                        for choice in allowed {
+                                                            if ui.selectable_label(&cur == choice, choice).clicked() {
+                                                                cur = choice.clone();
+                                                                opt.value = Some(Value::String(cur.clone()));
+                                                                pending.push((mid.clone(), opt.field_id.clone(), Value::String(cur.clone())));
+                                                            }
+                                                        }
+                                                    });
+                                            } else if ui.add(egui::TextEdit::singleline(&mut cur).desired_width(140.0)).lost_focus() {
+                                                opt.value = Some(Value::String(cur.clone()));
+                                                pending.push((mid.clone(), opt.field_id.clone(), Value::String(cur)));
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(3.0);
+                                }
+                                _ => {}
+                            }
+                        };
+
+                        if sections.len() >= 2 {
+                            ui.horizontal_top(|ui| {
+                                // Left clickable category sidebar
+                                ui.vertical(|ui| {
+                                    ui.set_width(178.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("modal_gmcm_sec_nav")
+                                        .max_height(400.0)
+                                        .show(ui, |ui| {
+                                            let all_lbl = format!("{} ({total_ctrls})", i18n::localize_str("全部选项"));
+                                            if pixel_button_sized(
+                                                ui,
+                                                &all_lbl,
+                                                if self.mod_settings_section_idx == 0 { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                                Vec2::new(168.0, 28.0),
+                                            ).clicked() {
+                                                self.mod_settings_section_idx = 0;
+                                            }
+                                            ui.add_space(4.0);
+                                            for (s_idx, sec) in sections.iter().enumerate() {
+                                                let nav_idx = s_idx + 1;
+                                                let lbl = format!("{} ({})", truncate_ellipsis(&sec.title, 11), sec.ctrl_count);
+                                                if pixel_button_sized(
+                                                    ui,
+                                                    &lbl,
+                                                    if self.mod_settings_section_idx == nav_idx { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                                    Vec2::new(168.0, 28.0),
+                                                ).on_hover_text(&sec.title).clicked() {
+                                                    self.mod_settings_section_idx = nav_idx;
+                                                }
+                                                ui.add_space(3.0);
+                                            }
+                                        });
+                                });
+                                ui.add_space(8.0);
+                                // Right interactive controls pane
+                                ui.vertical(|ui| {
+                                    ui.set_width((modal_w - 220.0).max(340.0));
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("modal_gmcm_sc", self.mod_settings_section_idx))
+                                        .max_height(400.0)
+                                        .show(ui, |ui| {
+                                            if self.mod_settings_section_idx == 0 {
+                                                for sec in &sections {
+                                                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                                        pixel_bold_label(ui, &sec.title, 14.0, WOOD_DARK);
+                                                        ui.add_space(4.0);
+                                                        for &opt_i in &sec.indices {
+                                                            render_option_row(ui, &mut m.options[opt_i], &mut self.translator, &mut pending_gmcm_sets);
+                                                        }
+                                                    });
+                                                    ui.add_space(6.0);
+                                                }
+                                            } else if let Some(sec) = sections.get(self.mod_settings_section_idx - 1) {
+                                                stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                                    pixel_bold_label(ui, &sec.title, 14.5, WOOD_DARK);
+                                                    ui.add_space(6.0);
+                                                    for &opt_i in &sec.indices {
+                                                        render_option_row(ui, &mut m.options[opt_i], &mut self.translator, &mut pending_gmcm_sets);
+                                                    }
+                                                });
+                                            }
+                                        });
+                                });
+                            });
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("modal_gmcm_sc")
+                                .max_height(410.0)
+                                .show(ui, |ui| {
+                                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                        for opt in &mut m.options {
+                                            if opt.kind == "section" {
+                                                let lbl = self.translator.get_or_request(&opt.name, auto_tr).to_string();
+                                                ui.add_space(4.0);
+                                                pixel_bold_label(ui, &lbl, 14.5, WOOD_DARK);
+                                            } else {
+                                                render_option_row(ui, opt, &mut self.translator, &mut pending_gmcm_sets);
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if pixel_button(ui, "恢复默认设置", PixelBtnStyle::Red).clicked() {
+                                reset_gmcm_id = Some(mid);
+                            }
+                            if self.mod_settings_cfg_val.is_some() {
+                                if pixel_chip_button(ui, "切换 config.json 编辑", PixelBtnStyle::Parchment).clicked() {
+                                    self.mod_settings_force_json = true;
+                                }
+                            }
+                        });
+                    } else if let Some(mut val) = self.mod_settings_cfg_val.clone() {
+                        if live_gmcm_idx.is_some() && !has_interactive_gmcm {
+                            stardew_card(ui, HONEY_SOFT, HONEY_GOLD, |ui| {
+                                ui.label(
+                                    RichText::new(i18n::localize_str("该 Mod 的游戏内 GMCM 菜单未暴露标准控件（可能使用自定义界面或伴生 MOD 待更新），已自动切换为 config.json 可视化编辑。").as_ref())
+                                        .size(12.0)
+                                        .color(WOOD_DARK),
+                                );
+                            });
+                            ui.add_space(6.0);
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("modal_cfg_sc")
+                            .max_height(390.0)
+                            .show(ui, |ui| {
+                                render_json_visual_fields_translated(ui, &mut val, "", Some(&mut self.translator), auto_tr);
+                            });
+                        self.mod_settings_cfg_val = Some(val);
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if pixel_button(ui, "保存设置", PixelBtnStyle::Green).clicked() {
+                                save_cfg_now = true;
+                            }
+                            if pixel_chip_button(ui, "代码视图编辑", PixelBtnStyle::Parchment).clicked() {
+                                close_modal = true;
+                                self.open_mod_in_editor(target_dir);
+                            }
+                            if live_gmcm_idx.is_some() && has_interactive_gmcm {
+                                if pixel_chip_button(ui, "返回实时 GMCM", PixelBtnStyle::Gold).clicked() {
+                                    self.mod_settings_force_json = false;
+                                }
+                            }
+                        });
+                    } else {
+                        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                            if live_gmcm_idx.is_some() && !has_interactive_gmcm {
+                                pixel_bold_label(ui, "该 Mod 仅注册了标题或自定义界面，暂无可直接调控的标准选项", 13.5, INK_PRIMARY);
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(i18n::localize_str("请确认已更新并重启新版伴生 MOD（支持同步 GMCM 全部页面），或在游戏内打开该 Mod 的原生配置界面。").as_ref()).size(12.0).color(INK_MUTED));
+                                ui.add_space(6.0);
+                                if pixel_chip_button(ui, "重新拉取 GMCM 选项", PixelBtnStyle::Gold).clicked() {
+                                    self.companion.request_gmcm_mods();
+                                }
+                            } else {
+                                ui.label(i18n::localize_str("该 Mod 暂无 config.json，且尚未在运行中的游戏注册设置选项。").as_ref());
+                                ui.label(RichText::new(i18n::localize_str("提示：首次启动游戏后，支持配置的 Mod 会自动生成 config.json 或接入祝尼魔设置中心。").as_ref()).size(12.5).color(INK_MUTED));
+                            }
+                        });
+                    }
+                });
+            });
+
+        for (mid, fid, val) in pending_gmcm_sets {
+            self.companion.set_gmcm_option(mid, fid, val);
+        }
+        if let Some(mid) = reset_gmcm_id {
+            self.companion.reset_gmcm_mod(mid);
+            self.set_status("已恢复该 Mod 默认参数", false);
+        }
+        if save_cfg_now {
+            if let (Some(p), Some(v)) = (&self.mod_settings_cfg_path, &self.mod_settings_cfg_val) {
+                match save_mod_config_json(p, v) {
+                    Ok(_) => self.set_status("Mod 设置已保存写入 config.json", false),
+                    Err(e) => self.set_status(e, true),
+                }
+            }
+        }
+        if close_modal {
+            self.mod_settings_dir = None;
+        }
+    }
+
+    /// Compressed, high-density-content MOD Library with Grid/List mode, Nexus thumbnails, categories,
+    /// merged Chinese translations, custom search box, square "查更新" & "添加" buttons, and inline flowchart chain!
+    pub(super) fn render_mods_view(&mut self, ui: &mut egui::Ui) {
+        if let Some((_, armed_at)) = &self.confirm_delete {
+            if armed_at.elapsed() >= Duration::from_secs(5) {
+                self.confirm_delete = None;
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(400));
+            }
+        }
+        let conflict_mod_names: std::collections::HashSet<&str> = self
+            .conflicts
+            .iter()
+            .flat_map(|c| [c.mod_a.as_str(), c.mod_b.as_str()])
+            .collect();
+        let mut issue_mod_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        let (mut total, mut enabled_cnt, mut upd_cnt) = (0usize, 0usize, 0usize);
+        for m in &self.mods {
+            if is_smapi_builtin_mod(m) {
+                continue;
+            }
+            if m.category != ModCategory::Framework && !m.is_unmatched_translation {
+                total += 1;
+                if m.enabled {
+                    enabled_cnt += 1;
+                }
+            }
+            if !m.missing_deps.is_empty()
+                || conflict_mod_names.contains(m.name.as_str())
+                || self.compat_db.lookup_any(&m.unique_ids).is_some()
+            {
+                issue_mod_dirs.insert(m.dir_name.clone());
+            }
+            if self.available_updates.contains_key(&m.dir_name) {
+                upd_cnt += 1;
+            }
+        }
+        let issue_cnt = issue_mod_dirs.len();
+
+        let _gap = 8.0;
+
+        // ROW 1: Unified Page Header Banner (1:1 identical title style across all views!)
+        let mut do_check_upd = false;
+        let mut do_open_add = false;
+        page_header_banner(
+            ui,
+            PixelIcon::Chest,
+            "MOD 库",
+            "磁贴管理 · 多语言合并 · 依赖检查",
+            |ui| {
+                if pixel_button(ui, "+ 添加 Mod", PixelBtnStyle::Green).clicked() {
+                    do_open_add = true;
+                }
+                if pixel_button(ui, "后台查更新", PixelBtnStyle::Gold).clicked() {
+                    do_check_upd = true;
+                }
+            },
+        );
+        if do_check_upd {
+            self.start_silent_batch_update_check();
+            self.start_compat_db_sync();
+            self.register_bg_task("update_check", "后台批量检查 Mod 更新".into(), "正在并发查询 Nexus 最新版本…".into());
+            self.set_status("正在后台静默查更新并同步兼容性库…", false);
+        }
+        if do_open_add {
+            self.open_add_mod_entry();
+        }
+
+        // Integrated Sub-Tab Switcher: MOD Library & MOD Presets merged cleanly!
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if pixel_chip_button(
+                ui,
+                &format!("MOD 列表 ({total})"),
+                if self.mods_sub_tab == 0 { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+            )
+            .clicked()
+            {
+                self.mods_sub_tab = 0;
+            }
+            if pixel_chip_button(
+                ui,
+                &format!("MOD 预设方案 ({})", self.preset_store.presets.len()),
+                if self.mods_sub_tab == 1 { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+            )
+            .clicked()
+            {
+                self.mods_sub_tab = 1;
+            }
+            if pixel_chip_button(
+                ui,
+                "多语言校验 (I18N)",
+                if self.mods_sub_tab == 2 { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+            )
+            .clicked()
+            {
+                self.mods_sub_tab = 2;
+                if !self.i18n_audit_scanned {
+                    self.start_i18n_audit_scan();
+                }
+            }
+            let bisect_lbl = if let Some(s) = &self.bisect_session {
+                format!("二分排错 (第{}轮)", s.round)
+            } else {
+                "二分排错向导".to_string()
+            };
+            let bisect_btn_style = if self.mods_sub_tab == 3 {
+                PixelBtnStyle::Green
+            } else if self.bisect_session.is_some() {
+                PixelBtnStyle::Red
+            } else {
+                PixelBtnStyle::Parchment
+            };
+            if pixel_chip_button(ui, &bisect_lbl, bisect_btn_style).clicked() {
+                self.mods_sub_tab = 3;
+            }
+            if pixel_chip_button(
+                ui,
+                &format!("N 网合集 ({})", self.collections.sessions.len()),
+                if self.mods_sub_tab == 4 { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+            )
+            .clicked()
+            {
+                self.mods_sub_tab = 4;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let running_cnt = self.bg_tasks.iter().filter(|t| t.status == BgTaskStatus::Running).count();
+                let task_lbl = if running_cnt > 0 {
+                    format!("后台任务 ({running_cnt})")
+                } else {
+                    "后台任务".to_string()
+                };
+                if pixel_chip_button(
+                    ui,
+                    &task_lbl,
+                    if running_cnt > 0 { PixelBtnStyle::Green } else { PixelBtnStyle::Gold },
+                )
+                .clicked()
+                {
+                    self.show_bg_tasks_modal = true;
+                }
+                if pixel_chip_button(ui, "刷新目录", PixelBtnStyle::Parchment).clicked() {
+                    self.reload_mods();
+                    if self.library_dir.is_dir() {
+                        self.mods_dir_fingerprint = crate::mods::compute_mods_dir_fingerprint(&self.library_dir);
+                    }
+                    self.set_status("已手动刷新 MOD 目录并重新校验前置依赖", false);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        if self.mods_sub_tab == 1 {
+            self.render_presets_view(ui);
+            return;
+        }
+        if self.mods_sub_tab == 2 {
+            self.render_i18n_audit_subview(ui);
+            return;
+        }
+        if self.mods_sub_tab == 3 {
+            self.render_bisect_subview(ui);
+            return;
+        }
+        if self.mods_sub_tab == 4 {
+            self.render_collections_subview(ui);
+            return;
+        }
+        if let Some(sess) = self.bisect_session.clone() {
+            let mut jump_bisect = false;
+            let mut abort_bisect = false;
+            stardew_card(ui, HONEY_SOFT, BERRY_WARN, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    pixel_badge(ui, "二分排错进行中", BERRY_WARN, Color32::WHITE);
+                    ui.label(
+                        RichText::new(format!(
+                            "第 {} 轮 · 剩余嫌疑 {} 个 Mod（原始配置已安全备份）",
+                            sess.round,
+                            sess.suspects.len()
+                        ))
+                        .size(12.0)
+                        .strong()
+                        .color(INK_PRIMARY),
+                    );
+                    if pixel_chip_button(ui, "回到二分向导", PixelBtnStyle::Green).clicked() {
+                        jump_bisect = true;
+                    }
+                    if pixel_chip_button(ui, "中止并恢复原配置", PixelBtnStyle::Parchment).clicked() {
+                        abort_bisect = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            if jump_bisect {
+                self.mods_sub_tab = 3;
+                return;
+            }
+            if abort_bisect {
+                self.finish_bisect_and_restore(None);
+            }
+        }
+
+        // Protected Collection Read-Only Profile Banner + One-Click Clone
+        if self.profiles.is_active_protected() {
+            let active_name = self.profiles.active().name.clone();
+            let active_id = self.profiles.active_profile_id.clone();
+            let mut do_clone = false;
+            stardew_card(ui, HONEY_SOFT, GOLD_COIN, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    pixel_badge(ui, "受保护只读配置", GOLD_COIN, WOOD_OUTLINE);
+                    ui.label(
+                        RichText::new(format!(
+                            "当前处于合集受保护配置「{active_name}」，已锁定防误改，方便后续无痛跟随合集作者更新。"
+                        ))
+                        .size(12.5)
+                        .color(INK_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if pixel_chip_button(ui, "一键克隆为自由配置", PixelBtnStyle::Green).clicked() {
+                            do_clone = true;
+                        }
+                    });
+                });
+            });
+            ui.add_space(6.0);
+            if do_clone {
+                if self.profiles.clone_profile(&active_id, None).is_some() {
+                    self.reload_mods();
+                    self.set_status("已一键克隆出自由可编辑配置，现在可以随意增删个人 Mod！", false);
+                }
+            }
+        }
+
+        self.render_view_first_time_guide(ui, "mods", !self.mods.is_empty());
+
+        // Single collapsible 「健康预警条」 merging missing deps, SMAPI compat warnings, and mod conflicts
+        let mut missing_map: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        if issue_cnt > 0 {
+            for m in &self.mods {
+                for dep in &m.missing_deps {
+                    *missing_map.entry(dep.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        let compat_flagged: usize = self
+            .mods
+            .iter()
+            .filter(|m| self.compat_db.lookup_any(&m.unique_ids).is_some())
+            .count();
+        let conflict_cnt = self.conflicts.len();
+        let health_issue_types = usize::from(!missing_map.is_empty())
+            + usize::from(compat_flagged > 0)
+            + usize::from(conflict_cnt > 0);
+        if health_issue_types > 0 {
+            let mut dep_to_install: Option<String> = None;
+            let mut open_conflict_gal = false;
+            stardew_card(ui, BERRY_SOFT, BERRY_WARN, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    pixel_badge(ui, "健康预警", BERRY_WARN, Color32::WHITE);
+                    let mut parts: Vec<String> = Vec::new();
+                    if !missing_map.is_empty() {
+                        parts.push(format!("缺前置 {} 项", missing_map.len()));
+                    }
+                    if compat_flagged > 0 {
+                        parts.push(format!("兼容性预警 {compat_flagged} 个"));
+                    }
+                    if conflict_cnt > 0 {
+                        parts.push(format!("Mod 冲突 {conflict_cnt} 处"));
+                    }
+                    ui.label(RichText::new(parts.join(" · ")).size(12.0).strong().color(INK_PRIMARY));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let toggle_lbl = if self.mods_health_alerts_expanded { "收起详情 ▴" } else { "展开详情 ▾" };
+                        if pixel_chip_button(ui, toggle_lbl, PixelBtnStyle::Parchment).clicked() {
+                            self.mods_health_alerts_expanded = !self.mods_health_alerts_expanded;
+                        }
+                        if conflict_cnt > 0 && pixel_chip_button(ui, "冲突画廊", PixelBtnStyle::Red).clicked() {
+                            open_conflict_gal = true;
+                        }
+                    });
+                });
+                if self.mods_health_alerts_expanded {
+                    ui.add_space(6.0);
+                    if !missing_map.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            pixel_badge(ui, "缺失前置", BERRY_WARN, Color32::WHITE);
+                            for (dep_id, cnt) in missing_map.iter().take(6) {
+                                ui.label(RichText::new(format!("{dep_id} (影响 {cnt} 个)")).size(12.0).color(INK_PRIMARY));
+                                if pixel_chip_button(ui, "一键安装", PixelBtnStyle::Green).clicked() {
+                                    dep_to_install = Some(dep_id.clone());
+                                }
+                            }
+                        });
+                    }
+                    if compat_flagged > 0 {
+                        ui.horizontal_wrapped(|ui| {
+                            pixel_badge(ui, "兼容性", WOOD_DARK, Color32::WHITE);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{compat_flagged} 个 Mod 被标记为「已失效 / 已废弃 / 需非官方更新」，已在卡片标出。"
+                                ))
+                                .size(12.0)
+                                .color(INK_PRIMARY),
+                            );
+                        });
+                    }
+                    if conflict_cnt > 0 {
+                        ui.horizontal_wrapped(|ui| {
+                            pixel_badge(ui, "排斥冲突", BERRY_WARN, Color32::WHITE);
+                            ui.label(
+                                RichText::new(format!(
+                                    "检测到 {conflict_cnt} 处冲突（{} ⇄ {}）",
+                                    self.conflicts[0].mod_a, self.conflicts[0].mod_b
+                                ))
+                                .size(12.0)
+                                .color(BERRY_LO),
+                            );
+                        });
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            if let Some(dep_id) = dep_to_install {
+                self.install_or_open_missing_dep(&dep_id);
+            }
+            if open_conflict_gal {
+                self.open_conflict_gallery(0, ui.ctx());
+            }
+        }
+
+        // ROW 2: Category Chips + Custom Search Box + View Toggle + Library/Profile Drawer in ONE clean row!
+        ui.horizontal_wrapped(|ui| {
+            let all_sel = self.category_filter.is_none();
+            if pixel_chip_button(ui, "全部", if all_sel { PixelBtnStyle::Wood } else { PixelBtnStyle::Parchment }).clicked() {
+                self.category_filter = None;
+            }
+            for cat in [
+                ModCategory::Expansion,
+                ModCategory::Visual,
+                ModCategory::Utility,
+                ModCategory::Other,
+            ] {
+                let sel = self.category_filter == Some(cat);
+                if pixel_chip_button(ui, cat.label(), if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment }).clicked() {
+                    self.category_filter = Some(cat);
+                }
+            }
+            pixel_search_box(ui, &mut self.search, "搜索 Mod / 作者…", 185.0);
+            if pixel_chip_button(ui, if self.grid_mode { "列表视图" } else { "磁贴视图" }, PixelBtnStyle::Parchment).clicked() {
+                self.grid_mode = !self.grid_mode;
+            }
+            if pixel_chip_button(ui, if self.show_lib_profile_drawer { "收起方案 ▴" } else { "库与方案 ▾" }, PixelBtnStyle::Parchment).clicked() {
+                self.show_lib_profile_drawer = !self.show_lib_profile_drawer;
+            }
+            if upd_cnt > 0 && pixel_chip_button(ui, "批量更新", PixelBtnStyle::Green).clicked() {
+                self.start_batch_auto_update();
+            }
+            if !self.conflicts.is_empty()
+                && pixel_chip_button(
+                    ui,
+                    &format!("可视化冲突画廊 ({})", self.conflicts.len()),
+                    PixelBtnStyle::Red,
+                )
+                .clicked()
+            {
+                self.open_conflict_gallery(0, ui.ctx());
+            }
+        });
+
+        // Hidden-by-default Library & Profile Switcher Drawer
+        let mut need_reload = false;
+        if self.show_lib_profile_drawer {
+            ui.add_space(6.0);
+            stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(i18n::localize_str("文档库:").as_ref());
+                    let cur_lib = self
+                        .config
+                        .libraries
+                        .iter()
+                        .find(|l| Some(&l.id) == self.config.active_library_id.as_ref())
+                        .map(|l| l.name.clone())
+                        .unwrap_or_else(|| "默认库".into());
+                    egui::ComboBox::from_id_salt("lib_sel")
+                        .selected_text(cur_lib)
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            let cur_id = self.config.active_library_id.clone();
+                            for l in self.config.libraries.clone() {
+                                if ui.selectable_label(cur_id.as_deref() == Some(&l.id), &l.name).clicked() {
+                                    self.config.active_library_id = Some(l.id);
+                                    self.config.save();
+                                    need_reload = true;
+                                }
+                            }
+                        });
+                    if pixel_chip_button(ui, "+ 库", PixelBtnStyle::Parchment).clicked() {
+                        self.add_library_dialog();
+                    }
+
+                    ui.label(i18n::localize_str("隔离方案:").as_ref());
+                    let cur_prof = self.profiles.active().name.clone();
+                    egui::ComboBox::from_id_salt("prof_sel")
+                        .selected_text(cur_prof)
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            let active_id = self.profiles.active_profile_id.clone();
+                            for p in self.profiles.profiles.clone() {
+                                if ui.selectable_label(active_id == p.id, &p.name).clicked() {
+                                    self.maybe_backup_on_action("切换方案前");
+                                    self.profiles.active_profile_id = p.id;
+                                    self.profiles.save();
+                                    need_reload = true;
+                                }
+                            }
+                        });
+                    if pixel_chip_button(ui, "+ 新方案", PixelBtnStyle::Parchment).clicked() {
+                        self.show_new_profile_bar = !self.show_new_profile_bar;
+                    }
+                    if pixel_chip_button(ui, "一键克隆", PixelBtnStyle::Gold).clicked() {
+                        let aid = self.profiles.active_profile_id.clone();
+                        if self.profiles.clone_profile(&aid, None).is_some() {
+                            need_reload = true;
+                            self.set_status("已一键克隆当前配置为自由可编辑方案", false);
+                        }
+                    }
+                    if !self.profiles.is_active_protected() {
+                        if pixel_chip_button(ui, "全开", PixelBtnStyle::Green).clicked() {
+                            self.profiles.active_mut().enabled_mods =
+                                self.mods.iter().map(|m| m.dir_name.clone()).collect();
+                            self.profiles.save();
+                            need_reload = true;
+                        }
+                        if pixel_chip_button(ui, "全关", PixelBtnStyle::Parchment).clicked() {
+                            let prev = self.profiles.active().enabled_mods.clone();
+                            if !prev.is_empty() {
+                                let prof_id = self.profiles.active_profile_id.clone();
+                                self.disable_all_undo = Some((prof_id, prev, Instant::now()));
+                                self.profiles.active_mut().enabled_mods.clear();
+                                self.profiles.save();
+                                need_reload = true;
+                                self.set_status("已关闭当前方案全部 Mod（10 秒内可撤销）", false);
+                            }
+                        }
+                    }
+                });
+
+                if self.show_new_profile_bar {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            Vec2::new(190.0, 26.0),
+                            egui::TextEdit::singleline(&mut self.new_profile_name).hint_text(i18n::localize_str("新方案名称").as_ref()),
+                        );
+                        pixel_checkbox(ui, &mut self.new_profile_copy_current, "复制当前启用项");
+                        if pixel_chip_button(ui, "创建", PixelBtnStyle::Green).clicked()
+                            && !self.new_profile_name.trim().is_empty()
+                        {
+                            let n = self.new_profile_name.trim().to_string();
+                            self.new_profile_name.clear();
+                            self.show_new_profile_bar = false;
+                            self.profiles.create_profile(n, self.new_profile_save.take(), self.new_profile_copy_current);
+                            need_reload = true;
+                        }
+                    });
+                }
+            });
+        }
+        if need_reload {
+            self.reload_mods();
+        }
+
+        if let Some((prof_id, prev_mods, at)) = self.disable_all_undo.clone() {
+            let elapsed = at.elapsed().as_secs_f32();
+            if elapsed >= 10.0 {
+                self.disable_all_undo = None;
+            } else {
+                let remain = (10.0 - elapsed).ceil() as u32;
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+                ui.add_space(6.0);
+                let mut do_undo = false;
+                let mut do_dismiss = false;
+                stardew_card(ui, HONEY_SOFT, GOLD_COIN, |ui| {
+                    ui.horizontal(|ui| {
+                        pixel_badge(ui, &format!("{remain}s"), GOLD_COIN, INK_PRIMARY);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} ({})",
+                                i18n::localize_str("已清空当前方案启用列表，误点可立即恢复"),
+                                prev_mods.len()
+                            ))
+                            .size(12.5)
+                            .color(INK_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
+                                do_dismiss = true;
+                            }
+                            let undo_lbl = format!("{} ({})", i18n::localize_str("撤销全关"), prev_mods.len());
+                            if pixel_chip_button(ui, &undo_lbl, PixelBtnStyle::Green).clicked() {
+                                do_undo = true;
+                            }
+                        });
+                    });
+                });
+                if do_undo {
+                    if let Some(p) = self.profiles.profiles.iter_mut().find(|p| p.id == prof_id) {
+                        p.enabled_mods = prev_mods;
+                        self.profiles.save();
+                        self.reload_mods();
+                        self.set_status("已撤销全关并恢复先前的 Mod 启用状态", false);
+                    }
+                    self.disable_all_undo = None;
+                } else if do_dismiss {
+                    self.disable_all_undo = None;
+                }
+            }
+        }
+
+        ui.add_space(5.0);
+
+        // Compact stat filter capsules (replaces 4 tall KPI cards to maximize first-screen list height)
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            if pixel_chip_button(
+                ui,
+                &format!("全部 {total}"),
+                if self.filter == FilterTab::All { PixelBtnStyle::Wood } else { PixelBtnStyle::Parchment },
+            )
+            .clicked()
+            {
+                self.filter = FilterTab::All;
+            }
+            if pixel_chip_button(
+                ui,
+                &format!("已开启 {enabled_cnt}"),
+                if self.filter == FilterTab::Enabled { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+            )
+            .clicked()
+            {
+                self.filter = FilterTab::Enabled;
+            }
+            if pixel_chip_button(
+                ui,
+                &format!("异常/冲突 {issue_cnt}"),
+                if self.filter == FilterTab::Issues {
+                    PixelBtnStyle::Red
+                } else if issue_cnt > 0 {
+                    PixelBtnStyle::Gold
+                } else {
+                    PixelBtnStyle::Parchment
+                },
+            )
+            .clicked()
+            {
+                self.filter = FilterTab::Issues;
+            }
+            if pixel_chip_button(
+                ui,
+                &format!("可更新 {upd_cnt}"),
+                if self.filter == FilterTab::Updatable {
+                    PixelBtnStyle::Gold
+                } else {
+                    PixelBtnStyle::Parchment
+                },
+            )
+            .clicked()
+            {
+                self.filter = FilterTab::Updatable;
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new(i18n::localize_str("排序:").as_ref()).size(12.0).color(INK_MUTED));
+            for mode in [ModSortMode::NameAsc, ModSortMode::RecentModified, ModSortMode::EnabledFirst] {
+                if pixel_chip_button(
+                    ui,
+                    mode.label(),
+                    if self.mod_sort == mode { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
+                )
+                .clicked()
+                {
+                    self.mod_sort = mode;
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+
+        // Structured Category & Tag Filter Panel (cleanly separated from Management & Multi-Select controls)
+        stardew_card(ui, PARCHMENT_INPUT, WOOD_BORDER, |ui| {
+            // Row 1: Custom Categories on the left, Management / Multi-Select actions pinned to the right
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if !self.mod_org.custom_categories.is_empty() {
+                    pixel_badge(ui, &onboarding::t("分类", "Categories"), WOOD_DARK, PARCHMENT_HI);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        let cats = self.mod_org.custom_categories.clone();
+                        for cat in cats {
+                            let active = self.custom_cat_filter.as_deref() == Some(cat.as_str());
+                            let disp_cat = crate::mod_org::display_category(&cat);
+                            if pixel_chip_button(
+                                ui,
+                                &disp_cat,
+                                if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                            )
+                            .clicked()
+                            {
+                                self.custom_cat_filter = if active { None } else { Some(cat) };
+                            }
+                        }
+                    });
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if pixel_chip_button(
+                        ui,
+                        if self.multi_select_mode { "退出多选" } else { "多选" },
+                        if self.multi_select_mode { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                    )
+                    .clicked()
+                    {
+                        self.multi_select_mode = !self.multi_select_mode;
+                        if !self.multi_select_mode {
+                            self.selected_mod_dirs.clear();
+                        }
+                    }
+                    if pixel_chip_button(ui, "管理标签与分类", PixelBtnStyle::Gold).clicked() {
+                        self.show_tag_manager_modal = true;
+                    }
+                    if self.waiting_for_nxm_before_next_batch && !self.batch_update_queue.is_empty() {
+                        let lbl = format!("{} ({})", crate::i18n::localize_str("打开下一个"), self.batch_update_queue.len());
+                        if pixel_chip_button(ui, &lbl, PixelBtnStyle::Green).clicked() {
+                            self.waiting_for_nxm_before_next_batch = false;
+                            self.pump_batch_update_queue();
+                        }
+                    }
+                });
+            });
+
+            // Row 2: Dedicated Tag Row (only shown when the user has created tags)
+            if !self.mod_org.tags.is_empty() {
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    pixel_badge(ui, &onboarding::t("标签", "Tags"), HONEY_SOFT, WOOD_DARK);
+                    let mut next_tag: Option<Option<String>> = None;
+                    for tag in &self.mod_org.tags {
+                        let active = self.tag_filter.as_deref() == Some(tag.id.as_str());
+                        let bg = Color32::from_rgb(tag.color[0], tag.color[1], tag.color[2]);
+                        let lbl: std::borrow::Cow<'_, str> = if active {
+                            std::borrow::Cow::Owned(format!("✓ {}", tag.name))
+                        } else {
+                            std::borrow::Cow::Borrowed(tag.name.as_str())
+                        };
+                        let resp = pixel_badge(
+                            ui,
+                            &lbl,
+                            if active { bg } else { bg.gamma_multiply(0.85) },
+                            Color32::WHITE,
+                        )
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                        if resp.clicked() {
+                            next_tag = Some(if active { None } else { Some(tag.id.clone()) });
+                        }
+                    }
+                    if let Some(nt) = next_tag {
+                        self.tag_filter = nt;
+                    }
+                });
+            }
+        });
+        ui.add_space(6.0);
+
+        // Filtered Indices: Main Gameplay / Functional / CP Visual Mods (hiding SMAPI built-ins & separating System Frameworks)
+        let query = self.search.trim().to_lowercase();
+        let filtered: Vec<usize> = self
+            .mods
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                if is_smapi_builtin_mod(m) || m.category == ModCategory::Framework {
+                    return false;
+                }
+                let tab_ok = match self.filter {
+                    FilterTab::All => true,
+                    FilterTab::Enabled => m.enabled,
+                    FilterTab::Issues => issue_mod_dirs.contains(&m.dir_name),
+                    FilterTab::Updatable => self.available_updates.contains_key(&m.dir_name),
+                };
+                let cat_ok = self.category_filter.map(|c| m.category == c).unwrap_or(true);
+                let mkey = m.unique_ids.first().map(|s| s.as_str()).unwrap_or(&m.dir_name);
+                let meta = self.mod_org.get_meta(mkey);
+                let custom_cat_ok = match &self.custom_cat_filter {
+                    None => true,
+                    Some(cf) => meta.and_then(|x| x.custom_category.as_deref()) == Some(cf.as_str()),
+                };
+                let tag_ok = match &self.tag_filter {
+                    None => true,
+                    Some(tf) => meta.map(|x| x.tags.iter().any(|t| t == tf)).unwrap_or(false),
+                };
+                let q_ok = query.is_empty() || m.search_haystack.contains(&query);
+                tab_ok && cat_ok && custom_cat_ok && tag_ok && q_ok
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let mut filtered = filtered;
+        match self.mod_sort {
+            ModSortMode::NameAsc => {
+                filtered.sort_by(|&a, &b| {
+                    self.mods[a]
+                        .name
+                        .to_lowercase()
+                        .cmp(&self.mods[b].name.to_lowercase())
+                });
+            }
+            ModSortMode::RecentModified => {
+                filtered.sort_by(|&a, &b| {
+                    self.mods[b]
+                        .modified_unix
+                        .cmp(&self.mods[a].modified_unix)
+                        .then_with(|| self.mods[a].name.to_lowercase().cmp(&self.mods[b].name.to_lowercase()))
+                });
+            }
+            ModSortMode::EnabledFirst => {
+                filtered.sort_by(|&a, &b| {
+                    self.mods[b]
+                        .enabled
+                        .cmp(&self.mods[a].enabled)
+                        .then_with(|| self.mods[a].name.to_lowercase().cmp(&self.mods[b].name.to_lowercase()))
+                });
+            }
+        }
+
+        // System / Core Framework Mods (placed in discreet bottom collapsible area)
+        let framework_indices: Vec<usize> = self
+            .mods
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                !is_smapi_builtin_mod(m)
+                    && m.category == ModCategory::Framework
+                    && (self.filter != FilterTab::Issues || issue_mod_dirs.contains(&m.dir_name))
+                    && (query.is_empty() || m.search_haystack.contains(&query))
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        let mut action_toggle: Option<usize> = None;
+        let mut action_delete: Option<usize> = None;
+        let mut action_update: Option<(String, Option<u64>)> = None;
+        let mut action_skin: Option<(String, PathBuf)> = None;
+        let mut action_mod_settings: Option<String> = None;
+        let mut action_edit_org: Option<(String, String)> = None;
+        let mut chain_enable_dir: Option<String> = None;
+        let mut chain_install_dep: Option<(String, Option<u64>)> = None;
+
+        if self.multi_select_mode {
+            let mut batch_enable = false;
+            let mut batch_disable = false;
+            let mut batch_delete = false;
+            stardew_card(ui, HONEY_SOFT, JUNIMO_GREEN, |ui| {
+                ui.horizontal(|ui| {
+                    let sel_cnt = self.selected_mod_dirs.len();
+                    pixel_badge(ui, &format!("已选 {sel_cnt} 个 Mod"), JUNIMO_SOFT, JUNIMO_LO);
+                    if pixel_chip_button(ui, "全选", PixelBtnStyle::Parchment).clicked() {
+                        for &i in &filtered {
+                            self.selected_mod_dirs.insert(self.mods[i].dir_name.clone());
+                        }
+                    }
+                    if pixel_chip_button(ui, "取消全选", PixelBtnStyle::Parchment).clicked() {
+                        self.selected_mod_dirs.clear();
+                    }
+                    if sel_cnt > 0 {
+                        if pixel_chip_button(ui, "批量启用", PixelBtnStyle::Green).clicked() {
+                            batch_enable = true;
+                        }
+                        if pixel_chip_button(ui, "批量禁用", PixelBtnStyle::Gold).clicked() {
+                            batch_disable = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pixel_chip_button(ui, "批量删除", PixelBtnStyle::Red).clicked() {
+                                batch_delete = true;
+                            }
+                        });
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            if batch_enable || batch_disable {
+                if self.profiles.is_active_protected() {
+                    self.set_status(
+                        "当前为受保护的合集专属方案，请先点击「一键克隆为自定义方案」后再批量修改",
+                        true,
+                    );
+                } else {
+                    let dirs: Vec<String> = self.selected_mod_dirs.iter().cloned().collect();
+                    for d in &dirs {
+                        self.profiles.set_enabled_in_active(d, batch_enable);
+                    }
+                    self.reload_mods();
+                    self.set_status(
+                        format!(
+                            "{} {} 个 Mod",
+                            if batch_enable { crate::i18n::localize_str("批量启用") } else { crate::i18n::localize_str("批量禁用") },
+                            dirs.len()
+                        ),
+                        false,
+                    );
+                }
+            } else if batch_delete {
+                let targets: Vec<(String, String)> = self
+                    .selected_mod_dirs
+                    .iter()
+                    .filter_map(|d| {
+                        self.mods
+                            .iter()
+                            .find(|x| &x.dir_name == d)
+                            .map(|m| (m.dir_name.clone(), m.name.clone()))
+                    })
+                    .collect();
+                if !targets.is_empty() {
+                    self.pending_batch_delete = Some((targets, false));
+                }
+            }
+        }
+
+        let total_filtered = filtered.len();
+        egui::ScrollArea::vertical()
+            .id_salt("mods_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if filtered.is_empty() && framework_indices.is_empty() {
+                    ui.add_space(40.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(crate::i18n::localize_str("暂无匹配 Mod，点击右上角「添加」或直接拖入文件").as_ref()).color(INK_MUTED));
+                    });
+                    return;
+                }
+                if filtered.is_empty() && !framework_indices.is_empty() {
+                    self.show_framework_drawer = true;
+                }
+
+                // High-performance viewport culling for large Collections (500–2000+ mods stay locked at 60fps!)
+                let clip_min_y = ui.clip_rect().top() - 320.0;
+                let clip_max_y = ui.clip_rect().bottom() + 320.0;
+
+                if self.grid_mode {
+                    // Strict Windows-Metro Tile Grid: flush 100% width, identical tile_h per row, zero overflow!
+                    let avail_w = ui.available_width().max(480.0);
+                    let tgap = 8.0;
+                    let cols: usize = if avail_w >= 860.0 { 3 } else { 2 };
+                    let tile_w = (avail_w - tgap * (cols as f32 - 1.0)) / cols as f32;
+                    let orig_col = Color32::from_rgb(138, 96, 56);
+
+                    for row_chunk in filtered.chunks(cols) {
+                        let any_thumb_in_row = row_chunk
+                            .iter()
+                            .any(|&i| self.mods[i].nexus_id.and_then(|id| self.thumb_textures.get(&id)).is_some());
+                        let any_tags_in_row = row_chunk.iter().any(|&i| {
+                            let mk = self.mods[i].unique_ids.first().cloned().unwrap_or_else(|| self.mods[i].dir_name.clone());
+                            self.mod_org.get_meta(&mk).map(|um| um.custom_category.is_some() || !um.tags.is_empty()).unwrap_or(false)
+                        });
+                        let est_row_h = (if any_thumb_in_row { 226.0 } else { 150.0 }) + if any_tags_in_row { 22.0 } else { 0.0 };
+                        let row_has_expanded = row_chunk.iter().any(|&i| {
+                            self.expanded_chain_dir.as_deref() == Some(self.mods[i].dir_name.as_str())
+                        });
+                        let cur_y = ui.cursor().top();
+                        if !row_has_expanded && total_filtered > 45 && (cur_y + est_row_h < clip_min_y || cur_y > clip_max_y) {
+                            ui.allocate_space(Vec2::new(avail_w, est_row_h + tgap));
+                            continue;
+                        }
+                        let tile_h = est_row_h;
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = tgap;
+                            for &idx in row_chunk {
+                                let m = &self.mods[idx];
+                                if let Some(nid) = m.nexus_id {
+                                    if !self.thumb_textures.contains_key(&nid) {
+                                        self.thumb_mgr.request(nid, &self.config.nexus_api_key);
+                                    }
+                                }
+                                let has_upd = self.available_updates.contains_key(&m.dir_name);
+                                let cat_color = category_color(m.category);
+                                let fill = if m.enabled { PARCHMENT_INPUT } else { Color32::from_rgb(220, 206, 182) };
+                                let is_card_sel = self.multi_select_mode && self.selected_mod_dirs.contains(&m.dir_name);
+                                let (disp_name, orig_name) = self.translator.get_pair(&m.name, self.config.auto_translate_zh);
+
+                                let card_clicked = metro_tile_interactive(
+                                    ui,
+                                    egui::Id::new(("mod_grid_card", &m.dir_name)),
+                                    tile_w,
+                                    tile_h,
+                                    fill,
+                                    is_card_sel,
+                                    Some(cat_color),
+                                    |ui| {
+                                    // Optional Nexus Cover Art Banner
+                                    if let Some(tex) = m.nexus_id.and_then(|id| self.thumb_textures.get(&id)) {
+                                        let img_w = ui.available_width();
+                                        ui.image((tex.id(), Vec2::new(img_w, 72.0)));
+                                        ui.add_space(4.0);
+                                    }
+
+                                    let mkey_top = m
+                                        .unique_ids
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| m.dir_name.clone());
+                                    // Zone 1: Multi-select / Toggle + Category + Status Badges + top-right compact Tag button
+                                    ui.horizontal(|ui| {
+                                        if self.multi_select_mode {
+                                            let mut is_sel = self.selected_mod_dirs.contains(&m.dir_name);
+                                            if pixel_checkbox(ui, &mut is_sel, "").clicked() {
+                                                if is_sel {
+                                                    self.selected_mod_dirs.insert(m.dir_name.clone());
+                                                } else {
+                                                    self.selected_mod_dirs.remove(&m.dir_name);
+                                                }
+                                            }
+                                        } else if toggle_switch(ui, m.enabled).clicked() {
+                                            action_toggle = Some(idx);
+                                        }
+                                        pixel_badge(ui, m.category.label(), cat_color, Color32::WHITE);
+                                        if !m.translations.is_empty() {
+                                            let tr_lbl = if m.translations.len() > 1 {
+                                                format!("已汉化 ({})", m.translations.len())
+                                            } else {
+                                                "已汉化".to_string()
+                                            };
+                                            pixel_badge(ui, &tr_lbl, JUNIMO_SOFT, JUNIMO_LO)
+                                                .on_hover_text(format!("已匹配汉化：
+{}", m.translations.join("
+")));
+                                        }
+                                        if has_upd {
+                                            pixel_badge(ui, "可更新", HONEY_SOFT, WOOD_DARK);
+                                        }
+                                        if !m.missing_deps.is_empty() {
+                                            pixel_badge(ui, "缺前置", BERRY_SOFT, BERRY_LO);
+                                        }
+                                        if let Some(ce) = self.compat_db.lookup_any(&m.unique_ids) {
+                                            let (bg, fg) = match ce.status {
+                                                CompatStatus::Broken => (BERRY_WARN, Color32::WHITE),
+                                                CompatStatus::Obsolete => (HONEY_SOFT, WOOD_DARK),
+                                                CompatStatus::UnofficialUpdate => (Color32::from_rgb(218, 232, 250), Color32::from_rgb(28, 72, 148)),
+                                                CompatStatus::Ok => (JUNIMO_SOFT, JUNIMO_LO),
+                                            };
+                                            pixel_badge(ui, ce.status.label_cn(), bg, fg)
+                                                .on_hover_text(format!("{}
+{}", ce.name, ce.summary));
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if pixel_icon_chip_button(ui, PixelIcon::Tag, PixelBtnStyle::Gold)
+                                                .on_hover_text(crate::i18n::localize_str("打标签 / 分类 / 图标"))
+                                                .clicked()
+                                            {
+                                                action_edit_org = Some((mkey_top.clone(), m.name.clone()));
+                                            }
+                                        });
+                                    });
+
+                                    ui.add_space(4.0);
+
+                                    // Zone 2: Preset Pixel Icon + Bold Title + Custom Category & Colored Tags
+                                    let mkey = m
+                                        .unique_ids
+                                        .first()
+                                        .cloned()
+                                        .unwrap_or_else(|| m.dir_name.clone());
+                                    let umeta = self.mod_org.get_meta(&mkey).cloned();
+                                    ui.horizontal(|ui| {
+                                        if let Some(icon) = umeta.as_ref().and_then(|x| x.icon) {
+                                            draw_mod_badge_icon(ui, icon, 1.5);
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&disp_name)
+                                                    .size(14.5)
+                                                    .strong()
+                                                    .color(if m.enabled { INK_PRIMARY } else { INK_MUTED }),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    if let Some(ref um) = umeta {
+                                        if um.custom_category.is_some() || !um.tags.is_empty() {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 3.0;
+                                                if let Some(ref cc) = um.custom_category {
+                                                    pixel_badge(ui, &crate::mod_org::display_category(cc), HONEY_SOFT, WOOD_DARK);
+                                                }
+                                                for tid in um.tags.iter().take(3) {
+                                                    if let Some(td) = self.mod_org.tags.iter().find(|t| &t.id == tid) {
+                                                        pixel_badge(
+                                                            ui,
+                                                            &td.name,
+                                                            Color32::from_rgb(td.color[0], td.color[1], td.color[2]),
+                                                            Color32::WHITE,
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+
+                                    if let Some(orig) = orig_name {
+                                        ui.add(egui::Label::new(RichText::new(orig).size(11.0).color(orig_col)).truncate());
+                                    } else {
+                                        let meta = match (m.version.is_empty(), m.author.is_empty()) {
+                                            (false, false) => format!("v{} · {}", m.version, m.author),
+                                            (false, true) => format!("v{}", m.version),
+                                            (true, false) => m.author.clone(),
+                                            (true, true) => m.dir_name.clone(),
+                                        };
+                                        ui.add(egui::Label::new(RichText::new(meta).size(11.5).color(INK_MUTED)).truncate());
+                                    }
+
+                                    // Zone 3: Essential quick action buttons only (whole card click opens Details!)
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        if m.has_previewable_skins
+                                            && pixel_icon_chip_button(ui, PixelIcon::Palette, PixelBtnStyle::Gold)
+                                                .on_hover_text(crate::i18n::localize_str("预览皮肤"))
+                                                .clicked()
+                                        {
+                                            action_skin = Some((m.name.clone(), m.path.clone()));
+                                        }
+                                        if let Some(nid) = m.nexus_id {
+                                            if pixel_icon_chip_button(ui, PixelIcon::Update, PixelBtnStyle::Green)
+                                                .on_hover_text(crate::i18n::localize_str("检查 / 更新 Mod"))
+                                                .clicked()
+                                            {
+                                                action_update = Some((m.name.clone(), Some(nid)));
+                                            }
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if self.confirm_delete.as_ref().map(|(d, _)| d.as_str()) == Some(m.dir_name.as_str()) {
+                                                if pixel_chip_button(ui, "×", PixelBtnStyle::Parchment).clicked() {
+                                                    self.confirm_delete = None;
+                                                }
+                                                if pixel_chip_button(ui, "确认", PixelBtnStyle::Red).clicked() {
+                                                    action_delete = Some(idx);
+                                                }
+                                            } else if pixel_icon_chip_button(ui, PixelIcon::Trash, PixelBtnStyle::Red)
+                                                .on_hover_text(crate::i18n::localize_str("删除 Mod"))
+                                                .clicked()
+                                            {
+                                                self.confirm_delete = Some((m.dir_name.clone(), Instant::now()));
+                                            }
+                                        });
+                                    });
+                                });
+                                if card_clicked {
+                                    if self.multi_select_mode {
+                                        if !self.selected_mod_dirs.remove(&m.dir_name) {
+                                            self.selected_mod_dirs.insert(m.dir_name.clone());
+                                        }
+                                    } else {
+                                        action_mod_settings = Some(m.dir_name.clone());
+                                    }
+                                }
+                            }
+                        });
+                        ui.add_space(tgap);
+
+                        // Inline Horizontal Flowchart right beneath the row if any Mod in this row has chain expanded!
+                        for &idx in row_chunk {
+                            let m = &self.mods[idx];
+                            if self.expanded_chain_dir.as_deref() == Some(m.dir_name.as_str()) {
+                                render_inline_flowchart(
+                                    ui,
+                                    &self.mods,
+                                    m,
+                                    &mut chain_enable_dir,
+                                    &mut chain_install_dep,
+                                );
+                                ui.add_space(tgap);
+                            }
+                        }
+                    }
+                } else {
+                    // List Mode with viewport culling (O(1) per-frame cost on 1000+ mod collections)
+                    let list_avail_w = ui.available_width().max(480.0);
+                    for &idx in &filtered {
+                        let m = &self.mods[idx];
+                        let is_expanded = self.expanded_chain_dir.as_deref() == Some(m.dir_name.as_str());
+                        let cur_y = ui.cursor().top();
+                        if !is_expanded && total_filtered > 45 && (cur_y + 68.0 < clip_min_y || cur_y > clip_max_y) {
+                            ui.allocate_space(Vec2::new(list_avail_w, 68.0));
+                            continue;
+                        }
+                        let cat_color = category_color(m.category);
+                        let fill = if m.enabled { PARCHMENT_INPUT } else { Color32::from_rgb(220, 206, 182) };
+                        let is_card_sel = self.multi_select_mode && self.selected_mod_dirs.contains(&m.dir_name);
+
+                        let list_card_clicked = stardew_mod_card_interactive(
+                            ui,
+                            egui::Id::new(("mod_list_card", &m.dir_name)),
+                            fill,
+                            is_card_sel,
+                            cat_color,
+                            |ui| {
+                            ui.horizontal(|ui| {
+                                if self.multi_select_mode {
+                                    let mut is_sel = self.selected_mod_dirs.contains(&m.dir_name);
+                                    if pixel_checkbox(ui, &mut is_sel, "").clicked() {
+                                        if is_sel {
+                                            self.selected_mod_dirs.insert(m.dir_name.clone());
+                                        } else {
+                                            self.selected_mod_dirs.remove(&m.dir_name);
+                                        }
+                                    }
+                                } else if toggle_switch(ui, m.enabled).clicked() {
+                                    action_toggle = Some(idx);
+                                }
+                                ui.add_space(4.0);
+                                ui.vertical(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let mkey = m
+                                            .unique_ids
+                                            .first()
+                                            .cloned()
+                                            .unwrap_or_else(|| m.dir_name.clone());
+                                        let umeta = self.mod_org.get_meta(&mkey).cloned();
+                                        if let Some(icon) = umeta.as_ref().and_then(|x| x.icon) {
+                                            draw_mod_badge_icon(ui, icon, 1.5);
+                                        }
+                                        let (display_name, orig_name) = self.translator.get_pair(&m.name, self.config.auto_translate_zh);
+                                        pixel_bold_label(ui, &display_name, 14.5, if m.enabled { INK_PRIMARY } else { INK_MUTED });
+                                        if let Some(ref um) = umeta {
+                                            if let Some(ref cc) = um.custom_category {
+                                                pixel_badge(ui, &crate::mod_org::display_category(cc), HONEY_SOFT, WOOD_DARK);
+                                            }
+                                            for tid in &um.tags {
+                                                if let Some(td) = self.mod_org.tags.iter().find(|t| &t.id == tid) {
+                                                    pixel_badge(
+                                                        ui,
+                                                        &td.name,
+                                                        Color32::from_rgb(td.color[0], td.color[1], td.color[2]),
+                                                        Color32::WHITE,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        if let Some(orig) = orig_name {
+                                            ui.label(RichText::new(orig).size(11.5).color(Color32::from_rgb(138, 96, 56)));
+                                        }
+                                        pixel_badge(ui, m.category.label(), cat_color, Color32::WHITE);
+                                        if !m.translations.is_empty() {
+                                            let tr_lbl = if m.translations.len() > 1 {
+                                                format!("已汉化 ({})", m.translations.len())
+                                            } else {
+                                                "已汉化".to_string()
+                                            };
+                                            pixel_badge(ui, &tr_lbl, JUNIMO_SOFT, JUNIMO_LO)
+                                                .on_hover_text(format!("已匹配汉化：\n{}", m.translations.join("\n")));
+                                        }
+                                        if !m.missing_deps.is_empty() {
+                                            pixel_badge(ui, "缺前置", BERRY_SOFT, BERRY_LO);
+                                        }
+                                    });
+                                    ui.label(RichText::new(format!("v{} · {}", m.version, m.author)).size(12.0).color(INK_MUTED));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if self.confirm_delete.as_ref().map(|(d, _)| d.as_str()) == Some(m.dir_name.as_str()) {
+                                        if pixel_chip_button(ui, "×", PixelBtnStyle::Parchment).clicked() {
+                                            self.confirm_delete = None;
+                                        }
+                                        if pixel_chip_button(ui, "确认删", PixelBtnStyle::Red).clicked() {
+                                            action_delete = Some(idx);
+                                        }
+                                    } else if pixel_icon_chip_button(ui, PixelIcon::Trash, PixelBtnStyle::Red)
+                                        .on_hover_text(crate::i18n::localize_str("删除 Mod"))
+                                        .clicked()
+                                    {
+                                        self.confirm_delete = Some((m.dir_name.clone(), Instant::now()));
+                                    }
+                                    if let Some(nid) = m.nexus_id {
+                                        if pixel_icon_chip_button(ui, PixelIcon::Update, PixelBtnStyle::Green)
+                                            .on_hover_text(crate::i18n::localize_str("检查 / 更新 Mod"))
+                                            .clicked()
+                                        {
+                                            action_update = Some((m.name.clone(), Some(nid)));
+                                        }
+                                    }
+                                    if pixel_icon_chip_button(ui, PixelIcon::Tag, PixelBtnStyle::Gold)
+                                        .on_hover_text(crate::i18n::localize_str("打标签 / 分类 / 图标"))
+                                        .clicked()
+                                    {
+                                        let mkey = m.unique_ids.first().cloned().unwrap_or_else(|| m.dir_name.clone());
+                                        action_edit_org = Some((mkey, m.name.clone()));
+                                    }
+                                    if m.has_previewable_skins
+                                        && pixel_icon_chip_button(ui, PixelIcon::Palette, PixelBtnStyle::Gold)
+                                            .on_hover_text(crate::i18n::localize_str("预览皮肤"))
+                                            .clicked()
+                                    {
+                                        action_skin = Some((m.name.clone(), m.path.clone()));
+                                    }
+                                });
+                            });
+                        });
+                        if list_card_clicked {
+                            if self.multi_select_mode {
+                                if !self.selected_mod_dirs.remove(&m.dir_name) {
+                                    self.selected_mod_dirs.insert(m.dir_name.clone());
+                                }
+                            } else {
+                                action_mod_settings = Some(m.dir_name.clone());
+                            }
+                        }
+                        if self.expanded_chain_dir.as_deref() == Some(m.dir_name.as_str()) {
+                            ui.add_space(4.0);
+                            render_inline_flowchart(
+                                ui,
+                                &self.mods,
+                                m,
+                                &mut chain_enable_dir,
+                                &mut chain_install_dep,
+                            );
+                        }
+                        ui.add_space(6.0);
+                    }
+                }
+
+                // Discreet, low-profile collapsible section for System / Core Framework Mods
+                ui.add_space(18.0);
+                let fw_total = framework_indices.len();
+                let fw_enabled = framework_indices.iter().filter(|&&i| self.mods[i].enabled).count();
+                Frame::new()
+                    .fill(PARCHMENT_DIM)
+                    .corner_radius(CornerRadius::ZERO)
+                    .stroke(Stroke::new(1.5_f32, WOOD_BORDER))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let arrow = if self.show_framework_drawer { "▾" } else { "▸" };
+                            let header_resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{arrow} 底层前置框架 ({fw_total} 个 · 已启用 {fw_enabled} 个)  ·  系统依赖项，平时无需关注"
+                                        ))
+                                        .size(12.5)
+                                        .color(INK_MUTED),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            if header_resp.clicked() {
+                                self.show_framework_drawer = !self.show_framework_drawer;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if pixel_chip_button(ui, "基础前置安装", PixelBtnStyle::Parchment)
+                                    .on_hover_text(i18n::localize_str("一键检查并安装 Content Patcher、SpaceCore、FTM、AT、FS、MEEP 等常用底层前置").as_ref())
+                                    .clicked()
+                                {
+                                    self.show_essentials_modal = true;
+                                }
+                            });
+                        });
+
+                        if self.show_framework_drawer {
+                            ui.add_space(8.0);
+                            if framework_indices.is_empty() {
+                                ui.label(
+                                    RichText::new(i18n::localize_str("当前尚未安装底层前置框架，可点击右侧「基础前置安装」一键补齐。").as_ref())
+                                        .size(12.0)
+                                        .color(INK_MUTED),
+                                );
+                            } else {
+                                for &idx in &framework_indices {
+                                    let m = &self.mods[idx];
+                                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                        ui.horizontal(|ui| {
+                                            if toggle_switch(ui, m.enabled).clicked() {
+                                                action_toggle = Some(idx);
+                                            }
+                                            ui.add_space(4.0);
+                                            let display_name = self
+                                                .translator
+                                                .get_or_request(&m.name, self.config.auto_translate_zh)
+                                                .to_string();
+                                            pixel_bold_label(
+                                                ui,
+                                                &display_name,
+                                                13.5,
+                                                if m.enabled { INK_PRIMARY } else { INK_MUTED },
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("v{}", m.version))
+                                                    .size(11.5)
+                                                    .color(INK_MUTED),
+                                            );
+                                            if self.available_updates.contains_key(&m.dir_name) {
+                                                pixel_badge(ui, "可更新", HONEY_SOFT, WOOD_DARK);
+                                            }
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if self.confirm_delete.as_ref().map(|(d, _)| d.as_str()) == Some(m.dir_name.as_str()) {
+                                                    if pixel_chip_button(ui, "×", PixelBtnStyle::Parchment).clicked() {
+                                                        self.confirm_delete = None;
+                                                    }
+                                                    if pixel_chip_button(ui, "确认删", PixelBtnStyle::Red).clicked() {
+                                                        action_delete = Some(idx);
+                                                    }
+                                                } else if pixel_chip_button(ui, "删除", PixelBtnStyle::Red).clicked() {
+                                                    self.confirm_delete = Some((m.dir_name.clone(), Instant::now()));
+                                                }
+                                                if pixel_chip_button(ui, "设置", PixelBtnStyle::Wood).clicked() {
+                                                    action_mod_settings = Some(m.dir_name.clone());
+                                                }
+                                                if let Some(nid) = m.nexus_id {
+                                                    if pixel_chip_button(ui, "更新", PixelBtnStyle::Green).clicked() {
+                                                        action_update = Some((m.name.clone(), Some(nid)));
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                            }
+                        }
+                    });
+            });
+
+        if let Some(d) = chain_enable_dir {
+            self.profiles.set_enabled_in_active(&d, true);
+            self.reload_mods();
+            self.set_status("已一键开启前置", false);
+        }
+        if let Some((dep, nid)) = chain_install_dep {
+            self.trigger_mod_update(dep, nid);
+        }
+        if let Some((title, path)) = action_skin {
+            let items = load_cp_skin_previews(&path);
+            let ctx = ui.ctx().clone();
+            self.skin_preview_textures = items
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| {
+                    let tex = ctx.load_texture(
+                        format!("skin_{title}_{i}"),
+                        item.to_color_image(),
+                        egui::TextureOptions::NEAREST,
+                    );
+                    (item.label, item.target, tex)
+                })
+                .collect();
+            self.skin_preview_title = Some(title);
+        }
+        if let Some((mk, mn)) = action_edit_org {
+            self.editing_mod_org = Some((mk, mn));
+        }
+        if let Some(dir) = action_mod_settings {
+            self.open_unified_mod_settings(&dir);
+        }
+        if let Some((name, nid)) = action_update {
+            self.trigger_mod_update(name, nid);
+        }
+        if let Some(idx) = action_toggle {
+            if self.profiles.is_active_protected() {
+                self.set_status("当前为合集受保护只读配置，请点击上方「一键克隆为自由配置」后再增删 Mod", true);
+            } else {
+                let dir = self.mods[idx].dir_name.clone();
+                let next = !self.mods[idx].enabled;
+                self.profiles.set_enabled_in_active(&dir, next);
+                self.reload_mods();
+            }
+        }
+        if let Some(idx) = action_delete {
+            let entry = &self.mods[idx];
+            let dir = entry.dir_name.clone();
+            if delete_mod(entry).is_ok() {
+                self.profiles.remove_mod_from_all_profiles(&dir);
+                self.reload_mods();
+                self.set_status("已从库中删除", false);
+            }
+        }
+    }
+
+    pub(super) fn render_presets_view(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            stardew_panel(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_sized(Vec2::new(190.0, 28.0), egui::TextEdit::singleline(&mut self.new_preset_name).hint_text(i18n::localize_str("预设名称").as_ref()));
+                    ui.add_sized(Vec2::new(200.0, 28.0), egui::TextEdit::singleline(&mut self.new_preset_desc).hint_text(i18n::localize_str("简短备注").as_ref()));
+                    if pixel_chip_button(ui, "选当前已开", PixelBtnStyle::Parchment).clicked() {
+                        self.preset_selected_dirs = self.mods.iter().filter(|m| m.enabled).map(|m| m.dir_name.clone()).collect();
+                    }
+                    if pixel_button(ui, &format!("生成 ({})", self.preset_selected_dirs.len()), PixelBtnStyle::Green).clicked()
+                        && !self.new_preset_name.trim().is_empty()
+                        && !self.preset_selected_dirs.is_empty()
+                    {
+                        let sel: Vec<&ModEntry> = self.mods.iter().filter(|m| self.preset_selected_dirs.contains(&m.dir_name)).collect();
+                        let p = self.preset_store.create_from_selection(self.new_preset_name.trim().to_string(), self.new_preset_desc.trim().to_string(), &sel);
+                        if let Ok(c) = encode_preset_share_code(&p) {
+                            self.last_exported_preset_code = c;
+                        }
+                        self.new_preset_name.clear();
+                        self.new_preset_desc.clear();
+                        self.set_status("预设已生成", false);
+                    }
+                });
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().id_salt("preset_pick").max_height(95.0).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for m in &self.mods {
+                            let mut c = self.preset_selected_dirs.contains(&m.dir_name);
+                            if pixel_checkbox(ui, &mut c, &m.name).changed() {
+                                if c {
+                                    self.preset_selected_dirs.insert(m.dir_name.clone());
+                                } else {
+                                    self.preset_selected_dirs.remove(&m.dir_name);
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(10.0);
+
+            stardew_panel(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_sized(Vec2::new(ui.available_width() - 220.0, 28.0), egui::TextEdit::singleline(&mut self.preset_import_code).hint_text(i18n::localize_str("粘贴分享码导入…").as_ref()));
+                    if pixel_button(ui, "导入码", PixelBtnStyle::Green).clicked() && !self.preset_import_code.trim().is_empty() {
+                        match decode_preset_share_code(&self.preset_import_code) {
+                            Ok(p) => {
+                                self.preset_store.presets.retain(|x| x.name != p.name);
+                                self.preset_store.presets.push(p.clone());
+                                self.preset_store.save();
+                                self.preset_import_code.clear();
+                                self.apply_preset(&p);
+                            }
+                            Err(e) => self.set_status(e, true),
+                        }
+                    }
+                    if pixel_button(ui, "导文件", PixelBtnStyle::Parchment).clicked() {
+                        if let Some(f) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
+                            if let Ok(p) = import_preset_from_file(&f) {
+                                self.preset_store.presets.push(p.clone());
+                                self.preset_store.save();
+                                self.apply_preset(&p);
+                            }
+                        }
+                    }
+                });
+                if !self.preset_missing_mods.is_empty() {
+                    ui.add_space(6.0);
+                    for (name, nid) in self.preset_missing_mods.clone() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!("缺失：{name}"));
+                            if pixel_chip_button(ui, "补齐下载", PixelBtnStyle::Gold).clicked() {
+                                self.trigger_mod_update(name, nid);
+                            }
+                        });
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+            let mut apply_target = None;
+            let mut del_target = None;
+            for p in self.preset_store.presets.clone() {
+                stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                    ui.horizontal(|ui| {
+                        pixel_bold_label(ui, &format!("{} ({} Mod)", p.name, p.mods.len()), 14.5, INK_PRIMARY);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pixel_chip_button(ui, "删除", PixelBtnStyle::Red).clicked() {
+                                del_target = Some(p.name.clone());
+                            }
+                            if pixel_chip_button(ui, "导出", PixelBtnStyle::Parchment).clicked() {
+                                if let Some(sp) = rfd::FileDialog::new().set_file_name(format!("{}.junimopreset.json", p.name)).save_file() {
+                                    let _ = export_preset_to_file(&p, &sp);
+                                }
+                            }
+                            if pixel_chip_button(ui, "复制码", PixelBtnStyle::Gold).clicked() {
+                                if let Ok(c) = encode_preset_share_code(&p) {
+                                    ui.ctx().copy_text(c.clone());
+                                    self.last_exported_preset_code = c;
+                                    self.set_status("已复制预设分享码", false);
+                                }
+                            }
+                            if pixel_chip_button(ui, "应用", PixelBtnStyle::Green).clicked() {
+                                apply_target = Some(p.clone());
+                            }
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+            }
+            if let Some(p) = apply_target {
+                self.apply_preset(&p);
+            }
+            if let Some(n) = del_target {
+                self.preset_store.delete_by_name(&n);
+            }
+        });
+    }
+
+    pub(super) fn render_bisect_subview(&mut self, ui: &mut egui::Ui) {
+        let profile = self.profiles.active().clone();
+        let game_running = self.smapi_proc.is_some();
+        let smapi_ready = self.paths.game_dir.is_some() && self.paths.smapi_bin.is_some();
+        let action = bisect_panel::render_bisect_wizard_panel(
+            ui,
+            self.bisect_session.as_ref(),
+            &profile.name,
+            &profile.enabled_mods,
+            &self.mods,
+            &mut self.bisect_auto_pin_deps,
+            game_running,
+            smapi_ready,
+        );
+        match action {
+            bisect_panel::BisectPanelAction::None => {}
+            bisect_panel::BisectPanelAction::StartSession => {
+                match crate::bisect::BisectSession::start(
+                    profile.id.clone(),
+                    profile.name.clone(),
+                    profile.enabled_mods.clone(),
+                    &self.mods,
+                    self.bisect_auto_pin_deps,
+                ) {
+                    Ok(session) => {
+                        let est = session.estimated_total_rounds();
+                        let cnt = session.initial_suspect_count;
+                        self.bisect_session = Some(session);
+                        self.set_status(
+                            format!("已开启二分排错：共 {cnt} 个嫌疑 Mod，预计约 {est} 轮锁定（原配置已安全备份）"),
+                            false,
+                        );
+                    }
+                    Err(err) => self.set_status(err, true),
+                }
+            }
+            bisect_panel::BisectPanelAction::LaunchCurrentRound => {
+                if let Some(sess) = self.bisect_session.as_ref() {
+                    let active_mods = sess.active_mods_for_current_round(&self.mods);
+                    let label = format!("第 {} 轮二分测试", sess.round);
+                    self.launch_bisect_test(active_mods, &label);
+                }
+            }
+            bisect_panel::BisectPanelAction::StopRunningGame => {
+                if let Some(mut proc) = self.smapi_proc.take() {
+                    proc.stop();
+                }
+                self.smapi_launched_for_bisect = false;
+                self.set_status("已停止本轮测试游戏，请根据表现点击「正常」或「仍崩溃」", false);
+            }
+            bisect_panel::BisectPanelAction::ReportVerdict { crashed } => {
+                if self.smapi_launched_for_bisect {
+                    if let Some(mut proc) = self.smapi_proc.take() {
+                        proc.stop();
+                    }
+                    self.smapi_launched_for_bisect = false;
+                }
+                let status_msg = self.bisect_session.as_mut().map(|sess| {
+                    sess.report_verdict(crashed);
+                    match &sess.status {
+                        crate::bisect::BisectStatus::CulpritFound { culprit } => {
+                            format!("已精准锁定肇事 Mod：{culprit}")
+                        }
+                        crate::bisect::BisectStatus::Testing => format!(
+                            "已进入第 {} 轮，剩余 {} 个嫌疑 Mod，点击「一键启动本轮测试」继续",
+                            sess.round,
+                            sess.suspects.len()
+                        ),
+                        crate::bisect::BisectStatus::ConflictOrIntermittent => {
+                            "未锁定单一肇事 Mod，可撤销上一轮或将前置框架纳入排查".to_string()
+                        }
+                    }
+                });
+                if let Some(msg) = status_msg {
+                    self.set_status(msg, false);
+                }
+            }
+            bisect_panel::BisectPanelAction::UndoLastRound => {
+                let undo_msg = self.bisect_session.as_mut().and_then(|sess| {
+                    if sess.undo_last_round() {
+                        Some(format!("已撤销上一轮，回到第 {} 轮", sess.round))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(msg) = undo_msg {
+                    self.set_status(msg, false);
+                }
+            }
+            bisect_panel::BisectPanelAction::SwapTestHalf => {
+                if let Some(sess) = self.bisect_session.as_mut() {
+                    sess.swap_test_half();
+                    self.set_status("已切换本轮启用与禁用的半区 Mod", false);
+                }
+            }
+            bisect_panel::BisectPanelAction::IncludePinnedInBisect => {
+                if let Some(sess) = self.bisect_session.as_mut() {
+                    sess.include_pinned_in_bisect();
+                    self.set_status("已将前置框架一并纳入二分嫌疑池", false);
+                }
+            }
+            bisect_panel::BisectPanelAction::VerifyCulpritSolo { culprit } => {
+                if let Some(sess) = self.bisect_session.as_ref() {
+                    let active_mods = sess.active_mods_for_culprit_verify(&culprit, &self.mods);
+                    let label = format!("单独复验 {culprit}");
+                    self.launch_bisect_test(active_mods, &label);
+                }
+            }
+            bisect_panel::BisectPanelAction::FinishAndRestore { disable_culprit } => {
+                self.finish_bisect_and_restore(disable_culprit);
+            }
+            bisect_panel::BisectPanelAction::OpenModFolder { dir_name } => {
+                let target = self.library_dir.join(&dir_name);
+                if target.exists() {
+                    Self::open_in_finder(&target);
+                }
+            }
+        }
+    }
+
+    pub(super) fn launch_bisect_test(&mut self, active_mods: Vec<String>, label: &str) {
+        if self.smapi_proc.is_some() {
+            self.set_status("游戏已在运行中，请先停止当前游戏后再启动本轮测试", true);
+            return;
+        }
+        let Some(game_dir) = self.paths.game_dir.clone() else {
+            self.set_status("请先配置星露谷游戏目录", true);
+            return;
+        };
+        if self.paths.smapi_bin.is_none() {
+            self.set_status("尚未安装 SMAPI，请在首页一键安装", true);
+            return;
+        }
+        let Some(prof_id) = self.bisect_session.as_ref().map(|s| s.profile_id.clone()) else {
+            return;
+        };
+        let bisect_mods_dir = ProfileStore::profile_bisect_mods_dir(&prof_id);
+        let summary = match crate::vfs::materialize_vfs_with_options(
+            &self.library_dir,
+            &bisect_mods_dir,
+            &active_mods,
+            None,
+            false,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                self.set_status(format!("VFS 二分投影失败：{err}"), true);
+                return;
+            }
+        };
+        if let Some(sess) = self.bisect_session.as_mut() {
+            sess.record_vfs_switch(&summary);
+        }
+        self.console_logs.clear();
+        self.smart_alerts.clear();
+        self.runtime_status.reset();
+        match SmapiProcess::spawn(&game_dir, Some(&bisect_mods_dir)) {
+            Ok(proc) => {
+                if self.config.auto_switch_english_ime {
+                    switch_to_english_ime();
+                }
+                self.smapi_proc = Some(proc);
+                self.smapi_launched_for_bisect = true;
+                self.game_launched_at = Some(Instant::now());
+                self.set_status(
+                    format!(
+                        "VFS 秒切完成（{}ms，复用 {} / 更新 {} / 移除 {}），已启动「{}」（共 {} 个 Mod）",
+                        summary.elapsed_ms,
+                        summary.reused_files,
+                        summary.added_or_updated_files,
+                        summary.removed_files,
+                        label,
+                        active_mods.len()
+                    ),
+                    false,
+                );
+            }
+            Err(err) => self.set_status(err, true),
+        }
+    }
+
+    pub(super) fn finish_bisect_and_restore(&mut self, disable_culprit: Option<String>) {
+        if self.smapi_launched_for_bisect {
+            if let Some(mut proc) = self.smapi_proc.take() {
+                proc.stop();
+            }
+            self.smapi_launched_for_bisect = false;
+        }
+        let Some(sess) = self.bisect_session.take() else {
+            return;
+        };
+        let restored = sess.restored_enabled_mods(disable_culprit.as_deref());
+        let target_is_protected = self
+            .profiles
+            .profiles
+            .iter()
+            .find(|p| p.id == sess.profile_id)
+            .map(|p| p.protected)
+            .unwrap_or_else(|| self.profiles.is_active_protected());
+        let mut cloned_protected = false;
+        if target_is_protected && disable_culprit.is_some() {
+            let src_id = if self.profiles.profiles.iter().any(|p| p.id == sess.profile_id) {
+                sess.profile_id.clone()
+            } else {
+                self.profiles.active().id.clone()
+            };
+            if let Some(new_id) = self.profiles.clone_profile(&src_id, None) {
+                if let Some(p) = self.profiles.profiles.iter_mut().find(|p| p.id == new_id) {
+                    p.enabled_mods = restored;
+                }
+                self.profiles.active_profile_id = new_id;
+                cloned_protected = true;
+            }
+        } else if !target_is_protected {
+            if let Some(prof) = self
+                .profiles
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == sess.profile_id)
+            {
+                prof.enabled_mods = restored;
+            } else {
+                self.profiles.active_mut().enabled_mods = restored;
+            }
+        }
+        self.profiles.save();
+
+        let bisect_mods_dir = ProfileStore::profile_bisect_mods_dir(&sess.profile_id);
+        if bisect_mods_dir.is_dir() {
+            let _ = crate::vfs::clean_dir_entries_safely(&bisect_mods_dir);
+            let _ = fs::remove_dir(&bisect_mods_dir);
+        }
+        crate::bisect::BisectSession::clear_saved();
+        self.reload_mods();
+        if let Some(bad) = disable_culprit {
+            if cloned_protected {
+                self.set_status(
+                    format!("原合集方案受保护：已自动克隆为自定义方案并禁用肇事 Mod「{bad}」"),
+                    false,
+                );
+            } else {
+                self.set_status(format!("已自动恢复原配置，并禁用肇事 Mod「{bad}」"), false);
+            }
+        } else {
+            self.set_status("已结束二分排错，并完整恢复原方案的 Mod 配置", false);
+        }
+    }
+
+    pub(super) fn render_vfs_and_shortlink_panel(&mut self, ui: &mut egui::Ui) {
+        stardew_panel(ui, |ui| {
+            ui.horizontal(|ui| {
+                pixel_bold_label(ui, "文件级虚拟文件树 VFS", 15.5, INK_PRIMARY);
+                pixel_badge(ui, "增量零拷贝 · 跨平台", JUNIMO_SOFT, JUNIMO_LO);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if toggle_switch(ui, self.config.enable_vfs).clicked() {
+                        self.config.enable_vfs = !self.config.enable_vfs;
+                        self.config.save();
+                        self.set_status(
+                            if self.config.enable_vfs {
+                                "已开启生产级文件级虚拟文件树 VFS，下次启动将增量零拷贝投影"
+                            } else {
+                                "已切回经典文件夹级隔离模式"
+                            },
+                            false,
+                        );
+                    }
+                    ui.label(
+                        RichText::new(if self.config.enable_vfs { "已启用" } else { "已关闭" })
+                            .size(11.5)
+                            .color(INK_MUTED),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(i18n::localize_str("纯自研跨平台增量虚拟文件系统（零 GPL）：仅对变更文件执行差量零拷贝投影（500–2,000+ Mod 秒级切换），支持 Overwrite 最高优先级叠层、异常崩溃自动恢复与退出原子回写 config.json。").as_ref())
+                .size(12.0)
+                .color(INK_MUTED),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                if pixel_chip_button(ui, "立即预演文件树", PixelBtnStyle::Gold).clicked() {
+                    let prof = self.profiles.active().clone();
+                    let ov_dir = ProfileStore::profile_overwrite_dir(&prof.id);
+                    let (entries, conflicts) =
+                        crate::vfs::build_virtual_file_tree_with_overwrite(
+                            &self.library_dir,
+                            &prof.enabled_mods,
+                            Some(&ov_dir),
+                        );
+                    let overwrite_files = entries
+                        .iter()
+                        .filter(|e| e.owner_mod == crate::vfs::VFS_OVERWRITE_OWNER)
+                        .count();
+                    self.last_vfs_summary = Some(VfsSummary {
+                        total_mods: prof.enabled_mods.len(),
+                        total_files: entries.len(),
+                        overwrite_files,
+                        conflicts,
+                        ..Default::default()
+                    });
+                    self.set_status(
+                        format!("VFS 预演完成：共索引 {} 个虚拟文件（含 Overwrite {} 个）", entries.len(), overwrite_files),
+                        false,
+                    );
+                }
+                if pixel_chip_button(ui, "健康检查", PixelBtnStyle::Wood).clicked() {
+                    let prof = self.profiles.active().clone();
+                    let mods_dir = ProfileStore::profile_mods_dir(&prof.id);
+                    let ov_dir = ProfileStore::profile_overwrite_dir(&prof.id);
+                    let report = verify_vfs_health(
+                        &self.library_dir,
+                        &mods_dir,
+                        &prof.enabled_mods,
+                        Some(&ov_dir),
+                    );
+                    let msg = if report.healthy {
+                        format!(
+                            "VFS 健康检查通过：{}/{} 个投影文件完整，Overwrite {} 个文件",
+                            report.verified_files, report.expected_files, report.overwrite_files
+                        )
+                    } else {
+                        format!(
+                            "VFS 发现异常：缺失 {} 个文件，失效链接 {} 个（下次启动将自动增量修复）",
+                            report.missing_files, report.broken_symlinks
+                        )
+                    };
+                    self.last_vfs_health = Some(report);
+                    self.set_status(msg, false);
+                }
+                if pixel_chip_button(ui, "打开 Overwrite 目录", PixelBtnStyle::Parchment).clicked() {
+                    let ov = ProfileStore::profile_overwrite_dir(&self.profiles.active().id);
+                    let _ = fs::create_dir_all(&ov);
+                    Self::open_in_finder(&ov);
+                }
+                if pixel_chip_button(ui, "二分法崩溃定位器", PixelBtnStyle::Parchment).clicked() {
+                    self.view = ActiveView::Mods;
+                    self.mods_sub_tab = 3;
+                }
+            });
+            if let Some(sum) = &self.last_vfs_summary {
+                ui.add_space(6.0);
+                stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "最近 VFS 索引：{} 个模组 · {} 个虚拟文件 · {} 处覆写 · 复用 {} / 更新 {} / 移除 {} · Overwrite {}（硬链接 {} / 符号链接 {} / 独立配置 {} · 耗时 {}ms）",
+                            sum.total_mods,
+                            sum.total_files,
+                            sum.conflicts.len(),
+                            sum.reused_files,
+                            sum.added_or_updated_files,
+                            sum.removed_files,
+                            sum.overwrite_files,
+                            sum.hardlinked_files,
+                            sum.symlinked_files,
+                            sum.copied_files,
+                            sum.elapsed_ms,
+                        ))
+                        .size(12.2)
+                        .color(INK_PRIMARY),
+                    );
+                    if sum.recovered_dirty_session {
+                        ui.label(
+                            RichText::new(crate::i18n::localize_str("已自动从上次异常退出会话中恢复配置并完成安全回写").as_ref())
+                                .size(11.5)
+                                .color(JUNIMO_GREEN),
+                        );
+                    }
+                    for c in sum.conflicts.iter().take(6) {
+                        ui.label(
+                            RichText::new(format!(
+                                "• {} → 生效：{}（覆盖：{}）",
+                                c.rel_path,
+                                c.winner_mod,
+                                c.shadowed_mods.join(", ")
+                            ))
+                            .size(11.5)
+                            .color(INK_MUTED),
+                        );
+                    }
+                });
+            }
+            if let Some(health) = &self.last_vfs_health {
+                ui.add_space(4.0);
+                let (bg, border) = if health.healthy {
+                    (JUNIMO_SOFT, JUNIMO_GREEN)
+                } else {
+                    (BERRY_SOFT, BERRY_WARN)
+                };
+                stardew_card(ui, bg, border, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "VFS 健康状态：{} · 清单 {} · 会话 {} · 已校验 {}/{} · 缺失 {} · 失效链接 {} · Overwrite {}",
+                            if health.healthy { "正常" } else { "需修复" },
+                            if health.manifest_present { "已建立" } else { "待首次启动" },
+                            if health.dirty_session_pending { "待恢复" } else { "干净" },
+                            health.verified_files,
+                            health.expected_files,
+                            health.missing_files,
+                            health.broken_symlinks,
+                            health.overwrite_files,
+                        ))
+                        .size(12.0)
+                        .color(INK_PRIMARY),
+                    );
+                    for note in &health.notes {
+                        ui.label(RichText::new(format!("• {note}")).size(11.5).color(INK_MUTED));
+                    }
+                });
+            }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                pixel_bold_label(ui, "SMAPI 日志一键短链（smapi.io/log）", 15.5, INK_PRIMARY);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let uploading = self.shortlink_rx.is_some();
+                    let lbl = if uploading { "正在上传" } else { "一键生成短链" };
+                    let clicked = pixel_chip_button(ui, lbl, PixelBtnStyle::Green).clicked();
+                    if uploading {
+                        junimo_spinner(ui, 20.0);
+                    }
+                    if clicked && !uploading {
+                        let fallback_txt: String = self
+                            .console_logs
+                            .iter()
+                            .map(|l| l.raw.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        self.shortlink_rx = Some(spawn_generate_smapi_shortlink(fallback_txt));
+                    }
+                    if let Some(sl) = self.last_shortlink.clone() {
+                        if pixel_chip_button(ui, "打开短链", PixelBtnStyle::Parchment).clicked() {
+                            open_url_in_browser(&sl.url);
+                        }
+                        if pixel_chip_button(ui, "复制短链", PixelBtnStyle::Gold).clicked() {
+                            ui.ctx().copy_text(sl.url.clone());
+                            self.set_status("已复制 SMAPI 日志短链", false);
+                        }
+                    }
+                });
+            });
+            if let Some(sl) = &self.last_shortlink {
+                ui.label(
+                    RichText::new(format!(
+                        "最近短链：{}（来源：{}，{:.1} KB）",
+                        sl.url,
+                        sl.source_label,
+                        sl.bytes_uploaded as f64 / 1024.0
+                    ))
+                    .size(12.5)
+                    .color(JUNIMO_GREEN),
+                );
+            } else {
+                ui.label(
+                    RichText::new(i18n::localize_str("自动定位本机 SMAPI-crash.txt / SMAPI-latest.txt 并直传 smapi.io 生成官方短链，大崩溃日志自动截取最新 12MB 尾部防溢出。").as_ref())
+                    .size(12.0)
+                    .color(INK_MUTED),
+                );
+            }
+        });
+    }
+}

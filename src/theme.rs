@@ -28,6 +28,8 @@ pub const INK_MUTED: Color32 = Color32::from_rgb(104, 58, 28); // #683A1C (reada
 pub const JUNIMO_GREEN: Color32 = Color32::from_rgb(76, 158, 52); // #4C9E34
 pub const JUNIMO_HI: Color32 = Color32::from_rgb(118, 198, 84);
 pub const JUNIMO_LO: Color32 = Color32::from_rgb(46, 106, 28);
+pub const JUNIMO_BTN_GREEN: Color32 = Color32::from_rgb(56, 132, 38); // #388426 (WCAG AA 4.67:1 with white)
+pub const JUNIMO_BTN_HI: Color32 = Color32::from_rgb(58, 134, 40); // #3A8628 (WCAG AA 4.54:1 with white)
 pub const JUNIMO_SOFT: Color32 = Color32::from_rgb(218, 244, 194);
 
 pub const GOLD_COIN: Color32 = Color32::from_rgb(232, 162, 34);
@@ -585,8 +587,8 @@ pub fn pixel_icon_chip_button(
         let pressed = resp.is_pointer_button_down_on();
         let (fill, hi, border) = match style {
             PixelBtnStyle::Green => (
-                if hovered { JUNIMO_HI } else { JUNIMO_GREEN },
-                Color32::from_rgb(132, 214, 100),
+                if hovered { JUNIMO_BTN_HI } else { JUNIMO_BTN_GREEN },
+                Color32::from_rgb(112, 188, 84),
                 WOOD_OUTLINE,
             ),
             PixelBtnStyle::Gold => (
@@ -638,7 +640,7 @@ pub fn pixel_button_sized(
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
         let (base, hi, lo, fg) = match style {
-            PixelBtnStyle::Green => (JUNIMO_GREEN, JUNIMO_HI, JUNIMO_LO, Color32::WHITE),
+            PixelBtnStyle::Green => (JUNIMO_BTN_GREEN, JUNIMO_BTN_HI, JUNIMO_LO, Color32::WHITE),
             PixelBtnStyle::Gold => (GOLD_COIN, GOLD_HI, GOLD_LO, INK_PRIMARY),
             PixelBtnStyle::Wood => (WOOD_MID, WOOD_LIGHT, WOOD_SHADOW, PARCHMENT_HI),
             PixelBtnStyle::Red => (BERRY_WARN, BERRY_HI, BERRY_LO, Color32::WHITE),
@@ -2482,6 +2484,8 @@ mod contrast_tests {
         assert!(contrast_ratio(JUNIMO_LO, JUNIMO_SOFT) >= 4.5);
         assert!(contrast_ratio(BERRY_LO, BERRY_SOFT) >= 4.5);
         assert!(contrast_ratio(INK_PRIMARY, GOLD_COIN) >= 4.5);
+        assert!(contrast_ratio(Color32::WHITE, JUNIMO_BTN_GREEN) >= 4.5);
+        assert!(contrast_ratio(Color32::WHITE, JUNIMO_BTN_HI) >= 4.5);
         assert_eq!(accessible_fg_for_bg(JUNIMO_SOFT, JUNIMO_GREEN), JUNIMO_LO);
         assert_eq!(accessible_fg_for_bg(BERRY_SOFT, BERRY_WARN), BERRY_LO);
         assert_eq!(accessible_fg_for_bg(GOLD_COIN, Color32::WHITE), INK_PRIMARY);
