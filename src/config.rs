@@ -171,15 +171,15 @@ pub fn default_home_layout() -> Vec<HomeTileConfig> {
     vec![
         HomeTileConfig { id: "hero".into(), enabled: true, span_w: 2, span_h: 2 },
         HomeTileConfig { id: "rest".into(), enabled: true, span_w: 2, span_h: 2 },
-        HomeTileConfig { id: "features".into(), enabled: true, span_w: 4, span_h: 1 },
+        HomeTileConfig { id: "features".into(), enabled: true, span_w: 4, span_h: 2 },
         HomeTileConfig { id: "digest".into(), enabled: true, span_w: 2, span_h: 1 },
         HomeTileConfig { id: "wiki".into(), enabled: true, span_w: 2, span_h: 1 },
-        HomeTileConfig { id: "monitor".into(), enabled: true, span_w: 2, span_h: 1 },
+        HomeTileConfig { id: "monitor".into(), enabled: true, span_w: 2, span_h: 2 },
         HomeTileConfig { id: "smapi".into(), enabled: true, span_w: 1, span_h: 1 },
         HomeTileConfig { id: "terminal".into(), enabled: true, span_w: 3, span_h: 1 },
-        HomeTileConfig { id: "loaded".into(), enabled: true, span_w: 2, span_h: 1 },
-        HomeTileConfig { id: "profiler".into(), enabled: true, span_w: 2, span_h: 1 },
-        HomeTileConfig { id: "gmcm".into(), enabled: true, span_w: 4, span_h: 1 },
+        HomeTileConfig { id: "loaded".into(), enabled: true, span_w: 2, span_h: 2 },
+        HomeTileConfig { id: "profiler".into(), enabled: true, span_w: 2, span_h: 2 },
+        HomeTileConfig { id: "gmcm".into(), enabled: true, span_w: 4, span_h: 2 },
     ]
 }
 

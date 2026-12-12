@@ -298,7 +298,11 @@ impl JunimoApp {
                 _ => continue,
             };
             let sw = item.span_w.clamp(1, COLS);
-            let sh = if item.span_h >= 2 { 2 } else { 1 };
+            let min_h = match tile {
+                Tile::Features | Tile::Monitor | Tile::Profiler | Tile::Gmcm => 2,
+                _ => 1,
+            };
+            let sh = item.span_h.max(if editing { 1 } else { min_h }).clamp(1, 2);
             tiles.push((layout_idx, tile, sw, sh, runtime_only));
         }
         if tiles.is_empty() {
@@ -900,18 +904,32 @@ impl JunimoApp {
             let mut sh = PixelShapes::new();
             sh.xywh(body.left() + 2.0, body.top() + 2.0, body.width() - 4.0, 3.0, *accent);
             sh.paint(p);
-            let big = body.height() >= 76.0;
-            let px = if big { 2.6 } else { 2.0 };
-            paint_pixel_icon_at(p, *icon, Pos2::new(body.left() + 9.0, body.top() + 11.0), px);
-            let tx = body.left() + 12.0 + px * 10.0;
-            text(p, Pos2::new(tx, body.top() + 11.0 + px * 5.0), Align2::LEFT_CENTER, &i18n::localize_str(title), 14.5, INK_PRIMARY, true, None);
-            let max_chars = ((body.width() - 18.0) / 10.5).max(3.0) as usize;
-            let backup_btn = *target == ActiveView::Backup && body.width() >= 128.0;
-            let stat_chars = if backup_btn { max_chars.saturating_sub(4) } else { max_chars };
-            let stat_col = if stat.starts_with('●') { JUNIMO_LO } else { INK_MUTED };
+            let spacious = body.height() >= 72.0;
+            let px = if spacious { 2.5 } else { 2.0 };
+            let top_y = body.top() + if spacious { 14.0 } else { 9.0 };
+            paint_pixel_icon_at(p, *icon, Pos2::new(body.left() + 10.0, top_y), px);
+            let tx = body.left() + 14.0 + px * 10.0;
+            let title_y = top_y + px * 5.0;
+            let title_sz = if spacious { 15.0 } else { 13.5 };
+            let title_max_chars = ((body.right() - tx - 26.0) / (title_sz * 0.92)).max(3.0) as usize;
             text(
                 p,
-                Pos2::new(body.left() + 9.0, body.bottom() - 13.0),
+                Pos2::new(tx, title_y),
+                Align2::LEFT_CENTER,
+                &crate::theme::truncate_ellipsis(&i18n::localize_str(title), title_max_chars),
+                title_sz,
+                INK_PRIMARY,
+                true,
+                None,
+            );
+            let max_chars = ((body.width() - 20.0) / 10.0).max(4.0) as usize;
+            let backup_btn = *target == ActiveView::Backup && body.width() >= 128.0;
+            let stat_chars = if backup_btn { max_chars.saturating_sub(5) } else { max_chars };
+            let stat_col = if stat.starts_with('●') { JUNIMO_LO } else { INK_MUTED };
+            let stat_y = (body.bottom() - if spacious { 16.0 } else { 11.0 }).max(title_y + 20.0);
+            text(
+                p,
+                Pos2::new(body.left() + 10.0, stat_y),
                 Align2::LEFT_CENTER,
                 &crate::theme::truncate_ellipsis(stat, stat_chars),
                 12.0,
@@ -1111,12 +1129,13 @@ impl JunimoApp {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }
 
-        // Helper for hero-inspired beveled big action tiles (matching left-side Launch / Dual buttons)
+        // Well-proportioned hero action cards: large icon + top-right tag + lower-left bold headline & subtitle
         let draw_action_tile = |ui: &mut egui::Ui,
                                 slot: Rect,
                                 id_salt: &str,
                                 icon: PixelIcon,
                                 fill: Color32,
+                                badge: &str,
                                 title: &str,
                                 sub: &str|
          -> bool {
@@ -1129,22 +1148,57 @@ impl JunimoApp {
             let body = tile_bg(ui.painter(), slot, paint_fill, hovered, pressed);
             let (fg, subc, shadow) = ink_on(fill);
             let cp = ui.painter().with_clip_rect(body.shrink(2.0));
-            let compact = body.height() < 56.0 || body.width() < 145.0;
-            let px = if compact { 2.0 } else { 2.5 };
-            let icon_x = body.left() + 10.0;
-            let icon_y = body.center().y - px * 5.0;
-            paint_pixel_icon_at(&cp, icon, Pos2::new(icon_x, icon_y), px);
-            let tx = icon_x + px * 10.0 + 8.0;
-            let title_sz = if compact { 14.0 } else { 16.5 };
-            let avail_chars = ((body.right() - tx - 12.0) / (title_sz * 1.02)).max(3.0) as usize;
-            let title_fit = crate::theme::truncate_ellipsis(&i18n::localize_str(title), avail_chars);
-            if body.height() >= 48.0 && !sub.is_empty() {
-                text(&cp, Pos2::new(tx, body.center().y - 9.0), Align2::LEFT_CENTER, &title_fit, title_sz, fg, true, shadow);
-                let sub_chars = ((body.right() - tx - 10.0) / 10.2).max(4.0) as usize;
-                let sub_fit = crate::theme::truncate_ellipsis(&i18n::localize_str(sub), sub_chars);
-                text(&cp, Pos2::new(tx, body.center().y + 10.0), Align2::LEFT_CENTER, &sub_fit, 11.0, subc, false, None);
+            let tall = body.height() >= 86.0;
+            let narrow = body.width() < 155.0;
+
+            if tall {
+                // Spacious editorial card layout: icon top-left, badge top-right, large bold title + sub bottom-left
+                let px = if narrow { 2.8 } else { 3.4 };
+                paint_pixel_icon_at(&cp, icon, Pos2::new(body.left() + 14.0, body.top() + 14.0), px);
+                if !badge.is_empty() && body.width() >= 130.0 {
+                    let bf = FontId::new(10.5, FontFamily::Proportional);
+                    let bgal = cp.layout_no_wrap(i18n::localize_str(badge).into_owned(), bf, fg);
+                    let bw = bgal.size().x + 12.0;
+                    let bh = 18.0;
+                    let br = Rect::from_min_size(Pos2::new(body.right() - bw - 12.0, body.top() + 13.0), Vec2::new(bw, bh));
+                    let mut sh = PixelShapes::new();
+                    pixel_box(&mut sh, br, mix(fill, WOOD_OUTLINE, 0.25), mix(fill, WOOD_OUTLINE, 0.5), 1.0, 1.0);
+                    sh.paint(&cp);
+                    cp.galley(Pos2::new(br.left() + 6.0, br.center().y - bgal.size().y * 0.5), bgal, fg);
+                }
+                let title_sz = if narrow { 18.0 } else { 21.5 };
+                let sub_sz = if narrow { 11.5 } else { 12.5 };
+                let sub_y = body.bottom() - 18.0;
+                let title_y = sub_y - 24.0;
+                let avail_chars = ((body.width() - 28.0) / (title_sz * 0.94)).max(4.0) as usize;
+                let title_fit = crate::theme::truncate_ellipsis(&i18n::localize_str(title), avail_chars);
+                text(&cp, Pos2::new(body.left() + 14.0, title_y), Align2::LEFT_CENTER, &title_fit, title_sz, fg, true, shadow);
+                if !sub.is_empty() {
+                    let sub_chars = ((body.width() - 28.0) / (sub_sz * 0.92)).max(5.0) as usize;
+                    let sub_fit = crate::theme::truncate_ellipsis(&i18n::localize_str(sub), sub_chars);
+                    text(&cp, Pos2::new(body.left() + 14.0, sub_y), Align2::LEFT_CENTER, &sub_fit, sub_sz, subc, false, None);
+                }
+                // Crisp accent bar at bottom-left
+                let mut bar = PixelShapes::new();
+                bar.xywh(body.left() + 14.0, body.bottom() - 7.0, (body.width() * 0.26).clamp(24.0, 56.0), 3.0, mix(fg, fill, 0.35));
+                bar.paint(&cp);
             } else {
-                text(&cp, Pos2::new(tx, body.center().y), Align2::LEFT_CENTER, &title_fit, title_sz, fg, true, shadow);
+                let px = if narrow { 2.0 } else { 2.6 };
+                let icon_x = body.left() + 12.0;
+                let icon_y = body.center().y - px * 5.0;
+                paint_pixel_icon_at(&cp, icon, Pos2::new(icon_x, icon_y), px);
+                let tx = icon_x + px * 10.0 + 10.0;
+                let title_sz = if narrow { 15.0 } else { 17.5 };
+                let avail_chars = ((body.right() - tx - 12.0) / (title_sz * 0.95)).max(3.0) as usize;
+                let title_fit = crate::theme::truncate_ellipsis(&i18n::localize_str(title), avail_chars);
+                if body.height() >= 48.0 && !sub.is_empty() {
+                    text(&cp, Pos2::new(tx, body.center().y - 9.0), Align2::LEFT_CENTER, &title_fit, title_sz, fg, true, shadow);
+                    let sub_chars = ((body.right() - tx - 10.0) / 10.0).max(4.0) as usize;
+                    let sub_fit = crate::theme::truncate_ellipsis(&i18n::localize_str(sub), sub_chars);
+                    text(&cp, Pos2::new(tx, body.center().y + 11.0), Align2::LEFT_CENTER, &sub_fit, 11.5, subc, false, None);
+                } else {
+                    text(&cp, Pos2::new(tx, body.center().y), Align2::LEFT_CENTER, &title_fit, title_sz, fg, true, shadow);
+                }
             }
             if hovered {
                 hover_arrow(&cp, body, fg, time);
@@ -1152,92 +1206,136 @@ impl JunimoApp {
             resp.clicked()
         };
 
-        let (freeze_fill, freeze_title, freeze_sub) = if self.game_frozen {
-            (COOP_BLUE, "恢复运行", "解除冻结并恢复窗口")
+        let (freeze_fill, freeze_badge, freeze_title, freeze_sub) = if self.game_frozen {
+            (COOP_BLUE, "已挂起", "恢复运行", "解除冻结并恢复窗口")
         } else {
-            (GOLD_COIN, "冻结省电", "CPU 归零 · 隐藏窗口")
+            (GOLD_COIN, "CPU 0%", "冻结省电", "暂停进程 · 隐藏窗口")
         };
-        let (sleep_fill, sleep_title, sleep_sub) = if armed {
-            (BERRY_WARN, "再点一次确认", "立即回床保存并退出")
+        let (sleep_fill, sleep_badge, sleep_title, sleep_sub) = if armed {
+            (BERRY_WARN, "请确认", "再点一次确认", "立即回床保存并退出")
         } else {
-            (JUNIMO_GREEN, "回床保存退出", "自动回家睡觉并存档")
+            (JUNIMO_GREEN, "安全存档", "回床保存退出", "自动回家睡觉并保存")
         };
 
-        let show_bottom_afk = inner.height() >= 92.0;
-        let gap = 6.0;
+        let show_bottom_afk = inner.height() >= 100.0;
+        let gap = 8.0;
         if show_bottom_afk {
-            let afk_h = 34.0_f32.min((inner.height() * 0.34).max(30.0));
+            let afk_h = 44.0_f32.min((inner.height() * 0.30).max(38.0));
             let actions_rect = Rect::from_min_max(inner.min, Pos2::new(inner.right(), inner.bottom() - afk_h - gap));
             let afk_rect = Rect::from_min_max(Pos2::new(inner.left(), inner.bottom() - afk_h), inner.max);
 
-            // Two prominent beveled action tiles (52% / 48% split)
-            let split_x = actions_rect.left() + ((actions_rect.width() - gap) * 0.52).floor();
+            let split_x = actions_rect.left() + ((actions_rect.width() - gap) * 0.50).floor();
             let left_btn = Rect::from_min_max(actions_rect.min, Pos2::new(split_x, actions_rect.bottom()));
             let right_btn = Rect::from_min_max(Pos2::new(split_x + gap, actions_rect.top()), actions_rect.max);
 
-            if draw_action_tile(ui, left_btn, "freeze", PixelIcon::Sparkle, freeze_fill, freeze_title, freeze_sub) {
+            if draw_action_tile(ui, left_btn, "freeze", PixelIcon::Sparkle, freeze_fill, freeze_badge, freeze_title, freeze_sub) {
                 self.toggle_freeze();
             }
-            if draw_action_tile(ui, right_btn, "sleep", PixelIcon::SaveBox, sleep_fill, sleep_title, sleep_sub) {
+            if draw_action_tile(ui, right_btn, "sleep", PixelIcon::SaveBox, sleep_fill, sleep_badge, sleep_title, sleep_sub) {
                 self.trigger_quick_sleep_exit(armed);
             }
 
-            // Bottom SMAPI-style inset cell for Timed AFK
-            let afk_body = cell_bg(ui.painter(), afk_rect, PARCHMENT_CARD, false);
-            let afk_inner = afk_body.shrink2(Vec2::new(8.0, 2.0));
+            // Upgraded Timed AFK control strip with quick presets + custom tactile pill trigger
+            let afk_fill = if self.afk_active { Color32::from_rgb(232, 242, 252) } else { PARCHMENT_CARD };
+            let afk_body = cell_bg(ui.painter(), afk_rect, afk_fill, false);
+            let afk_inner = afk_body.shrink2(Vec2::new(10.0, 4.0));
             let mut c = ui.new_child(UiBuilder::new().max_rect(afk_inner).layout(Layout::left_to_right(Align::Center)));
             c.set_clip_rect(afk_body.shrink(2.0));
-            draw_pixel_icon(&mut c, PixelIcon::Calendar, 1.5);
-            pixel_bold_label(&mut c, "定时挂机", 12.5, INK_PRIMARY);
+            draw_pixel_icon(&mut c, PixelIcon::Calendar, 1.7);
+            pixel_bold_label(&mut c, "定时挂机", 13.0, INK_PRIMARY);
+
             c.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if self.afk_active {
-                    if pixel_chip_button(ui, "停止挂机", PixelBtnStyle::Red).clicked() {
+                    let stop_sz = Vec2::new(82.0, 28.0);
+                    let (sr, sresp) = ui.allocate_exact_size(stop_sz, Sense::click());
+                    let sresp = sresp.on_hover_cursor(CursorIcon::PointingHand);
+                    let hov = sresp.hovered();
+                    let mut sh = PixelShapes::new();
+                    pixel_box(&mut sh, sr, if hov { BERRY_HI } else { BERRY_WARN }, WOOD_OUTLINE, 2.0, 2.0);
+                    sh.paint(ui.painter());
+                    text(ui.painter(), sr.center(), Align2::CENTER_CENTER, "■ 停止", 12.5, Color32::WHITE, true, None);
+                    if sresp.clicked() {
                         self.stop_afk_mode();
                     }
                     let el = self.afk_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                    let tot = (self.afk_target_minutes as u64 * 60).max(1);
+                    let ratio = (el as f32 / tot as f32).clamp(0.0, 1.0);
+                    let bar_w = (ui.available_width() - 96.0).clamp(48.0, 120.0);
+                    let (br, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0), Sense::hover());
+                    mini_bar(ui.painter(), br, ratio, COOP_BLUE, PARCHMENT_DIM);
                     ui.label(
-                        RichText::new(format!(
-                            "{} / {} {}",
-                            format_duration_hms(el),
-                            self.afk_target_minutes,
-                            i18n::localize_str("分")
-                        ))
-                        .size(11.5)
-                        .color(COOP_BLUE),
+                        RichText::new(format!("{} / {}m", format_duration_hms(el), self.afk_target_minutes))
+                            .size(11.5)
+                            .strong()
+                            .color(COOP_BLUE),
                     );
                 } else {
-                    let start_resp = pixel_chip_button(ui, "开始挂机", PixelBtnStyle::Green);
-                    let start_resp = if self.game_frozen {
-                        start_resp.on_hover_text(i18n::localize_str("游戏已冻结，请先恢复运行后再开启定时挂机"))
+                    // Custom tactile AFK launch pill (replaces boring flat green button)
+                    let btn_sz = Vec2::new(98.0, 28.0);
+                    let (br, mut bresp) = ui.allocate_exact_size(btn_sz, Sense::click());
+                    bresp = bresp.on_hover_cursor(CursorIcon::PointingHand);
+                    if self.game_frozen {
+                        bresp = bresp.on_hover_text(i18n::localize_str("游戏已冻结，请先恢复运行后再开启定时挂机"));
+                    }
+                    let hov = bresp.hovered();
+                    let prs = bresp.is_pointer_button_down_on();
+                    let bfill = if self.game_frozen {
+                        PARCHMENT_DIM
+                    } else if prs {
+                        Color32::from_rgb(44, 106, 160)
+                    } else if hov {
+                        Color32::from_rgb(82, 160, 224)
                     } else {
-                        start_resp
+                        COOP_BLUE
                     };
-                    if start_resp.clicked() {
+                    let bbody = if prs { br.translate(Vec2::new(0.0, 1.0)) } else { br };
+                    let mut sh = PixelShapes::new();
+                    if !prs {
+                        notched_fill(&mut sh, br.translate(Vec2::new(0.0, 2.0)), TILE_SHADOW, 2.0);
+                    }
+                    pixel_box(&mut sh, bbody, bfill, WOOD_OUTLINE, 2.0, 2.0);
+                    let bi = bbody.shrink(2.0);
+                    sh.rect(Rect::from_min_max(bi.min, Pos2::new(bi.right(), bi.top() + 2.0)), mix(bfill, Color32::WHITE, 0.32));
+                    sh.paint(ui.painter());
+                    let lbl_col = if self.game_frozen { INK_MUTED } else { Color32::WHITE };
+                    text(ui.painter(), bbody.center(), Align2::CENTER_CENTER, "▶ 开启挂机", 12.5, lbl_col, true, None);
+                    if bresp.clicked() {
                         if self.game_frozen {
                             self.set_status("游戏已冻结，请先恢复运行再开启定时挂机", true);
                         } else {
                             self.start_afk_mode();
                         }
                     }
+
                     ui.add(egui::DragValue::new(&mut self.afk_target_minutes).range(1..=600).suffix(" 分"));
+
+                    if afk_inner.width() >= 340.0 {
+                        for preset in [60u32, 30, 15] {
+                            let active = self.afk_target_minutes == preset;
+                            let sty = if active { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment };
+                            if pixel_button_sized(ui, &format!("{preset}m"), sty, Vec2::new(36.0, 24.0)).clicked() {
+                                self.afk_target_minutes = preset;
+                            }
+                        }
+                    }
                 }
             });
         } else {
-            // Compact 1-row tile: 3 side-by-side beveled action cards (Freeze | Sleep | AFK)
             let cols = split_cols(inner, 3, gap);
-            if draw_action_tile(ui, cols[0], "freeze_c", PixelIcon::Sparkle, freeze_fill, freeze_title, freeze_sub) {
+            if draw_action_tile(ui, cols[0], "freeze_c", PixelIcon::Sparkle, freeze_fill, freeze_badge, freeze_title, freeze_sub) {
                 self.toggle_freeze();
             }
-            if draw_action_tile(ui, cols[1], "sleep_c", PixelIcon::SaveBox, sleep_fill, sleep_title, sleep_sub) {
+            if draw_action_tile(ui, cols[1], "sleep_c", PixelIcon::SaveBox, sleep_fill, sleep_badge, sleep_title, sleep_sub) {
                 self.trigger_quick_sleep_exit(armed);
             }
             let afk_sub_buf = format!("{} 分钟", self.afk_target_minutes);
-            let (afk_fill, afk_title, afk_sub) = if self.afk_active {
-                (BERRY_WARN, "停止挂机", "正在计时挂机")
+            let (afk_fill, afk_badge, afk_title, afk_sub) = if self.afk_active {
+                (BERRY_WARN, "计时中", "停止挂机", "正在计时挂机")
             } else {
-                (PARCHMENT_CARD, "定时挂机", afk_sub_buf.as_str())
+                (COOP_BLUE, "定时", "定时挂机", afk_sub_buf.as_str())
             };
-            if draw_action_tile(ui, cols[2], "afk_c", PixelIcon::Calendar, afk_fill, afk_title, afk_sub) {
+            if draw_action_tile(ui, cols[2], "afk_c", PixelIcon::Calendar, afk_fill, afk_badge, afk_title, afk_sub) {
                 if self.afk_active {
                     self.stop_afk_mode();
                 } else if self.game_frozen {
@@ -1577,18 +1675,70 @@ impl JunimoApp {
         let mut child = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
         child.set_clip_rect(inner.expand(2.0));
         let mut searched = false;
-        child.horizontal(|ui| {
-            let resp = ui.add_sized(
-                Vec2::new((ui.available_width() - 58.0).max(80.0), 26.0),
-                egui::TextEdit::singleline(&mut self.wiki.query).hint_text(i18n::localize_str("搜索：鱼、村民、礼物…")),
+        // Custom pixel-styled recessed search bar with leading icon, clear button & docked Go button
+        let bar_h = 32.0;
+        let bar_w = child.available_width().max(140.0);
+        let (bar_rect, _) = child.allocate_exact_size(Vec2::new(bar_w, bar_h), Sense::hover());
+        let mut edit_has_focus = false;
+        let btn_w = 62.0;
+        let has_q = !self.wiki.query.is_empty();
+        let clear_w = if has_q { 22.0 } else { 0.0 };
+        let edit_rect = Rect::from_min_max(
+            Pos2::new(bar_rect.left() + 28.0, bar_rect.top() + 5.0),
+            Pos2::new((bar_rect.right() - btn_w - clear_w - 6.0).max(bar_rect.left() + 60.0), bar_rect.bottom() - 5.0),
+        );
+
+        let bg_idx = child.painter().add(egui::Shape::Noop);
+        let mut edit_ui = child.new_child(UiBuilder::new().max_rect(edit_rect).layout(Layout::left_to_right(Align::Center)));
+        let resp = edit_ui.add_sized(
+            edit_rect.size(),
+            egui::TextEdit::singleline(&mut self.wiki.query)
+                .frame(false)
+                .hint_text(i18n::localize_str("搜索鱼类、村民喜好、食谱、作物…")),
+        );
+        if resp.has_focus() {
+            edit_has_focus = true;
+        }
+        let enter = resp.lost_focus() && child.input(|i| i.key_pressed(Key::Enter));
+
+        if has_q {
+            let clr_rect = Rect::from_min_size(
+                Pos2::new(bar_rect.right() - btn_w - 24.0, bar_rect.center().y - 10.0),
+                Vec2::splat(20.0),
             );
-            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if (pixel_button_sized(ui, "搜索", PixelBtnStyle::Green, Vec2::new(50.0, 26.0)).clicked() || enter)
-                && !self.wiki.query.trim().is_empty()
-            {
-                searched = true;
+            let clr_resp = child.interact(clr_rect, Id::new("home_wiki_clear"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            text(child.painter(), clr_rect.center(), Align2::CENTER_CENTER, "×", 14.0, if clr_resp.hovered() { BERRY_WARN } else { INK_MUTED }, true, None);
+            if clr_resp.clicked() {
+                self.wiki.query.clear();
             }
-        });
+        }
+
+        let go_rect = Rect::from_min_max(
+            Pos2::new(bar_rect.right() - btn_w - 3.0, bar_rect.top() + 3.0),
+            Pos2::new(bar_rect.right() - 3.0, bar_rect.bottom() - 3.0),
+        );
+        let mut go_ui = child.new_child(UiBuilder::new().max_rect(go_rect));
+        let go_clicked = pixel_button_sized(&mut go_ui, "查找 →", PixelBtnStyle::Gold, go_rect.size()).clicked();
+        if (go_clicked || enter) && !self.wiki.query.trim().is_empty() {
+            searched = true;
+        }
+
+        // Paint recessed search bar frame + pixel magnifying glass icon underneath
+        let mut sh = PixelShapes::new();
+        let border_col = if edit_has_focus { JUNIMO_GREEN } else { WOOD_OUTLINE };
+        pixel_box(&mut sh, bar_rect, PARCHMENT_HI, border_col, 2.0, 2.0);
+        let bi = bar_rect.shrink(2.0);
+        sh.rect(Rect::from_min_max(bi.min, Pos2::new(bi.right(), bi.top() + 2.0)), PARCHMENT_DIM);
+        let cx = (bar_rect.left() + 14.0).floor();
+        let cy = (bar_rect.center().y - 1.0).floor();
+        let ic = if edit_has_focus { JUNIMO_LO } else { WOOD_MID };
+        sh.xywh(cx - 4.0, cy - 5.0, 6.0, 2.0, ic);
+        sh.xywh(cx - 4.0, cy + 1.0, 6.0, 2.0, ic);
+        sh.xywh(cx - 6.0, cy - 3.0, 2.0, 4.0, ic);
+        sh.xywh(cx + 2.0, cy - 3.0, 2.0, 4.0, ic);
+        sh.xywh(cx + 2.0, cy + 2.0, 2.0, 2.0, ic);
+        sh.xywh(cx + 4.0, cy + 4.0, 2.0, 2.0, ic);
+        child.painter().set(bg_idx, sh.into_shape());
         if inner.height() > 56.0 {
             child.add_space(6.0);
             let lang = self.wiki.lang;
@@ -1760,36 +1910,74 @@ impl JunimoApp {
         let inner = Rect::from_min_max(Pos2::new(body.left() + 10.0, body.top() + 8.0), Pos2::new(body.right() - 10.0, body.bottom() - 6.0));
         let mut c = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
         c.set_clip_rect(body.shrink(2.0));
-        let max_rows = (((inner.height() - 26.0) / 22.0).floor() as usize).clamp(1, 5);
-        let (live_rows, src_tag) = self.profiler_data.best_live_metrics(max_rows);
+        let (live_rows, src_tag) = self.profiler_data.best_live_metrics(120);
         let (rows, weight_mode, badge) = if !live_rows.is_empty() {
             (live_rows, false, src_tag)
         } else {
-            let mut cached = self.cached_mod_load_weights.clone();
-            cached.truncate(max_rows);
-            (cached, true, "负载权重分析")
+            (self.cached_mod_load_weights.clone(), true, "负载权重分析")
         };
         c.horizontal(|ui| {
             draw_pixel_icon(ui, PixelIcon::Scroll, 1.8);
-            pixel_bold_label(ui, "Mod 耗时与负载", 14.0, INK_PRIMARY);
+            pixel_bold_label(ui, &format!("Mod 耗时与负载 ({})", rows.len()), 14.0, INK_PRIMARY);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 pixel_badge(ui, badge, HONEY_SOFT, WOOD_DARK);
             });
         });
+        c.add_space(6.0);
         if rows.is_empty() {
             c.label(RichText::new(i18n::localize_str("当前方案暂无已开启 Mod。")).size(12.0).color(INK_MUTED));
             return;
         }
         let sum: f64 = rows.iter().map(|(_, v)| *v).sum::<f64>().max(1.0);
-        let max = rows.first().map(|(_, m)| *m).unwrap_or(1.0).max(0.1);
-        for (mid, val) in &rows {
-            let pct = (*val / sum * 100.0).min(100.0);
-            let name = crate::theme::truncate_ellipsis(mid.rsplit('.').next().unwrap_or(mid), 14);
-            let col = if pct >= 40.0 { BERRY_WARN } else if pct >= 22.0 { HONEY_GOLD } else { JUNIMO_GREEN };
-            let lbl = if weight_mode { format!("{name} · {val:.1}MB") } else { format!("{name} · {val:.0}ms") };
-            pixel_progress_bar(&mut c, (*val / max) as f32, &lbl, col);
-            c.add_space(2.0);
-        }
+        let max_val = rows.first().map(|(_, m)| *m).unwrap_or(1.0).max(0.1);
+        let scroll_h = (inner.height() - 32.0).max(48.0);
+        egui::ScrollArea::vertical()
+            .id_salt("home_profiler_scroll")
+            .max_height(scroll_h)
+            .auto_shrink([false, false])
+            .show(&mut c, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                let row_w = (ui.available_width() - 8.0).max(120.0);
+                for (mid, val) in &rows {
+                    let pct = (*val / sum * 100.0).min(100.0);
+                    let short = mid.rsplit('.').next().unwrap_or(mid);
+                    let col = if pct >= 35.0 { BERRY_WARN } else if pct >= 18.0 { HONEY_GOLD } else { JUNIMO_GREEN };
+                    let metric_txt = if weight_mode {
+                        format!("{val:.1} MB")
+                    } else {
+                        format!("{val:.0} ms ({pct:.0}%)")
+                    };
+                    let (row_rect, row_resp) = ui.allocate_exact_size(Vec2::new(row_w, 30.0), Sense::hover());
+                    let _ = row_resp.on_hover_text(format!("{mid} — {metric_txt}"));
+                    let card_r = cell_bg(ui.painter(), row_rect, CREAM_CARD, false);
+                    let name_max_chars = ((card_r.width() - 108.0) / 9.2).max(6.0) as usize;
+                    text(
+                        ui.painter(),
+                        Pos2::new(card_r.left() + 8.0, card_r.top() + 10.0),
+                        Align2::LEFT_CENTER,
+                        &crate::theme::truncate_ellipsis(short, name_max_chars),
+                        12.0,
+                        INK_PRIMARY,
+                        true,
+                        None,
+                    );
+                    text(
+                        ui.painter(),
+                        Pos2::new(card_r.right() - 8.0, card_r.top() + 10.0),
+                        Align2::RIGHT_CENTER,
+                        &metric_txt,
+                        11.5,
+                        col,
+                        true,
+                        None,
+                    );
+                    let bar_r = Rect::from_min_max(
+                        Pos2::new(card_r.left() + 8.0, card_r.bottom() - 8.0),
+                        Pos2::new(card_r.right() - 8.0, card_r.bottom() - 3.0),
+                    );
+                    mini_bar(ui.painter(), bar_r, (*val / max_val) as f32, col, PARCHMENT_DIM);
+                }
+            });
     }
 
     fn tile_gmcm(&mut self, ui: &mut egui::Ui, r: Rect, act: &mut HomeActions) {
@@ -1816,42 +2004,89 @@ impl JunimoApp {
             });
         });
         c.add_space(6.0);
+        let scroll_h = (inner.height() - 32.0).max(48.0);
         if self.gmcm_connected && !self.gmcm_mods.is_empty() {
             let auto_tr = self.config.auto_translate_zh;
-            egui::ScrollArea::horizontal().id_salt("home_gmcm_h").show(&mut c, |ui| {
-                ui.horizontal(|ui| {
-                    for gm in &self.gmcm_mods {
-                        let (disp, orig) = self.translator.get_pair(&gm.name, auto_tr);
-                        let t = match orig {
-                            Some(o) => format!("{disp} ({o})"),
-                            None => disp,
-                        };
-                        if pixel_chip_button(ui, &t, PixelBtnStyle::Gold).clicked() {
-                            act.gmcm = Some((gm.mod_id.clone(), gm.name.clone()));
-                        }
+            let items: Vec<(String, String, String, Option<String>)> = self
+                .gmcm_mods
+                .iter()
+                .map(|gm| {
+                    let (disp, orig) = self.translator.get_pair(&gm.name, auto_tr);
+                    (gm.mod_id.clone(), gm.name.clone(), disp, orig)
+                })
+                .collect();
+            egui::ScrollArea::vertical()
+                .id_salt("home_gmcm_v")
+                .max_height(scroll_h)
+                .auto_shrink([false, false])
+                .show(&mut c, |ui| {
+                    let avail_w = (ui.available_width() - 8.0).max(160.0);
+                    let cols = ((avail_w / 195.0).floor() as usize).clamp(1, 4);
+                    let col_gap = 6.0;
+                    let card_w = ((avail_w - col_gap * (cols as f32 - 1.0)) / cols as f32).floor();
+                    let card_h = 40.0;
+                    for chunk in items.chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = col_gap;
+                            for (mod_id, raw_name, disp, orig) in chunk {
+                                let (cr, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+                                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                let hov = resp.hovered();
+                                let cb = cell_bg(ui.painter(), cr, if hov { HONEY_SOFT } else { CREAM_CARD }, hov);
+                                let max_c = ((cb.width() - 30.0) / 9.5).max(5.0) as usize;
+                                if let Some(o) = orig {
+                                    text(ui.painter(), Pos2::new(cb.left() + 8.0, cb.top() + 13.0), Align2::LEFT_CENTER, &crate::theme::truncate_ellipsis(disp, max_c), 12.5, INK_PRIMARY, true, None);
+                                    text(ui.painter(), Pos2::new(cb.left() + 8.0, cb.bottom() - 10.0), Align2::LEFT_CENTER, &crate::theme::truncate_ellipsis(o, max_c + 3), 10.5, INK_MUTED, false, None);
+                                } else {
+                                    text(ui.painter(), Pos2::new(cb.left() + 8.0, cb.center().y), Align2::LEFT_CENTER, &crate::theme::truncate_ellipsis(disp, max_c), 12.5, INK_PRIMARY, true, None);
+                                }
+                                text(ui.painter(), Pos2::new(cb.right() - 10.0, cb.center().y), Align2::RIGHT_CENTER, "›", 14.0, if hov { GOLD_LO } else { INK_MUTED }, true, None);
+                                if resp.clicked() {
+                                    act.gmcm = Some((mod_id.clone(), raw_name.clone()));
+                                }
+                            }
+                        });
+                        ui.add_space(5.0);
                     }
                 });
-            });
         } else if in_game_ready {
             let cfg: Vec<(String, String)> = self
                 .mods
                 .iter()
                 .filter(|m| m.enabled && !is_smapi_builtin_mod(m) && m.has_config_json)
-                .take(16)
                 .map(|m| (m.dir_name.clone(), m.name.clone()))
                 .collect();
             if cfg.is_empty() {
                 c.label(RichText::new(i18n::localize_str("当前已开启的 Mod 暂无可调参数。")).size(12.0).color(INK_MUTED));
             } else {
-                egui::ScrollArea::horizontal().id_salt("home_gmcm_cfg").show(&mut c, |ui| {
-                    ui.horizontal(|ui| {
-                        for (dir, name) in cfg {
-                            if pixel_chip_button(ui, &crate::theme::truncate_ellipsis(&name, 16), PixelBtnStyle::Gold).clicked() {
-                                act.cfg_dir = Some(dir);
-                            }
+                egui::ScrollArea::vertical()
+                    .id_salt("home_gmcm_cfg_v")
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(&mut c, |ui| {
+                        let avail_w = (ui.available_width() - 8.0).max(160.0);
+                        let cols = ((avail_w / 195.0).floor() as usize).clamp(1, 4);
+                        let col_gap = 6.0;
+                        let card_w = ((avail_w - col_gap * (cols as f32 - 1.0)) / cols as f32).floor();
+                        for chunk in cfg.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = col_gap;
+                                for (dir, name) in chunk {
+                                    let (cr, resp) = ui.allocate_exact_size(Vec2::new(card_w, 34.0), Sense::click());
+                                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                    let hov = resp.hovered();
+                                    let cb = cell_bg(ui.painter(), cr, if hov { HONEY_SOFT } else { CREAM_CARD }, hov);
+                                    let max_c = ((cb.width() - 28.0) / 9.5).max(5.0) as usize;
+                                    text(ui.painter(), Pos2::new(cb.left() + 8.0, cb.center().y), Align2::LEFT_CENTER, &crate::theme::truncate_ellipsis(name, max_c), 12.5, INK_PRIMARY, true, None);
+                                    text(ui.painter(), Pos2::new(cb.right() - 10.0, cb.center().y), Align2::RIGHT_CENTER, "›", 14.0, if hov { GOLD_LO } else { INK_MUTED }, true, None);
+                                    if resp.clicked() {
+                                        act.cfg_dir = Some(dir.clone());
+                                    }
+                                }
+                            });
+                            ui.add_space(5.0);
                         }
                     });
-                });
             }
         } else {
             c.label(RichText::new(i18n::localize_str("游戏加载完成后，接入祝尼魔设置中心或含 config.json 的 Mod 会出现在这里。")).size(12.0).color(INK_MUTED));
