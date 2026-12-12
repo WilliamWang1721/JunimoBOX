@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "codex/combined-review-*"]
   pull_request:
   workflow_dispatch:
 
@@ -28,6 +28,8 @@ jobs:
           RANGE=""
           if [[ "$EVENT" == "pull_request" ]]; then
             RANGE="${PR_BASE}...HEAD"
+          elif [[ "$GITHUB_REF" == refs/heads/codex/combined-review-* ]]; then
+            RANGE="origin/main...HEAD"
           elif [[ "$EVENT" == "push" ]]; then
             if [[ -n "$PUSH_BEFORE" && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]] \
                && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
@@ -42,6 +44,10 @@ jobs:
         run: python3 scripts/audit_security_md.py
       - name: Packaging metadata matches Cargo
         run: python3 scripts/check_package_metadata.py
+      - name: Test translation checks
+        run: python3 scripts/test_audit_i18n.py
+      - name: Validate bundled Companion
+        run: python3 scripts/check_companion_dll.py companion_mod/prebuilt/JunimoBox.Companion.dll
       - name: i18n audit
         env:
           RANGE: ${{ steps.range.outputs.range }}

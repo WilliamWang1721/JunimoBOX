@@ -115,7 +115,7 @@ impl TailscaleManager {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         let (backend, bin_path) = detect_tailscale_binary();
-        let mut mgr = Self {
+        Self {
             snapshot: TailscaleSnapshot {
                 backend,
                 state: if backend == TailscaleBackend::NotFound {
@@ -132,11 +132,7 @@ impl TailscaleManager {
             tx,
             rx,
             last_poll: Instant::now() - Duration::from_secs(30),
-        };
-        if backend != TailscaleBackend::NotFound {
-            mgr.refresh_status();
         }
-        mgr
     }
 
     pub fn redetect(&mut self) {

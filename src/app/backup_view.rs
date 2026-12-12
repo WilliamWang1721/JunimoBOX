@@ -59,6 +59,10 @@ impl JunimoApp {
                             ui.add_space(4.0);
                         }
                         if let Some((root, folder)) = rollback_req {
+                            if self.is_game_running_any() {
+                                self.set_status("Save recovery requires the game to be closed.", true);
+                                return;
+                            }
                             let broot = self.config.backup_root_dir();
                             match rollback_save_to_yesterday(&root, &folder, &broot, &self.config.backup) {
                                 Ok(msg) => {
@@ -90,6 +94,10 @@ impl JunimoApp {
                         }
                     });
                     if let Some((root, folder)) = slim_req {
+                        if self.is_game_running_any() {
+                            self.set_status("Save recovery requires the game to be closed.", true);
+                            return;
+                        }
                         let broot = self.config.backup_root_dir();
                         match slim_stardew_save(&root, &folder, &broot, &self.config.backup) {
                             Ok(rep) => {

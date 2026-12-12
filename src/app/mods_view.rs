@@ -613,7 +613,6 @@ impl JunimoApp {
         if do_check_upd {
             self.start_silent_batch_update_check();
             self.start_compat_db_sync();
-            self.register_bg_task("update_check", "后台批量检查 Mod 更新".into(), "正在并发查询 Nexus 最新版本…".into());
             self.set_status("正在后台静默查更新并同步兼容性库…", false);
         }
         if do_open_add {

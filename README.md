@@ -59,7 +59,7 @@
 - **三种连接方式自由切换**：
   - **局域网直连（`JBOXLAN:`）**：房主每 1.5 秒在 UDP `24648` 自动广播房间，同 Wi-Fi 好友无需输 IP 一键发现加入。
   - **P2P 打洞直连（`JBOXCOOP:`）**：零服务器 RFC 5389 STUN 探测与 UDP 打洞，适合圆锥型 NAT。
-  - **Tailscale 异地组网（`JBOXTS:`）**：支持内嵌 BSD-3-Clause 用户态 `tsnet` 组件（免 root / 免驱动）及系统 Tailscale CLI 回退，内置 **Tailscale Sign In** 浏览器授权与在线设备列表，稳定穿透对称 NAT。
+  - **Tailscale 异地组网（`JBOXTS:`）**：正式包使用系统 Tailscale CLI，内置 **Tailscale Sign In** 浏览器授权与在线设备列表，稳定穿透对称 NAT。
 - **双人 & 多人联机（最多 8 人）**：房主侧为每位远端成员分配独立本地回环 UDP 套接字（`127.0.0.1:0 → 24642`），彻底避免星露谷服务端混淆多名玩家数据包；支持房主按成员审核放行或踢出。
 - **四重客户端握手协议（纯 Rust 零额外依赖）**：
   1. **版本确认**：自动校验联机协议版本、JunimoBox 与 SMAPI 版本。
@@ -107,7 +107,7 @@
 <details>
 <summary><b>Q1：如何启用内嵌用户态 Tailscale（无需单独安装 Tailscale 客户端）？</b></summary>
 
-项目内置了轻量 Go 辅助源码 `tsnet_helper/`（基于 BSD-3-Clause 官方 `tailscale.com/tsnet`）。如果本机已安装 Go，打包脚本会自动编译 `junimobox-tsnet` 并打入应用包；若未打包内嵌组件，JunimoBox 会自动回退检测系统已安装的 Tailscale CLI，两者均支持应用内一键 `Tailscale Sign In`。
+项目内置了轻量 Go 辅助源码 `tsnet_helper/`（基于 BSD-3-Clause 官方 `tailscale.com/tsnet`）。正式版使用系统 Tailscale 客户端，支持应用内 `Tailscale Sign In`。macOS 与 Linux 的开发构建可显式设置 `INCLUDE_EXPERIMENTAL_TSNET=1` 测试内嵌组件。
 </details>
 
 <details>

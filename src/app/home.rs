@@ -1444,16 +1444,15 @@ impl JunimoApp {
                 self.total_frozen_secs += self.freeze_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                 self.freeze_started_at = None;
                 self.game_frozen = false;
+                if std::mem::take(&mut self.restore_pause_on_resume) {
+                    self.companion.send_command("set_pause_when_unfocused", Some(true));
+                }
                 self.set_status("已恢复星露谷运行与窗口", false);
             }
         } else if freeze_game_process(pid, true).is_ok() {
             self.game_frozen = true;
             self.freeze_started_at = Some(Instant::now());
-            self.afk_active = false;
-            self.afk_started_at = None;
-            if let Some(mut inhibitor) = self.sleep_inhibitor.take() {
-                inhibitor.release();
-            }
+            self.end_afk();
             self.set_status("已冻结星露谷并隐藏窗口（CPU 归零）", false);
         }
     }

@@ -5,7 +5,7 @@ code from the matching upstream revision instead of referencing an absent
 `../Common` directory. Keep the upstream license and this component's own
 notices when distributing it.
 
-Prerequisites: a .NET SDK supporting the source's C# language features, and a
+Prerequisites: a .NET 9 or 10 SDK (SDK 9 uses the pinned C# 14 compiler), and a
 local Stardew Valley installation with compatible SMAPI. No proprietary game
 files are vendored or redistributed by this build.
 

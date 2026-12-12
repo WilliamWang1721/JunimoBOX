@@ -152,21 +152,13 @@ impl JunimoApp {
     }
 
     pub(super) fn refresh_local_coop_integrity(&mut self) {
-        let mut enabled_mods: Vec<(String, String, String)> = self
-            .mods
-            .iter()
-            .filter(|m| m.enabled)
-            .map(|m| {
-                let uid = m
-                    .unique_ids
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| m.dir_name.clone());
-                let content_hash = compute_mod_content_hash(&m.path);
-                (uid, m.name.clone(), content_hash)
-            })
+        if self.local_peer_mods_cache.is_none() {
+            self.local_peer_mods_cache = Some(self.build_local_peer_mods());
+        }
+        let mut enabled_mods: Vec<_> = self.local_peer_mods_cache.iter().flatten()
+            .map(|m| (m.unique_id.clone(), m.name.clone(), m.content_hash.clone()))
             .collect();
-        enabled_mods.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        enabled_mods.sort_by_key(|item| item.0.to_ascii_lowercase());
 
         let mut hasher = crate::coop_crypto::Sha256::new();
         for (uid, _, h) in &enabled_mods {

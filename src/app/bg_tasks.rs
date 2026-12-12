@@ -136,10 +136,14 @@ impl JunimoApp {
                             self.finish_bg_task_by_kind("compat_sync", BgTaskStatus::Completed, "SMAPI 兼容性数据库同步完成".into());
                             self.set_status(format!("已同步 SMAPI 官方兼容性数据库（收录 {cnt} 条预警）"), false);
                         }
-                        Err(e) => self.set_status(e, true),
+                        Err(e) => {
+                            self.finish_bg_task_by_kind("compat_sync", BgTaskStatus::Error, e.clone());
+                            self.set_status(e, true);
+                        }
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.finish_bg_task_by_kind("compat_sync", BgTaskStatus::Error, "Worker disconnected".into());
                     self.compat_sync_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -242,11 +246,7 @@ impl JunimoApp {
                     if freeze_game_process(pid, true).is_ok() {
                         self.game_frozen = true;
                         self.freeze_started_at = Some(Instant::now());
-                        self.afk_active = false;
-                        self.afk_started_at = None;
-                        if let Some(mut inhibitor) = self.sleep_inhibitor.take() {
-                            inhibitor.release();
-                        }
+                        self.end_afk();
                         self.show_important_notice(
                             "定时挂机已到点",
                             format!("已挂机满 {} 分钟，JunimoBox 已自动冻结星露谷进程（CPU 归零）并隐藏窗口。需要继续游玩时点击首页「恢复游戏」即可。", self.afk_target_minutes),
@@ -303,15 +303,20 @@ impl JunimoApp {
                         Ok(map) => {
                             let cnt = map.len();
                             self.available_updates = map;
+                            self.finish_bg_task_by_kind("update_check", BgTaskStatus::Completed, format!("发现 {cnt} 个 Mod 可更新"));
                             if cnt > 0 {
                                 self.set_status(format!("发现 {cnt} 个 Mod 可更新"), false);
                             }
                         }
-                        Err(e) => self.set_status(e, true),
+                        Err(e) => {
+                            self.finish_bg_task_by_kind("update_check", BgTaskStatus::Error, e.clone());
+                            self.set_status(e, true);
+                        }
                     }
                     self.update_check_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.finish_bg_task_by_kind("update_check", BgTaskStatus::Error, "Worker disconnected".into());
                     self.update_check_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -353,7 +358,6 @@ impl JunimoApp {
             let events: Vec<NexusEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
             let mut finished = false;
             let mut opened_browser_fallback = false;
-            let mut installed_name: Option<String> = None;
             for ev in events {
                 match ev {
                     NexusEvent::Progress { label, ratio } => {
@@ -381,11 +385,13 @@ impl JunimoApp {
                         self.nexus_stage.clear();
                         self.waiting_for_nxm_before_next_batch = false;
                         self.last_nexus_result = Some(Ok(mod_name.clone()));
-                        self.profiles.set_enabled_in_active(&mod_name, true);
+                        if !self.mods.iter().any(|m| m.dir_name.eq_ignore_ascii_case(&mod_name)) {
+                            self.profiles.set_enabled_in_active(&mod_name, true);
+                        }
                         self.available_updates.remove(&mod_name);
-                        self.finish_bg_task_by_kind("nexus_dl", BgTaskStatus::Completed, format!("已自动下载并启用「{mod_name}」"));
-                        self.set_status(format!("已入库并启用「{mod_name}」"), false);
-                        installed_name = Some(mod_name);
+                        let msg = format!("已安装「{mod_name}」");
+                        self.finish_bg_task_by_kind("nexus_dl", BgTaskStatus::Completed, msg.clone());
+                        self.set_status(msg, false);
                         finished = true;
                     }
                     NexusEvent::OpenBrowserFallback { url, reason } => {
@@ -417,21 +423,6 @@ impl JunimoApp {
             if finished {
                 self.nexus_rx = None;
                 self.reload_mods();
-                if let Some(ref inst) = installed_name {
-                    let low = inst.to_lowercase();
-                    let matching_dirs: Vec<String> = self
-                        .mods
-                        .iter()
-                        .filter(|m| m.dir_name.to_lowercase() == low || m.name.to_lowercase() == low)
-                        .map(|m| m.dir_name.clone())
-                        .collect();
-                    if !matching_dirs.is_empty() {
-                        for d in matching_dirs {
-                            self.profiles.set_enabled_in_active(&d, true);
-                        }
-                        self.reload_mods();
-                    }
-                }
                 if let Some(next_nxm) = self.pending_nxm_queue.pop_front() {
                     self.handle_nxm_url(&next_nxm);
                 } else if !(opened_browser_fallback && !self.config.nexus_open_all_at_once) {
@@ -458,13 +449,7 @@ impl JunimoApp {
         }
         if let Some(code) = exited_code {
             self.smapi_proc = None;
-            if self.afk_active || self.sleep_inhibitor.is_some() {
-                if let Some(mut inh) = self.sleep_inhibitor.take() {
-                    inh.release();
-                }
-                self.afk_active = false;
-                self.afk_started_at = None;
-            }
+            self.reset_game_controls();
             self.smapi_launched_for_bisect = false;
             self.pending_second_launch_at = None;
             let note = match code {
@@ -757,7 +742,7 @@ impl JunimoApp {
                                 .unwrap_or(0)
                         ));
                         if fs::write(&tmp_zip, &zip_bytes).is_ok() {
-                            match install_archive(&tmp_zip, &self.library_dir) {
+                            match crate::mods::install_managed_archive(&tmp_zip, &self.library_dir, None, self.config.keep_old_mod_version, false) {
                                 Ok(installed_dir) => {
                                     self.profiles.set_enabled_in_active(&installed_dir, true);
                                     self.reload_mods();

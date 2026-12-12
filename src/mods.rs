@@ -747,8 +747,8 @@ const MOD_INSTALL_STAGE_PREFIX: &str = ".junimobox-install-";
 static MOD_INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy)]
-struct NexusInstall {
-    mod_id: u64,
+struct InstallPolicy {
+    nexus_id: Option<u64>,
     keep_old_version: bool,
     is_update: bool,
 }
@@ -897,10 +897,10 @@ fn extracted_payload(
 
 /// An automatic update targets a verified manifest, not the remote archive's
 /// basename (which often includes the version, or is just a temporary file).
-fn match_nexus_destination(
+fn match_install_destination(
     root: &Path,
     incoming: &Path,
-    policy: NexusInstall,
+    policy: InstallPolicy,
 ) -> Result<Option<InstalledMod>, String> {
     let mut new = Vec::new();
     collect_manifests(incoming, 0, &mut new);
@@ -920,14 +920,14 @@ fn match_nexus_destination(
         }
         let mut previous = Vec::new();
         collect_manifests(&path, 0, &mut previous);
-        let nexus_matches = previous.iter().any(|(_, m)| extract_nexus_id(&m.update_keys) == Some(policy.mod_id));
+        let nexus_matches = previous.iter().any(|(_, m)| policy.nexus_id.is_some() && extract_nexus_id(&m.update_keys) == policy.nexus_id);
         installed_nexus_id |= nexus_matches;
 
         let mut overlap = Vec::new();
         for (old_manifest, m) in &previous {
             let Some(id) = m.unique_id.as_deref() else { continue };
             if new_ids.contains(&id.to_ascii_lowercase()) {
-                if extract_nexus_id(&m.update_keys).is_some_and(|id| id != policy.mod_id) {
+                if policy.nexus_id.zip(extract_nexus_id(&m.update_keys)).is_some_and(|(expected, actual)| expected != actual) {
                     return Err("同一 Mod 标识已关联到其他 Nexus 项目；未覆盖".into());
                 }
                 let old_rel = old_manifest.strip_prefix(&path).ok();
@@ -965,7 +965,7 @@ fn match_nexus_destination(
 fn install_archive_transaction(
     archive: &Path,
     root: &Path,
-    nexus: Option<NexusInstall>,
+    policy: Option<InstallPolicy>,
     preserve_old: impl FnOnce(&InstalledMod) -> Result<(), String>,
 ) -> Result<String, String> {
     let _lock = MOD_INSTALL_LOCK.lock().map_err(|_| "Mod 安装事务已中断")?;
@@ -981,18 +981,18 @@ fn install_archive_transaction(
     let extracted = stage.path().join("archive");
     extract_archive_to_dir(archive, &extracted)?;
     let (default_name, incoming) = extracted_payload(archive, &extracted)?;
-    let previous = if let Some(policy) = nexus {
-        match_nexus_destination(root, &incoming, policy)?
+    let previous = if let Some(policy) = policy {
+        match_install_destination(root, &incoming, policy)?
     } else {
         None
     };
     let target = previous.as_ref().map(|item| item.path.clone()).unwrap_or_else(|| root.join(&default_name));
     let replacing = ordinary_dir(&target)?;
-    if replacing && nexus.is_some() && previous.is_none() {
+    if replacing && policy.is_some() && previous.is_none() {
         return Err("下载文件与已安装目录同名但无相同 Mod 标识；未覆盖".into());
     }
     let merged = stage.path().join("merged");
-    let overlay = nexus.is_none() && archive.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+    let overlay = policy.is_none() && archive.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
     if replacing && overlay {
         // Legacy ZIP overlay semantics keep files that are not in the update,
         // including any local config/data. The active tree stays untouched.
@@ -1002,7 +1002,7 @@ fn install_archive_transaction(
     if replacing && !overlay {
         retain_mod_settings(&target, &merged, 0)?;
     }
-    if let (Some(item), Some(policy)) = (&previous, nexus) {
+    if let (Some(item), Some(policy)) = (&previous, policy) {
         if policy.keep_old_version {
             preserve_old(item).map_err(|e| format!("保存旧版本失败，已取消更新: {e}"))?;
         }
@@ -1012,6 +1012,10 @@ fn install_archive_transaction(
 }
 
 pub fn install_folder(src_dir: &Path, mods_dir: &Path) -> Result<String, String> {
+    install_folder_with_history(src_dir, mods_dir, false)
+}
+
+pub fn install_folder_with_history(src_dir: &Path, mods_dir: &Path, keep_old: bool) -> Result<String, String> {
     if !src_dir.is_dir() {
         return Err("所选路径不是有效文件夹".into());
     }
@@ -1051,6 +1055,15 @@ pub fn install_folder(src_dir: &Path, mods_dir: &Path) -> Result<String, String>
     copy_mod_tree(&source, &payload, 0)?;
     if replacing {
         retain_mod_settings(&dst, &payload, 0)?;
+        if keep_old {
+            let mut manifests = Vec::new();
+            collect_manifests(&dst, 0, &mut manifests);
+            manifests.sort_by_key(|(p, _)| (p.components().count(), p.clone()));
+            let manifest = manifests.first().map(|(_, m)| m);
+            let key = manifest.and_then(|m| m.unique_id.as_deref()).unwrap_or(folder_name);
+            let version = format_version(manifest.and_then(|m| m.version.as_ref()));
+            crate::mod_versions::archive_mod_version(key, &version, &dst)?;
+        }
     }
     promote_staged_mod(&mut stage_guard, &payload, &dst, replacing)?;
     Ok(folder_name.to_string())
@@ -1399,9 +1412,10 @@ fn zip_has_fomod_manifest(archive_path: &Path) -> Option<bool> {
 pub fn install_archive_or_prepare_fomod(
     archive_path: &Path,
     dst_root: &Path,
+    keep_old_version: bool,
 ) -> Result<ArchiveInstallOutcome, String> {
     if zip_has_fomod_manifest(archive_path) == Some(false) {
-        let installed = install_archive(archive_path, dst_root)?;
+        let installed = install_managed_archive(archive_path, dst_root, None, keep_old_version, false)?;
         return Ok(ArchiveInstallOutcome::Installed(vec![installed]));
     }
     let tmp_dir = crate::util::unique_temp_path("junimobox_fomod_chk", "");
@@ -1427,7 +1441,7 @@ pub fn install_archive_or_prepare_fomod(
     }
 
     drop(tmp_guard);
-    let installed = install_archive(archive_path, dst_root)?;
+    let installed = install_managed_archive(archive_path, dst_root, None, keep_old_version, false)?;
     Ok(ArchiveInstallOutcome::Installed(vec![installed]))
 }
 
@@ -1436,16 +1450,16 @@ pub fn install_archive(archive_path: &Path, dst_root: &Path) -> Result<String, S
     install_archive_transaction(archive_path, dst_root, None, |_| Ok(()))
 }
 
-pub fn install_nexus_archive(
+pub fn install_managed_archive(
     archive_path: &Path,
     dst_root: &Path,
-    mod_id: u64,
+    nexus_id: Option<u64>,
     keep_old_version: bool,
     is_update: bool,
 ) -> Result<String, String> {
     install_archive_transaction(
         archive_path, dst_root,
-        Some(NexusInstall { mod_id, keep_old_version, is_update }),
+        Some(InstallPolicy { nexus_id, keep_old_version, is_update }),
         |item| crate::mod_versions::archive_mod_version(&item.mod_key, &item.version, &item.path).map(|_| ()),
     )
 }
@@ -1859,7 +1873,7 @@ mod tests {
             ("DifferentFolder/manifest.json", r#"{"Name":"Example","Version":"2.0","UniqueID":"example.Mod","UpdateKeys":["Nexus:42"]}"#),
             ("DifferentFolder/assets.txt", "updated"),
         ]);
-        let policy = Some(NexusInstall { mod_id: 42, keep_old_version: true, is_update: true });
+        let policy = Some(InstallPolicy { nexus_id: Some(42), keep_old_version: true, is_update: true });
         let failed = install_archive_transaction(&zip, &library, policy, |_| Err("unavailable vault".into()));
         assert!(failed.is_err());
         assert_eq!(format_version(parse_manifest(&installed.join("manifest.json")).unwrap().version.as_ref()), "1.0");

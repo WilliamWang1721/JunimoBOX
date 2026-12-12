@@ -55,6 +55,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="4.3.2" date="2026-12-12">
+      <description>
+        <p>Improved save recovery, portable storage, mod updates, co-op and localized navigation.</p>
+      </description>
+    </release>
     <release version="4.3.1" date="2026-12-11">
       <description>
         <p>Preview: production VFS, Mod Bisect Wizard, Nexus Collections, command palette and review fixes.</p>

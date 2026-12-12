@@ -1,6 +1,6 @@
 [package]
 name = "junimobox"
-version = "4.3.1"
+version = "4.3.2"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "JunimoBOX — Stardew Valley Mod Manager, Perfection Tracker & Live Companion, Save Editor & P2P Co-op"

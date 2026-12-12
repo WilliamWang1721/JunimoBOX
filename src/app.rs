@@ -43,7 +43,7 @@ use crate::editor::{
 };
 use crate::mods::{
     build_dependency_chain, delete_mod, detect_all_games, detect_mod_conflicts,
-    find_nexus_id_for_mod, import_existing_game_mods_to_library, install_archive, install_folder,
+    find_nexus_id_for_mod, import_existing_game_mods_to_library,
     is_smapi_builtin_mod, is_supported_archive, normalize_game_dir, scan_library_mods, DepNodeState, GamePaths,
     ModCategory, ModConflict, ModEntry,
 };
@@ -633,6 +633,7 @@ pub struct JunimoApp {
     cloud_sync_status: String,
     // Freeze Mode (0% CPU) & Timed AFK Mode
     game_frozen: bool,
+    restore_pause_on_resume: bool,
     game_launched_at: Option<Instant>,
     /// Why the companion could not be put into this launch's mods folder (None = it was).
     companion_link_error: Option<String>,
@@ -1078,6 +1079,7 @@ impl JunimoApp {
             cloud_sync_pulls_config: false,
             cloud_sync_status: String::new(),
             game_frozen: false,
+            restore_pause_on_resume: false,
             game_launched_at: None,
             companion_link_error: None,
             companion_wait_since: None,
@@ -1148,6 +1150,7 @@ impl JunimoApp {
             return;
         }
         self.update_check_rx = Some(spawn_batch_update_check(self.mods.clone()));
+        self.register_bg_task("update_check", "后台批量检查 Mod 更新".into(), "正在查询 SMAPI 更新…".into());
     }
 
     fn start_batch_auto_update(&mut self) {
@@ -1453,6 +1456,7 @@ impl JunimoApp {
     }
 
     fn stop_embedded_smapi(&mut self) {
+        self.reset_game_controls();
         self.pending_second_launch_at = None;
         let mut stopped = 0;
         if let Some(mut proc) = self.smapi_proc.take() {
@@ -1554,11 +1558,6 @@ impl JunimoApp {
         }
         if self.nexus_rx.is_some() {
             self.pending_nxm_queue.push_back(url.to_string());
-            self.register_bg_task(
-                "nexus_dl",
-                format!("排队下载 Nexus Mod #{}", link.mod_id),
-                "当前已有下载任务进行中，已自动加入后台队列等待执行".into(),
-            );
             self.set_status(format!("已将 Nexus Mod #{} 加入后台下载队列", link.mod_id), false);
             return;
         }
@@ -1591,6 +1590,10 @@ impl JunimoApp {
             return;
         };
 
+        if self.nexus_rx.is_some() {
+            self.batch_update_queue.push_back((mod_name, id));
+            return;
+        }
         self.nexus_stage = format!("拉取「{mod_name}」最新版…");
         self.nexus_progress = 0.05;
         self.last_nexus_result = None;
@@ -1852,11 +1855,8 @@ impl JunimoApp {
         self.maybe_backup_on_action("导入Mod前");
         let mut installed = Vec::new();
         for path in paths {
-            if self.config.keep_old_mod_version {
-                self.archive_matching_existing_mod_before_install(path);
-            }
             if path.is_dir() {
-                match install_folder(path, &self.library_dir) {
+                match crate::mods::install_folder_with_history(path, &self.library_dir, self.config.keep_old_mod_version) {
                     Ok(name) => {
                         self.profiles.set_enabled_in_active(&name, true);
                         installed.push(name);
@@ -1872,7 +1872,7 @@ impl JunimoApp {
                 self.set_status("仅支持 .zip/.7z/.rar/.tar.gz 或文件夹", true);
                 continue;
             }
-            match crate::mods::install_archive_or_prepare_fomod(path, &self.library_dir) {
+            match crate::mods::install_archive_or_prepare_fomod(path, &self.library_dir, self.config.keep_old_mod_version) {
                 Ok(crate::mods::ArchiveInstallOutcome::Installed(names)) => {
                     for name in names {
                         self.profiles.set_enabled_in_active(&name, true);
@@ -1949,6 +1949,10 @@ impl JunimoApp {
             self.trigger_mod_update(format!("NexusMod #{mod_id}"), Some(mod_id));
             return;
         }
+        if self.nexus_rx.is_some() {
+            self.set_status("Wait for the current download to finish.", true);
+            return;
+        }
         if let Some((owner, repo)) = parse_github_repo(input) {
             self.nexus_stage = format!("解析 GitHub {owner}/{repo}…");
             self.nexus_progress = 0.08;
@@ -1956,6 +1960,7 @@ impl JunimoApp {
                 owner,
                 repo,
                 self.library_dir.clone(),
+                self.config.keep_old_mod_version,
             ));
             return;
         }
@@ -1965,6 +1970,7 @@ impl JunimoApp {
             self.nexus_rx = Some(spawn_direct_zip_download(
                 input.to_string(),
                 self.library_dir.clone(),
+                self.config.keep_old_mod_version,
             ));
             return;
         }
@@ -2177,8 +2183,8 @@ fn menu_label_with_shortcut(zh_label: &str, key: &str) -> String {
 
 impl Drop for JunimoApp {
     fn drop(&mut self) {
-        if let Some(mut inhibitor) = self.sleep_inhibitor.take() {
-            inhibitor.release();
+        if self.afk_active {
+            self.stop_afk_mode();
         }
         if self.game_frozen {
             if let Some(proc) = self.smapi_proc.as_ref() {
@@ -3113,31 +3119,33 @@ impl JunimoApp {
         }
     }
 
-    fn archive_matching_existing_mod_before_install(&self, incoming_path: &Path) {
-        let stem = incoming_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if stem.is_empty() {
-            return;
+    // A frozen game cannot receive Companion commands until it resumes.
+    fn end_afk(&mut self) {
+        if let Some(mut inhibitor) = self.sleep_inhibitor.take() {
+            inhibitor.release();
         }
-        for m in &self.mods {
-            let dn = m.dir_name.to_lowercase();
-            let mn = m.name.to_lowercase();
-            if stem == dn || stem.contains(&dn) || dn.contains(&stem) || stem.contains(&mn) {
-                let mkey = m
-                    .unique_ids
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| m.dir_name.clone());
-                let _ = archive_mod_version(&mkey, &m.version, &m.path);
+        if self.afk_active {
+            self.restore_pause_on_resume = self.game_frozen;
+            if !self.game_frozen {
+                self.companion.send_command("set_pause_when_unfocused", Some(true));
             }
         }
+        self.afk_active = false;
+        self.afk_started_at = None;
     }
 
+    fn reset_game_controls(&mut self) {
+        self.game_frozen = false;
+        self.freeze_started_at = None;
+        self.restore_pause_on_resume = false;
+        self.afk_active = false;
+        self.end_afk();
+    }
 
     pub(super) fn start_afk_mode(&mut self) {
+        if self.afk_active || self.game_frozen || self.smapi_proc.is_none() {
+            return;
+        }
         self.companion.send_command("set_pause_when_unfocused", Some(false));
         self.sleep_inhibitor = Some(crate::process_ctrl::SleepInhibitor::acquire());
         set_game_window_visible(false);
@@ -3153,13 +3161,8 @@ impl JunimoApp {
     }
 
     pub(super) fn stop_afk_mode(&mut self) {
-        self.companion.send_command("set_pause_when_unfocused", Some(true));
-        if let Some(mut inh) = self.sleep_inhibitor.take() {
-            inh.release();
-        }
+        self.end_afk();
         set_game_window_visible(true);
-        self.afk_active = false;
-        self.afk_started_at = None;
     }
 
     pub(super) fn trigger_quick_sleep_exit(&mut self, armed: bool) {

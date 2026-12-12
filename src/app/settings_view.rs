@@ -1926,7 +1926,7 @@ impl JunimoApp {
                         self.set_status("Save recovery requires the game to be closed.", true);
                     } else if let Some(latest) = self.backups.iter().find(|backup| backup.is_save_backup()).cloned() {
                         if let Some(saves_dir) = crate::backup::locate_snapshot_root(
-                            &latest.path, &self.config.all_save_roots(),
+                            &latest.path, &self.config.save_restore_roots(),
                         ) {
                             let broot = self.config.backup_root_dir();
                             match restore_save_backup(&latest.path, &saves_dir, &broot, &self.config.backup) {

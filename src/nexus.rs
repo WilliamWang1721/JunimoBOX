@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::mods::{install_archive, install_nexus_archive};
+use crate::mods::install_managed_archive;
 use serde::Deserialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -592,7 +592,7 @@ fn download_nxm_inner(
         ratio: 0.90,
     });
 
-    let installed = install_nexus_archive(&tmp_zip, mods_dir, link.mod_id, keep_old_version, is_update)?;
+    let installed = install_managed_archive(&tmp_zip, mods_dir, Some(link.mod_id), keep_old_version, is_update)?;
     let _ = fs::remove_file(&tmp_zip);
 
     let _ = tx.send(NexusEvent::Installed {
@@ -847,10 +847,10 @@ pub fn parse_nexus_web_url(url: &str) -> Option<u64> {
     digits.parse::<u64>().ok()
 }
 
-pub fn spawn_direct_zip_download(url: String, mods_dir: PathBuf) -> Receiver<NexusEvent> {
+pub fn spawn_direct_zip_download(url: String, mods_dir: PathBuf, keep_old: bool) -> Receiver<NexusEvent> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        if let Err(err) = download_direct_zip_inner(&url, &mods_dir, &tx) {
+        if let Err(err) = download_direct_zip_inner(&url, &mods_dir, keep_old, &tx) {
             let _ = tx.send(NexusEvent::Failed(err));
         }
     });
@@ -860,6 +860,7 @@ pub fn spawn_direct_zip_download(url: String, mods_dir: PathBuf) -> Receiver<Nex
 fn download_direct_zip_inner(
     url: &str,
     mods_dir: &Path,
+    keep_old: bool,
     tx: &Sender<NexusEvent>,
 ) -> Result<(), String> {
     let _ = tx.send(NexusEvent::Progress {
@@ -924,7 +925,7 @@ fn download_direct_zip_inner(
         label: "正在自动解压安装…".into(),
         ratio: 0.90,
     });
-    let installed = install_archive(&tmp_zip, mods_dir)?;
+    let installed = install_managed_archive(&tmp_zip, mods_dir, None, keep_old, false)?;
     let _ = fs::remove_file(&tmp_zip);
     let _ = tx.send(NexusEvent::Installed {
         mod_name: installed,
@@ -995,10 +996,11 @@ pub fn spawn_github_release_download(
     owner: String,
     repo: String,
     target_dir: PathBuf,
+    keep_old: bool,
 ) -> Receiver<NexusEvent> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        if let Err(err) = download_github_inner(&owner, &repo, &target_dir, &tx) {
+        if let Err(err) = download_github_inner(&owner, &repo, &target_dir, keep_old, &tx) {
             let _ = tx.send(NexusEvent::Failed(err));
         }
     });
@@ -1009,6 +1011,7 @@ fn download_github_inner(
     owner: &str,
     repo: &str,
     target_dir: &Path,
+    keep_old: bool,
     tx: &Sender<NexusEvent>,
 ) -> Result<(), String> {
     let _ = tx.send(NexusEvent::Progress {
@@ -1067,7 +1070,7 @@ fn download_github_inner(
         label: format!("已解析 {repo} ({ver})，开始下载…"),
         ratio: 0.15,
     });
-    download_direct_zip_inner(&chosen_url, target_dir, tx)
+    download_direct_zip_inner(&chosen_url, target_dir, keep_old, tx)
 }
 
 #[cfg(test)]

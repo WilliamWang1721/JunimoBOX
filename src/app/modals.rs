@@ -1458,13 +1458,17 @@ impl JunimoApp {
                             pixel_bold_label(ui, &format!("v{cur_ver}"), 15.0, INK_PRIMARY);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if pixel_chip_button(ui, "安装新版(保留当前版)", PixelBtnStyle::Green).clicked() {
-                                    let _ = archive_mod_version(&mkey, &cur_ver, &cur_path);
-                                    self.version_mgr_list = list_stored_versions(&mkey);
                                     if let Some(files) = rfd::FileDialog::new()
                                         .set_title(format!("选择 {mname} 的新版压缩包"))
                                         .add_filter(crate::i18n::localize_str("Mod 压缩包").as_ref(), &["zip", "7z", "rar", "gz", "tgz", "xz", "tar"])
                                         .pick_files()
                                     {
+                                        if !self.config.keep_old_mod_version {
+                                            if let Err(err) = archive_mod_version(&mkey, &cur_ver, &cur_path) {
+                                                self.set_status(err, true);
+                                                return;
+                                            }
+                                        }
                                         self.install_paths(&files);
                                         self.version_mgr_list = list_stored_versions(&mkey);
                                     }

@@ -1,8 +1,13 @@
 name: Candidate packages (no release)
 
 on:
+  push:
+    branches: ["codex/combined-review-*"]
   pull_request:
   workflow_dispatch:
+
+env:
+  REQUIRE_COMPANION: "1"
 
 permissions:
   contents: read
@@ -22,7 +27,9 @@ jobs:
             paths: dist/JunimoBOX-arm64.dmg
           - platform: linux-x86_64
             runner: ubuntu-24.04
-            paths: dist/JunimoBOX-Linux-x86_64.tar.gz
+            paths: |
+              dist/JunimoBOX-Linux-x86_64.tar.gz
+              dist/JunimoBOX-x86_64.AppImage
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
@@ -40,6 +47,20 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run build
+      - uses: actions/setup-go@v5
+        if: runner.os == 'Linux'
+        with:
+          go-version: "1.24.x"
+          cache-dependency-path: tsnet_helper/go.sum
+      - name: Check Go helper
+        if: runner.os == 'Linux'
+        working-directory: tsnet_helper
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go mod verify
+          go test -mod=readonly ./...
+          go build -mod=readonly -trimpath -o "$RUNNER_TEMP/junimobox-tsnet" .
       - name: Generate changelog
         run: python3 scripts/generate_changelog.py
       - name: Build and check Windows ZIP
@@ -54,6 +75,8 @@ jobs:
           foreach ($file in @($exe, (Join-Path $unpacked 'Companion/src/ModEntry.cs'), (Join-Path $unpacked 'themes/minimal-shadcn/dist/index.html'), (Join-Path $unpacked 'LICENSE'), (Join-Path $unpacked 'THIRD_PARTY_NOTICES.md'))) {
             if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing package file: $file" }
           }
+          python scripts/check_companion_dll.py (Join-Path $unpacked 'Companion/JunimoBox.Companion.dll')
+          if ($LASTEXITCODE -ne 0) { throw "Missing or incompatible Companion DLL" }
           Get-FileHash -Algorithm SHA256 -LiteralPath $exe
           Get-AuthenticodeSignature -LiteralPath $exe | Select-Object Status, StatusMessage
       - name: Build and check macOS DMG
@@ -71,17 +94,27 @@ jobs:
           test "$(lipo -archs "$app/Contents/MacOS/junimobox")" = arm64
           test -f "$app/Contents/Resources/LICENSE"
           test -f "$app/Contents/Resources/themes/minimal-shadcn/dist/index.html"
+          python3 scripts/check_companion_dll.py "$app/Contents/Resources/Companion/JunimoBox.Companion.dll"
           codesign --verify --deep --strict "$app"
       - name: Install Linux packaging prerequisites
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxdo-dev pkg-config
-      - name: Build and check Linux tarball
+          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          sudo install -m755 /tmp/appimagetool /usr/local/bin/appimagetool
+      - name: Build and check Linux tarball and AppImage
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          bash scripts/package_linux.sh
+          REQUIRE_APPIMAGE=1 bash scripts/package_linux.sh
+          image="$PWD/dist/JunimoBOX-x86_64.AppImage"
+          test -x "$image"
+          scratch=$(mktemp -d)
+          (cd "$scratch" && "$image" --appimage-extract >/dev/null)
+          test -x "$scratch/squashfs-root/usr/bin/JunimoBOX"
+          test -f "$scratch/squashfs-root/usr/bin/themes/minimal-shadcn/dist/index.html"
+          python3 scripts/check_companion_dll.py "$scratch/squashfs-root/usr/bin/Companion/JunimoBox.Companion.dll"
           unpacked=$(mktemp -d)
           tar -xzf dist/JunimoBOX-Linux-x86_64.tar.gz -C "$unpacked"
           package="$unpacked/JunimoBOX-Linux-x86_64"
@@ -89,6 +122,7 @@ jobs:
           test -x "$package/install.sh"
           test -f "$package/LICENSE"
           test -f "$package/themes/minimal-shadcn/dist/index.html"
+          python3 scripts/check_companion_dll.py "$package/Companion/JunimoBox.Companion.dll"
           ldd "$package/JunimoBOX" | tee "$unpacked/ldd.txt"
           ! grep -q 'not found' "$unpacked/ldd.txt"
       - uses: actions/upload-artifact@v4
