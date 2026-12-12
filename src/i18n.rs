@@ -1586,7 +1586,7 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("立即广播我的面板", "Broadcast My Panel"),
         ("精选", "Featured"),
         ("系统浏览器打开", "Open in Browser"),
-        ("纯自研跨平台增量虚拟文件系统（零 GPL）：仅对变更文件执行差量零拷贝投影（500–2,000+ Mod 秒级切换），支持 Overwrite 最高优先级叠层、异常崩溃自动恢复与退出原子回写 config.json。", "Zero-GPL cross-platform incremental VFS: delta zero-copy projection for 500–2,000+ mods in seconds, Overwrite layer priority, crash recovery, and atomic config.json writeback."),
+        ("纯自研跨平台增量虚拟文件系统：仅对变更文件执行差量零拷贝投影（500–2,000+ Mod 秒级切换），支持 Overwrite 最高优先级叠层、异常崩溃自动恢复与退出原子回写 config.json。", "Cross-platform incremental VFS: delta zero-copy projection for 500–2,000+ mods in seconds, Overwrite layer priority, crash recovery, and atomic config.json writeback."),
         ("绑定存档名", "Linked Save Name"),
         ("结束并恢复原配置", "Finish & Restore Config"),
         ("维基源：", "Wiki Source:"),

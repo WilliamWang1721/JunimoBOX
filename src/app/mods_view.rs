@@ -2340,7 +2340,7 @@ impl JunimoApp {
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new(i18n::localize_str("纯自研跨平台增量虚拟文件系统（零 GPL）：仅对变更文件执行差量零拷贝投影（500–2,000+ Mod 秒级切换），支持 Overwrite 最高优先级叠层、异常崩溃自动恢复与退出原子回写 config.json。").as_ref())
+                RichText::new(i18n::localize_str("纯自研跨平台增量虚拟文件系统：仅对变更文件执行差量零拷贝投影（500–2,000+ Mod 秒级切换），支持 Overwrite 最高优先级叠层、异常崩溃自动恢复与退出原子回写 config.json。").as_ref())
                 .size(12.0)
                 .color(INK_MUTED),
             );

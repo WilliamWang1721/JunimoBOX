@@ -19,7 +19,7 @@
 
 </div>
 
-> **纯原生 Rust / egui 架构** · 零 Electron 内存膨胀 · 零 GPL 污染 · 全面支持 **macOS / Windows / Linux & Steam Deck**，为 500–2,000+ 大型整合包与掌机/8GB 内存设备深度优化。
+> **纯原生 Rust / egui 架构** · 零 Electron 内存膨胀 · [GPLv3](LICENSE) · 全面支持 **macOS / Windows / Linux & Steam Deck**，为 500–2,000+ 大型整合包与掌机/8GB 内存设备深度优化。
 
 ---
 
@@ -121,7 +121,7 @@
 <details>
 <summary><b>Q3：软件开源协议与第三方致谢</b></summary>
 
-JunimoBox 严格遵守零 GPL 规范，仅集成 MIT / Apache-2.0 / BSD / SIL OFL 协议组件（`Fusion Pixel Font`、`GenericModConfigMenu API`、`SinZ.Profiler`、`Pathoschild.DebugMode`、`tailscale.com/tsnet`）。完整声明可在应用内「系统设置 → 开源协议与致谢」及 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 查看。
+JunimoBOX 的原创代码采用 [GNU 通用公共许可证第 3 版](LICENSE)（GPL-3.0-only）。第三方组件沿用各自的许可证，涉及的组件包括 `Fusion Pixel Font`、`GenericModConfigMenu API`、`SinZ.Profiler`、`Pathoschild.DebugMode`、`tailscale.com/tsnet`。完整声明可在应用内「系统设置 → 开源协议与致谢」及 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 查看。
 </details>
 
 ---
