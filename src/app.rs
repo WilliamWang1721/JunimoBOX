@@ -4819,8 +4819,9 @@ impl eframe::App for JunimoApp {
         if let Some((msg, is_err)) = self.status_msg.clone() {
             if let Some(exp) = self.toast_expires_at {
                 if Instant::now() < exp {
-                    let toast_x_off = if self.show_onboarding { 0.0 } else { 78.0 };
-                    if show_pixel_toast_at(ctx, &msg, is_err, toast_x_off) {
+                    let center_screen = self.is_fullscreen_or_modal_active();
+                    let toast_x_off = if center_screen { 0.0 } else { 92.0 };
+                    if show_pixel_toast_at(ctx, &msg, is_err, toast_x_off, center_screen) {
                         self.toast_expires_at = None;
                     }
                 } else {
@@ -13206,6 +13207,38 @@ impl JunimoApp {
         } else {
             self.set_status("已结束二分排错，并完整恢复原方案的 Mod 配置", false);
         }
+    }
+
+    fn is_fullscreen_or_modal_active(&self) -> bool {
+        self.show_onboarding
+            || self.tour.is_some()
+            || self.command_palette.open
+            || self.important_modal.is_some()
+            || self.show_vortex_guide_modal
+            || self.show_save_picker_modal
+            || self.skin_preview_title.is_some()
+            || self.show_changelog_modal
+            || self.show_lang_modal
+            || self.selected_alert_modal.is_some()
+            || self.dep_board_mod_dir.is_some()
+            || self.show_bg_tasks_modal
+            || self.show_save_dir_modal
+            || self.show_tag_manager_modal
+            || self.version_mgr_mod.is_some()
+            || self.show_auto_update_modal
+            || self.mod_settings_dir.is_some()
+            || self.show_licenses_modal
+            || self.show_essentials_modal
+            || self.show_bug_solutions_modal
+            || self.show_terrain_reset_modal
+            || self.fomod_modal.is_some()
+            || self.external_import_modal.is_some()
+            || self.show_web_log_modal
+            || self.show_god_mode_confirm_modal
+            || self.show_live_photo_settings_modal
+            || self.show_notify_settings_modal
+            || self.conflict_gallery_idx.is_some()
+            || self.config_bridge_dialog_needed()
     }
 
     fn render_vfs_and_shortlink_panel(&mut self, ui: &mut egui::Ui) {

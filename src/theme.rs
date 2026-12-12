@@ -1071,13 +1071,30 @@ pub fn pixel_progress_bar(ui: &mut Ui, ratio: f32, text: &str, fill: Color32) {
 }
 
 
-pub fn show_pixel_toast_at(ctx: &egui::Context, msg: &str, is_err: bool, x_offset: f32) -> bool {
+pub fn show_pixel_toast_at(
+    ctx: &egui::Context,
+    msg: &str,
+    is_err: bool,
+    x_offset: f32,
+    center_screen: bool,
+) -> bool {
     let mut dismissed = false;
     let screen = ctx.screen_rect();
-    let max_toast_w = (screen.width() - 40.0).clamp(240.0, 620.0);
-    egui::Area::new(egui::Id::new("junimo_pixel_toast"))
-        .order(egui::Order::Foreground)
-        .anchor(Align2::CENTER_TOP, Vec2::new(x_offset, 18.0))
+    let max_toast_w = if center_screen {
+        (screen.width() - 40.0).clamp(240.0, 620.0)
+    } else {
+        let right_pane_w = (screen.width() - x_offset * 2.0).max(280.0);
+        (right_pane_w - 32.0).clamp(240.0, 620.0)
+    };
+    let (anchor, offset) = if center_screen {
+        (Align2::CENTER_CENTER, Vec2::ZERO)
+    } else {
+        (Align2::CENTER_TOP, Vec2::new(x_offset, 34.0))
+    };
+    let area_resp = egui::Area::new(egui::Id::new("junimo_pixel_toast"))
+        .order(egui::Order::Debug)
+        .interactable(true)
+        .anchor(anchor, offset)
         .constrain(true)
         .show(ctx, |ui| {
             let bg = if is_err { BERRY_SOFT } else { HONEY_SOFT };
@@ -1113,6 +1130,7 @@ pub fn show_pixel_toast_at(ctx: &egui::Context, msg: &str, is_err: bool, x_offse
             wood_frame(&mut sh, r, bg);
             ui.painter().set(bg_idx, sh.into_shape());
         });
+    ctx.move_to_top(area_resp.response.layer_id);
     dismissed
 }
 
