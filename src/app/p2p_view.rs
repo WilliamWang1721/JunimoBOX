@@ -319,7 +319,7 @@ impl JunimoApp {
         self.render_view_first_time_guide(ui, "p2p", self.p2p_connected_hint.is_some());
         let pending_inv = self.coop_hub.pending_incoming_count();
         let hub_desc = if pending_inv > 0 {
-            if i18n::active_lang() == i18n::AppLang::En {
+            if !i18n::active_lang().is_chinese() {
                 format!("Daily Tasks · Shared HUD · Integrity Audit · {} new invites", pending_inv)
             } else {
                 format!("今日分工 · 共享进度与面板 · 防作弊审计 · {} 条新请求", pending_inv)
@@ -462,7 +462,7 @@ impl JunimoApp {
                         }
                         if pixel_chip_button(
                             ui,
-                            &if i18n::active_lang() == i18n::AppLang::En {
+                            &if !i18n::active_lang().is_chinese() {
                                 format!("Multiplayer (Up to {})", self.coop_max_players)
                             } else {
                                 format!("多人联机 (最多 {} 人)", self.coop_max_players)

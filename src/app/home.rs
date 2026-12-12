@@ -1550,7 +1550,7 @@ impl JunimoApp {
                 None => i18n::localize_str("星露谷正在运行").into_owned(),
             }
         } else {
-            if i18n::active_lang() == i18n::AppLang::En { format!("{}: {}", i18n::localize_str("方案"), i18n::localize_str(&self.profiles.active().name)) } else { format!("{}「{}」", i18n::localize_str("方案"), self.profiles.active().name) }
+            if !i18n::active_lang().is_chinese() { format!("{}: {}", i18n::localize_str("方案"), i18n::localize_str(&self.profiles.active().name)) } else { format!("{}「{}」", i18n::localize_str("方案"), self.profiles.active().name) }
         };
         let tx = ai.left() + 18.0;
         let title = crate::theme::truncate_ellipsis(&title, ((ai.width() - 90.0) / 20.0).max(6.0) as usize);

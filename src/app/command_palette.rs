@@ -138,7 +138,7 @@ impl JunimoApp {
         // 1. Features & Quick Actions (shortcuts unified with NAV_SHORTCUTS & platform modifier)
         if matches!(filter, PaletteKind::All | PaletteKind::Feature) {
             let sc_or_empty = |k: &str| if k.is_empty() { String::new() } else { super::shortcut_hint(k) };
-            let is_en = i18n::active_lang() == i18n::AppLang::En;
+            let is_en = !i18n::active_lang().is_chinese();
             let features: &[(&str, &str, &str, PixelIcon, &'static str, PaletteAction)] = &[
                 ("首页", "Home 仪表盘 磁贴 启动游戏", "Dashboard · Bento tiles · Launch game", PixelIcon::Home, "1", PaletteAction::GoView(ActiveView::Home)),
                 ("星露谷百科", "Wiki 词条 搜索 攻略", "Wiki articles · Search · Guides", PixelIcon::Book, "2", PaletteAction::GoView(ActiveView::Wiki)),

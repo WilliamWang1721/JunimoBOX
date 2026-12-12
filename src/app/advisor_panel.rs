@@ -693,7 +693,7 @@ pub fn render_shopping_list_panel(
                 ui.horizontal(|ui| {
                     pixel_bold_label(
                         ui,
-                        &format!("{group_title}  ({done_in_group}/{})", bucket.len()),
+                        &format!("{}  ({done_in_group}/{})", crate::i18n::localize_str(&group_title), bucket.len()),
                         14.0,
                         WOOD_MID,
                     );

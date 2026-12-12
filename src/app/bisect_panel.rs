@@ -355,14 +355,25 @@ fn render_setup_view(
 
         ui.add_space(10.0);
         stardew_card(ui, PARCHMENT_CARD, WOOD_MID, |ui| {
-            ui.label(
-                RichText::new(format!(
+            let summary_txt = if i18n::active_lang().is_chinese() {
+                format!(
                     "当前方案：「{}」 · 已启用 {} 个 Mod · 检测到前置框架 {} 个 · 预计仅需约 {} 轮即可锁定肇事者",
-                    profile_name,
+                    i18n::localize_str(profile_name),
                     enabled_mods.len(),
                     frameworks.len(),
                     est_rounds,
-                ))
+                )
+            } else {
+                format!(
+                    "Profile: {} · {} enabled mods · {} framework deps · ~{} rounds to isolate culprit",
+                    i18n::localize_str(profile_name),
+                    enabled_mods.len(),
+                    frameworks.len(),
+                    est_rounds,
+                )
+            };
+            ui.label(
+                RichText::new(summary_txt)
                 .size(13.0)
                 .strong()
                 .color(INK_PRIMARY),

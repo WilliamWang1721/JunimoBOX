@@ -1796,6 +1796,22 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("物品", "Item"),
         ("在星露谷百科中查看物品详情", "View item details in Stardew Wiki"),
         ("拉取 SMAPI 兼容性数据库失败", "Failed to fetch SMAPI compatibility database"),
+        ("运势与预测", "Luck & Predictor"),
+        ("自动监听本地存档 · 1.6 完美度与精通 · 爷爷评价 · 农场产值精算师", "Live Save Watch · 1.6 Perfection & Mastery · Grandpa's Eval · Farm Profit Calculator"),
+        ("此刻可钓", "Catchable Now"),
+        ("作物倒计时", "Crop Deadlines"),
+        ("按季节分组", "Group by Season"),
+        ("按获取方式分组", "Group by Source"),
+        ("春季", "Spring"),
+        ("夏季", "Summer"),
+        ("秋季", "Fall"),
+        ("冬季", "Winter"),
+        ("全季节 / 任意", "All Seasons / Any"),
+        ("任意天气", "Any Weather"),
+        ("晴天", "Sunny"),
+        ("雨天/雷雨", "Rain / Storm"),
+        ("专治 500–2,000+ Mod 大型整合包白屏、卡死、闪退或无红字崩溃：依托生产级增量 VFS 秒切能力，自动将已启用 Mod 二分禁用 → 一键启动 SMAPI 测试 → 点击「正常」或「仍崩溃」→ 7–10 轮内精准锁定肇事 Mod，并自动完整恢复原配置。", "Built for 500–2,000+ modpacks with white screens, freezes, or silent crashes: uses incremental VFS to bisect enabled mods in seconds → launch SMAPI → mark 'Good' or 'Still Crashes' → pinpoint the culprit in 7–10 rounds and auto-restore your setup."),
+        ("自动保持前置依赖框架启用（推荐：避免 Content Patcher / SpaceCore 等缺失导致误判）", "Auto-keep framework dependencies enabled (recommended: avoids false positives from missing Content Patcher / SpaceCore)"),
     ];
         ENTRIES.iter().copied().collect()
     });
