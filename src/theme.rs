@@ -571,6 +571,61 @@ pub fn pixel_chip_button(ui: &mut Ui, text: &str, style: PixelBtnStyle) -> Respo
     pixel_button_sized(ui, text, style, desired)
 }
 
+/// Compact pixel-art icon-only button for clean card toolbars (26x24px).
+pub fn pixel_icon_chip_button(
+    ui: &mut Ui,
+    icon: crate::pixel_icons::PixelIcon,
+    style: PixelBtnStyle,
+) -> Response {
+    let size = Vec2::new(26.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let pressed = resp.is_pointer_button_down_on();
+        let (fill, hi, border) = match style {
+            PixelBtnStyle::Green => (
+                if hovered { JUNIMO_HI } else { JUNIMO_GREEN },
+                Color32::from_rgb(132, 214, 100),
+                WOOD_OUTLINE,
+            ),
+            PixelBtnStyle::Gold => (
+                if hovered { GOLD_HI } else { GOLD_COIN },
+                Color32::from_rgb(255, 224, 130),
+                WOOD_OUTLINE,
+            ),
+            PixelBtnStyle::Red => (
+                if hovered { Color32::from_rgb(220, 86, 86) } else { BERRY_WARN },
+                Color32::from_rgb(245, 132, 132),
+                WOOD_OUTLINE,
+            ),
+            PixelBtnStyle::Wood => (
+                if hovered { WOOD_MID } else { WOOD_OUTLINE },
+                WOOD_LIGHT,
+                WOOD_OUTLINE,
+            ),
+            PixelBtnStyle::Parchment => (
+                if hovered { PARCHMENT_BG } else { PARCHMENT_CARD },
+                Color32::WHITE,
+                WOOD_MID,
+            ),
+        };
+        let draw_r = if pressed { rect.translate(Vec2::new(0.0, 1.0)) } else { rect };
+        let mut sh = PixelShapes::new();
+        pixel_box(&mut sh, draw_r, fill, border, 1.5, 2.0);
+        sh.xywh(draw_r.left() + 2.0, draw_r.top() + 2.0, draw_r.width() - 4.0, 1.5, hi);
+        sh.paint(ui.painter());
+        let px = 1.5;
+        let side = px * 10.0;
+        let origin = Pos2::new(
+            (draw_r.center().x - side * 0.5).round(),
+            (draw_r.center().y - side * 0.5).round(),
+        );
+        crate::pixel_icons::paint_pixel_icon_at(ui.painter(), icon, origin, px);
+    }
+    resp
+}
+
 pub fn pixel_button_sized(
     ui: &mut Ui,
     text: &str,

@@ -456,6 +456,10 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
         let search_haystack = format!("{name}\0{author}\0{dir_name}").to_lowercase();
         let has_config_json = path.join("config.json").is_file();
         let has_previewable_skins = crate::cp_preview::mod_has_previewable_skins(&path);
+        let mut init_translations = Vec::new();
+        if mod_has_builtin_zh_i18n(&path, 0) {
+            init_translations.push("内置中文 (i18n/zh.json)".to_string());
+        }
         mods.push(ModEntry {
             dir_name,
             path,
@@ -469,7 +473,7 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
             missing_deps: Vec::new(),
             nexus_id,
             category,
-            translations: Vec::new(),
+            translations: init_translations,
             attached_translations: Vec::new(),
             search_haystack,
             is_unmatched_translation: false,
@@ -1479,16 +1483,80 @@ fn classify_mod(name: &str, desc: &str, path: &Path, deps: &[String]) -> ModCate
     ModCategory::Other
 }
 
+fn mod_has_builtin_zh_i18n(dir: &Path, depth: usize) -> bool {
+    if depth > 3 {
+        return false;
+    }
+    let i18n_dir = dir.join("i18n");
+    if i18n_dir.is_dir() {
+        if let Ok(rd) = fs::read_dir(&i18n_dir) {
+            for ent in rd.flatten() {
+                if let Some(fname) = ent.file_name().to_str() {
+                    let low = fname.to_ascii_lowercase();
+                    if low == "zh.json" || low == "zh-cn.json" || low == "zh_cn.json" || low == "zh-tw.json" {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                let name = ent.file_name();
+                let s = name.to_string_lossy();
+                if !s.starts_with('.') && !s.eq_ignore_ascii_case("assets") && !s.eq_ignore_ascii_case("i18n") {
+                    if mod_has_builtin_zh_i18n(&p, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_framework_mod_id(uid: &str) -> bool {
+    let low = uid.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "pathoschild.contentpatcher"
+            | "spacechase0.jsonassets"
+            | "spacechase0.spacecore"
+            | "spacechase0.genericmodconfigmenu"
+            | "spacechase0.customnpcfixes"
+            | "esca.farmtypemanager"
+            | "peacefulend.alternativetextures"
+            | "peacefulend.fashionSense"
+            | "peacefulend.fashionsense"
+            | "platonymous.tmxloader"
+            | "cherry.shoptileframework"
+            | "bcmpinc.stardewhack"
+            | "pathoschild.centralstation"
+            | "leclair.bettercrafting"
+            | "aedenthorn.customfixeddialogue"
+            | "mushymato.machineprogression"
+            | "kdau.publicaccessTV"
+            | "kdau.publicaccesstv"
+    )
+}
+
 fn is_translation_mod(m: &ModEntry) -> bool {
     let text = format!("{} {}", m.name.to_lowercase(), m.dir_name.to_lowercase());
     text.contains("汉化")
         || text.contains("中文")
+        || text.contains("简中")
+        || text.contains("繁中")
         || text.contains("chinese")
         || text.contains("translation")
         || text.contains("zh-cn")
         || text.contains("zh_cn")
+        || text.contains("zh-tw")
+        || text.contains("zh_tw")
         || text.contains("[cn]")
         || text.contains("(cn)")
+        || text.contains("chs")
         || text.contains("i18n")
 }
 
@@ -1496,15 +1564,18 @@ fn is_translation_mod(m: &ModEntry) -> bool {
 fn normalize_mod_match_key(raw: &str) -> String {
     let mut s = raw.to_lowercase();
     for noise in [
-        "[cp]", "[ja]", "[ftm]", "[at]", "[fs]", "chinese translation", "zh-cn", "zh_cn",
-        "chinese", "translation", "简体中文", "繁体中文", "中文汉化", "汉化包", "汉化", "中文", "翻译", "i18n",
+        "[cp]", "[ja]", "[ftm]", "[at]", "[fs]", "[i18n]", "chinese translation", "simplified chinese",
+        "traditional chinese", "zh-cn", "zh_cn", "zh-tw", "zh_tw", "chinese", "translation",
+        "简体中文", "繁体中文", "中文汉化", "汉化包", "中文版", "汉化", "中文", "简中", "繁中", "翻译", "i18n", "chs", "cht",
     ] {
         s = s.replace(noise, " ");
     }
-    if s.split_whitespace().any(|w| w == "sve") {
+    let has_sve = s.split(|c: char| !c.is_alphanumeric()).any(|w| w == "sve");
+    if has_sve {
         s.push_str(" stardew valley expanded");
     }
-    if s.split_whitespace().any(|w| w == "rsv") {
+    let has_rsv = s.split(|c: char| !c.is_alphanumeric()).any(|w| w == "rsv");
+    if has_rsv {
         s.push_str(" ridgeside village");
     }
     s.chars()
@@ -1523,6 +1594,7 @@ fn merge_translation_mods(mods: &mut Vec<ModEntry>) {
         }
         let tr_norm = normalize_mod_match_key(&format!("{} {}", m.name, m.dir_name));
 
+        // 1) Prefer non-framework UniqueID dependency match (prevents [CP] translation packs from attaching to ContentPatcher!)
         let parent_idx = mods
             .iter()
             .enumerate()
@@ -1531,20 +1603,29 @@ fn merge_translation_mods(mods: &mut Vec<ModEntry>) {
                     return false;
                 }
                 m.required_deps.iter().any(|dep| {
-                    cand.unique_ids
-                        .iter()
-                        .any(|uid| uid.eq_ignore_ascii_case(dep))
+                    !is_framework_mod_id(dep)
+                        && cand
+                            .unique_ids
+                            .iter()
+                            .any(|uid| uid.eq_ignore_ascii_case(dep))
                 })
             })
+            // 2) Fallback: normalized name / dir_name match (handles SVE/RSV abbreviations and Chinese-only folder names)
             .or_else(|| {
                 mods.iter().enumerate().find(|(j, cand)| {
                     if *j == idx || is_translation_mod(cand) {
                         return false;
                     }
+                    if cand.unique_ids.iter().all(|u| is_framework_mod_id(u)) && !cand.unique_ids.is_empty() {
+                        return false;
+                    }
                     let cand_norm = normalize_mod_match_key(&cand.name);
+                    let cand_dir_norm = normalize_mod_match_key(&cand.dir_name);
                     let cand_low = cand.name.to_lowercase();
-                    (cand_low.len() >= 4 && m.name.to_lowercase().contains(&cand_low))
+                    let tr_low = format!("{} {}", m.name.to_lowercase(), m.dir_name.to_lowercase());
+                    (cand_low.len() >= 4 && tr_low.contains(&cand_low))
                         || (cand_norm.len() >= 4 && !tr_norm.is_empty() && (tr_norm.contains(&cand_norm) || cand_norm.contains(&tr_norm)))
+                        || (cand_dir_norm.len() >= 4 && !tr_norm.is_empty() && (tr_norm.contains(&cand_dir_norm) || cand_dir_norm.contains(&tr_norm)))
                 })
             })
             .map(|(j, _)| j);

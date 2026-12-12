@@ -91,7 +91,7 @@ use crate::env_check::{spawn_silent_env_check, EnvCheckReport, IssueSeverity};
 use crate::vfs::{sync_vfs_overwrite_on_exit, verify_vfs_health, VfsHealthReport, VfsSummary};
 use crate::theme::{
     draw_pixel_junimo, metro_tile, metro_tile_interactive, stardew_mod_card_interactive, PARCHMENT_INPUT, page_header_banner, paint_desk_pattern, paint_sidebar_wood_grain,
-    paint_pixel_check, paint_pixel_flag, pixel_badge, pixel_bold_label, pixel_button, pixel_button_sized, pixel_checkbox, pixel_chip_button,
+    paint_pixel_check, paint_pixel_flag, pixel_badge, pixel_bold_label, pixel_button, pixel_button_sized, pixel_checkbox, pixel_chip_button, pixel_icon_chip_button,
     pixel_perf_bars, pixel_pie_chart, pixel_progress_bar, format_gold_compact, pixel_search_box, truncate_ellipsis,
     show_pixel_toast_at, notched_fill, pixel_box, wood_frame, PixelShapes, GOLD_COIN, WOOD_OUTLINE, sidebar_quick_search_bar, paint_custom_shortcut_badge_right, sidebar_garden_strip, sidebar_pixel_tab_with_icon, stardew_card, stardew_gold_coin_bar,
     stardew_hero_button, stardew_panel, stardew_stage_flowchart, toggle_switch, PixelBtnStyle, BERRY_SOFT, BERRY_WARN,
@@ -5727,7 +5727,11 @@ impl JunimoApp {
                         let any_thumb_in_row = row_chunk
                             .iter()
                             .any(|&i| self.mods[i].nexus_id.and_then(|id| self.thumb_textures.get(&id)).is_some());
-                        let est_row_h = if any_thumb_in_row { 206.0 } else { 134.0 };
+                        let any_tags_in_row = row_chunk.iter().any(|&i| {
+                            let mk = self.mods[i].unique_ids.first().cloned().unwrap_or_else(|| self.mods[i].dir_name.clone());
+                            self.mod_org.get_meta(&mk).map(|um| um.custom_category.is_some() || !um.tags.is_empty()).unwrap_or(false)
+                        });
+                        let est_row_h = (if any_thumb_in_row { 226.0 } else { 150.0 }) + if any_tags_in_row { 22.0 } else { 0.0 };
                         let row_has_expanded = row_chunk.iter().any(|&i| {
                             self.expanded_chain_dir.as_deref() == Some(self.mods[i].dir_name.as_str())
                         });
@@ -5790,7 +5794,15 @@ impl JunimoApp {
                                         }
                                         pixel_badge(ui, m.category.label(), cat_color, Color32::WHITE);
                                         if !m.translations.is_empty() {
-                                            pixel_badge(ui, "含多语言", JUNIMO_SOFT, JUNIMO_LO);
+                                            let tr_lbl = if m.translations.len() > 1 {
+                                                format!("已汉化 ({})", m.translations.len())
+                                            } else {
+                                                "已汉化".to_string()
+                                            };
+                                            pixel_badge(ui, &tr_lbl, JUNIMO_SOFT, JUNIMO_LO)
+                                                .on_hover_text(format!("已匹配汉化：
+{}", m.translations.join("
+")));
                                         }
                                         if has_upd {
                                             pixel_badge(ui, "可更新", HONEY_SOFT, WOOD_DARK);
@@ -5810,7 +5822,7 @@ impl JunimoApp {
 {}", ce.name, ce.summary));
                                         }
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if pixel_chip_button(ui, "标签", PixelBtnStyle::Gold)
+                                            if pixel_icon_chip_button(ui, PixelIcon::Tag, PixelBtnStyle::Gold)
                                                 .on_hover_text(crate::i18n::localize_str("打标签 / 分类 / 图标"))
                                                 .clicked()
                                             {
@@ -5880,12 +5892,17 @@ impl JunimoApp {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 5.0;
                                         if m.has_previewable_skins
-                                            && pixel_chip_button(ui, "皮肤", PixelBtnStyle::Gold).clicked()
+                                            && pixel_icon_chip_button(ui, PixelIcon::Palette, PixelBtnStyle::Gold)
+                                                .on_hover_text(crate::i18n::localize_str("预览皮肤"))
+                                                .clicked()
                                         {
                                             action_skin = Some((m.name.clone(), m.path.clone()));
                                         }
                                         if let Some(nid) = m.nexus_id {
-                                            if pixel_chip_button(ui, "更新", PixelBtnStyle::Green).clicked() {
+                                            if pixel_icon_chip_button(ui, PixelIcon::Update, PixelBtnStyle::Green)
+                                                .on_hover_text(crate::i18n::localize_str("检查 / 更新 Mod"))
+                                                .clicked()
+                                            {
                                                 action_update = Some((m.name.clone(), Some(nid)));
                                             }
                                         }
@@ -5897,7 +5914,10 @@ impl JunimoApp {
                                                 if pixel_chip_button(ui, "确认", PixelBtnStyle::Red).clicked() {
                                                     action_delete = Some(idx);
                                                 }
-                                            } else if pixel_chip_button(ui, "删", PixelBtnStyle::Red).clicked() {
+                                            } else if pixel_icon_chip_button(ui, PixelIcon::Trash, PixelBtnStyle::Red)
+                                                .on_hover_text(crate::i18n::localize_str("删除 Mod"))
+                                                .clicked()
+                                            {
                                                 self.confirm_delete = Some((m.dir_name.clone(), Instant::now()));
                                             }
                                         });
@@ -6000,7 +6020,13 @@ impl JunimoApp {
                                         }
                                         pixel_badge(ui, m.category.label(), cat_color, Color32::WHITE);
                                         if !m.translations.is_empty() {
-                                            pixel_badge(ui, "含多语言", JUNIMO_SOFT, JUNIMO_LO);
+                                            let tr_lbl = if m.translations.len() > 1 {
+                                                format!("已汉化 ({})", m.translations.len())
+                                            } else {
+                                                "已汉化".to_string()
+                                            };
+                                            pixel_badge(ui, &tr_lbl, JUNIMO_SOFT, JUNIMO_LO)
+                                                .on_hover_text(format!("已匹配汉化：\n{}", m.translations.join("\n")));
                                         }
                                         if !m.missing_deps.is_empty() {
                                             pixel_badge(ui, "缺前置", BERRY_SOFT, BERRY_LO);
@@ -6016,20 +6042,31 @@ impl JunimoApp {
                                         if pixel_chip_button(ui, "确认删", PixelBtnStyle::Red).clicked() {
                                             action_delete = Some(idx);
                                         }
-                                    } else if pixel_chip_button(ui, "删除", PixelBtnStyle::Red).clicked() {
+                                    } else if pixel_icon_chip_button(ui, PixelIcon::Trash, PixelBtnStyle::Red)
+                                        .on_hover_text(crate::i18n::localize_str("删除 Mod"))
+                                        .clicked()
+                                    {
                                         self.confirm_delete = Some((m.dir_name.clone(), Instant::now()));
                                     }
                                     if let Some(nid) = m.nexus_id {
-                                        if pixel_chip_button(ui, "更新", PixelBtnStyle::Green).clicked() {
+                                        if pixel_icon_chip_button(ui, PixelIcon::Update, PixelBtnStyle::Green)
+                                            .on_hover_text(crate::i18n::localize_str("检查 / 更新 Mod"))
+                                            .clicked()
+                                        {
                                             action_update = Some((m.name.clone(), Some(nid)));
                                         }
                                     }
-                                    if pixel_chip_button(ui, "标签/图标", PixelBtnStyle::Gold).clicked() {
+                                    if pixel_icon_chip_button(ui, PixelIcon::Tag, PixelBtnStyle::Gold)
+                                        .on_hover_text(crate::i18n::localize_str("打标签 / 分类 / 图标"))
+                                        .clicked()
+                                    {
                                         let mkey = m.unique_ids.first().cloned().unwrap_or_else(|| m.dir_name.clone());
                                         action_edit_org = Some((mkey, m.name.clone()));
                                     }
                                     if m.has_previewable_skins
-                                        && pixel_chip_button(ui, "皮肤", PixelBtnStyle::Gold).clicked()
+                                        && pixel_icon_chip_button(ui, PixelIcon::Palette, PixelBtnStyle::Gold)
+                                            .on_hover_text(crate::i18n::localize_str("预览皮肤"))
+                                            .clicked()
                                     {
                                         action_skin = Some((m.name.clone(), m.path.clone()));
                                     }
