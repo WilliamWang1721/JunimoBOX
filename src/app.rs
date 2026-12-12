@@ -3607,6 +3607,15 @@ impl JunimoApp {
                                     }
                                 });
                             }
+                            if !mod_entry.translations.is_empty() {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("已匹配汉化:").size(11.5).color(INK_MUTED));
+                                    for tr in &mod_entry.translations {
+                                        pixel_badge(ui, tr, JUNIMO_SOFT, JUNIMO_LO);
+                                    }
+                                });
+                            }
                         });
                         ui.add_space(6.0);
                     }
