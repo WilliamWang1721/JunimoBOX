@@ -541,7 +541,14 @@ rm -f {script_self}
 
     #[cfg(target_os = "windows")]
     {
-        let current_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+        use std::os::windows::process::CommandExt;
+        use std::time::Duration;
+
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+        let raw_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+        let current_exe = strip_windows_verbatim_prefix(&raw_exe);
         let app_dir = current_exe
             .parent()
             .ok_or_else(|| "无法定位 JunimoBox.exe 所在目录".to_string())?;
@@ -555,8 +562,9 @@ rm -f {script_self}
             return Err("请选择新版 JunimoBox 的 .exe 可执行文件或 .zip 便携更新包".into());
         }
 
-        // Pure-Rust in-place update: Windows permits renaming a running .exe on the same volume.
-        // This avoids generating self-deleting .bat / hidden PowerShell scripts that trigger AV heuristics.
+        // Pure-Rust in-place update: stage inside `app_dir` first, then swap atomically on the
+        // same NTFS volume. Avoids .bat / PowerShell scripts that trigger AV heuristics and
+        // ensures `current_exe` is never moved until the new binary is flushed & verified.
         let pid = std::process::id();
         let stage_dir = std::env::temp_dir().join(format!("junimobox_update_stage_{pid}"));
         let new_exe_src: PathBuf = if ext == "exe" {
@@ -564,36 +572,135 @@ rm -f {script_self}
         } else {
             let _ = fs::remove_dir_all(&stage_dir);
             fs::create_dir_all(&stage_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
-            extract_zip_safely(source_path, &stage_dir)?;
+            if let Err(e) = extract_zip_safely(source_path, &stage_dir) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(e);
+            }
             let found = find_file_case_insensitive(&stage_dir, "junimobox.exe")
+                .or_else(|| find_any_exe(&stage_dir))
                 .ok_or_else(|| {
                     let _ = fs::remove_dir_all(&stage_dir);
                     "更新压缩包中未找到 JunimoBox.exe".to_string()
                 })?;
-            copy_companion_entries(found.parent().unwrap_or(&stage_dir), app_dir, &found)?;
+            if let Err(e) = copy_companion_entries(found.parent().unwrap_or(&stage_dir), app_dir, &found) {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(e);
+            }
             found
         };
 
-        let old_exe = current_exe.with_extension("exe.old");
-        let _ = fs::remove_file(&old_exe);
-        fs::rename(&current_exe, &old_exe)
-            .map_err(|e| format!("暂存当前程序失败（请确认目录可写）: {e}"))?;
-
-        if let Err(e) = fs::copy(&new_exe_src, &current_exe) {
-            let _ = fs::rename(&old_exe, &current_exe);
+        let expected_len = fs::metadata(&new_exe_src)
+            .map(|m| m.len())
+            .map_err(|e| {
+                let _ = fs::remove_dir_all(&stage_dir);
+                format!("读取新版程序文件信息失败: {e}")
+            })?;
+        if expected_len == 0 {
             let _ = fs::remove_dir_all(&stage_dir);
-            return Err(format!("写入新版 JunimoBox.exe 失败: {e}"));
+            return Err("新版 JunimoBox.exe 文件大小为 0，更新包可能已损坏".into());
         }
 
-        // Clear NTFS Mark-of-the-Web alternate data stream if present (pure filesystem op).
-        let motw = PathBuf::from(format!("{}:Zone.Identifier", current_exe.display()));
-        let _ = fs::remove_file(&motw);
+        let (staged_new, old_exe) = windows_update_stage_paths(&current_exe, pid);
+        let _ = fs::remove_file(&staged_new);
+        let _ = fs::remove_file(&old_exe);
+
+        // Stage the new binary inside `app_dir` BEFORE touching `current_exe`.
+        // This validates directory writability and guarantees the subsequent rename is same-volume.
+        if let Err(e) = copy_and_sync_file(&new_exe_src, &staged_new) {
+            let _ = fs::remove_file(&staged_new);
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(format!(
+                "暂存新版程序到安装目录失败（请确认目录可写或未被安全软件拦截）: {e}"
+            ));
+        }
+
+        // Clear NTFS Mark-of-the-Web alternate data stream on the staged file before swap.
+        let staged_motw = PathBuf::from(format!("{}:Zone.Identifier", staged_new.display()));
+        let _ = fs::remove_file(&staged_motw);
         let _ = fs::remove_dir_all(&stage_dir);
 
-        if let Err(e) = Command::new(&current_exe).spawn() {
+        let staged_len = fs::metadata(&staged_new).map(|m| m.len()).unwrap_or(0);
+        if staged_len != expected_len {
+            let _ = fs::remove_file(&staged_new);
+            return Err(format!(
+                "新版程序校验失败（预期 {expected_len} 字节，实际 {staged_len} 字节），可能被安全软件拦截，请将安装目录加入白名单后重试"
+            ));
+        }
+
+        // Step 1: Move running exe to PID-unique backup name (with retries for transient AV/OneDrive locks).
+        if let Err(e) = rename_with_retry(&current_exe, &old_exe, 10, Duration::from_millis(150)) {
+            let _ = fs::remove_file(&staged_new);
+            return Err(format!(
+                "暂存当前程序失败（请确认目录可写且未被同步盘/安全软件占用）: {e}"
+            ));
+        }
+
+        // Step 2: Atomically rename staged new binary into `current_exe`.
+        if let Err(e) = rename_with_retry(&staged_new, &current_exe, 10, Duration::from_millis(150)) {
+            let _ = rename_with_retry(&old_exe, &current_exe, 10, Duration::from_millis(150));
+            let _ = fs::remove_file(&staged_new);
+            return Err(format!("替换新版 JunimoBox.exe 失败（已回滚旧版本）: {e}"));
+        }
+
+        let current_motw = PathBuf::from(format!("{}:Zone.Identifier", current_exe.display()));
+        let _ = fs::remove_file(&current_motw);
+
+        // Verify the swapped executable is actually present & intact before launching.
+        let swapped_len = fs::metadata(&current_exe).map(|m| m.len()).unwrap_or(0);
+        if !current_exe.is_file() || swapped_len != expected_len {
             let _ = fs::remove_file(&current_exe);
-            let _ = fs::rename(&old_exe, &current_exe);
-            return Err(format!("启动新版 JunimoBox 失败（已回滚旧版本）: {e}"));
+            let _ = rename_with_retry(&old_exe, &current_exe, 10, Duration::from_millis(150));
+            return Err(
+                "新版 JunimoBox.exe 在写入后消失或被截断（通常由 Windows Defender / 杀毒软件误报隔离引起），已自动回滚旧版本。请将程序目录加入安全软件白名单后重试。"
+                    .into(),
+            );
+        }
+
+        // Step 3: Spawn detached new process with retry (Defender real-time scan may hold a brief lock).
+        let mut spawn_result = None;
+        let mut last_err = None;
+        for attempt in 0..6 {
+            match Command::new(&current_exe)
+                .current_dir(app_dir)
+                .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+                .spawn()
+            {
+                Ok(child) => {
+                    spawn_result = Some(child);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 5 {
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                }
+            }
+        }
+
+        let Some(mut child) = spawn_result else {
+            let err_msg = last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "未知错误".to_string());
+            let _ = fs::remove_file(&current_exe);
+            let _ = rename_with_retry(&old_exe, &current_exe, 10, Duration::from_millis(150));
+            return Err(format!(
+                "启动新版 JunimoBox 失败（已自动回滚旧版本）: {err_msg}"
+            ));
+        };
+
+        // Brief liveness & file-existence check before exiting so we can still roll back if
+        // AV immediately kills or quarantines the newly spawned binary.
+        thread::sleep(Duration::from_millis(250));
+        let vanished = !current_exe.is_file();
+        let immediate_crash = matches!(child.try_wait(), Ok(Some(status)) if !status.success());
+        if vanished || immediate_crash {
+            let _ = fs::remove_file(&current_exe);
+            let _ = rename_with_retry(&old_exe, &current_exe, 10, Duration::from_millis(150));
+            return Err(
+                "新版 JunimoBox 启动后立即退出或文件被移除（可能被安全软件拦截），已自动回滚旧版本。请将安装目录加入白名单或手动解压更新。"
+                    .into(),
+            );
         }
 
         std::process::exit(0);
@@ -690,17 +797,124 @@ fn shell_quote(p: &Path) -> String {
 }
 
 
-/// Removes the previous `.exe.old` left by an in-place Windows self-update.
+/// Removes previous `.exe.old`, `.old.<pid>.exe`, and `.new.<pid>.exe` leftovers from
+/// in-place Windows self-updates.
 pub fn cleanup_old_exe_backup() {
     #[cfg(target_os = "windows")]
     {
-        if let Ok(cur) = std::env::current_exe() {
-            let old = cur.with_extension("exe.old");
-            if old.is_file() {
-                let _ = fs::remove_file(&old);
+        if let Ok(raw) = std::env::current_exe() {
+            let cur = strip_windows_verbatim_prefix(&raw);
+            let legacy_old = cur.with_extension("exe.old");
+            if legacy_old.is_file() {
+                let _ = fs::remove_file(&legacy_old);
+            }
+            if let (Some(dir), Some(stem)) = (
+                cur.parent(),
+                cur.file_stem().and_then(|s| s.to_str()),
+            ) {
+                let old_prefix = format!("{}.old.", stem.to_ascii_lowercase());
+                let new_prefix = format!("{}.new.", stem.to_ascii_lowercase());
+                if let Ok(rd) = fs::read_dir(dir) {
+                    for ent in rd.flatten() {
+                        let path = ent.path();
+                        if !path.is_file() || path == cur {
+                            continue;
+                        }
+                        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                            let low = name.to_ascii_lowercase();
+                            if (low.starts_with(&old_prefix) || low.starts_with(&new_prefix))
+                                && low.ends_with(".exe")
+                            {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        if !rest.is_empty() {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if !rest.is_empty() {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_update_stage_paths(current_exe: &Path, pid: u32) -> (PathBuf, PathBuf) {
+    let parent = current_exe.parent().unwrap_or_else(|| Path::new("."));
+    let stem = current_exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("JunimoBox");
+    (
+        parent.join(format!("{stem}.new.{pid}.exe")),
+        parent.join(format!("{stem}.old.{pid}.exe")),
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn copy_and_sync_file(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut reader = fs::File::open(src).map_err(|e| format!("打开源文件失败: {e}"))?;
+    let mut writer = fs::File::create(dst).map_err(|e| format!("创建目标文件失败: {e}"))?;
+    std::io::copy(&mut reader, &mut writer).map_err(|e| format!("复制文件失败: {e}"))?;
+    writer.sync_all().map_err(|e| format!("刷新磁盘缓存失败: {e}"))?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn rename_with_retry(
+    from: &Path,
+    to: &Path,
+    attempts: usize,
+    delay: std::time::Duration,
+) -> Result<(), String> {
+    let mut last_err = None;
+    for i in 0..attempts.max(1) {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if i + 1 < attempts {
+                    thread::sleep(delay);
+                }
+            }
+        }
+    }
+    Err(last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "重命名失败".to_string()))
+}
+
+#[cfg(target_os = "windows")]
+fn find_any_exe(dir: &Path) -> Option<PathBuf> {
+    let rd = fs::read_dir(dir).ok()?;
+    for ent in rd.flatten() {
+        let path = ent.path();
+        if path.is_dir() {
+            if let Some(found) = find_any_exe(&path) {
+                return Some(found);
+            }
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        {
+            return Some(path);
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -782,5 +996,26 @@ mod tests {
         assert!(is_remote_release_newer("4.2.0-preview.9", "v4.2.0-preview.10", true));
         assert!(!is_remote_release_newer("4.2.0-preview.10", "v4.2.0-preview.9", true));
         assert!(!is_remote_release_newer("4.2.0", "v4.2.0-preview.1", true));
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes_and_builds_unique_stage_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\Test\JunimoBox.exe")),
+            PathBuf::from(r"C:\Users\Test\JunimoBox.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\JunimoBox.exe")),
+            PathBuf::from(r"\\server\share\JunimoBox.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"C:\Apps\JunimoBox.exe")),
+            PathBuf::from(r"C:\Apps\JunimoBox.exe")
+        );
+
+        let (staged_new, old_backup) =
+            windows_update_stage_paths(Path::new("/apps/JunimoBox.exe"), 4242);
+        assert_eq!(staged_new, PathBuf::from("/apps/JunimoBox.new.4242.exe"));
+        assert_eq!(old_backup, PathBuf::from("/apps/JunimoBox.old.4242.exe"));
     }
 }
