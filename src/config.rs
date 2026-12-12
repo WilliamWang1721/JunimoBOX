@@ -269,7 +269,8 @@ pub struct AppConfig {
     pub wiki_lang: String,
     #[serde(default = "default_true", alias = "enable_vfs_beta")]
     pub enable_vfs: bool,
-    #[serde(default = "default_true")]
+    /// Opt-in: the Companion Mod (local 127.0.0.1 gateway inside the game) is only installed after the user enables it.
+    #[serde(default)]
     pub enable_companion_mod: bool,
     #[serde(default = "default_true")]
     pub companion_ingame_hud: bool,
@@ -328,7 +329,8 @@ pub struct AppConfig {
     pub wiki_custom_sources: Vec<CustomWikiSource>,
     #[serde(default = "default_true")]
     pub wiki_webview_fallback: bool,
-    #[serde(default = "default_true")]
+    /// Opt-in: in-game Live Photo capture is only active after the user enables it.
+    #[serde(default)]
     pub enable_companion_live_photo: bool,
     #[serde(default = "default_live_photo_hotkey")]
     pub live_photo_hotkey: String,
@@ -551,6 +553,7 @@ impl AppConfig {
         let path = Self::config_path();
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = atomic_write(&path, json);
+            restrict_to_owner(&path);
         }
     }
 
@@ -718,6 +721,16 @@ mod tests {
 }
 
 /// Crash-safe atomic file write (write to sibling temp file, fsync, then rename).
+/// config.json holds the Nexus API key and the optional WebDAV password: keep it owner-only on Unix.
+#[cfg(unix)]
+fn restrict_to_owner(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_to_owner(_path: &std::path::Path) {}
+
 pub fn atomic_write(path: &std::path::Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
@@ -800,5 +813,23 @@ mod atomic_write_tests {
         let entries: Vec<_> = fs::read_dir(&base).unwrap().flatten().collect();
         assert_eq!(entries.len(), 1);
         let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod opt_in_defaults_tests {
+    use super::*;
+
+    /// SECURITY.md promises that networked / injected components are off until the user enables them.
+    #[test]
+    fn fresh_config_keeps_sensitive_components_opt_in() {
+        let cfg: AppConfig = serde_json::from_str("{}").expect("empty config parses");
+        assert!(!cfg.enable_companion_mod, "Companion Mod must be opt-in");
+        assert!(!cfg.enable_companion_live_photo, "Companion Live Photo must be opt-in");
+        assert!(!cfg.god_mode_enabled, "god mode must be opt-in");
+        assert!(!cfg.enable_debug_mode, "debug mode must be opt-in");
+        assert!(!cfg.auto_translate_zh, "online translation must be opt-in");
+        assert!(cfg.nexus_api_key.is_empty());
+        assert!(cfg.cloud_sync.password.is_empty());
     }
 }

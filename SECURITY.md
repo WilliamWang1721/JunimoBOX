@@ -1,0 +1,112 @@
+# Security & Audit Guide / 安全审计导览
+
+JunimoBOX is a Stardew Valley mod manager (~76k lines of Rust, plus a C# companion mod and a small Go helper). Nobody reads that much code, so this page is an **audit index**: where the network egress is, what listens locally, where secrets live, and what is off by default. A Rust/C# developer can spot-check every claim below in about 5 minutes with the commands at the end.
+
+本页是一张**审计索引**：网络出口在哪、本地监听什么、凭证存在哪、什么默认关闭。每条声明都可以用文末的命令在 5 分钟内抽查。
+
+> Everything here is checked against the source at the time of writing. CI fails if a new outbound host appears in `src/` without being listed here (`scripts/audit_security_md.py`), and a unit test pins the opt-in defaults (`config::opt_in_defaults_tests`).
+
+## 1. Verify your download / 校验下载
+
+Release files are built by GitHub Actions from this repository and carry a GitHub-signed build provenance attestation. Each release also ships `SHA256SUMS.txt`, and the Nexus page uses the same files.
+
+```
+gh attestation verify <file> --repo WilliamWang1721/JunimoBOX
+scripts/verify_release.sh <tag> <file>...     # sha256 vs. the release + attestation
+```
+
+## 2. No telemetry / 不收集遥测
+
+There is no analytics, crash-reporting, or usage-tracking code, and no account system. `Cargo.toml` has no telemetry dependency; the only HTTP client is `ureq` (plus a `curl` child process for user-configured WebDAV sync). Every outbound request is in the table below. Search for `telemetry|analytics|sentry` in `src/`: the hits are local CPU/RAM readouts and the name of the companion mod's local game-state snapshots.
+
+## 3. Network egress index / 网络出口索引
+
+All HTTP goes through `ureq` in these files. Hosts are literals in the source unless noted. "Trigger" says what causes the request.
+
+| File | Hosts | What is sent / received | Trigger |
+|---|---|---|---|
+| `src/nexus.rs` | `api.nexusmods.com`, `www.nexusmods.com`, `api.github.com` | Your Nexus API key (header) to validate / list files / get download links; GitHub "latest release" lookups for mods that distribute on GitHub. Download URLs come from the Nexus API or a link you paste. | You use Nexus features / paste a link |
+| `src/nexus_thumbs.rs` | `api.nexusmods.com`, `www.nexusmods.com` (+ image CDN URLs returned by Nexus) | Mod IDs of the first mods in your library, to fetch thumbnails | Automatic after the library loads when a Nexus ID is known |
+| `src/collections.rs` | `api.nexusmods.com`, `next.nexusmods.com`, `www.nexusmods.com` | Collection GraphQL / file lists | You open or import a collection |
+| `src/self_update.rs` | `api.github.com`; downloads **only** from `https://github.com/` (other hosts are rejected) | App release metadata; installer asset. When GitHub reports a SHA-256 for the asset it is compared before install | Startup check if "auto check updates" is on (default on), or you click update |
+| `src/smapi.rs` | `api.github.com` (Pathoschild/SMAPI latest release) | SMAPI release metadata and installer | Startup, or you click install |
+| `src/updates.rs` | `smapi.io` | The same batch query SMAPI itself makes: your mods' unique IDs and installed versions (+ game/SMAPI version) to get update info | Startup and on reload / "check updates" |
+| `src/compat_db.rs` | `raw.githubusercontent.com` | Downloads the public SMAPI compatibility list; nothing about you is sent | Every `compat_sync_interval_hours` (default 24h; 0 disables) |
+| `src/smapi_log.rs`, `src/smapi_shortlink.rs` | `smapi.io` (`www.smapi.io` links are normalised to it) | Downloads a `smapi.io/log/<id>` log you ask to open. JunimoBOX never uploads logs | You open a smapi.io log link |
+| `src/wiki.rs`, `src/wiki_webview.rs` | `stardewvalleywiki.com`, `zh.stardewvalleywiki.com`, `stardewvalley.fandom.com`, `stardew-valley-expanded.fandom.com`, `ridgeside.fandom.com`, `stardewmodding.wiki.gg`, `wiki.biligame.com`, `patchwiki.biligame.com` and wikis you add yourself | Page / image requests. Image hosts are checked against this allow-list (`is_allowed_wiki_image_url`, with tests for look-alike domains). Optional proxy URL setting | You browse the wiki tab |
+| `src/translate.rs` | `translate.googleapis.com`, `api-edge.cognitive.microsofttranslator.com`, `edge.microsoft.com` | Wiki text to translate. Off by default (`auto_translate_zh`) | You enable online translation |
+| `src/cloud_sync.rs` | A WebDAV/FTP/SMB target **you** configure (e.g. `dav.jianguoyun.com`); iCloud/OneDrive/Drive modes only copy into the local sync folder | Save / mod / config archives via a `curl` child process; credentials go through `curl -K -` on stdin, not argv | You press sync |
+| `src/p2p.rs` | `stun.l.google.com:19302`, `stun.cloudflare.com:3478` (UDP) and the peer you connect to | STUN binding requests to learn your public address; encrypted peer traffic | Only when you start a co-op session in STUN/P2P mode |
+| `src/tailscale.rs`, `tsnet_helper/` | Tailscale's control plane / peers, handled by the Tailscale client | Tailscale login and tunnel traffic. Uses the system Tailscale CLI or the embedded `tsnet` sidecar (BSD-3-Clause `tailscale.com/tsnet`) | Only when you pick the Tailscale transport and sign in |
+
+Not network egress, but listed so nothing is a surprise: `src/live_photo.rs` and `src/fomod.rs` mention `ns.adobe.com` / `www.w3.org` only as XML namespace strings.
+
+## 4. Local listeners / 本地监听
+
+| Port | Owner | Bound to | Purpose | When |
+|---|---|---|---|---|
+| `24649` (TCP) | Companion Mod (`companion_mod/ModEntry.cs`, `HttpListener`) | `127.0.0.1` only | Game state, commands and screenshots between the game and JunimoBOX | Only while the game runs **and** the Companion Mod is installed |
+| ephemeral (TCP) | `src/companion.rs` | `127.0.0.1:0` | Receives state pushes from the companion mod. The mod only accepts a loopback push URL (`invalid loopback pushUrl` check). Opened by the companion client at app start; unreachable from the network | While JunimoBOX runs |
+| ephemeral (TCP) | `src/theme_bridge.rs` | `127.0.0.1:0` | Local theme editor bridge. Origin check rejects look-alikes such as `127.0.0.1.evil.com` (unit-tested) | While a web theme / theme editor bridge is running (started on demand) |
+| ephemeral (TCP) | `src/wiki_webview.rs` | `127.0.0.1` | Chromium remote-debugging port for the embedded wiki view | While the wiki webview is open |
+| `24648` (UDP) | `src/p2p.rs` (`LanRoomScanner`) | `0.0.0.0` | Listens for LAN room beacons so the Co-op page can list nearby rooms. The socket is opened only while the Co-op page is shown and closed when you leave it | Co-op page visible |
+| UDP ephemeral | `src/p2p.rs` | `0.0.0.0` | LAN / P2P co-op endpoint. Payloads use X25519 + ChaCha20-Poly1305 (`src/coop_crypto.rs`) | Only during a co-op session you started |
+| `24643` (UDP) | `src/p2p.rs` | `127.0.0.1` | Local proxy port the game joins on the guest side | Only during a co-op session |
+
+So the only non-loopback listeners are the two UDP rows above, and both exist only while the Co-op page is open / a co-op session is running. Everything else is bound to `127.0.0.1`.
+
+## 5. Opt-in components / 默认关闭的高敏组件
+
+Pinned by the unit test `config::opt_in_defaults_tests`.
+
+| Component | Default | How it is enabled |
+|---|---|---|
+| Companion Mod (injected into the game's Mods folder, local gateway) | **Off** | The helper switch in onboarding, or the Companion toggle in settings |
+| Companion Live Photo | **Off** | Settings, after the companion is on |
+| God mode / live editor | **Off** | Settings |
+| Debug mode | **Off** | Settings |
+| Online translation (sends wiki text to Google/Microsoft) | **Off** | Settings |
+| P2P / LAN co-op, Tailscale / tsnet | Not started | You start a session on the Co-op page |
+| Cloud sync (WebDAV etc.) | Runs only on button press | You configure a target and press sync |
+
+Default-on, read-only metadata calls (disclosed in §3): app update check (toggle: "check updates on launch"), SMAPI release check, batch mod update query to `smapi.io`, compatibility list sync (interval setting), Nexus thumbnails when an API key / Nexus ID is present.
+
+A no-co-op, no-companion "Core/Lite" build (compile-time feature flags) is a good idea but not shipped yet; until then every component above can be left unused.
+
+## 6. Where secrets live / 凭证存放位置
+
+| Secret | Location | Notes |
+|---|---|---|
+| Nexus API key | `config.json` in the app data dir (`AppConfig::data_root_dir()`, `src/config.rs`), plain text | Written with owner-only permissions (0600) on macOS/Linux. Sent only to the Nexus hosts in §3 |
+| WebDAV username / password | Same `config.json` | Passed to `curl` over stdin (`-K -`), never on the command line |
+| Tailscale login state | `tsnet_state/` in the app data dir (embedded sidecar) or the system Tailscale client | Managed by Tailscale code |
+| Co-op session keys | Memory, per session (`src/coop_crypto.rs`) | Not written to disk |
+
+There is no OS keychain integration yet; the app data dir should be treated as sensitive. Portable mode keeps everything beside the executable.
+
+## 7. Spot-check recipes / 5 分钟抽查
+
+```bash
+# every URL literal outside tests (compare against §3)
+grep -rnoE 'https?://[A-Za-z0-9._-]+' src | grep -v -E 'example|evil|localhost|127\.0\.0\.1|w3\.org|ns\.(adobe|google)'
+
+# every network client / socket
+grep -rnE 'ureq::|TcpListener::bind|UdpSocket::bind|TcpStream::connect|Command::new\("curl"' src
+
+# every process spawn
+grep -rn 'Command::new' src
+
+# the companion's listener (must be 127.0.0.1)
+grep -n 'Prefixes.Add\|GatewayPort' companion_mod/ModEntry.cs
+
+# secrets
+grep -rn 'nexus_api_key\|cloud_sync.password' src
+```
+
+Updater trust boundary: `src/self_update.rs` (host check `https://github.com/`, SHA-256 comparison). VFS / archive extraction path safety: `src/vfs.rs`, `src/mods.rs`, `src/xnb.rs`. Local protocol hardening: `src/coop_crypto.rs`, `src/theme_bridge.rs`.
+
+If you review any of this and want to say so publicly, a short "I checked network + injection layer, it is clean" note on the Nexus page or the GitHub issue tracker is very welcome; so are corrections.
+
+## 8. Reporting a vulnerability / 漏洞报告
+
+Please use GitHub's private vulnerability reporting on this repository (Security → Report a vulnerability) rather than a public issue. Include the version, platform, and reproduction steps. Reports are acknowledged as soon as possible; fixes ship in the next release and are credited if you wish.

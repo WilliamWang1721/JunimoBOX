@@ -464,19 +464,34 @@ pub struct LanRoomScanner {
 }
 
 impl LanRoomScanner {
+    /// Creates an idle scanner: no socket is opened until the Co-op page calls `poll()`.
     pub fn new() -> Self {
-        let sock = UdpSocket::bind(("0.0.0.0", LAN_DISCOVERY_PORT)).ok();
-        if let Some(s) = &sock {
-            let _ = s.set_nonblocking(true);
-            let _ = s.set_broadcast(true);
-        }
         Self {
-            sock,
+            sock: None,
             rooms: HashMap::new(),
         }
     }
 
+    /// Opens the LAN discovery socket on first use (only while the Co-op page is shown).
+    fn ensure_socket(&mut self) {
+        if self.sock.is_some() {
+            return;
+        }
+        if let Ok(s) = UdpSocket::bind(("0.0.0.0", LAN_DISCOVERY_PORT)) {
+            let _ = s.set_nonblocking(true);
+            let _ = s.set_broadcast(true);
+            self.sock = Some(s);
+        }
+    }
+
+    /// Closes the discovery socket so nothing listens on the LAN while Co-op is not in use.
+    pub fn stop(&mut self) {
+        self.sock = None;
+        self.rooms.clear();
+    }
+
     pub fn poll(&mut self) {
+        self.ensure_socket();
         if let Some(s) = &self.sock {
             let mut buf = [0u8; 2048];
             while let Ok((n, _from)) = s.recv_from(&mut buf) {

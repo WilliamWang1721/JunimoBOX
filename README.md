@@ -6,6 +6,8 @@
 
 **为《星露谷物语》打造的跨平台像素风全能 Mod 管理器、实时农场看板与加密联机助手**
 
+🔒 [安全审计导览 / Security & Audit Guide](SECURITY.md) — 网络出口、本地监听端口、凭证位置、默认关闭的组件，5 分钟可抽查。
+
 [![GitHub Release](https://img.shields.io/github/v/release/WilliamWang1721/JunimoBox?include_prereleases&style=for-the-badge&color=4C9E34&label=Release)](https://github.com/WilliamWang1721/JunimoBox/releases)
 [![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon%20DMG-5C3A21?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/WilliamWang1721/JunimoBox/releases)
 [![Windows x64](https://img.shields.io/badge/Windows-x64%20Portable%20ZIP-2B6CB0?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/WilliamWang1721/JunimoBox/releases)

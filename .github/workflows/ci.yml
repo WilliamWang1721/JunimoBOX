@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   i18n:
-    name: i18n coverage (new strings must be fully translated)
+    name: i18n coverage & SECURITY.md index
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -38,6 +38,8 @@ jobs:
           fi
           echo "range=${RANGE}" >> "$GITHUB_OUTPUT"
           echo "i18n change range: '${RANGE}' (empty = static audit only)"
+      - name: SECURITY.md audit index is current (every outbound host documented)
+        run: python3 scripts/audit_security_md.py
       - name: i18n audit
         env:
           RANGE: ${{ steps.range.outputs.range }}

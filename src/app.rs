@@ -2612,6 +2612,9 @@ impl JunimoApp {
             }
         }
 
+        if self.view != ActiveView::P2p {
+            self.coop_lan_scanner.stop();
+        }
         if self.view == ActiveView::P2p {
             self.coop_lan_scanner.poll();
             if self.tailscale.poll() {
