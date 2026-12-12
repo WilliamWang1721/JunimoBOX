@@ -35,6 +35,17 @@ impl JunimoApp {
             self.set_status("请先点击「Tailscale 登录 (Sign In)」获取 100.x.y.z 组网地址", true);
             return;
         }
+        let embedded = if self.coop_transport == CoopTransportMode::Tailscale
+            && self.tailscale.snapshot.backend == TailscaleBackend::EmbeddedTsnet
+        {
+            let Some(pipe) = self.tailscale.game_pipe() else {
+                self.set_status("Refresh Tailscale before opening the room.", true);
+                return;
+            };
+            Some(pipe)
+        } else {
+            None
+        };
         let local_mods = self.build_local_peer_mods();
         self.local_peer_mods_cache = Some(local_mods.clone());
         let session_mode = match self.coop_session_mode {
@@ -66,6 +77,7 @@ impl JunimoApp {
             smapi_version: smapi_ver,
             game_version: "1.6".into(),
             tailscale_ip: self.tailscale.snapshot.self_ip,
+            embedded,
             encrypt_traffic: self.coop_encrypt_traffic,
             local_mods,
         }));

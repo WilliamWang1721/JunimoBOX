@@ -184,6 +184,7 @@ pub struct CoopStartConfig {
     pub smapi_version: String,
     pub game_version: String,
     pub tailscale_ip: Option<Ipv4Addr>,
+    pub embedded: Option<crate::tailscale::PacketPipe>,
     pub encrypt_traffic: bool,
     pub local_mods: Vec<PeerModSummary>,
 }
@@ -1108,12 +1109,33 @@ fn evaluate_mods_check(local: &[PeerModSummary], remote: &[PeerModSummary], dige
     }
 }
 
-fn run_coop_worker(
-    cfg: CoopStartConfig,
-    tx: mpsc::Sender<P2pEvent>,
-    cmd_rx: Receiver<P2pCommand>,
-    stop: Arc<AtomicBool>,
-) -> Result<(), String> {
+enum GameSocket {
+    System(UdpSocket),
+    Embedded(crate::tailscale::GamePackets),
+}
+
+impl GameSocket {
+    fn send_to(&self, data: &[u8], addr: SocketAddr) -> std::io::Result<()> {
+        match self {
+            Self::System(sock) => sock.send_to(data, addr).map(|_| ()),
+            Self::Embedded(sock) => sock.send(data, addr),
+        }
+    }
+
+    fn receive(&self, buf: &mut [u8]) -> Result<Option<(usize, SocketAddr)>, String> {
+        match self {
+            Self::System(sock) => Ok(sock.recv_from(buf).ok()),
+            Self::Embedded(sock) => sock.receive(buf),
+        }
+    }
+}
+
+fn bind_session(cfg: &CoopStartConfig, tx: &mpsc::Sender<P2pEvent>) -> Result<(GameSocket, SocketAddr, NatType), String> {
+    if let Some(pipe) = &cfg.embedded {
+        let ip = cfg.tailscale_ip.ok_or("Missing Tailscale address")?;
+        let (sock, addr) = pipe.bind(ip)?;
+        return Ok((GameSocket::Embedded(sock), addr, NatType::TailscaleMesh));
+    }
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("绑定本地 UDP 端口失败: {e}"))?;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(10)));
     let bound_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
@@ -1157,6 +1179,17 @@ fn run_coop_worker(
             }
         }
     };
+
+    Ok((GameSocket::System(sock), share_addr, nat_type))
+}
+
+fn run_coop_worker(
+    cfg: CoopStartConfig,
+    tx: mpsc::Sender<P2pEvent>,
+    cmd_rx: Receiver<P2pCommand>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let (sock, share_addr, nat_type) = bind_session(&cfg, &tx)?;
 
     // Guest binds local Stardew proxy port 127.0.0.1:24643; Host uses per-peer loopback sockets
     let guest_local_sock = if cfg.role == P2pRole::Guest {
@@ -1503,7 +1536,7 @@ fn run_coop_worker(
         }
 
         // 4. Receive UDP packets from remote peers
-        if let Ok((n, from)) = sock.recv_from(&mut buf) {
+        if let Some((n, from)) = sock.receive(&mut buf)? {
             if n >= 4 {
                 // On Host side (LAN or Tailscale), auto-accept incoming connections without needing manual peer code entry!
                 if is_host

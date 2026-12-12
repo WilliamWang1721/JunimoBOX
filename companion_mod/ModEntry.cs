@@ -1515,6 +1515,8 @@ namespace JunimoBox.Companion
         private void ApplyGodEditOnMainThread(GodEditRequest req)
         {
             if (!Context.IsWorldReady || Game1.player is null) return;
+            // The farm can change between queuing the edit and the next game tick.
+            if (req.SaveFolder is not null && req.SaveFolder != Constants.SaveFolderName) return;
             var p = Game1.player;
 
             if (req.Money.HasValue)
@@ -1771,6 +1773,11 @@ namespace JunimoBox.Companion
                     if (req is null)
                     {
                         WriteJson(ctx.Response, 400, new { ok = false, error = "invalid payload" });
+                        return;
+                    }
+                    if (req.SaveFolder is not null && req.SaveFolder != Constants.SaveFolderName)
+                    {
+                        WriteJson(ctx.Response, 409, new { ok = false, error = "The active save changed." });
                         return;
                     }
                     _mainThreadQueue.Enqueue(() => ApplyGodEditOnMainThread(req));
@@ -2521,6 +2528,7 @@ namespace JunimoBox.Companion
 
     internal sealed class GodEditRequest
     {
+        public string? SaveFolder { get; set; }
         public int? Money { get; set; }
         public int? MoneyDelta { get; set; }
         public long? TotalMoneyEarned { get; set; }

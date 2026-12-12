@@ -449,6 +449,8 @@ pub struct RawGodModeAudit {
 #[serde(rename_all = "camelCase")]
 pub struct GodEditPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_folder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub money: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub money_delta: Option<i64>,
@@ -2463,7 +2465,11 @@ impl CompanionGatewayClient {
         let _ = self.req_tx.send(GatewayRequest::TestConnection);
     }
 
-    pub fn send_god_edit(&self, payload: GodEditPayload) {
+    pub fn send_god_edit(&self, mut payload: GodEditPayload) {
+        let Some(state) = self.live_state.as_ref().filter(|s| self.connected && s.is_loaded && !s.save_folder.is_empty()) else {
+            return;
+        };
+        payload.save_folder = Some(state.save_folder.clone());
         let _ = self.req_tx.send(GatewayRequest::ApplyGodEdit(Box::new(payload)));
     }
 

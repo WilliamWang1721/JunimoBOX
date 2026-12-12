@@ -7,10 +7,12 @@
 
 use crate::config::AppConfig;
 use serde::Deserialize;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
+mod packets;
+pub use packets::{GamePackets, PacketPipe};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -89,12 +91,12 @@ enum TsEvent {
 
 struct EmbeddedProcess {
     child: Child,
-    stdin: ChildStdin,
+    pipe: PacketPipe,
 }
 
 impl Drop for EmbeddedProcess {
     fn drop(&mut self) {
-        let _ = writeln!(self.stdin, r#"{{"cmd":"quit"}}"#);
+        let _ = self.pipe.write(serde_json::json!({"cmd":"quit"}));
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -192,8 +194,7 @@ impl TailscaleManager {
             TailscaleBackend::EmbeddedTsnet => {
                 if self.ensure_embedded_started().is_ok() {
                     if let Some(proc) = &mut self.embedded {
-                        let _ = writeln!(proc.stdin, r#"{{"cmd":"status"}}"#);
-                        let _ = proc.stdin.flush();
+                        let _ = proc.pipe.write(serde_json::json!({"cmd":"status"}));
                     }
                 }
             }
@@ -234,8 +235,7 @@ impl TailscaleManager {
                     return;
                 }
                 if let Some(proc) = &mut self.embedded {
-                    let _ = writeln!(proc.stdin, r#"{{"cmd":"login"}}"#);
-                    let _ = proc.stdin.flush();
+                    let _ = proc.pipe.write(serde_json::json!({"cmd":"login"}));
                 }
             }
             TailscaleBackend::SystemCli => {
@@ -257,8 +257,7 @@ impl TailscaleManager {
         match self.snapshot.backend {
             TailscaleBackend::EmbeddedTsnet => {
                 if let Some(proc) = &mut self.embedded {
-                    let _ = writeln!(proc.stdin, r#"{{"cmd":"logout"}}"#);
-                    let _ = proc.stdin.flush();
+                    let _ = proc.pipe.write(serde_json::json!({"cmd":"logout"}));
                 }
                 self.busy = false;
             }
@@ -284,6 +283,10 @@ impl TailscaleManager {
                 self.busy = false;
             }
         }
+    }
+
+    pub fn game_pipe(&self) -> Option<PacketPipe> {
+        self.embedded.as_ref().map(|p| p.pipe.clone())
     }
 
     fn ensure_embedded_started(&mut self) -> Result<(), String> {
@@ -316,12 +319,15 @@ impl TailscaleManager {
             .ok_or_else(|| "无法接管 tsnet 标准输出".to_string())?;
 
         let tx = self.tx.clone();
+        let pipe = PacketPipe::new(stdin);
+        let packets = pipe.clone();
         thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
                     let ev = val.get("event").and_then(|v| v.as_str()).unwrap_or("");
                     match ev {
+                        "bound" | "packet" | "ended" => packets.dispatch(val),
                         "auth_url" => {
                             if let Some(u) = val.get("url").and_then(|v| v.as_str()) {
                                 let _ = tx.send(TsEvent::AuthUrl(u.to_string()));
@@ -373,9 +379,10 @@ impl TailscaleManager {
                     }
                 }
             }
+            packets.disconnect();
         });
 
-        self.embedded = Some(EmbeddedProcess { child, stdin });
+        self.embedded = Some(EmbeddedProcess { child, pipe });
         Ok(())
     }
 }

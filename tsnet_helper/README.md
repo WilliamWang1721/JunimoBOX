@@ -9,7 +9,7 @@ CGO_ENABLED=0 go build -mod=readonly -trimpath -o ../dist/junimobox-tsnet .
 ```
 
 The lock files are maintained with `go mod tidy`; ordinary package builds
-must not change them. The current sidecar exposes login, status, and logout.
+must not change them. The development sidecar handles login and status and carries game datagrams through a session-specific tsnet packet socket.
 Production packages leave it out by default so it does not shadow the system
 Tailscale backend. For isolated development Linux/macOS packages only, use
 `INCLUDE_EXPERIMENTAL_TSNET=1`. A build or `-help` smoke test does not establish that two clients can pass

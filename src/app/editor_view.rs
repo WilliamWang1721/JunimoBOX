@@ -184,7 +184,7 @@ impl JunimoApp {
                                     fields.money = (fields.money + delta).clamp(0, 999_999_999);
                                     if is_live {
                                         quick_live_payload = Some(GodEditPayload {
-                                            money: Some(fields.money),
+                                            money_delta: Some(delta),
                                             ..Default::default()
                                         });
                                     }

@@ -938,6 +938,7 @@ impl JunimoApp {
                             }
                         }
                         if self.live_god_synced_save.as_deref() != Some(state.save_folder.as_str()) {
+                            self.pending_backpack_shrink = None;
                             self.sync_god_fields_from_live(&state);
                             self.live_god_synced_save = Some(state.save_folder.clone());
                         }
@@ -960,14 +961,18 @@ impl JunimoApp {
                                     .send_hud_notify(format!("JunimoBox: {} — {}", ev.title, ev.body), ev.urgent);
                             }
                         }
-                    } else {
-                        self.live_god_synced_save = None;
+                    } else if self.live_god_synced_save.take().is_some() {
+                        self.god_fields = None;
+                        self.pending_backpack_shrink = None;
                     }
                     ctx.request_repaint();
                 }
                 CompanionEvent::Disconnected => {
                     self.gmcm_connected = false;
-                    self.live_god_synced_save = None;
+                    if self.live_god_synced_save.take().is_some() {
+                        self.god_fields = None;
+                        self.pending_backpack_shrink = None;
+                    }
                     self.notifications.reset();
                 }
                 CompanionEvent::HandshakeDone(hs) => {

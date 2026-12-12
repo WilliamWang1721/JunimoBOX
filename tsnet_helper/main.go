@@ -3,7 +3,8 @@
 // zero root privileges, zero TUN driver / Network Extension required.
 //
 // Build (optional):
-//   cd tsnet_helper && go build -mod=readonly -trimpath -ldflags="-s -w" -o ../dist/junimobox-tsnet .
+//
+//	cd tsnet_helper && go build -mod=readonly -trimpath -ldflags="-s -w" -o ../dist/junimobox-tsnet .
 package main
 
 import (
@@ -12,6 +13,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -21,7 +23,10 @@ import (
 )
 
 type cmdMsg struct {
-	Cmd string `json:"cmd"`
+	Cmd     string `json:"cmd"`
+	Session uint64 `json:"session"`
+	Addr    string `json:"addr"`
+	Data    []byte `json:"data"`
 }
 
 type peerInfo struct {
@@ -114,13 +119,36 @@ func main() {
 		})
 	}
 
+	var game gameSocket
+	defer game.close()
 	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 4096), 128*1024)
 	for scanner.Scan() {
 		var m cmdMsg
 		if err := json.Unmarshal(scanner.Bytes(), &m); err != nil {
 			continue
 		}
 		switch m.Cmd {
+		case "bind":
+			ip, _ := srv.TailscaleIPs()
+			if !ip.Is4() || ip.String() != m.Addr {
+				emit(packetEvent{Event: "ended", Session: m.Session, Message: "Tailscale address changed; refresh status"})
+				continue
+			}
+			conn, err := srv.ListenPacket("udp4", net.JoinHostPort(ip.String(), "0"))
+			if err != nil {
+				emit(packetEvent{Event: "ended", Session: m.Session, Message: err.Error()})
+				continue
+			}
+			game.bind(m.Session, conn, func(ev packetEvent) { emit(ev) })
+		case "packet":
+			if err := game.write(m); err != nil {
+				emit(map[string]any{"event": "error", "message": err.Error()})
+			}
+		case "unbind":
+			if m.Session == game.id {
+				game.close()
+			}
 		case "status":
 			if err := srv.Start(); err != nil {
 				emit(map[string]any{"event": "error", "message": err.Error()})
@@ -164,6 +192,7 @@ func main() {
 				}
 			}(lctx)
 		case "logout":
+			game.close()
 			if lc, err := srv.LocalClient(); err == nil {
 				_ = lc.Logout(ctx)
 			}
