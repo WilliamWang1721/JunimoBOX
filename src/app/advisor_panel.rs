@@ -13,7 +13,7 @@ use crate::shopping_list::{
     AcquireMethod, ShoppingGroupBy, ShoppingItem, ShoppingListState,
 };
 use crate::theme::{
-    pixel_badge, pixel_bold_label, pixel_button, pixel_checkbox, pixel_chip_button,
+    pixel_badge, pixel_bold_label, pixel_checkbox, pixel_chip_button,
     pixel_progress_bar, pixel_search_box, stardew_card, stardew_panel, toggle_switch,
     PixelBtnStyle, BERRY_SOFT, BERRY_WARN, GOLD_COIN, GOLD_LO, HONEY_SOFT, INK_MUTED, INK_PRIMARY,
     JUNIMO_GREEN, JUNIMO_SOFT, PARCHMENT_BG, PARCHMENT_CARD, PARCHMENT_DIM, WOOD_MID, WOOD_OUTLINE,
@@ -165,7 +165,7 @@ pub fn render_right_now_panel(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             ui.label(
-                RichText::new(format!("日期: 第 {} 日", state.day_of_month))
+                RichText::new(if crate::i18n::active_lang().is_chinese() { format!("日期: 第 {} 日", state.day_of_month) } else { format!("Day: {}", state.day_of_month) })
                     .size(12.5)
                     .color(INK_PRIMARY),
             );
@@ -176,7 +176,7 @@ pub fn render_right_now_panel(
 
             ui.add_space(8.0);
             ui.label(
-                RichText::new(format!("时间: {}", format_game_time(state.time_of_day)))
+                RichText::new(if crate::i18n::active_lang().is_chinese() { format!("时间: {}", format_game_time(state.time_of_day)) } else { format!("Time: {}", format_game_time(state.time_of_day)) })
                     .size(12.5)
                     .color(INK_PRIMARY),
             );
@@ -220,9 +220,9 @@ pub fn render_right_now_panel(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if state.right_now_sub_tab == 0 {
-            pixel_badge(ui, &format!("当前可钓 {} 种鱼类", fish_rows.len()), JUNIMO_SOFT, JUNIMO_GREEN);
+            pixel_badge(ui, &if crate::i18n::active_lang().is_chinese() { format!("当前可钓 {} 种鱼类", fish_rows.len()) } else { format!("{} fish catchable now", fish_rows.len()) }, JUNIMO_SOFT, JUNIMO_GREEN);
         } else {
-            pixel_badge(ui, &format!("本季可种 {} 种作物", plantable_crops), JUNIMO_SOFT, JUNIMO_GREEN);
+            pixel_badge(ui, &if crate::i18n::active_lang().is_chinese() { format!("本季可种 {} 种作物", plantable_crops) } else { format!("{} crops plantable", plantable_crops) }, JUNIMO_SOFT, JUNIMO_GREEN);
         }
     });
 
@@ -308,7 +308,7 @@ fn render_fish_subtab(
                             let label = row
                                 .fish
                                 .bundle_zh
-                                .map(|b| format!("献祭: {b}"))
+                                .map(|b| if crate::i18n::active_lang().is_chinese() { format!("献祭: {b}") } else { format!("Bundle: {b}") })
                                 .unwrap_or_else(|| "献祭急需".to_string());
                             pixel_badge(ui, &label, HONEY_SOFT, GOLD_LO);
                         }
@@ -324,14 +324,25 @@ fn render_fish_subtab(
                     ui.add_space(3.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(format!(
-                                "地点: {}  ·  时间: {}-{}  ·  天气: {}  ·  难度: {}",
-                                row.fish.locations_zh,
-                                format_game_time(row.fish.time_start),
-                                format_game_time(row.fish.time_end),
-                                row.fish.weather.label_zh(),
-                                row.fish.difficulty
-                            ))
+                            RichText::new(if crate::i18n::active_lang().is_chinese() {
+                                format!(
+                                    "地点: {}  ·  时间: {}-{}  ·  天气: {}  ·  难度: {}",
+                                    row.fish.locations_zh,
+                                    format_game_time(row.fish.time_start),
+                                    format_game_time(row.fish.time_end),
+                                    row.fish.weather.label_zh(),
+                                    row.fish.difficulty
+                                )
+                            } else {
+                                format!(
+                                    "Location: {}  ·  Time: {}-{}  ·  Weather: {}  ·  Diff: {}",
+                                    row.fish.locations_zh,
+                                    format_game_time(row.fish.time_start),
+                                    format_game_time(row.fish.time_end),
+                                    row.fish.weather.label_zh(),
+                                    row.fish.difficulty
+                                )
+                            })
                             .size(12.0)
                             .color(INK_MUTED),
                         );
@@ -414,39 +425,52 @@ fn render_crop_countdown_subtab(
                         if row.harvests_possible > 0 {
                             pixel_badge(
                                 ui,
-                                &format!("今天种可收 {} 茬", row.harvests_possible),
+                                &if crate::i18n::active_lang().is_chinese() { format!("今天种可收 {} 茬", row.harvests_possible) } else { format!("{} harvest(s) if planted today", row.harvests_possible) },
                                 JUNIMO_SOFT,
                                 JUNIMO_GREEN,
                             );
                             let profit_lbl = if row.est_total_profit >= 0 {
-                                format!("单格净利 +{} G", row.est_total_profit)
+                                if crate::i18n::active_lang().is_chinese() { format!("单格净利 +{} G", row.est_total_profit) } else { format!("Net/tile +{}g", row.est_total_profit) }
                             } else {
-                                format!("单格净利 {} G", row.est_total_profit)
+                                if crate::i18n::active_lang().is_chinese() { format!("单格净利 {} G", row.est_total_profit) } else { format!("Net/tile {}g", row.est_total_profit) }
                             };
                             pixel_badge(ui, &profit_lbl, HONEY_SOFT, GOLD_LO);
                         }
                     });
                     ui.add_space(3.0);
                     let regrow_str = match row.regrow_days {
-                        Some(r) => format!("每 {r} 天再收"),
-                        None => "单次收获".to_string(),
+                        Some(r) => if crate::i18n::active_lang().is_chinese() { format!("每 {r} 天再收") } else { format!("Regrows every {r}d") },
+                        None => crate::i18n::localize_str("单次收获").into_owned(),
                     };
                     let cross_note = if row.multi_season_days_left > 28u32.saturating_sub(state.day_of_month) {
-                        format!("跨季剩余 {} 天", row.multi_season_days_left)
+                        if crate::i18n::active_lang().is_chinese() { format!("跨季剩余 {} 天", row.multi_season_days_left) } else { format!("{}d left across seasons", row.multi_season_days_left) }
                     } else {
-                        format!("本季剩余 {} 天", row.multi_season_days_left)
+                        if crate::i18n::active_lang().is_chinese() { format!("本季剩余 {} 天", row.multi_season_days_left) } else { format!("{}d left this season", row.multi_season_days_left) }
                     };
                     ui.label(
-                        RichText::new(format!(
-                            "成熟: {}天 (原{}天) · {} · 最晚播种日: 第{}日 · 种子 {}G / 基础售价 {}G · {}",
-                            row.effective_grow_days,
-                            row.base_grow_days,
-                            regrow_str,
-                            row.last_plant_day,
-                            row.seed_cost,
-                            row.sell_price,
-                            cross_note
-                        ))
+                        RichText::new(if crate::i18n::active_lang().is_chinese() {
+                            format!(
+                                "成熟: {}天 (原{}天) · {} · 最晚播种日: 第{}日 · 种子 {}G / 基础售价 {}G · {}",
+                                row.effective_grow_days,
+                                row.base_grow_days,
+                                regrow_str,
+                                row.last_plant_day,
+                                row.seed_cost,
+                                row.sell_price,
+                                cross_note
+                            )
+                        } else {
+                            format!(
+                                "Grow: {}d (base {}d) · {} · Last plant: Day {} · Seed {}g / Base {}g · {}",
+                                row.effective_grow_days,
+                                row.base_grow_days,
+                                regrow_str,
+                                row.last_plant_day,
+                                row.seed_cost,
+                                row.sell_price,
+                                cross_note
+                            )
+                        })
                         .size(12.0)
                         .color(INK_MUTED),
                     );
@@ -506,14 +530,14 @@ pub fn render_shopping_list_panel(
             pixel_bold_label(ui, "献祭 & 完美度购物清单", 15.0, INK_PRIMARY);
             pixel_badge(
                 ui,
-                &format!("当前季节: {}", current_season.label_zh()),
+                &if crate::i18n::active_lang().is_chinese() { format!("当前季节: {}", current_season.label_zh()) } else { format!("Season: {}", current_season.label_en()) },
                 HONEY_SOFT,
                 GOLD_LO,
             );
             if urgent_count > 0 {
                 pixel_badge(
                     ui,
-                    &format!("错过本季等一年: {urgent_count} 项"),
+                    &if crate::i18n::active_lang().is_chinese() { format!("错过本季等一年: {urgent_count} 项") } else { format!("Miss-season urgent: {urgent_count}") },
                     BERRY_WARN,
                     Color32::WHITE,
                 );
@@ -536,7 +560,7 @@ pub fn render_shopping_list_panel(
         pixel_progress_bar(
             ui,
             ratio,
-            &format!("已完成勾选 {checked_count} / {total_count} 项"),
+            &if crate::i18n::active_lang().is_chinese() { format!("已完成勾选 {checked_count} / {total_count} 项") } else { format!("Checked {checked_count} / {total_count}") },
             JUNIMO_GREEN,
         );
     });
@@ -722,12 +746,12 @@ pub fn render_shopping_list_panel(
                         });
                         ui.add_space(2.0);
                         ui.label(
-                            RichText::new(format!("用途: {}", item.reasons.join("  |  ")))
+                            RichText::new(if crate::i18n::active_lang().is_chinese() { format!("用途: {}", item.reasons.join("  |  ")) } else { format!("Used for: {}", item.reasons.join("  |  ")) })
                                 .size(12.0)
                                 .color(INK_PRIMARY),
                         );
                         ui.label(
-                            RichText::new(format!("获取: {}", item.hint_zh))
+                            RichText::new(if crate::i18n::active_lang().is_chinese() { format!("获取: {}", item.hint_zh) } else { format!("How to get: {}", item.hint_zh) })
                                 .size(11.5)
                                 .color(INK_MUTED),
                         );

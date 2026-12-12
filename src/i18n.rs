@@ -332,7 +332,6 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("今日已聊", "Talked today"),
         ("今日已送礼", "Gifted today"),
         ("搜索村民、位置或礼物…", "Search villagers, places or gifts…"),
-        ("全部", "All"),
         ("可送", "Ready"),
         ("可送爱礼", "Loved ready"),
         ("未聊过", "Untalked"),
@@ -620,7 +619,6 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("+ 添加 Mod", "+ Add Mod"),
         ("添加 Mod", "Add Mod"),
         ("后台查更新", "Check Updates"),
-        ("全部", "All"),
         ("大型扩展", "Expansion"),
         ("美化皮肤", "Visual"),
         ("实用功能", "Utility"),
@@ -647,7 +645,6 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("重新扫描存档", "Rescan Saves"),
         ("刷新", "Refresh"),
         ("刷新检测", "Rescan"),
-        ("关闭", "Close"),
         ("关闭窗口", "Close"),
         ("知道了", "OK"),
         ("浮屏置顶", "Pin on Top"),
@@ -783,7 +780,6 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("切换", "Switch"),
         ("创建", "Create"),
         ("卸载", "Uninstall"),
-        ("取消", "Cancel"),
         ("启用", "Enable"),
         ("备份", "Backup"),
         ("安装", "Install"),
@@ -1305,10 +1301,8 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("未找到星露谷存档目录，无法执行回滚。", "Stardew Valley saves directory not found."),
         // P0.3 Unified Menu & Sidebar
         ("添加 Mod 压缩包…", "Import Mod Archive…"),
-        ("星露谷百科", "Stardew Wiki"),
         ("农场看板 · 实时看板", "Farm Board · Live HUD"),
         ("农场看板 · 存档体检", "Farm Board · Save Checkup"),
-        ("工具棚", "Tool Shed"),
         // P0.5 Sections & Tool Shed
         ("此刻可做", "Right Now"),
         ("购物清单", "Shopping List"),
@@ -1322,16 +1316,11 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("游戏实况照片截取与多端导出", "In-game Live Photo capture & multi-platform export"),
         ("按键占用与冲突", "Keybind usage & conflicts"),
         ("日志、故障方案库", "Logs & troubleshooting playbooks"),
-        ("排障工具", "Troubleshooting"),
         ("SMAPI 日志短链 · 网页日志解析 · 常见故障方案库 · 开发者日志包", "SMAPI log shortlinks · Web log analyzer · Playbooks · Dev log bundle"),
         ("正在上传日志", "Uploading Log…"),
-        ("生成日志短链", "Share SMAPI Log"),
         ("把本次 SMAPI 日志上传到 smapi.io，得到一个可以发给别人的链接", "Upload your SMAPI log to smapi.io to get a shareable link"),
-        ("解析网页日志", "Parse Web Log"),
         ("粘贴别人发来的 smapi.io/log 链接，在这里看健康评分和修复建议", "Paste a smapi.io/log link to view health score and fixes"),
-        ("常见故障方案库", "Troubleshooting Playbooks"),
         ("闪退、白屏、加载失败等常见问题，一步步对照排查", "Step-by-step fixes for crashes, blank screens & load failures"),
-        ("导出开发者日志包", "Export Developer Log Bundle"),
         ("把 JunimoBox 与 SMAPI 日志打包成一个文件，方便反馈问题", "Bundle JunimoBOX and SMAPI logs into one archive for bug reports"),
         // P0.5 Live Photo Studio
         ("Live Photo 实况摄影棚", "Live Photo Studio"),
@@ -1744,6 +1733,8 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("隐藏不需要的子标签页以减少视觉干扰", "Hide unused sub-tabs to reduce visual clutter"),
         ("显示农场看板子标签", "Visible Farm Board Tabs"),
         ("恢复全部标签", "Show All Tabs"),
+        ("首页显示场景快捷入口（二分排查 / 此刻可钓 / 购物清单 / ⌘K）", "Show Home Quick Scenarios strip (Bisect / Fish Now / Shopping List / ⌘K)"),
+        ("单次收获", "Single harvest"),
         ];
         ENTRIES.iter().copied().collect()
     });

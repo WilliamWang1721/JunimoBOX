@@ -289,7 +289,7 @@ impl JunimoApp {
                     self.set_status("已向局域网发送在线 JunimoBOX 探测", false);
                 }
                 CoopHubUiAction::PingPeerEndpoint(ep) => {
-                    self.coop_invite_service.ping_endpoint(&ep);
+                    let _ = self.coop_invite_service.ping_endpoint(&ep);
                 }
                 CoopHubUiAction::SaveStore => {
                     let _ = self.coop_hub.save_store();

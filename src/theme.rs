@@ -853,6 +853,11 @@ pub fn accessible_fg_for_bg(fill: Color32, fg: Color32) -> Color32 {
 }
 
 pub fn pixel_badge(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) -> Response {
+    let fill = if fill == JUNIMO_GREEN && fg == Color32::WHITE {
+        JUNIMO_BTN_GREEN
+    } else {
+        fill
+    };
     let fg = accessible_fg_for_bg(fill, fg);
     let loc = crate::i18n::localize_str(text);
     let raw = loc.as_ref();

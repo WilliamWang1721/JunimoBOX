@@ -26,18 +26,19 @@ impl JunimoApp {
         let mut visible: Vec<(&str, PixelIcon, &str, &str, ActiveView)> = ALL_TABS
             .iter()
             .copied()
-            .filter(|(id, ..)| *id == "dashboard" || !self.config.hidden_farm_board_tabs.iter().any(|h| h == id))
+            .filter(|(id, _, _, _, view)| {
+                *id == "dashboard"
+                    || *view == self.view
+                    || !self.config.hidden_farm_board_tabs.iter().any(|h| h == id)
+            })
             .collect();
         if visible.is_empty() {
             visible.push(ALL_TABS[0]);
         }
-        let active = match visible.iter().position(|(.., v)| *v == self.view) {
-            Some(idx) => idx,
-            None => {
-                self.view = visible[0].4;
-                0
-            }
-        };
+        let active = visible
+            .iter()
+            .position(|(.., v)| *v == self.view)
+            .unwrap_or(0);
         let tab_specs: Vec<(PixelIcon, &str, &str)> = visible
             .iter()
             .map(|(_, icon, label, hint, _)| (*icon, *label, *hint))
@@ -75,13 +76,19 @@ impl JunimoApp {
                         pixel_bold_label(ui, "显示农场看板子标签", 13.0, INK_PRIMARY);
                         ui.add_space(4.0);
                         let mut changed = false;
-                        for (id, _, label, _, _) in ALL_TABS.iter().skip(1) {
+                        for (id, _, label, _, view) in ALL_TABS.iter().skip(1) {
                             let mut shown = !self.config.hidden_farm_board_tabs.iter().any(|h| h == id);
                             if pixel_checkbox(ui, &mut shown, label).changed() {
                                 if shown {
                                     self.config.hidden_farm_board_tabs.retain(|h| h != id);
-                                } else if !self.config.hidden_farm_board_tabs.iter().any(|h| h == id) {
-                                    self.config.hidden_farm_board_tabs.push((*id).to_string());
+                                } else {
+                                    if !self.config.hidden_farm_board_tabs.iter().any(|h| h == id) {
+                                        self.config.hidden_farm_board_tabs.push((*id).to_string());
+                                    }
+                                    if self.view == *view {
+                                        self.view = ActiveView::Dashboard;
+                                        self.view_switched_at = Instant::now();
+                                    }
                                 }
                                 changed = true;
                             }

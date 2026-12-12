@@ -384,7 +384,7 @@ fn render_daily_tab(ui: &mut Ui, state: &mut PredictorPanelState) {
                         continue;
                     }
                     ui.label(
-                        RichText::new(format!("第{}年 {} 第{}日", day.year, day.season_cn, day.day))
+                        RichText::new(if crate::i18n::active_lang().is_chinese() { format!("第{}年 {} 第{}日", day.year, day.season_cn, day.day) } else { format!("Y{} {} D{}", day.year, match day.season_cn { "春" => "Spring", "夏" => "Summer", "秋" => "Fall", _ => "Winter" }, day.day) })
                             .size(13.0)
                             .color(INK_PRIMARY),
                     );
@@ -633,7 +633,7 @@ fn render_cart_tab(ui: &mut Ui, state: &mut PredictorPanelState) {
                     };
                     pixel_badge(ui, day.occasion, badge_bg, INK_PRIMARY);
                     ui.label(
-                        RichText::new(format!("第 {} 天", day.days_played))
+                        RichText::new(if crate::i18n::active_lang().is_chinese() { format!("第 {} 天", day.days_played) } else { format!("Day {}", day.days_played) })
                             .size(12.0)
                             .color(INK_MUTED),
                     );
@@ -723,7 +723,7 @@ fn render_night_events_tab(ui: &mut Ui, state: &mut PredictorPanelState) {
                     pixel_badge(ui, ev.event.label_zh(), badge_fill, badge_fg);
                     pixel_bold_label(ui, &ev.date_label, 14.0, INK_PRIMARY);
                     ui.label(
-                        RichText::new(format!("({}) · 第 {} 天", ev.event.label_en(), ev.days_played))
+                        RichText::new(if crate::i18n::active_lang().is_chinese() { format!("({}) · 第 {} 天", ev.event.label_en(), ev.days_played) } else { format!("({}) · Day {}", ev.event.label_en(), ev.days_played) })
                             .size(12.0)
                             .color(INK_MUTED),
                     );
@@ -776,7 +776,7 @@ fn render_garbage_cans_tab(ui: &mut Ui, state: &mut PredictorPanelState) {
                 ui.horizontal(|ui| {
                     pixel_bold_label(ui, &day.date_label, 14.0, INK_PRIMARY);
                     ui.label(
-                        RichText::new(format!("第 {} 天 · {} 处有掉落", day.days_played, visible.len()))
+                        RichText::new(if crate::i18n::active_lang().is_chinese() { format!("第 {} 天 · {} 处有掉落", day.days_played, visible.len()) } else { format!("Day {} · {} drop(s)", day.days_played, visible.len()) })
                             .size(12.0)
                             .color(INK_MUTED),
                     );

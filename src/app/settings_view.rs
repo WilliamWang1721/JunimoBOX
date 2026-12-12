@@ -1177,6 +1177,16 @@ impl JunimoApp {
                 });
             });
             ui.add_space(4.0);
+            if pixel_checkbox(
+                ui,
+                &mut self.config.show_home_scenario_shortcuts,
+                "首页显示场景快捷入口（二分排查 / 此刻可钓 / 购物清单 / ⌘K）",
+            )
+            .changed()
+            {
+                self.config.save();
+            }
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(crate::i18n::tr(
                     "自由开关首页板块、拖拽或上下调整顺序，并在 2×1 / 2×2 / 4×1 / 4×2 固定尺寸档位间切换。",

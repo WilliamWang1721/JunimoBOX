@@ -178,7 +178,7 @@ pub fn render_coop_hub_panel(
                         format!("{} ({done_cnt}/{total_cnt})", tab.label())
                     }
                     CoopHubTab::PresetsAndInvites if pending_inv > 0 => {
-                        format!("{} ({pending_inv} 新请求)", tab.label())
+                        if crate::i18n::active_lang().is_chinese() { format!("{} ({pending_inv} 新请求)", tab.label()) } else { format!("{} ({pending_inv} new)", crate::i18n::localize_str(tab.label())) }
                     }
                     _ => tab.label().to_string(),
                 };
@@ -241,7 +241,7 @@ fn render_pending_invites_banner(
                 pixel_badge(ui, "收到在线联机请求", GOLD_COIN, INK_PRIMARY);
                 pixel_bold_label(
                     ui,
-                    &format!("{} 邀请你加入「{}」", req.from_peer_name, req.room_name),
+                    &if crate::i18n::active_lang().is_chinese() { format!("{} 邀请你加入「{}」", req.from_peer_name, req.room_name) } else { format!("{} invited you to \"{}\"", req.from_peer_name, req.room_name) },
                     14.5,
                     INK_PRIMARY,
                 );
@@ -482,7 +482,7 @@ fn render_tasks_tab(
                 ui.label(title_rt);
 
                 if let Some(ref who) = task.assignee {
-                    pixel_badge(ui, &format!("负责：{who}"), JUNIMO_SOFT, JUNIMO_LO);
+                    pixel_badge(ui, &if crate::i18n::active_lang().is_chinese() { format!("负责：{who}") } else { format!("Owner: {who}") }, JUNIMO_SOFT, JUNIMO_LO);
                 } else {
                     pixel_badge(ui, "待认领", HONEY_SOFT, INK_PRIMARY);
                 }
@@ -647,7 +647,7 @@ fn render_shared_panel_tab(
     stardew_panel(ui, |ui| {
         pixel_bold_label(
             ui,
-            &format!("同一存档多玩家实时进度总览（{} 人已共享）", all_panels.len()),
+            &if crate::i18n::active_lang().is_chinese() { format!("同一存档多玩家实时进度总览（{} 人已共享）", all_panels.len()) } else { format!("Live Co-op Progress Overview ({} shared)", all_panels.len()) },
             15.0,
             INK_PRIMARY,
         );
@@ -672,7 +672,7 @@ fn render_shared_panel_tab(
                         pixel_bold_label(
                             ui,
                             &if is_me {
-                                format!("{}（本机）", p.peer_name)
+                                if crate::i18n::active_lang().is_chinese() { format!("{}（本机）", p.peer_name) } else { format!("{} (Local)", p.peer_name) }
                             } else {
                                 p.peer_name.clone()
                             },
@@ -680,14 +680,14 @@ fn render_shared_panel_tab(
                             INK_PRIMARY,
                         );
                         if !p.save_name.is_empty() {
-                            pixel_badge(ui, &format!("存档：{}", p.save_name), PARCHMENT_INPUT, INK_MUTED);
+                            pixel_badge(ui, &format!("{}{}", crate::i18n::localize_str("存档："), p.save_name), PARCHMENT_INPUT, INK_MUTED);
                         }
                         if let Some(ref prog) = p.progress {
                             if !prog.season_day_label.is_empty() {
                                 pixel_badge(ui, &prog.season_day_label, HONEY_SOFT, INK_PRIMARY);
                             }
                             if !prog.location.is_empty() {
-                                pixel_badge(ui, &format!("位置：{}", prog.location), JUNIMO_SOFT, JUNIMO_LO);
+                                pixel_badge(ui, &if crate::i18n::active_lang().is_chinese() { format!("位置：{}", prog.location) } else { format!("Loc: {}", prog.location) }, JUNIMO_SOFT, JUNIMO_LO);
                             }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -712,28 +712,35 @@ fn render_shared_panel_tab(
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
                             ui.label(
-                                RichText::new(format!("农夫：{}", prog.farmer_name))
+                                RichText::new(if crate::i18n::active_lang().is_chinese() { format!("农夫：{}", prog.farmer_name) } else { format!("Farmer: {}", prog.farmer_name) })
                                     .size(13.0)
                                     .color(INK_PRIMARY),
                             );
                             ui.label(
-                                RichText::new(format!("金钱：{}", format_gold_compact(prog.money)))
+                                RichText::new(if crate::i18n::active_lang().is_chinese() { format!("金钱：{}", format_gold_compact(prog.money)) } else { format!("Gold: {}", format_gold_compact(prog.money)) })
                                     .size(13.0)
                                     .strong()
                                     .color(WOOD_MID),
                             );
                             ui.label(
-                                RichText::new(format!(
-                                    "生命：{}/{} · 体力：{}/{}",
-                                    prog.health, prog.max_health, prog.stamina, prog.max_stamina
-                                ))
+                                RichText::new(if crate::i18n::active_lang().is_chinese() {
+                                    format!(
+                                        "生命：{}/{} · 体力：{}/{}",
+                                        prog.health, prog.max_health, prog.stamina, prog.max_stamina
+                                    )
+                                } else {
+                                    format!(
+                                        "HP: {}/{} · Energy: {}/{}",
+                                        prog.health, prog.max_health, prog.stamina, prog.max_stamina
+                                    )
+                                })
                                 .size(13.0)
                                 .color(INK_PRIMARY),
                             );
                             if let Some(ref tool) = prog.tool_upgrading {
                                 pixel_badge(
                                     ui,
-                                    &format!("铁匠升级：{tool}（剩 {} 天）", prog.tool_days_left),
+                                    &if crate::i18n::active_lang().is_chinese() { format!("铁匠升级：{tool}（剩 {} 天）", prog.tool_days_left) } else { format!("Clint: {tool} ({}d left)", prog.tool_days_left) },
                                     HONEY_SOFT,
                                     INK_PRIMARY,
                                 );
@@ -743,21 +750,38 @@ fn render_shared_panel_tab(
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
                             ui.label(
-                                RichText::new(format!(
-                                    "背包晶球：{} · 进行中任务：{} · 钓鱼：{} · 出货：{}",
-                                    prog.geodes_in_bag,
-                                    prog.active_orders_count,
-                                    prog.fish_caught_count,
-                                    prog.shipped_count
-                                ))
+                                RichText::new(if crate::i18n::active_lang().is_chinese() {
+                                    format!(
+                                        "背包晶球：{} · 进行中任务：{} · 钓鱼：{} · 出货：{}",
+                                        prog.geodes_in_bag,
+                                        prog.active_orders_count,
+                                        prog.fish_caught_count,
+                                        prog.shipped_count
+                                    )
+                                } else {
+                                    format!(
+                                        "Geodes: {} · Orders: {} · Fish: {} · Shipped: {}",
+                                        prog.geodes_in_bag,
+                                        prog.active_orders_count,
+                                        prog.fish_caught_count,
+                                        prog.shipped_count
+                                    )
+                                })
                                 .size(12.5)
                                 .color(INK_MUTED),
                             );
                             ui.label(
-                                RichText::new(format!(
-                                    "献祭：{}/{} · 完美度：{:.1}%",
-                                    prog.bundles_done, prog.bundles_total, prog.perfection_pct
-                                ))
+                                RichText::new(if crate::i18n::active_lang().is_chinese() {
+                                    format!(
+                                        "献祭：{}/{} · 完美度：{:.1}%",
+                                        prog.bundles_done, prog.bundles_total, prog.perfection_pct
+                                    )
+                                } else {
+                                    format!(
+                                        "Bundles: {}/{} · Perfection: {:.1}%",
+                                        prog.bundles_done, prog.bundles_total, prog.perfection_pct
+                                    )
+                                })
                                 .size(12.5)
                                 .strong()
                                 .color(JUNIMO_LO),
@@ -770,10 +794,17 @@ fn render_shared_panel_tab(
                             pixel_progress_bar(
                                 ui,
                                 ratio,
-                                &format!(
-                                    "社区中心献祭 {}/{} · 完美度 {:.1}%",
-                                    prog.bundles_done, prog.bundles_total, prog.perfection_pct
-                                ),
+                                &if crate::i18n::active_lang().is_chinese() {
+                                    format!(
+                                        "社区中心献祭 {}/{} · 完美度 {:.1}%",
+                                        prog.bundles_done, prog.bundles_total, prog.perfection_pct
+                                    )
+                                } else {
+                                    format!(
+                                        "Community Center {}/{} · Perfection {:.1}%",
+                                        prog.bundles_done, prog.bundles_total, prog.perfection_pct
+                                    )
+                                },
                                 JUNIMO_GREEN,
                             );
                         }
@@ -797,7 +828,7 @@ fn render_shared_panel_tab(
         stardew_panel(ui, |ui| {
             pixel_bold_label(
                 ui,
-                &format!("{} 的共享 JunimoBOX 情报面板", selected.peer_name),
+                &if crate::i18n::active_lang().is_chinese() { format!("{} 的共享 JunimoBOX 情报面板", selected.peer_name) } else { format!("{}'s Shared JunimoBOX Intel Panel", selected.peer_name) },
                 15.0,
                 INK_PRIMARY,
             );
@@ -807,7 +838,7 @@ fn render_shared_panel_tab(
                 if let Some(ref geode) = pdata.next_rare_geode_hint {
                     stardew_card(ui, HONEY_SOFT, GOLD_COIN, |ui| {
                         ui.label(
-                            RichText::new(format!("晶球预测亮点：{geode}"))
+                            RichText::new(if crate::i18n::active_lang().is_chinese() { format!("晶球预测亮点：{geode}") } else { format!("Geode Highlight: {geode}") })
                                 .size(13.5)
                                 .strong()
                                 .color(INK_PRIMARY),
@@ -980,9 +1011,9 @@ fn render_anti_cheat_tab(
         ui.horizontal_wrapped(|ui| {
             pixel_bold_label(ui, "房间上帝模式与防作弊审计", 15.5, INK_PRIMARY);
             ui.add_space(8.0);
-            pixel_badge(ui, &format!("纯净 {clean_cnt}"), JUNIMO_SOFT, JUNIMO_LO);
-            pixel_badge(ui, &format!("辅助 {assist_cnt}"), HONEY_SOFT, INK_PRIMARY);
-            pixel_badge(ui, &format!("上帝/作弊 {cheat_cnt}"), BERRY_SOFT, BERRY_WARN);
+            pixel_badge(ui, &if crate::i18n::active_lang().is_chinese() { format!("纯净 {clean_cnt}") } else { format!("Clean {clean_cnt}") }, JUNIMO_SOFT, JUNIMO_LO);
+            pixel_badge(ui, &if crate::i18n::active_lang().is_chinese() { format!("辅助 {assist_cnt}") } else { format!("Assist {assist_cnt}") }, HONEY_SOFT, INK_PRIMARY);
+            pixel_badge(ui, &if crate::i18n::active_lang().is_chinese() { format!("上帝/作弊 {cheat_cnt}") } else { format!("God/Cheat {cheat_cnt}") }, BERRY_SOFT, BERRY_WARN);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if pixel_chip_button(ui, "重新扫描并广播审计", PixelBtnStyle::Gold).clicked() {
                     actions.push(CoopHubUiAction::RefreshLocalAudit);
@@ -1022,7 +1053,7 @@ fn render_anti_cheat_tab(
                 pixel_bold_label(
                     ui,
                     &if is_me {
-                        format!("{}（本机）", rep.peer_name)
+                        if crate::i18n::active_lang().is_chinese() { format!("{}（本机）", rep.peer_name) } else { format!("{} (Local)", rep.peer_name) }
                     } else {
                         rep.peer_name.clone()
                     },
@@ -1032,7 +1063,7 @@ fn render_anti_cheat_tab(
                 pixel_badge(ui, rep.overall_level.label(), badge_bg, badge_fg);
                 pixel_badge(
                     ui,
-                    &format!("Mod 数：{}", rep.total_mods),
+                    &if crate::i18n::active_lang().is_chinese() { format!("Mod 数：{}", rep.total_mods) } else { format!("Mods: {}", rep.total_mods) },
                     PARCHMENT_INPUT,
                     INK_MUTED,
                 );
@@ -1043,7 +1074,7 @@ fn render_anti_cheat_tab(
                     } else {
                         pixel_badge(
                             ui,
-                            &format!("Mod 哈希不同 ({})", rep.mod_pack_hash),
+                            &if crate::i18n::active_lang().is_chinese() { format!("Mod 哈希不同 ({})", rep.mod_pack_hash) } else { format!("Mod Hash Mismatch ({})", rep.mod_pack_hash) },
                             HONEY_SOFT,
                             INK_PRIMARY,
                         );
@@ -1059,11 +1090,19 @@ fn render_anti_cheat_tab(
                     .unwrap_or("已触发内置修改操作");
                 pixel_badge(
                     ui,
-                    &format!(
-                        "⚠ 本次会话使用过 JunimoBOX 上帝模式（{} 次 · 最近：{}）",
-                        rep.god_mode_action_count.max(1),
-                        detail
-                    ),
+                    &if crate::i18n::active_lang().is_chinese() {
+                        format!(
+                            "⚠ 本次会话使用过 JunimoBOX 上帝模式（{} 次 · 最近：{}）",
+                            rep.god_mode_action_count.max(1),
+                            detail
+                        )
+                    } else {
+                        format!(
+                            "⚠ JunimoBOX God Mode used this session ({}x · latest: {})",
+                            rep.god_mode_action_count.max(1),
+                            detail
+                        )
+                    },
                     BERRY_SOFT,
                     BERRY_WARN,
                 );
@@ -1254,13 +1293,23 @@ fn render_presets_and_invites_tab(
                         });
                     });
                     ui.label(
-                        RichText::new(format!(
-                            "房间：{} · 存档：{} · Mod 方案：{} · 预设分工 {} 项",
-                            if preset.room_name.is_empty() { "-" } else { &preset.room_name },
-                            if preset.save_name.is_empty() { "-" } else { &preset.save_name },
-                            if preset.mod_profile_name.is_empty() { "-" } else { &preset.mod_profile_name },
-                            preset.default_tasks.len()
-                        ))
+                        RichText::new(if crate::i18n::active_lang().is_chinese() {
+                            format!(
+                                "房间：{} · 存档：{} · Mod 方案：{} · 预设分工 {} 项",
+                                if preset.room_name.is_empty() { "-" } else { &preset.room_name },
+                                if preset.save_name.is_empty() { "-" } else { &preset.save_name },
+                                if preset.mod_profile_name.is_empty() { "-" } else { &preset.mod_profile_name },
+                                preset.default_tasks.len()
+                            )
+                        } else {
+                            format!(
+                                "Room: {} · Save: {} · Mod Preset: {} · {} default task(s)",
+                                if preset.room_name.is_empty() { "-" } else { &preset.room_name },
+                                if preset.save_name.is_empty() { "-" } else { &preset.save_name },
+                                if preset.mod_profile_name.is_empty() { "-" } else { &preset.mod_profile_name },
+                                preset.default_tasks.len()
+                            )
+                        })
                         .size(12.5)
                         .color(INK_MUTED),
                     );
@@ -1367,7 +1416,7 @@ fn render_presets_and_invites_tab(
                                 .color(INK_MUTED),
                         );
                         if let Some(ref room) = peer.last_room_name {
-                            pixel_badge(ui, &format!("房间：{room}"), HONEY_SOFT, INK_PRIMARY);
+                            pixel_badge(ui, &if crate::i18n::active_lang().is_chinese() { format!("房间：{room}") } else { format!("Room: {room}") }, HONEY_SOFT, INK_PRIMARY);
                         }
                         if !peer.note.is_empty() {
                             ui.label(
@@ -1387,7 +1436,7 @@ fn render_presets_and_invites_tab(
                                     from_peer_name: ctx.local_peer_name.to_string(),
                                     from_endpoint: String::new(),
                                     room_name: if ctx.current_room_name.is_empty() {
-                                        format!("{} 的农场", ctx.local_peer_name)
+                                        if crate::i18n::active_lang().is_chinese() { format!("{} 的农场", ctx.local_peer_name) } else { format!("{}'s Farm", ctx.local_peer_name) }
                                     } else {
                                         ctx.current_room_name.to_string()
                                     },
@@ -1442,12 +1491,21 @@ fn render_presets_and_invites_tab(
                 ui.horizontal_wrapped(|ui| {
                     pixel_badge(ui, inv.status.label(), bg, fg);
                     ui.label(
-                        RichText::new(format!(
-                            "房间「{}」· 存档：{} · “{}”",
-                            inv.room_name,
-                            if inv.save_name.is_empty() { "-" } else { &inv.save_name },
-                            inv.message
-                        ))
+                        RichText::new(if crate::i18n::active_lang().is_chinese() {
+                            format!(
+                                "房间「{}」· 存档：{} · “{}”",
+                                inv.room_name,
+                                if inv.save_name.is_empty() { "-" } else { &inv.save_name },
+                                inv.message
+                            )
+                        } else {
+                            format!(
+                                "Room \"{}\" · Save: {} · \"{}\"",
+                                inv.room_name,
+                                if inv.save_name.is_empty() { "-" } else { &inv.save_name },
+                                inv.message
+                            )
+                        })
                         .size(12.5)
                         .color(INK_PRIMARY),
                     );

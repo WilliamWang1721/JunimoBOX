@@ -22,7 +22,6 @@ use crate::companion::{
     uninstall_companion_from_game_dir, STANDALONE_CONFIG_MENU_ID, STANDALONE_CONFIG_MENU_NEXUS_ID, CacheFreshness, CachedCompanionRecord, CompanionEvent,
     builtin_stardew_items, CompanionGatewayClient, CompanionInstallStatus, GameItemEntry,
     GiveItemPayload, GodEditPayload, RawGameState,
-    COMPANION_GATEWAY_BASE,
 };
 use crate::gmcm::GmcmModSchema;
 use crate::cloud_sync::{detect_default_cloud_dir, spawn_cloud_sync, SyncDirection, SyncProtocol};
