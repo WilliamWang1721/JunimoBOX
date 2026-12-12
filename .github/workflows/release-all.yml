@@ -21,6 +21,10 @@ permissions:
 
 jobs:
   build-macos:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
@@ -35,6 +39,10 @@ jobs:
         run: |
           chmod +x scripts/package_macos.sh
           ./scripts/package_macos.sh
+      - name: Attest build provenance (macOS DMG)
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/*.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: JunimoBOX-macOS-arm64-DMG
@@ -43,6 +51,10 @@ jobs:
             dist/RELEASE_NOTES.md
 
   build-windows:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -57,12 +69,20 @@ jobs:
       - name: Build Windows x64 Max-Performance Release
         shell: pwsh
         run: ./scripts/package_windows.ps1
+      - name: Attest build provenance (Windows zip)
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/JunimoBox-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: JunimoBOX-Windows-x64
           path: dist/JunimoBox-Windows-x64.zip
 
   build-linux:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -95,6 +115,12 @@ jobs:
           chmod +x scripts/package_linux.sh
           ./scripts/package_linux.sh
           ls -lh dist/*.tar.gz dist/*.AppImage
+      - name: Attest build provenance (Linux tar.gz & AppImage)
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.AppImage
       - uses: actions/upload-artifact@v4
         with:
           name: JunimoBOX-Linux-x86_64
@@ -105,6 +131,9 @@ jobs:
   publish-release:
     needs: [build-macos, build-windows, build-linux]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      attestations: read
     steps:
       - uses: actions/checkout@v5
         with:
@@ -135,15 +164,59 @@ jobs:
             IS_PRE="true"
           fi
           echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+      - name: Verify every artifact against its build provenance attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(release-artifacts/*.dmg release-artifacts/*.zip release-artifacts/*.tar.gz release-artifacts/*.AppImage)
+          if [[ ${#files[@]} -eq 0 ]]; then echo "::error::no release artifacts found"; exit 1; fi
+          for f in "${files[@]}"; do
+            echo "Verifying $f"
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY"
+          done
+      - name: Generate SHA256SUMS.txt, verification notes & Nexus description header
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd release-artifacts
+          files=(*.dmg *.zip *.tar.gz *.AppImage)
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          REPO="${GITHUB_REPOSITORY}"
+          VERIFY="gh attestation verify <file> --repo ${REPO}"
+          {
+            cat RELEASE_NOTES.md
+            printf '\n\n---\n\n## Verify this download\n\n'
+            printf 'Every file is built by GitHub Actions from this repository and carries a GitHub-signed build provenance attestation.\n\n'
+            printf '```\n%s\n```\n\n' "$VERIFY"
+            printf 'SHA-256 (also attached as `SHA256SUMS.txt`):\n\n```\n'
+            cat SHA256SUMS.txt
+            printf '```\n\nVerify checksums locally with `sha256sum -c SHA256SUMS.txt` (Windows: `Get-FileHash <file> -Algorithm SHA256`).\n'
+          } > RELEASE_BODY.md
+          {
+            printf '[b]Verify your download / 校验下载[/b]\n'
+            printf 'These files are byte-identical to the GitHub Release %s. Built by GitHub Actions with signed build provenance - no local repackaging.\n' "$TAG"
+            printf '本页文件与 GitHub Release %s 字节级一致，由 GitHub Actions 构建并附带 GitHub 签发的构建溯源证明，没有本地二次打包。\n\n' "$TAG"
+            printf '[b]SHA256SUMS.txt[/b]\n[code]\n'
+            cat SHA256SUMS.txt
+            printf '[/code]\n[b]Verify / 验证[/b]\n[code]\n%s\n[/code]\n' "$VERIFY"
+            printf 'Release: https://github.com/%s/releases/tag/%s\n' "$REPO" "$TAG"
+          } > NEXUS_DESCRIPTION.txt
       - name: Publish tri-platform GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: JunimoBOX ${{ steps.meta.outputs.tag }}
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
-          body_path: release-artifacts/RELEASE_NOTES.md
+          body_path: release-artifacts/RELEASE_BODY.md
           files: |
             release-artifacts/*.dmg
             release-artifacts/*.zip
             release-artifacts/*.tar.gz
             release-artifacts/*.AppImage
+            release-artifacts/SHA256SUMS.txt
+            release-artifacts/NEXUS_DESCRIPTION.txt
