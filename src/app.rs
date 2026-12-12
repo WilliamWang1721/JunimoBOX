@@ -441,6 +441,8 @@ pub struct JunimoApp {
     self_update_downloading: bool,
     self_update_progress: Option<(u64, u64)>,
     show_auto_update_modal: bool,
+    pending_auto_update_modal: Option<Instant>,
+    pending_changelog_modal: Option<Instant>,
 
     // Live Embedded GMCM Controller
     gmcm_mods: Vec<GmcmModSchema>,
@@ -861,7 +863,7 @@ impl JunimoApp {
             p2p_status: String::new(),
             p2p_connected_hint: None,
             changelog_entries: load_bundled_changelog(),
-            show_changelog_modal: show_changelog_on_start,
+            show_changelog_modal: false,
             app_icon_texture: None,
             settings_category: 0,
             show_lang_modal: false,
@@ -904,6 +906,8 @@ impl JunimoApp {
             self_update_downloading: false,
             self_update_progress: None,
             show_auto_update_modal: false,
+            pending_auto_update_modal: None,
+            pending_changelog_modal: None,
             gmcm_mods: Vec::new(),
             gmcm_selected_mod_id: None,
             gmcm_last_poll: Instant::now() - Duration::from_secs(5),
@@ -1089,6 +1093,9 @@ impl JunimoApp {
                     let _ = silent_sync_companion_if_outdated(&gd, true, mode);
                 });
             }
+        }
+        if show_changelog_on_start {
+            app.request_open_changelog_modal();
         }
         app.refresh_companion_status_and_cache();
         app.env_check_rx = Some(spawn_silent_env_check(
@@ -2509,9 +2516,20 @@ impl JunimoApp {
                     }
                     UpdateCheckEvent::UpdateAvailable(rel) => {
                         let ch = if rel.prerelease { "Preview" } else { "Stable" };
-                        self.self_update_status = format!("发现新版本 v{} [{ch}]", rel.version);
-                        self.self_update_available = Some(rel);
-                        self.show_auto_update_modal = true;
+                        let lines = extract_markdown_translatable_lines(&rel.body);
+                        let (tr_done, tr_total) = self
+                            .translator
+                            .enqueue_batch(lines.iter().map(|l| l.as_str()));
+                        self.self_update_available = Some(rel.clone());
+                        if tr_done >= tr_total {
+                            self.self_update_status = format!("发现新版本 v{} [{ch}]", rel.version);
+                            self.pending_auto_update_modal = None;
+                            self.show_auto_update_modal = true;
+                        } else {
+                            self.self_update_status = format!("发现新版本 v{} [{ch}]，正在翻译更新内容…", rel.version);
+                            self.pending_auto_update_modal = Some(Instant::now());
+                            self.show_auto_update_modal = false;
+                        }
                         done = true;
                     }
                     UpdateCheckEvent::CheckFailed(err) => {
@@ -2542,6 +2560,37 @@ impl JunimoApp {
             }
             if done {
                 self.self_update_rx = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+
+        if let Some(since) = self.pending_auto_update_modal {
+            let timed_out = since.elapsed() >= Duration::from_secs(12);
+            let all_ready = if let Some(rel) = &self.self_update_available {
+                let lines = extract_markdown_translatable_lines(&rel.body);
+                let (d, t) = self.translator.enqueue_batch(lines.iter().map(|l| l.as_str()));
+                d >= t || !self.translator.has_inflight()
+            } else {
+                true
+            };
+            if all_ready || timed_out {
+                self.pending_auto_update_modal = None;
+                if let Some(rel) = &self.self_update_available {
+                    let ch = if rel.prerelease { "Preview" } else { "Stable" };
+                    self.self_update_status = format!("发现新版本 v{} [{ch}]", rel.version);
+                    self.show_auto_update_modal = true;
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+
+        if let Some(since) = self.pending_changelog_modal {
+            let timed_out = since.elapsed() >= Duration::from_secs(10);
+            if !self.translator.has_inflight() || timed_out {
+                self.pending_changelog_modal = None;
+                self.show_changelog_modal = true;
             } else {
                 ctx.request_repaint_after(Duration::from_millis(120));
             }
@@ -10546,6 +10595,28 @@ impl JunimoApp {
             });
     }
 
+    fn request_open_changelog_modal(&mut self) {
+        let mut texts: Vec<String> = Vec::new();
+        for entry in &self.changelog_entries {
+            if !entry.summary.is_empty() {
+                texts.push(entry.summary.clone());
+            }
+            for sec in &entry.sections {
+                texts.push(sec.title.clone());
+                for item in &sec.items {
+                    texts.push(item.clone());
+                }
+            }
+        }
+        let (done, total) = self.translator.enqueue_batch(texts.iter().map(|x| x.as_str()));
+        if done >= total {
+            self.pending_changelog_modal = None;
+            self.show_changelog_modal = true;
+        } else {
+            self.pending_changelog_modal = Some(Instant::now());
+        }
+    }
+
     fn render_auto_update_modal(&mut self, ctx: &egui::Context) {
         if !self.show_auto_update_modal {
             return;
@@ -10591,17 +10662,9 @@ impl JunimoApp {
                         stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
                             egui::ScrollArea::vertical()
                                 .id_salt("auto_upd_notes_scroll")
-                                .max_height(210.0)
+                                .max_height(260.0)
                                 .show(ui, |ui| {
-                                    for raw_line in rel.body.lines() {
-                                        let trimmed = raw_line.trim();
-                                        if trimmed.is_empty() {
-                                            ui.add_space(4.0);
-                                        } else {
-                                            let tr_line = self.translator.get_or_request(trimmed, true).to_string();
-                                            ui.label(RichText::new(tr_line).size(12.5).color(INK_PRIMARY));
-                                        }
-                                    }
+                                    render_markdown_rich_text(ui, &rel.body, &mut self.translator, true);
                                 });
                         });
                     }
@@ -10703,7 +10766,11 @@ impl JunimoApp {
                                             pixel_bold_label(ui, &sec_tr, 13.0, JUNIMO_GREEN);
                                             for item in &sec.items {
                                                 let item_tr = self.translator.get_or_request(item, true).to_string();
-                                                ui.label(RichText::new(format!("• {item_tr}")).size(12.5).color(INK_PRIMARY));
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    ui.label(RichText::new("▸").size(12.0).color(JUNIMO_GREEN));
+                                                    ui.label(build_inline_rich_job(&item_tr, 12.5, INK_PRIMARY));
+                                                });
                                             }
                                             ui.add_space(4.0);
                                         }
@@ -15675,5 +15742,277 @@ impl JunimoApp {
                 }
             }
         });
+    }
+}
+
+
+fn strip_md_block_prefix(line: &str) -> (&'static str, &str) {
+    let t = line.trim();
+    if let Some(rest) = t.strip_prefix("#### ") {
+        return ("h4", rest.trim());
+    }
+    if let Some(rest) = t.strip_prefix("### ") {
+        return ("h3", rest.trim());
+    }
+    if let Some(rest) = t.strip_prefix("## ") {
+        return ("h2", rest.trim());
+    }
+    if let Some(rest) = t.strip_prefix("# ") {
+        return ("h1", rest.trim());
+    }
+    if let Some(rest) = t.strip_prefix("> ") {
+        return ("quote", rest.trim());
+    }
+    if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).or_else(|| t.strip_prefix("• ")) {
+        return ("bullet", rest.trim());
+    }
+    if let Some(dot_idx) = t.find(". ") {
+        if dot_idx > 0 && dot_idx <= 3 && t[..dot_idx].chars().all(|c| c.is_ascii_digit()) {
+            return ("num", t[dot_idx + 2..].trim());
+        }
+    }
+    ("p", t)
+}
+
+fn is_md_divider(line: &str) -> bool {
+    let t = line.trim();
+    t.len() >= 3 && (t.chars().all(|c| c == '-') || t.chars().all(|c| c == '*') || t.chars().all(|c| c == '_'))
+}
+
+fn extract_markdown_translatable_lines(md: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_code = false;
+    for raw in md.lines() {
+        let t = raw.trim();
+        if t.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || t.is_empty() || is_md_divider(t) {
+            continue;
+        }
+        let (_, clean) = strip_md_block_prefix(t);
+        if !clean.is_empty() {
+            out.push(clean.to_string());
+        }
+    }
+    out
+}
+
+fn build_inline_rich_job(text: &str, base_size: f32, base_color: Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    let mut buf = String::new();
+
+    let flush = |job: &mut egui::text::LayoutJob, buf: &mut String, fmt: egui::TextFormat| {
+        if !buf.is_empty() {
+            job.append(buf, 0.0, fmt);
+            buf.clear();
+        }
+    };
+
+    let base_fmt = || egui::TextFormat {
+        font_id: egui::FontId::new(base_size, egui::FontFamily::Proportional),
+        color: base_color,
+        ..Default::default()
+    };
+
+    while i < n {
+        // Inline code: `...`
+        if chars[i] == '`' {
+            if let Some(end) = (i + 1..n).find(|&j| chars[j] == '`') {
+                flush(&mut job, &mut buf, base_fmt());
+                let code: String = chars[i + 1..end].iter().collect();
+                job.append(
+                    &format!(" {code} "),
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::new((base_size - 1.0).max(10.5), egui::FontFamily::Monospace),
+                        color: WOOD_DARK,
+                        background: PARCHMENT_DIM,
+                        ..Default::default()
+                    },
+                );
+                i = end + 1;
+                continue;
+            }
+        }
+        // Bold: **...**
+        if i + 1 < n && chars[i] == '*' && chars[i + 1] == '*' {
+            if let Some(end) = (i + 2..n.saturating_sub(1)).find(|&j| chars[j] == '*' && chars[j + 1] == '*') {
+                flush(&mut job, &mut buf, base_fmt());
+                let bold_txt: String = chars[i + 2..end].iter().collect();
+                job.append(
+                    &bold_txt,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::new(base_size + 0.5, egui::FontFamily::Proportional),
+                        color: WOOD_DARK,
+                        ..Default::default()
+                    },
+                );
+                i = end + 2;
+                continue;
+            }
+        }
+        // Italic: *...*
+        if chars[i] == '*' {
+            if let Some(end) = (i + 1..n).find(|&j| chars[j] == '*') {
+                flush(&mut job, &mut buf, base_fmt());
+                let it_txt: String = chars[i + 1..end].iter().collect();
+                job.append(
+                    &it_txt,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: egui::FontId::new(base_size, egui::FontFamily::Proportional),
+                        color: INK_MUTED,
+                        italics: true,
+                        ..Default::default()
+                    },
+                );
+                i = end + 1;
+                continue;
+            }
+        }
+        // Markdown link: [label](url) -> render clean underlined label
+        if chars[i] == '[' {
+            if let Some(close_br) = (i + 1..n).find(|&j| chars[j] == ']') {
+                if close_br + 1 < n && chars[close_br + 1] == '(' {
+                    if let Some(close_p) = (close_br + 2..n).find(|&j| chars[j] == ')') {
+                        flush(&mut job, &mut buf, base_fmt());
+                        let lbl: String = chars[i + 1..close_br].iter().collect();
+                        job.append(
+                            &lbl,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::new(base_size, egui::FontFamily::Proportional),
+                                color: JUNIMO_LO,
+                                underline: egui::Stroke::new(1.0_f32, JUNIMO_LO),
+                                ..Default::default()
+                            },
+                        );
+                        i = close_p + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        buf.push(chars[i]);
+        i += 1;
+    }
+    flush(&mut job, &mut buf, base_fmt());
+    job
+}
+
+fn render_markdown_rich_text(
+    ui: &mut egui::Ui,
+    md: &str,
+    translator: &mut TranslateManager,
+    translate_enabled: bool,
+) {
+    let mut in_code = false;
+    let mut code_buf: Vec<String> = Vec::new();
+    let mut num_idx = 0usize;
+
+    for raw in md.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            if in_code {
+                if !code_buf.is_empty() {
+                    let block = code_buf.join("\n");
+                    egui::Frame::new()
+                        .fill(PARCHMENT_DIM)
+                        .stroke(egui::Stroke::new(1.0_f32, WOOD_BORDER))
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(block)
+                                    .font(egui::FontId::new(11.5, egui::FontFamily::Monospace))
+                                    .color(WOOD_DARK),
+                            );
+                        });
+                    ui.add_space(4.0);
+                    code_buf.clear();
+                }
+                in_code = false;
+            } else {
+                in_code = true;
+            }
+            continue;
+        }
+        if in_code {
+            code_buf.push(raw.to_string());
+            continue;
+        }
+        if trimmed.is_empty() {
+            num_idx = 0;
+            ui.add_space(4.0);
+            continue;
+        }
+        if is_md_divider(trimmed) {
+            ui.add_space(4.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 0.0, WOOD_BORDER.gamma_multiply(0.45));
+            ui.add_space(4.0);
+            continue;
+        }
+
+        let (kind, clean) = strip_md_block_prefix(trimmed);
+        let display = translator.get_or_request(clean, translate_enabled).to_string();
+
+        match kind {
+            "h1" => {
+                num_idx = 0;
+                ui.add_space(6.0);
+                pixel_bold_label(ui, &display, 16.5, INK_PRIMARY);
+                ui.add_space(2.0);
+            }
+            "h2" => {
+                num_idx = 0;
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let (bar, _) = ui.allocate_exact_size(Vec2::new(4.0, 16.0), egui::Sense::hover());
+                    ui.painter().rect_filled(bar, 1.0, JUNIMO_GREEN);
+                    pixel_bold_label(ui, &display, 14.5, WOOD_DARK);
+                });
+                ui.add_space(2.0);
+            }
+            "h3" | "h4" => {
+                num_idx = 0;
+                ui.add_space(5.0);
+                pixel_bold_label(ui, &display, 13.5, JUNIMO_LO);
+                ui.add_space(1.0);
+            }
+            "quote" => {
+                num_idx = 0;
+                ui.horizontal(|ui| {
+                    let (bar, _) = ui.allocate_exact_size(Vec2::new(3.0, 16.0), egui::Sense::hover());
+                    ui.painter().rect_filled(bar, 0.0, GOLD_COIN);
+                    ui.label(build_inline_rich_job(&display, 12.0, INK_MUTED));
+                });
+            }
+            "bullet" => {
+                num_idx = 0;
+                ui.horizontal_top(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("▸").size(12.0).color(JUNIMO_GREEN));
+                    ui.label(build_inline_rich_job(&display, 12.5, INK_PRIMARY));
+                });
+            }
+            "num" => {
+                num_idx += 1;
+                ui.horizontal_top(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("{num_idx}.")).size(12.0).strong().color(WOOD_DARK));
+                    ui.label(build_inline_rich_job(&display, 12.5, INK_PRIMARY));
+                });
+            }
+            _ => {
+                num_idx = 0;
+                ui.label(build_inline_rich_job(&display, 12.5, INK_PRIMARY));
+            }
+        }
     }
 }
