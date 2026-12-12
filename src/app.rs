@@ -9942,12 +9942,28 @@ impl JunimoApp {
                             });
                     }
                     ui.add_space(10.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if alert.fix != AutoFix::None
                             && pixel_button(ui, "一键自动修复", PixelBtnStyle::Green).clicked()
                         {
                             run_fix = true;
                             close_now = true;
+                        }
+                        if alert.severity == AlertSeverity::Error {
+                            let bisect_style = if alert.fix == AutoFix::None {
+                                PixelBtnStyle::Red
+                            } else {
+                                PixelBtnStyle::Wood
+                            };
+                            if pixel_button(ui, "启动二分法定位器", bisect_style)
+                                .on_hover_text(i18n::localize_str("未知崩溃或频繁闪退时，通过二分法快速锁定冲突 Mod").as_ref())
+                                .clicked()
+                            {
+                                self.view = ActiveView::Mods;
+                                self.mods_sub_tab = 3;
+                                self.view_switched_at = Instant::now();
+                                close_now = true;
+                            }
                         }
                         if pixel_button(ui, "忽略", PixelBtnStyle::Parchment).clicked() {
                             dismiss_now = true;

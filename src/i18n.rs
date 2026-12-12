@@ -1723,6 +1723,27 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("进行中的特别任务", "Active Special Orders"),
         ("收起新建表单", "Hide Form"),
         ("+ 新建固定联机档案", "+ New Co-op Profile"),
+        // P1 contextual discovery & customizable Farm Board tabs
+        ("启动二分法定位器", "Launch Mod Bisect"),
+        ("未知崩溃或频繁闪退时，通过二分法快速锁定冲突 Mod", "Quickly isolate the crashing or conflicting mod using binary search"),
+        ("+ 显示场景快捷入口", "+ Show Scenario Shortcuts"),
+        ("场景快捷入口", "Quick Scenarios"),
+        ("闪退二分排查", "Crash Bisect"),
+        ("通过二分法快速定位导致崩溃或冲突的 Mod", "Use binary search to pinpoint crashing or conflicting mods"),
+        ("此刻可钓与作物", "Fish & Crops Now"),
+        ("按当前季节、天气与时间查看可钓鱼类与最晚播种日", "See catchable fish and latest planting dates for your current season & weather"),
+        ("献祭与购物清单", "Bundles & Shopping List"),
+        ("汇总本季必买种子、献祭材料与错过等一年提醒", "Track seasonal seeds, bundle items, and miss-this-season alerts"),
+        ("查看完美度进度、1.6 精通与爷爷评价", "Check Perfection progress, 1.6 Mastery, and Grandpa's evaluation"),
+        ("快捷搜索 (⌘K)", "Quick Search (⌘K)"),
+        ("快捷搜索 (Ctrl+K)", "Quick Search (Ctrl+K)"),
+        ("全局搜索 Mod、村民送礼、物品、百科与任意功能入口", "Search mods, villager gifts, items, wiki, and any action globally"),
+        ("隐藏", "Hide"),
+        ("隐藏场景快捷入口（可在布局编辑模式恢复）", "Hide scenario shortcuts (can be restored in Layout Edit Mode)"),
+        ("定制标签", "Customize Tabs"),
+        ("隐藏不需要的子标签页以减少视觉干扰", "Hide unused sub-tabs to reduce visual clutter"),
+        ("显示农场看板子标签", "Visible Farm Board Tabs"),
+        ("恢复全部标签", "Show All Tabs"),
         ];
         ENTRIES.iter().copied().collect()
     });

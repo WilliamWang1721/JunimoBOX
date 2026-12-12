@@ -530,6 +530,8 @@ impl JunimoApp {
                 }
 
                 ui.add_space(GAP);
+                self.home_scenario_shortcuts_bar(ui, &mut actions, editing);
+                ui.add_space(GAP);
                 stardew_stage_flowchart(ui, w, stage, is_running, active_cnt, skipped_cnt, err_cnt);
             });
 
@@ -575,7 +577,15 @@ impl JunimoApp {
     }
 
     fn apply_home_actions(&mut self, a: HomeActions) {
-        if let Some(target) = a.go {
+        if a.open_bisect {
+            self.view = ActiveView::Mods;
+            self.mods_sub_tab = 3;
+            self.view_switched_at = Instant::now();
+        } else if let Some(sub_tab) = a.open_right_now_tab {
+            self.advisor.right_now_sub_tab = sub_tab;
+            self.view = ActiveView::RightNow;
+            self.view_switched_at = Instant::now();
+        } else if let Some(target) = a.go {
             if target == ActiveView::Backup || target == ActiveView::Editor {
                 self.refresh_backups();
             }
@@ -583,6 +593,9 @@ impl JunimoApp {
                 self.view = target;
                 self.view_switched_at = Instant::now();
             }
+        }
+        if a.open_palette {
+            self.command_palette.open_now();
         }
         if let Some((gid, gname)) = a.gmcm {
             self.open_unified_mod_settings_by_gmcm_id(&gid, &gname);
@@ -750,6 +763,13 @@ impl JunimoApp {
                         if idx.len() > 1 && pixel_chip_button(ui, if open { "收起" } else { "全部 ▾" }, PixelBtnStyle::Parchment).clicked() {
                             open = !open;
                         }
+                        if has_err
+                            && pixel_chip_button(ui, "启动二分法定位器", PixelBtnStyle::Red)
+                                .on_hover_text(i18n::localize_str("未知崩溃或频繁闪退时，通过二分法快速锁定冲突 Mod").as_ref())
+                                .clicked()
+                        {
+                            act.open_bisect = true;
+                        }
                         if fixable > 0 && pixel_chip_button(ui, &format!("一键修复 ({fixable})"), PixelBtnStyle::Green).clicked() {
                             act.fix_all = true;
                         }
@@ -815,6 +835,71 @@ impl JunimoApp {
         ui.painter().rect_filled(Rect::from_min_size(Pos2::new(r.left() + 2.0, r.top() + 2.0), Vec2::new(5.0, r.height() - 4.0)), 0.0, accent);
         ui.data_mut(|d| d.insert_temp(open_id, open));
         ui.add_space(GAP);
+    }
+
+    fn home_scenario_shortcuts_bar(&mut self, ui: &mut egui::Ui, act: &mut HomeActions, editing: bool) {
+        if !self.config.show_home_scenario_shortcuts {
+            if editing {
+                ui.horizontal(|ui| {
+                    if pixel_chip_button(ui, "+ 显示场景快捷入口", PixelBtnStyle::Parchment).clicked() {
+                        self.config.show_home_scenario_shortcuts = true;
+                        self.config.save();
+                    }
+                });
+            }
+            return;
+        }
+        stardew_card(ui, PARCHMENT_CARD, WOOD_OUTLINE, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                draw_pixel_icon(ui, PixelIcon::Sparkle, 1.5);
+                pixel_bold_label(ui, "场景快捷入口", 13.5, INK_PRIMARY);
+                if pixel_chip_button(ui, "闪退二分排查", PixelBtnStyle::Red)
+                    .on_hover_text(i18n::localize_str("通过二分法快速定位导致崩溃或冲突的 Mod").as_ref())
+                    .clicked()
+                {
+                    act.open_bisect = true;
+                }
+                if pixel_chip_button(ui, "此刻可钓与作物", PixelBtnStyle::Green)
+                    .on_hover_text(i18n::localize_str("按当前季节、天气与时间查看可钓鱼类与最晚播种日").as_ref())
+                    .clicked()
+                {
+                    act.open_right_now_tab = Some(0);
+                }
+                if pixel_chip_button(ui, "献祭与购物清单", PixelBtnStyle::Gold)
+                    .on_hover_text(i18n::localize_str("汇总本季必买种子、献祭材料与错过等一年提醒").as_ref())
+                    .clicked()
+                {
+                    act.open_right_now_tab = Some(2);
+                }
+                if pixel_chip_button(ui, "存档体检", PixelBtnStyle::Parchment)
+                    .on_hover_text(i18n::localize_str("查看完美度进度、1.6 精通与爷爷评价").as_ref())
+                    .clicked()
+                {
+                    act.go = Some(ActiveView::Checkup);
+                }
+                let pal_lbl = if cfg!(target_os = "macos") {
+                    "快捷搜索 (⌘K)"
+                } else {
+                    "快捷搜索 (Ctrl+K)"
+                };
+                if pixel_chip_button(ui, pal_lbl, PixelBtnStyle::Wood)
+                    .on_hover_text(i18n::localize_str("全局搜索 Mod、村民送礼、物品、百科与任意功能入口").as_ref())
+                    .clicked()
+                {
+                    act.open_palette = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pixel_chip_button(ui, "隐藏", PixelBtnStyle::Parchment)
+                        .on_hover_text(i18n::localize_str("隐藏场景快捷入口（可在布局编辑模式恢复）").as_ref())
+                        .clicked()
+                    {
+                        self.config.show_home_scenario_shortcuts = false;
+                        self.config.save();
+                    }
+                });
+            });
+        });
     }
 
     // ------------------------------------------------------------------------
@@ -2102,6 +2187,9 @@ impl JunimoApp {
 #[derive(Default)]
 struct HomeActions {
     go: Option<ActiveView>,
+    open_bisect: bool,
+    open_right_now_tab: Option<usize>,
+    open_palette: bool,
     gmcm: Option<(String, String)>,
     cfg_dir: Option<String>,
     fix_all: bool,

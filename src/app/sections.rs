@@ -17,30 +17,89 @@ impl JunimoApp {
             self.advisor.right_now_sub_tab = 2;
             self.view = ActiveView::RightNow;
         }
-        let tabs = [
-            (PixelIcon::Calendar, "实时看板", "今日运势、农活、晶球与实时状态"),
-            (PixelIcon::Parsnip, "今日助手", "此刻可钓、作物倒计时与献祭购物清单"),
-            (PixelIcon::Heart, "存档体检", "完美度、1.6 精通、爷爷评价与产值精算"),
-            (PixelIcon::Sparkle, "运势与预测", "每日运势与矿层预报、晶球、货车与事件"),
+        const ALL_TABS: [(&str, PixelIcon, &str, &str, ActiveView); 4] = [
+            ("dashboard", PixelIcon::Calendar, "实时看板", "今日运势、农活、晶球与实时状态", ActiveView::Dashboard),
+            ("right_now", PixelIcon::Parsnip, "今日助手", "此刻可钓、作物倒计时与献祭购物清单", ActiveView::RightNow),
+            ("checkup", PixelIcon::Heart, "存档体检", "完美度、1.6 精通、爷爷评价与产值精算", ActiveView::Checkup),
+            ("predictor", PixelIcon::Sparkle, "运势与预测", "每日运势与矿层预报、晶球、货车与事件", ActiveView::Predictor),
         ];
-        let active = match self.view {
-            ActiveView::RightNow | ActiveView::ShoppingList => 1,
-            ActiveView::Checkup => 2,
-            ActiveView::Predictor => 3,
-            _ => 0,
-        };
-        if let Some(i) = folder_tabs(ui, &tabs, active) {
-            let v = [
-                ActiveView::Dashboard,
-                ActiveView::RightNow,
-                ActiveView::Checkup,
-                ActiveView::Predictor,
-            ][i];
-            if v != self.view {
-                self.view = v;
-                self.view_switched_at = Instant::now();
-            }
+        let mut visible: Vec<(&str, PixelIcon, &str, &str, ActiveView)> = ALL_TABS
+            .iter()
+            .copied()
+            .filter(|(id, ..)| *id == "dashboard" || !self.config.hidden_farm_board_tabs.iter().any(|h| h == id))
+            .collect();
+        if visible.is_empty() {
+            visible.push(ALL_TABS[0]);
         }
+        let active = match visible.iter().position(|(.., v)| *v == self.view) {
+            Some(idx) => idx,
+            None => {
+                self.view = visible[0].4;
+                0
+            }
+        };
+        let tab_specs: Vec<(PixelIcon, &str, &str)> = visible
+            .iter()
+            .map(|(_, icon, label, hint, _)| (*icon, *label, *hint))
+            .collect();
+        ui.horizontal(|ui| {
+            let gear_w = 104.0;
+            let tabs_w = (ui.available_width() - gear_w - 8.0).max(200.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(tabs_w, 46.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    if let Some(i) = folder_tabs(ui, &tab_specs, active) {
+                        let v = visible[i].4;
+                        if v != self.view {
+                            self.view = v;
+                            self.view_switched_at = Instant::now();
+                        }
+                    }
+                },
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let popup_id = ui.make_persistent_id("farm_board_tab_customize_popup");
+                let btn = pixel_chip_button(ui, "定制标签", PixelBtnStyle::Parchment)
+                    .on_hover_text(i18n::localize_str("隐藏不需要的子标签页以减少视觉干扰").as_ref());
+                if btn.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(popup_id));
+                }
+                egui::popup_below_widget(
+                    ui,
+                    popup_id,
+                    &btn,
+                    egui::PopupCloseBehavior::CloseOnClickOutside,
+                    |ui| {
+                        ui.set_min_width(185.0);
+                        pixel_bold_label(ui, "显示农场看板子标签", 13.0, INK_PRIMARY);
+                        ui.add_space(4.0);
+                        let mut changed = false;
+                        for (id, _, label, _, _) in ALL_TABS.iter().skip(1) {
+                            let mut shown = !self.config.hidden_farm_board_tabs.iter().any(|h| h == id);
+                            if pixel_checkbox(ui, &mut shown, label).changed() {
+                                if shown {
+                                    self.config.hidden_farm_board_tabs.retain(|h| h != id);
+                                } else if !self.config.hidden_farm_board_tabs.iter().any(|h| h == id) {
+                                    self.config.hidden_farm_board_tabs.push((*id).to_string());
+                                }
+                                changed = true;
+                            }
+                        }
+                        if !self.config.hidden_farm_board_tabs.is_empty() {
+                            ui.add_space(4.0);
+                            if pixel_chip_button(ui, "恢复全部标签", PixelBtnStyle::Gold).clicked() {
+                                self.config.hidden_farm_board_tabs.clear();
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            self.config.save();
+                        }
+                    },
+                );
+            });
+        });
         match self.view {
             ActiveView::RightNow | ActiveView::ShoppingList => self.render_today_assistant_view(ui),
             ActiveView::Checkup => self.render_checkup_view(ui),

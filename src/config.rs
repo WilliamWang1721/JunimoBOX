@@ -367,6 +367,12 @@ pub struct AppConfig {
     /// Whether hovering sidebar tabs and shortcut-bearing buttons displays custom shortcut badges.
     #[serde(default = "default_true")]
     pub show_hover_shortcuts: bool,
+    /// Whether to display the optional scenario quick-action strip on the Home Bento view.
+    #[serde(default = "default_true")]
+    pub show_home_scenario_shortcuts: bool,
+    /// Farm Board sub-tab IDs hidden by the user (e.g. "right_now", "checkup", "predictor").
+    #[serde(default)]
+    pub hidden_farm_board_tabs: Vec<String>,
 }
 
 fn default_shipping_alert_gold() -> i64 {
