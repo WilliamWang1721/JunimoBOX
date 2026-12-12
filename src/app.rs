@@ -13203,7 +13203,7 @@ impl JunimoApp {
         stardew_panel(ui, |ui| {
             ui.horizontal(|ui| {
                 pixel_bold_label(ui, "文件级虚拟文件树 VFS", 15.5, INK_PRIMARY);
-                pixel_badge(ui, "Production · 增量零拷贝 · 跨平台", JUNIMO_SOFT, JUNIMO_GREEN);
+                pixel_badge(ui, "增量零拷贝 · 跨平台", JUNIMO_SOFT, JUNIMO_LO);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if toggle_switch(ui, self.config.enable_vfs).clicked() {
                         self.config.enable_vfs = !self.config.enable_vfs;
@@ -13217,64 +13217,11 @@ impl JunimoApp {
                             false,
                         );
                     }
-                    if pixel_chip_button(ui, "二分法崩溃定位器", PixelBtnStyle::Gold).clicked() {
-                        self.view = ActiveView::Mods;
-                        self.mods_sub_tab = 3;
-                    }
-                    if pixel_chip_button(ui, "健康检查", PixelBtnStyle::Green).clicked() {
-                        let prof = self.profiles.active().clone();
-                        let mods_dir = ProfileStore::profile_mods_dir(&prof.id);
-                        let ov_dir = ProfileStore::profile_overwrite_dir(&prof.id);
-                        let report = verify_vfs_health(
-                            &self.library_dir,
-                            &mods_dir,
-                            &prof.enabled_mods,
-                            Some(&ov_dir),
-                        );
-                        let msg = if report.healthy {
-                            format!(
-                                "VFS 健康检查通过：{}/{} 个投影文件完整，Overwrite {} 个文件",
-                                report.verified_files, report.expected_files, report.overwrite_files
-                            )
-                        } else {
-                            format!(
-                                "VFS 发现异常：缺失 {} 个文件，失效链接 {} 个（下次启动将自动增量修复）",
-                                report.missing_files, report.broken_symlinks
-                            )
-                        };
-                        self.last_vfs_health = Some(report);
-                        self.set_status(msg, false);
-                    }
-                    if pixel_chip_button(ui, "立即预演文件树", PixelBtnStyle::Gold).clicked() {
-                        let prof = self.profiles.active().clone();
-                        let ov_dir = ProfileStore::profile_overwrite_dir(&prof.id);
-                        let (entries, conflicts) =
-                            crate::vfs::build_virtual_file_tree_with_overwrite(
-                                &self.library_dir,
-                                &prof.enabled_mods,
-                                Some(&ov_dir),
-                            );
-                        let overwrite_files = entries
-                            .iter()
-                            .filter(|e| e.owner_mod == crate::vfs::VFS_OVERWRITE_OWNER)
-                            .count();
-                        self.last_vfs_summary = Some(VfsSummary {
-                            total_mods: prof.enabled_mods.len(),
-                            total_files: entries.len(),
-                            overwrite_files,
-                            conflicts,
-                            ..Default::default()
-                        });
-                        self.set_status(
-                            format!("VFS 预演完成：共索引 {} 个虚拟文件（含 Overwrite {} 个）", entries.len(), overwrite_files),
-                            false,
-                        );
-                    }
-                    if pixel_chip_button(ui, "打开 Overwrite 目录", PixelBtnStyle::Parchment).clicked() {
-                        let ov = ProfileStore::profile_overwrite_dir(&self.profiles.active().id);
-                        let _ = fs::create_dir_all(&ov);
-                        Self::open_in_finder(&ov);
-                    }
+                    ui.label(
+                        RichText::new(if self.config.enable_vfs { "已启用" } else { "已关闭" })
+                            .size(11.5)
+                            .color(INK_MUTED),
+                    );
                 });
             });
             ui.add_space(4.0);
@@ -13283,6 +13230,68 @@ impl JunimoApp {
                 .size(12.0)
                 .color(INK_MUTED),
             );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                if pixel_chip_button(ui, "立即预演文件树", PixelBtnStyle::Gold).clicked() {
+                    let prof = self.profiles.active().clone();
+                    let ov_dir = ProfileStore::profile_overwrite_dir(&prof.id);
+                    let (entries, conflicts) =
+                        crate::vfs::build_virtual_file_tree_with_overwrite(
+                            &self.library_dir,
+                            &prof.enabled_mods,
+                            Some(&ov_dir),
+                        );
+                    let overwrite_files = entries
+                        .iter()
+                        .filter(|e| e.owner_mod == crate::vfs::VFS_OVERWRITE_OWNER)
+                        .count();
+                    self.last_vfs_summary = Some(VfsSummary {
+                        total_mods: prof.enabled_mods.len(),
+                        total_files: entries.len(),
+                        overwrite_files,
+                        conflicts,
+                        ..Default::default()
+                    });
+                    self.set_status(
+                        format!("VFS 预演完成：共索引 {} 个虚拟文件（含 Overwrite {} 个）", entries.len(), overwrite_files),
+                        false,
+                    );
+                }
+                if pixel_chip_button(ui, "健康检查", PixelBtnStyle::Wood).clicked() {
+                    let prof = self.profiles.active().clone();
+                    let mods_dir = ProfileStore::profile_mods_dir(&prof.id);
+                    let ov_dir = ProfileStore::profile_overwrite_dir(&prof.id);
+                    let report = verify_vfs_health(
+                        &self.library_dir,
+                        &mods_dir,
+                        &prof.enabled_mods,
+                        Some(&ov_dir),
+                    );
+                    let msg = if report.healthy {
+                        format!(
+                            "VFS 健康检查通过：{}/{} 个投影文件完整，Overwrite {} 个文件",
+                            report.verified_files, report.expected_files, report.overwrite_files
+                        )
+                    } else {
+                        format!(
+                            "VFS 发现异常：缺失 {} 个文件，失效链接 {} 个（下次启动将自动增量修复）",
+                            report.missing_files, report.broken_symlinks
+                        )
+                    };
+                    self.last_vfs_health = Some(report);
+                    self.set_status(msg, false);
+                }
+                if pixel_chip_button(ui, "打开 Overwrite 目录", PixelBtnStyle::Parchment).clicked() {
+                    let ov = ProfileStore::profile_overwrite_dir(&self.profiles.active().id);
+                    let _ = fs::create_dir_all(&ov);
+                    Self::open_in_finder(&ov);
+                }
+                if pixel_chip_button(ui, "二分法崩溃定位器", PixelBtnStyle::Parchment).clicked() {
+                    self.view = ActiveView::Mods;
+                    self.mods_sub_tab = 3;
+                }
+            });
             if let Some(sum) = &self.last_vfs_summary {
                 ui.add_space(6.0);
                 stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
