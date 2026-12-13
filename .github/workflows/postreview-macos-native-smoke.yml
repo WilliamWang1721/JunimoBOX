@@ -1,0 +1,16 @@
+name: Post-review macOS updater native smoke
+on:
+  push:
+    branches: [test/postreview-macos-update-20261214]
+permissions:
+  contents: read
+jobs:
+  launch-services:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run disposable native updater probes
+        run: python3 scripts/smoke_macos_update.py
+      - name: Run rollback script checks
+        run: python3 scripts/test_apply_macos_update.py
