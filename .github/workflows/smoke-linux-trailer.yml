@@ -1,0 +1,61 @@
+name: JunimoBOX Linux trailer frames (demo data)
+on:
+  push:
+    branches: [smoke/linux-junimobox-trailer]
+permissions:
+  contents: read
+jobs:
+  frames:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Prepare the disposable capture build
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb xauth imagemagick libgl1-mesa-dri libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxdo-dev pkg-config
+          python3 scripts/trailer_fixture.py build
+          cargo build --locked --bin junimobox
+      - name: Actual JunimoBOX UI with fictional data, isolated offline X display
+        run: |
+          set -euo pipefail
+          frames="$RUNNER_TEMP/trailer"
+          mkdir "$frames"
+          echo 'JunimoBOX Linux UI · 演示数据 · synthetic save and manifest fixtures, no game footage; feature-smapi.png is the real Live Photo panel' > "$frames/README.txt"
+          for page in mods editor bisect live install coop backup home; do
+            file="feature-$page"
+            if [[ "$page" == live ]]; then file="feature-smapi"; fi
+            home=$(mktemp -d "$RUNNER_TEMP/demo.XXXXXX")
+            mkdir -m700 "$home/run"
+            HOME="$home" python3 scripts/trailer_fixture.py fixture
+            sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs \
+              env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$home" XDG_RUNTIME_DIR="$home/run" LANG=C.UTF-8 \
+              LIBGL_ALWAYS_SOFTWARE=1 WINIT_UNIX_BACKEND=x11 TRAILER_VIEW="$page" \
+              timeout 25s xvfb-run -a -s '-screen 0 1600x900x24 -nolisten tcp' bash -ec '
+                test "$(id -u)" != 0
+                test "$(ip -o link show | wc -l)" -eq 1
+                app="$PWD/target/debug/junimobox"
+                cd "$HOME"
+                "$app" &
+                pid=$!
+                trap "kill $pid 2>/dev/null || true" EXIT
+                sleep 4
+                kill -0 "$pid"
+                import -window root "$1"
+                identify -format "%f: %wx%h %k colors\n" "$1"
+                test "$(identify -format "%k" "$1")" -gt 64
+              ' capture "$frames/$file.png"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-trailer-demo
+          path: ${{ runner.temp }}/trailer/
+          retention-days: 1
+          if-no-files-found: error
