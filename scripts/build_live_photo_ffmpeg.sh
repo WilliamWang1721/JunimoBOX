@@ -18,25 +18,41 @@ trap 'rm -rf "$work"' EXIT
 cd "$work"
 host_os="$(uname -s)"
 
-download() {
-  local name="$1" url="$2" digest="$3"
-  if [[ -n "${JUNIMO_FFMPEG_SOURCE_DIR:-}" ]]; then
-    cp "$JUNIMO_FFMPEG_SOURCE_DIR/$name" "$name"
-  else
-    curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' --retry 3 -o "$name" "$url"
-  fi
+verify_source() {
+  local name="$1" digest="$2"
   printf '%s  %s\n' "$digest" "$name" > "$name.sha256"
-  # The macOS runner's BSD sha256sum does not accept a piped manifest
-  # like GNU coreutils. Use the native Perl shasum with an explicit file.
+  # macOS uses the native Perl shasum with an explicit checksum manifest.
   if [[ "$host_os" == Darwin ]] || ! command -v sha256sum >/dev/null; then
     shasum -a 256 -c "$name.sha256"
   else
     sha256sum -c "$name.sha256"
   fi
 }
-download "$ffmpeg_src" "https://ffmpeg.org/releases/$ffmpeg_src" "$ffmpeg_sha"
-download "$x264_src" "https://code.videolan.org/videolan/x264/-/archive/$x264/$x264_src" "$x264_sha"
-download "$zlib_src" "https://zlib.net/fossils/$zlib_src" "$zlib_sha"
+
+download() {
+  local name="$1" digest="$2" url
+  shift 2
+  if [[ -n "${JUNIMO_FFMPEG_SOURCE_DIR:-}" ]]; then
+    cp "$JUNIMO_FFMPEG_SOURCE_DIR/$name" "$name" && verify_source "$name" "$digest"
+    return
+  fi
+  for url in "$@"; do
+    if curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' \
+      --connect-timeout 20 --max-time 180 --retry 3 -o "$name" "$url" && verify_source "$name" "$digest"; then
+      return 0
+    fi
+    rm -f -- "$name"
+  done
+  echo "No verified download for $name" >&2
+  return 1
+}
+
+download "$ffmpeg_src" "$ffmpeg_sha" "https://ffmpeg.org/releases/$ffmpeg_src"
+download "$x264_src" "$x264_sha" "https://code.videolan.org/videolan/x264/-/archive/$x264/$x264_src"
+# The maintainer's GitHub release serves the same pinned archive; never
+# accept substituted bytes when one host serves a corrupt response.
+download "$zlib_src" "$zlib_sha" "https://zlib.net/fossils/$zlib_src" \
+  "https://github.com/madler/zlib/releases/download/v$zlib/$zlib_src"
 tar -xf "$ffmpeg_src"
 tar -xf "$x264_src"
 tar -xf "$zlib_src"

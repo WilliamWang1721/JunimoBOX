@@ -10,7 +10,7 @@
 
 [![GitHub Release](https://img.shields.io/github/v/release/WilliamWang1721/JunimoBox?include_prereleases&style=for-the-badge&color=4C9E34&label=Release)](https://github.com/WilliamWang1721/JunimoBox/releases)
 [![macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple%20Silicon%20DMG-5C3A21?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/WilliamWang1721/JunimoBox/releases)
-[![Windows x64](https://img.shields.io/badge/Windows-x64%20Portable%20ZIP-2B6CB0?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/WilliamWang1721/JunimoBox/releases)
+[![Windows x64](https://img.shields.io/badge/Windows-x64%20Setup-2B6CB0?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/WilliamWang1721/JunimoBox/releases)
 [![Linux & Steam Deck](https://img.shields.io/badge/Linux%20%2F%20Steam%20Deck-AppImage%20%7C%20Flatpak-1A9FFF?style=for-the-badge&logo=steamdeck&logoColor=white)](docs/STEAM_DECK_LINUX.md)
 [![Nexus Mods](https://img.shields.io/badge/Nexus%20Mods-%2356529-DA8E35?style=for-the-badge)](https://www.nexusmods.com/stardewvalley/mods/56529)
 [![Rust + egui](https://img.shields.io/badge/Built%20With-Rust%20%2B%20egui-B7410E?style=for-the-badge&logo=rust&logoColor=white)](Cargo.toml)
@@ -83,7 +83,7 @@
 ### 1. 从 GitHub Releases 获取安装包
 前往 [**GitHub Releases**](https://github.com/WilliamWang1721/JunimoBox/releases) 下载对应平台产物（每次发布均由 GitHub Actions 三平台自动构建）：
 - **macOS (Apple Silicon)**：`JunimoBox-arm64.dmg` — 拖入 `应用程序` 即可使用。
-- **Windows (x64)**：`JunimoBox-Windows-x64.zip` — 解压即可运行。
+- **Windows (x64)**：新版发布优先下载 `JunimoBOX-Setup.exe`，打开后选「安装」或「便携」。`JunimoBox-Windows-x64.zip` 保留给应用内更新和手动解压；旧版 Release 只有 ZIP。
 - **Linux / Steam Deck (x86_64)**：
   - `JunimoBOX-x86_64.AppImage`（**Steam Deck 推荐**）— 赋予执行权限后双击即用，完全兼容 SteamOS 只读根分区，内置 `JunimoBox.Companion`。
   - **Flatpak** — 仓库内置完整 [`packaging/flatpak/`](packaging/flatpak/io.github.williamwang1721.JunimoBox.yml) 清单与 AppStream 元数据，支持 `flatpak-builder` 本地用户态构建安装。
@@ -117,7 +117,7 @@
 
 所有正式与预览安装包均通过 `.github/workflows/release-all.yml` 统一构建：
 - 推送版本标签（例如 `v4.2.0` 发布正式版，或 `v4.2.0-preview.1` 发布 Preview 预览版），或直接在 Actions 页面手动触发 `workflow_dispatch`。
-- 工作流会自动运行 `scripts/generate_changelog.py`，将上一标签至今的 commit 分类写入内置 `assets/changelog.json` 与 Release Notes，同时校验 Flatpak 清单并产出 macOS DMG、Windows x64 ZIP、Linux x86_64 `.AppImage` 与 `.tar.gz` 发布到同一个 GitHub Release。
+- 工作流会自动运行 `scripts/generate_changelog.py`，将上一标签至今的 commit 分类写入内置 `assets/changelog.json` 与 Release Notes，同时校验 Flatpak 清单并产出 macOS DMG、Windows x64 Setup 和 ZIP、Linux x86_64 `.AppImage` 与 `.tar.gz` 发布到同一个 GitHub Release。
 </details>
 
 <details>

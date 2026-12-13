@@ -139,6 +139,21 @@ impl ReleaseInfo {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_app_executable(name: &str) -> bool {
+    name.eq_ignore_ascii_case("JunimoBox.exe")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn select_windows_update_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
+    // Keep Setup.exe for new installs only. An in-place update replaces the
+    // running app, so it must never select an installer executable.
+    assets
+        .iter()
+        .find(|asset| asset.name.eq_ignore_ascii_case("JunimoBox-Windows-x64.zip"))
+        .or_else(|| assets.iter().find(|asset| is_windows_app_executable(&asset.name)))
+}
+
 fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     #[cfg(target_os = "macos")]
     {
@@ -152,13 +167,7 @@ fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     }
     #[cfg(target_os = "windows")]
     {
-        assets
-            .iter()
-            .find(|a| {
-                let low = a.name.to_lowercase();
-                low.ends_with(".zip") && low.contains("windows")
-            })
-            .or_else(|| assets.iter().find(|a| a.name.to_lowercase().ends_with(".exe")))
+        select_windows_update_asset(assets)
     }
     #[cfg(target_os = "linux")]
     {
@@ -569,8 +578,13 @@ rm -f {script_self}
             .unwrap_or("")
             .to_lowercase();
 
-        if ext != "exe" && ext != "zip" {
-            return Err("请选择新版 JunimoBox 的 .exe 可执行文件或 .zip 便携更新包".into());
+        if ext != "zip"
+            && !source_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_windows_app_executable)
+        {
+            return Err("请选择 Windows 更新 ZIP 或 JunimoBox.exe；Setup.exe 安装程序需单独运行。".into());
         }
 
         // Stage resources and the EXE on the installation volume. Backups live in a private
@@ -1200,6 +1214,32 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "tag_name":tag, "prerelease":prerelease, "assets":assets,
         })).unwrap()
+    }
+
+    #[test]
+    fn windows_updater_does_not_pick_installers_or_foreign_architectures() {
+        let asset = |name: &str| -> GhAsset {
+            serde_json::from_value(serde_json::json!({
+                "name": name,
+                "browser_download_url": format!("https://github.com/{GITHUB_REPO}/releases/download/v9.0.0/{name}"),
+                "size": 42,
+                "digest": null,
+            })).unwrap()
+        };
+        let setup = "JunimoBOX-Setup.exe";
+        assert!(select_windows_update_asset(&[
+            asset(setup), asset("JunimoBOX-Windows-arm64.zip"), asset("Package.exe"),
+        ]).is_none());
+        assert_eq!(
+            select_windows_update_asset(&[asset(setup), asset("JunimoBox.exe")]).unwrap().name,
+            "JunimoBox.exe"
+        );
+        assert_eq!(
+            select_windows_update_asset(&[
+                asset(setup), asset("JunimoBox.exe"), asset("JunimoBox-Windows-x64.zip"),
+            ]).unwrap().name,
+            "JunimoBox-Windows-x64.zip"
+        );
     }
 
     fn check(channel: UpdateChannel, current: &str, list: Vec<GhRelease>) -> UpdateCheckEvent {

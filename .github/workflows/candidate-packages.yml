@@ -22,7 +22,9 @@ jobs:
         include:
           - platform: windows-x64
             runner: windows-2025
-            paths: dist/JunimoBox-Windows-x64.zip
+            paths: |
+              dist/JunimoBOX-Setup.exe
+              dist/JunimoBox-Windows-x64.zip
           - platform: macos-arm64
             runner: macos-15
             paths: dist/JunimoBOX-arm64.dmg
@@ -96,6 +98,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Missing or incompatible Companion DLL" }
           Get-FileHash -Algorithm SHA256 -LiteralPath $exe
           Get-AuthenticodeSignature -LiteralPath $exe | Select-Object Status, StatusMessage
+      - name: Build and smoke-test Windows Setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/build_windows_setup.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build Windows Setup." }
+          pwsh -NoProfile -File scripts/test_windows_setup.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Windows Setup smoke test failed." }
       - name: Build and check macOS DMG
         if: runner.os == 'macOS'
         shell: bash

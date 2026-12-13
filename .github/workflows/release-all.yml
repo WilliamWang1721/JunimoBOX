@@ -268,14 +268,25 @@ jobs:
           }
           python scripts/check_embedded_companion.py (Join-Path $unpacked "JunimoBox.exe") $env:JUNIMO_COMPANION_ARTIFACT_DIR
           if ($LASTEXITCODE -ne 0) { throw "Packaged executable lacks the source-built Companion." }
-      - name: Attest build provenance (Windows zip)
+      - name: Build and smoke-test Windows Setup
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/build_windows_setup.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build Windows Setup." }
+          pwsh -NoProfile -File scripts/test_windows_setup.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Windows Setup smoke test failed." }
+      - name: Attest build provenance (Windows Setup and ZIP)
         uses: actions/attest-build-provenance@v3
         with:
-          subject-path: dist/JunimoBox-Windows-x64.zip
+          subject-path: |
+            dist/JunimoBOX-Setup.exe
+            dist/JunimoBox-Windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: JunimoBOX-Windows-x64
-          path: dist/JunimoBox-Windows-x64.zip
+          path: |
+            dist/JunimoBOX-Setup.exe
+            dist/JunimoBox-Windows-x64.zip
 
   build-linux:
     needs: build-companion
@@ -413,8 +424,8 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(release-artifacts/*.dmg release-artifacts/*.zip release-artifacts/*.tar.gz release-artifacts/*.AppImage)
-          for asset in JunimoBOX-arm64.dmg JunimoBox-Windows-x64.zip JunimoBOX-Linux-x86_64.tar.gz JunimoBOX-x86_64.AppImage; do
+          files=(release-artifacts/*.dmg release-artifacts/JunimoBOX-Setup.exe release-artifacts/*.zip release-artifacts/*.tar.gz release-artifacts/*.AppImage)
+          for asset in JunimoBOX-arm64.dmg JunimoBOX-Setup.exe JunimoBox-Windows-x64.zip JunimoBOX-Linux-x86_64.tar.gz JunimoBOX-x86_64.AppImage; do
             test -s "release-artifacts/$asset" || { echo "::error::Missing $asset"; exit 1; }
           done
           for f in "${files[@]}"; do
@@ -429,7 +440,7 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           cd release-artifacts
-          files=(*.dmg *.zip *.tar.gz *.AppImage)
+          files=(*.dmg JunimoBOX-Setup.exe *.zip *.tar.gz *.AppImage)
           sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
           REPO="${GITHUB_REPOSITORY}"
@@ -438,6 +449,10 @@ jobs:
             if [[ "$CHANNEL" == nightly ]]; then
               printf '> **Nightly test build.** May be unstable. Back up your saves before use. Older Preview clients may also offer this prerelease.\n\n'
             fi
+            printf '## Downloads / 下载\n\n'
+            printf -- '- **Windows x64**: `JunimoBOX-Setup.exe` for installation or portable extraction. The Windows ZIP remains the in-app update package.\n'
+            printf -- '- **macOS Apple silicon**: Open the DMG and drag JunimoBOX into Applications.\n'
+            printf -- '- **Linux x86_64**: Start with the AppImage; the tar archive remains available.\n\n'
             cat RELEASE_NOTES.md
             printf '\n\n---\n\n## Verify this download\n\n'
             printf 'Every file is built by GitHub Actions from this repository and carries a GitHub-signed build provenance attestation.\n\n'
@@ -464,7 +479,7 @@ jobs:
         run: |
           set -euo pipefail
           cd release-artifacts
-          gh release create "$TAG" JunimoBOX-arm64.dmg JunimoBox-Windows-x64.zip \
+          gh release create "$TAG" JunimoBOX-arm64.dmg JunimoBOX-Setup.exe JunimoBox-Windows-x64.zip \
             JunimoBOX-Linux-x86_64.tar.gz JunimoBOX-x86_64.AppImage SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
             --title "JunimoBOX $TAG (Nightly)" --notes-file RELEASE_BODY.md
@@ -479,6 +494,7 @@ jobs:
           body_path: release-artifacts/RELEASE_BODY.md
           files: |
             release-artifacts/*.dmg
+            release-artifacts/JunimoBOX-Setup.exe
             release-artifacts/*.zip
             release-artifacts/*.tar.gz
             release-artifacts/*.AppImage
