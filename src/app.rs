@@ -132,6 +132,7 @@ mod live_photo_view;
 mod onboarding;
 mod advisor_panel;
 mod coop_hub_panel;
+mod coop_qr;
 mod bisect_panel;
 mod predictor_panel;
 mod sections;
@@ -386,11 +387,14 @@ pub struct JunimoApp {
 
     // Upgraded Multi-Transport Co-op (LAN / STUN P2P / Tailscale + Duo/Multiplayer + Handshake)
     coop_transport: CoopTransportMode,
+    coop_host_transport: CoopTransportMode,
     coop_session_mode: CoopSessionMode,
     coop_max_players: u8,
     coop_display_name: String,
     coop_room_name: String,
-    coop_encrypt_traffic: bool,
+    coop_show_encryption_status: bool,
+    coop_require_admission: bool,
+    coop_lobby_step: p2p_view::CoopLobbyStep,
     coop_peers: Vec<PeerHandshakeSnapshot>,
     coop_selected_peer: Option<std::net::SocketAddr>,
     coop_lan_scanner: LanRoomScanner,
@@ -1014,13 +1018,16 @@ impl JunimoApp {
             last_exported_preset_code: String::new(),
             preset_missing_mods: Vec::new(),
             coop_transport: CoopTransportMode::Lan,
+            coop_host_transport: CoopTransportMode::Lan,
             coop_session_mode: CoopSessionMode::Duo,
             coop_max_players: 4,
             coop_display_name: std::env::var("USER")
                 .or_else(|_| std::env::var("USERNAME"))
                 .unwrap_or_else(|_| "农场主".into()),
             coop_room_name: String::new(),
-            coop_encrypt_traffic: true,
+            coop_show_encryption_status: false,
+            coop_require_admission: true,
+            coop_lobby_step: p2p_view::CoopLobbyStep::ChooseRole,
             coop_peers: Vec::new(),
             coop_selected_peer: None,
             coop_lan_scanner: LanRoomScanner::new(),

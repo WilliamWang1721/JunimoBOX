@@ -3,6 +3,53 @@
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CoopLobbyStep {
+    ChooseRole,
+    HostSize,
+    HostCapacity,
+    HostIdentity,
+    HostRoute,
+    GuestCode,
+}
+
+const COOP_GROUP_CAPACITIES: [u8; 4] = [3, 4, 6, 8];
+
+fn coop_group_capacity(capacity: u8) -> u8 {
+    if COOP_GROUP_CAPACITIES.contains(&capacity) { capacity } else { 4 }
+}
+
+fn coop_join_target(code: &str) -> Option<(CoopTransportMode, std::net::SocketAddr)> {
+    let code = code.trim();
+    let addr = decode_peer_code(code)?;
+    if addr.port() == 0 || addr.ip().is_unspecified() {
+        return None;
+    }
+    // A room code declares its route; retain raw-address compatibility for
+    // previous users and saved presets without imposing a guest route picker.
+    let route = if code.starts_with("JBOXLAN:") {
+        CoopTransportMode::Lan
+    } else if code.starts_with("JBOXTS:") {
+        CoopTransportMode::Tailscale
+    } else if code.starts_with("JBOXCOOP:") || code.starts_with("JBOXP2P:") {
+        CoopTransportMode::StunP2p
+    } else {
+        match addr.ip() {
+            std::net::IpAddr::V4(ip) if ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]) => {
+                CoopTransportMode::Tailscale
+            }
+            std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_loopback() || ip.is_link_local() => {
+                CoopTransportMode::Lan
+            }
+            std::net::IpAddr::V6(ip) if ip.is_unique_local() || ip.is_loopback() || ip.is_unicast_link_local() => {
+                CoopTransportMode::Lan
+            }
+            _ => CoopTransportMode::StunP2p,
+        }
+    };
+    Some((route, addr))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CoopLocalMod<'a> {
     Missing,
     Disabled(&'a str),
@@ -61,6 +108,8 @@ impl JunimoApp {
         }
         self.p2p_role = None;
         self.p2p_my_code.clear();
+        self.p2p_nat_label.clear();
+        self.p2p_nat_hard = false;
         self.p2p_connected_hint = None;
         self.peer_mods = None;
         self.coop_peers.clear();
@@ -107,7 +156,7 @@ impl JunimoApp {
         let session_mode = match self.coop_session_mode {
             CoopSessionMode::Duo => CoopSessionMode::Duo,
             CoopSessionMode::Multiplayer { .. } => CoopSessionMode::Multiplayer {
-                max_players: self.coop_max_players.clamp(2, 8),
+                max_players: coop_group_capacity(self.coop_max_players),
             },
         };
         let smapi_ver = self.paths.smapi_version.clone().unwrap_or_default();
@@ -131,7 +180,9 @@ impl JunimoApp {
             game_version: "1.6".into(),
             tailscale_ip: self.tailscale.snapshot.self_ip,
             embedded,
-            encrypt_traffic: self.coop_encrypt_traffic,
+            // The lobby setting controls badge visibility, never transport security.
+            encrypt_traffic: true,
+            require_host_approval: self.coop_require_admission,
             local_mods,
         }));
     }
@@ -284,6 +335,10 @@ impl JunimoApp {
                         _ => CoopTransportMode::Lan,
                     };
                     self.pending_coop_preset_tasks.clear();
+                    self.coop_lobby_step = CoopLobbyStep::GuestCode;
+                    if coop_join_target(&self.p2p_peer_input).is_some_and(|(mode, _)| mode == CoopTransportMode::Tailscale) {
+                        self.tailscale.refresh_status();
+                    }
                     self.set_status(format!("✓ 已接受 {} 的联机请求，已自动填入房间信息", req.from_peer_name), false);
                 }
                 CoopHubUiAction::DeclineInvite(req_id) => {
@@ -295,18 +350,23 @@ impl JunimoApp {
                 }
                 CoopHubUiAction::LaunchPreset(preset) => {
                     self.coop_room_name = preset.room_name.clone();
-                    self.coop_transport = match preset.transport_mode.as_str() {
+                    self.coop_host_transport = match preset.transport_mode.as_str() {
                         "tailscale" => CoopTransportMode::Tailscale,
                         "p2p" => CoopTransportMode::StunP2p,
                         _ => CoopTransportMode::Lan,
                     };
                     self.coop_session_mode = if preset.session_mode == "multiplayer" {
-                        CoopSessionMode::Multiplayer { max_players: self.coop_max_players.clamp(2, 8) }
+                        CoopSessionMode::Multiplayer { max_players: coop_group_capacity(self.coop_max_players) }
                     } else {
                         CoopSessionMode::Duo
                     };
                     if !preset.target_address.is_empty() {
                         self.p2p_peer_input = preset.target_address.clone();
+                    }
+                    if self.coop_host_transport == CoopTransportMode::Tailscale
+                        || coop_join_target(&self.p2p_peer_input).is_some_and(|(mode, _)| mode == CoopTransportMode::Tailscale)
+                    {
+                        self.tailscale.refresh_status();
                     }
                     self.coop_hub.store.share_settings.share_junimobox_panel = preset.auto_share_panel;
                     self.pending_coop_preset_tasks = preset.default_tasks.clone();
@@ -352,7 +412,12 @@ impl JunimoApp {
         }
         let local_panel = connected.then(|| self.build_local_coop_panel());
         let peer_names = self.coop_hub.room_member_names();
-            let transport_str = match self.coop_transport {
+            let transport = if !connected && self.coop_lobby_step == CoopLobbyStep::HostRoute {
+            self.coop_host_transport
+        } else {
+            self.coop_transport
+        };
+        let transport_str = match transport {
                 CoopTransportMode::Lan => "lan",
                 CoopTransportMode::StunP2p => "p2p",
                 CoopTransportMode::Tailscale => "tailscale",
@@ -413,8 +478,10 @@ impl JunimoApp {
                 if pixel_chip_button(ui, "断开并返回", PixelBtnStyle::Red).clicked() {
                     self.clear_coop_room();
                     self.p2p_peer_input.clear();
+                    self.coop_lobby_step = CoopLobbyStep::ChooseRole;
                 }
             });
+            self.render_coop_encryption_status(ui);
             if let Some(hint) = &self.p2p_connected_hint {
                 ui.label(hint);
             }
@@ -432,6 +499,17 @@ impl JunimoApp {
         let code_width = (ui.available_width() * 0.45).clamp(100.0, 280.0);
         if self.p2p_role == Some(P2pRole::Host) {
             if !self.p2p_my_code.is_empty() {
+                let room = if self.coop_room_name.trim().is_empty() {
+                    self.coop_display_name.trim()
+                } else {
+                    self.coop_room_name.trim()
+                };
+                ui.label(RichText::new(room).strong().size(26.0).color(INK_PRIMARY));
+                ui.label(RichText::new(format!("{} · {}", i18n::localize_str("房主"), self.coop_display_name.trim()))
+                    .strong().size(18.0).color(INK_PRIMARY));
+                ui.add_space(6.0);
+                super::coop_qr::render_room_code(ui, &self.p2p_my_code);
+                ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(i18n::localize_str("房间码").as_ref());
                     let mut code_ro: &str = &self.p2p_my_code;
@@ -466,69 +544,42 @@ impl JunimoApp {
             }
             return;
         }
-        if self.p2p_role != Some(P2pRole::Guest) { return; }
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label(i18n::localize_str("房主联机码").as_ref());
-            ui.add_sized(
-                Vec2::new(code_width, 28.0),
-                egui::TextEdit::singleline(&mut self.p2p_peer_input)
-                    .hint_text(i18n::localize_str("粘贴 JBOX 联机码或 IP:端口…").as_ref()),
-            );
-            if pixel_button(ui, "连接", PixelBtnStyle::Green).clicked() {
-                if let Some(addr) = decode_peer_code(&self.p2p_peer_input) {
-                    if let Some(handle) = &self.p2p_handle {
-                        handle.add_peer(addr);
-                    }
-                    self.p2p_peer_input.clear();
-                } else {
-                    self.set_status("联机码或 IP:端口 格式无效", true);
-                }
-            }
-        });
-
-        // LAN Guest room discovery inside active session
-        if self.p2p_role == Some(P2pRole::Guest) && self.coop_transport == CoopTransportMode::Lan {
-            let rooms = self.coop_lan_scanner.active_rooms();
-            if !rooms.is_empty() {
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(i18n::localize_str("发现局域网房间：").as_ref()).size(12.5).color(INK_MUTED));
-                    for rm in rooms {
-                        if pixel_chip_button(
-                            ui,
-                            &format!("{} ({}/{})", rm.room_name, rm.player_count, rm.max_players),
-                            PixelBtnStyle::Green,
-                        )
-                        .clicked()
-                        {
-                            if let Some(h) = &self.p2p_handle {
-                                h.add_peer(rm.host_addr);
-                            }
-                        }
-                    }
-                });
-            }
-        }
-
     }
 
     fn render_coop_member_cards(&mut self, ui: &mut egui::Ui, has_collaboration: bool) {
-        if ui.available_width() >= 700.0 {
+        // Only the host knows the configured room capacity; guests must not
+        // infer it from a previous room they created on this machine.
+        let duo = self.p2p_role == Some(P2pRole::Host)
+            && self.coop_session_mode == CoopSessionMode::Duo;
+        if duo {
+            self.render_coop_member_confirmation(ui, true);
+            ui.add_space(8.0);
+            self.render_coop_mod_consistency(ui, has_collaboration, false);
+        } else if ui.available_width() >= 700.0 {
             ui.columns(2, |columns| {
-                let open_details = self.render_coop_member_confirmation(&mut columns[0]);
+                let open_details = self.render_coop_member_confirmation(&mut columns[0], false);
                 self.render_coop_mod_consistency(&mut columns[1], has_collaboration, open_details);
             });
         } else {
-            let open_details = self.render_coop_member_confirmation(ui);
+            let open_details = self.render_coop_member_confirmation(ui, false);
             ui.add_space(8.0);
             self.render_coop_mod_consistency(ui, has_collaboration, open_details);
         }
     }
 
-    fn render_coop_member_confirmation(&mut self, ui: &mut egui::Ui) -> bool {
+    fn render_coop_member_confirmation(&mut self, ui: &mut egui::Ui, duo: bool) -> bool {
         let mut open_mod_details = false;
-        let peers_snapshot = self.coop_peers.clone();
+        let mut peers_snapshot = self.coop_peers.clone();
+        if duo {
+            // Defensive cap for the dual-player UI: prefer the current admitted
+            // teammate over stale failed attempts or extra pending candidates.
+            peers_snapshot.sort_by_key(|peer| (!peer.admitted, peer.rejected_reason.is_some()));
+            peers_snapshot.truncate(1);
+            if let Some(peer) = peers_snapshot.first() {
+                self.coop_selected_peer = Some(peer.peer_addr);
+                self.peer_mods.clone_from(&peer.remote_mods);
+            }
+        }
         let is_host = self.p2p_role == Some(P2pRole::Host);
         stardew_panel(ui, |ui| {
             pixel_bold_label(ui, "成员确认", 15.5, INK_PRIMARY);
@@ -575,7 +626,7 @@ impl JunimoApp {
                                                 }
                                             }
                                     }
-                                    if peer.remote_mods.is_some() {
+                                    if !duo && peer.remote_mods.is_some() {
                                         if self.coop_selected_peer == Some(peer.peer_addr) {
                                             pixel_badge(ui, "正在查看 Mod", HONEY_SOFT, WOOD_DARK);
                                         } else if pixel_chip_button(ui, "查看 Mod 差异", PixelBtnStyle::Parchment).clicked() {
@@ -596,6 +647,9 @@ impl JunimoApp {
                                             ("加密", &peer.crypto_check),
                                             ("Mod", &peer.mods_check),
                                         ] {
+                                            if prefix == "加密" && !self.coop_show_encryption_status {
+                                                continue;
+                                            }
                                             let (bg, fg, icon) = match item.status {
                                                 CheckStatus::Pass => (JUNIMO_SOFT, JUNIMO_GREEN, "✓"),
                                                 CheckStatus::Warn => (HONEY_SOFT, WOOD_DARK, "⚠"),
@@ -747,339 +801,271 @@ impl JunimoApp {
         });
     }
 
+    fn render_coop_encryption_status(&self, ui: &mut egui::Ui) {
+        if !self.coop_show_encryption_status {
+            return;
+        }
+        let secured = self.coop_peers.iter().any(|peer| peer.encrypted && peer.admitted);
+        let (text, bg, fg) = if secured {
+            ("端到端加密已连接", JUNIMO_SOFT, JUNIMO_LO)
+        } else {
+            ("等待确认加密连接", HONEY_SOFT, WOOD_DARK)
+        };
+        pixel_badge(ui, text, bg, fg);
+    }
+
+    fn render_coop_encryption_display_control(&mut self, ui: &mut egui::Ui) {
+        let help = i18n::localize_str("联机始终加密；此选项只控制是否显示加密状态。");
+        ui.checkbox(&mut self.coop_show_encryption_status,
+            i18n::localize_str("显示端到端加密状态").as_ref())
+            .on_hover_text(help.as_ref());
+        ui.weak(help.as_ref());
+    }
+
+    fn render_coop_tailscale_access(&mut self, ui: &mut egui::Ui) {
+        let snapshot = self.tailscale.snapshot.clone();
+        if snapshot.self_ip.is_some() && snapshot.state == TailscaleState::Running {
+            pixel_badge(ui, "Tailscale 已就绪", JUNIMO_SOFT, JUNIMO_LO);
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if snapshot.backend == TailscaleBackend::NotFound {
+                ui.label(i18n::localize_str("请先安装 Tailscale。").as_ref());
+                if pixel_chip_button(ui, "下载 Tailscale", PixelBtnStyle::Parchment).clicked() {
+                    open_url_in_browser("https://tailscale.com/download");
+                }
+            } else if let TailscaleState::WaitingForSignIn { auth_url } = &snapshot.state {
+                ui.label(i18n::localize_str("请在浏览器完成 Tailscale 登录。").as_ref());
+                if pixel_chip_button(ui, "打开登录页", PixelBtnStyle::Green).clicked() {
+                    open_url_in_browser(auth_url);
+                }
+            } else {
+                ui.label(i18n::localize_str("请先登录 Tailscale。").as_ref());
+                if pixel_chip_button(ui, "登录 Tailscale", PixelBtnStyle::Parchment).clicked() {
+                    self.tailscale_opened_url.clear();
+                    self.tailscale.start_sign_in();
+                }
+            }
+            if pixel_chip_button(ui, "刷新", PixelBtnStyle::Parchment).clicked() {
+                self.tailscale.redetect();
+            }
+        });
+    }
+
+    fn render_coop_lobby(&mut self, ui: &mut egui::Ui) {
+        // The first screen is intentionally just the two role choices. Do
+        // not revive the old banner/tutorial, settings, or nearby-room lists.
+        if self.coop_lobby_step == CoopLobbyStep::ChooseRole {
+            ui.add_space(((ui.available_height() - 110.0) * 0.47).max(0.0));
+            ui.vertical_centered(|ui| {
+                if pixel_button_sized(ui, "我要建房", PixelBtnStyle::Green, egui::vec2(196.0, 44.0)).clicked() {
+                    self.coop_lobby_step = CoopLobbyStep::HostSize;
+                }
+                ui.add_space(10.0);
+                if pixel_button_sized(ui, "我要加入", PixelBtnStyle::Parchment, egui::vec2(196.0, 44.0)).clicked() {
+                    self.coop_lobby_step = CoopLobbyStep::GuestCode;
+                }
+            });
+            return;
+        }
+
+        egui::ScrollArea::vertical().id_salt("coop_lobby_scroll").show(ui, |ui| {
+            let width = ui.available_width().min(560.0);
+            let inset = (ui.available_width() - width) * 0.5;
+            ui.add_space(22.0);
+            ui.horizontal_top(|ui| {
+                ui.add_space(inset);
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    self.render_coop_lobby_step(ui);
+                });
+            });
+        });
+    }
+
+    fn render_coop_lobby_step(&mut self, ui: &mut egui::Ui) {
+        use CoopLobbyStep::{ChooseRole, GuestCode, HostCapacity, HostIdentity, HostRoute, HostSize};
+        let step = self.coop_lobby_step;
+        let is_duo = matches!(self.coop_session_mode, CoopSessionMode::Duo);
+        let previous = match step {
+            ChooseRole => return,
+            HostSize | GuestCode => ChooseRole,
+            HostCapacity => HostSize,
+            HostIdentity => if is_duo { HostSize } else { HostCapacity },
+            HostRoute => HostIdentity,
+        };
+        if pixel_chip_button(ui, "返回", PixelBtnStyle::Parchment).clicked() {
+            self.coop_lobby_step = previous;
+            return;
+        }
+        ui.add_space(8.0);
+        stardew_panel(ui, |ui| match step {
+            ChooseRole => {}
+            HostSize => {
+                pixel_bold_label(ui, "选择房间类型", 19.0, INK_PRIMARY);
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if pixel_button(ui, "双人", PixelBtnStyle::Green).clicked() {
+                        self.coop_session_mode = CoopSessionMode::Duo;
+                        self.coop_lobby_step = HostIdentity;
+                    }
+                    if pixel_button(ui, "多人", PixelBtnStyle::Green).clicked() {
+                        self.coop_session_mode = CoopSessionMode::Multiplayer {
+                            max_players: coop_group_capacity(self.coop_max_players),
+                        };
+                        self.coop_lobby_step = HostCapacity;
+                    }
+                });
+            }
+            HostCapacity => {
+                pixel_bold_label(ui, "选择房间总人数", 19.0, INK_PRIMARY);
+                ui.label(i18n::localize_str("总人数包含房主。").as_ref());
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (capacity, label) in COOP_GROUP_CAPACITIES.into_iter().zip(["3", "4", "6", "8"]) {
+                        if pixel_button_sized(ui, label, PixelBtnStyle::Green, egui::vec2(48.0, 32.0)).clicked() {
+                            self.coop_max_players = capacity;
+                            self.coop_session_mode = CoopSessionMode::Multiplayer { max_players: capacity };
+                            self.coop_lobby_step = HostIdentity;
+                        }
+                    }
+                });
+            }
+            HostIdentity => {
+                pixel_bold_label(ui, "填写房间资料", 19.0, INK_PRIMARY);
+                ui.add_space(8.0);
+                let input_width = ui.available_width().min(320.0);
+                ui.label(i18n::localize_str("我的昵称").as_ref());
+                let nickname = ui.add(egui::TextEdit::singleline(&mut self.coop_display_name)
+                    .id_salt("coop_host_nickname").desired_width(input_width).char_limit(32));
+                ui.label(i18n::localize_str("房间名称").as_ref());
+                let room = ui.add(egui::TextEdit::singleline(&mut self.coop_room_name)
+                    .id_salt("coop_host_room_name").desired_width(input_width).char_limit(48)
+                    .hint_text(i18n::localize_str("留空则使用昵称").as_ref()));
+                let valid = !self.coop_display_name.trim().is_empty();
+                if !valid {
+                    ui.weak(i18n::localize_str("请填写昵称。").as_ref());
+                }
+                let enter = (nickname.lost_focus() || room.lost_focus())
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                ui.add_space(8.0);
+                if ui.add_enabled_ui(valid, |ui| pixel_button(ui, "下一步", PixelBtnStyle::Green)).inner.clicked()
+                    || (valid && enter)
+                {
+                    self.coop_lobby_step = HostRoute;
+                }
+            }
+            HostRoute => {
+                pixel_bold_label(ui, "选择联机方式", 19.0, INK_PRIMARY);
+                ui.add_space(8.0);
+                for (route, label, description) in [
+                    (CoopTransportMode::Lan, "局域网", "在同一个 Wi-Fi 或局域网上一起玩。"),
+                    (CoopTransportMode::StunP2p, "互联网直连（P2P）", "不在同一个网络时可先试，双方网络都需要允许直连。"),
+                    (CoopTransportMode::Tailscale, "Tailscale", "直连失败时，可使用双方都信任的同一个 Tailscale 网络。"),
+                ] {
+                    let description = i18n::localize_str(description);
+                    let active = self.coop_host_transport == route;
+                    if ui.selectable_label(active, i18n::localize_str(label).as_ref())
+                        .on_hover_text(description.as_ref()).clicked()
+                    {
+                        self.coop_host_transport = route;
+                        if !active && route == CoopTransportMode::Tailscale {
+                            self.tailscale.refresh_status();
+                        }
+                    }
+                    ui.weak(description.as_ref());
+                    ui.add_space(4.0);
+                }
+                if self.coop_host_transport == CoopTransportMode::Tailscale {
+                    self.render_coop_tailscale_access(ui);
+                }
+                ui.add_space(8.0);
+                self.render_coop_encryption_display_control(ui);
+                let approval_help = i18n::localize_str("开启后，好友须等你同意才能加入。");
+                ui.checkbox(&mut self.coop_require_admission, i18n::localize_str("加入前需房主确认").as_ref())
+                    .on_hover_text(approval_help.as_ref());
+                ui.weak(approval_help.as_ref());
+                ui.add_space(8.0);
+                let can_launch = !self.coop_display_name.trim().is_empty()
+                    && (self.coop_host_transport != CoopTransportMode::Tailscale
+                        || self.tailscale.snapshot.self_ip.is_some());
+                if ui.add_enabled_ui(can_launch, |ui| pixel_button(ui, "创建房间", PixelBtnStyle::Green)).inner.clicked() {
+                    self.coop_display_name = self.coop_display_name.trim().to_owned();
+                    self.coop_room_name = self.coop_room_name.trim().to_owned();
+                    if self.coop_room_name.is_empty() {
+                        self.coop_room_name.clone_from(&self.coop_display_name);
+                    }
+                    self.coop_transport = self.coop_host_transport;
+                    self.launch_coop_role(P2pRole::Host);
+                }
+            }
+            GuestCode => {
+                pixel_bold_label(ui, "输入房主联机码。", 19.0, INK_PRIMARY);
+                ui.add_space(8.0);
+                ui.label(i18n::localize_str("房主联机码").as_ref());
+                let input = ui.add(egui::TextEdit::singleline(&mut self.p2p_peer_input)
+                    .id_salt("coop_guest_room_code").desired_width(ui.available_width().min(360.0))
+                    .char_limit(256).hint_text(i18n::localize_str("粘贴房主发来的联机码").as_ref()));
+                let target = coop_join_target(&self.p2p_peer_input);
+                if !self.p2p_peer_input.trim().is_empty() && target.is_none() {
+                    ui.weak(i18n::localize_str("联机码无效，请核对后再试。").as_ref());
+                }
+                let needs_tailscale = target.is_some_and(|(mode, _)| mode == CoopTransportMode::Tailscale);
+                if needs_tailscale {
+                    if input.changed() && !self.tailscale.busy && matches!(self.tailscale.snapshot.state, TailscaleState::Unknown) {
+                        self.tailscale.refresh_status();
+                    }
+                    self.render_coop_tailscale_access(ui);
+                }
+                let can_join = target.filter(|_| !needs_tailscale || self.tailscale.snapshot.self_ip.is_some());
+                let enter = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if ui.add_enabled_ui(can_join.is_some(), |ui| pixel_button(ui, "加入房间", PixelBtnStyle::Green)).inner.clicked() || enter {
+                    if let Some((route, addr)) = can_join {
+                        self.join_coop_room(route, addr);
+                    }
+                }
+
+                let rooms = self.coop_lan_scanner.active_rooms();
+                if !rooms.is_empty() {
+                    ui.add_space(6.0);
+                    egui::CollapsingHeader::new(i18n::localize_str("附近的房间").as_ref())
+                        .id_salt("coop_lobby_lan_rooms")
+                        .show_unindented(ui, |ui| {
+                            for room in rooms {
+                                let label = format!("{} ({}/{})", room.room_name, room.player_count, room.max_players);
+                                if pixel_chip_button(ui, &label, PixelBtnStyle::Parchment).clicked() {
+                                    self.join_coop_room(CoopTransportMode::Lan, room.host_addr);
+                                }
+                            }
+                        });
+                }
+            }
+        });
+        if (step == HostRoute || step == GuestCode) && self.p2p_role.is_none() {
+            ui.add_space(6.0);
+            self.render_coop_tools_inline(ui, false);
+        }
+    }
+
+    fn join_coop_room(&mut self, route: CoopTransportMode, address: std::net::SocketAddr) {
+        self.coop_transport = route;
+        self.pending_coop_preset_tasks.clear();
+        self.launch_coop_role(P2pRole::Guest);
+        if let Some(handle) = &self.p2p_handle {
+            handle.add_peer(address);
+        }
+    }
+
     pub(super) fn render_p2p_view(&mut self, ui: &mut egui::Ui) {
         let connected = self.coop_hub.room_ready()
             || self.coop_peers.iter().any(|peer| peer.admitted);
-        self.render_view_first_time_guide(ui, "p2p", connected);
-        if !connected {
-            page_header_banner(
-                ui,
-                PixelIcon::Coop,
-                "联机",
-                |_| {},
-            );
+        if self.p2p_role.is_none() {
+            self.render_coop_lobby(ui);
+            return;
         }
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            let full_w = ui.available_width().max(480.0);
             let gap = 8.0;
-
-            if self.p2p_role.is_none() {
-                self.render_coop_tools_inline(ui, false);
-                ui.add_space(gap);
-            }
-
-            // Row 1: 3-column flush Metro tiles for Connection Transport Mode
-            if self.p2p_role.is_none() {
-                let third = (full_w - gap * 2.0) / 3.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    for (mode, title, desc) in [
-                        (CoopTransportMode::Lan, "局域网直连", "同 Wi-Fi 自动发现房间，零延迟直连"),
-                        (CoopTransportMode::StunP2p, "P2P 打洞直连", "免服务器 STUN 穿透，适合圆锥型 NAT"),
-                        (CoopTransportMode::Tailscale, "Tailscale 异地组网", "一键登录组网，稳定穿透对称 NAT"),
-                    ] {
-                        let active = self.coop_transport == mode;
-                        let bg = if active { JUNIMO_SOFT } else { CREAM_CARD };
-                        let border = if active { JUNIMO_GREEN } else { WOOD_BORDER };
-                        let tile_min = ui.cursor().min;
-                        metro_tile(ui, third, 82.0, bg, Some(border), |ui| {
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                pixel_bold_label(ui, title, 15.0, INK_PRIMARY);
-                                if active {
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        pixel_badge(ui, "已选", JUNIMO_GREEN, Color32::WHITE);
-                                    });
-                                }
-                            });
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(i18n::localize_str(desc).as_ref()).size(12.0).color(INK_MUTED));
-                        });
-                        let resp = ui
-                            .interact(
-                                egui::Rect::from_min_size(tile_min, Vec2::new(third, 82.0)),
-                                egui::Id::new(("coop_mode_tile", title)),
-                                egui::Sense::click(),
-                            )
-                            .on_hover_cursor(CursorIcon::PointingHand);
-                        if resp.clicked() {
-                            self.coop_transport = mode;
-                            if mode == CoopTransportMode::Tailscale {
-                                self.tailscale.refresh_status();
-                            }
-                        }
-                    }
-                });
-                ui.add_space(gap);
-
-                // Row 2: Session scale (Duo vs Multiplayer) + Identity + Encryption option
-                stardew_panel(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        pixel_bold_label(ui, "联机人数：", 13.5, INK_PRIMARY);
-                        let is_duo = matches!(self.coop_session_mode, CoopSessionMode::Duo);
-                        if pixel_chip_button(
-                            ui,
-                            "双人联机 (1v1)",
-                            if is_duo { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                        )
-                        .clicked()
-                        {
-                            self.coop_session_mode = CoopSessionMode::Duo;
-                        }
-                        if pixel_chip_button(
-                            ui,
-                            &if !i18n::active_lang().is_chinese() {
-                                format!("Multiplayer (Up to {})", self.coop_max_players)
-                            } else {
-                                format!("多人联机 (最多 {} 人)", self.coop_max_players)
-                            },
-                            if !is_duo { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                        )
-                        .clicked()
-                        {
-                            self.coop_session_mode = CoopSessionMode::Multiplayer {
-                                max_players: self.coop_max_players,
-                            };
-                        }
-                        if !is_duo {
-                            for n in [3u8, 4, 6, 8] {
-                                if pixel_chip_button(
-                                    ui,
-                                    &format!("{n}人"),
-                                    if self.coop_max_players == n {
-                                        PixelBtnStyle::Gold
-                                    } else {
-                                        PixelBtnStyle::Parchment
-                                    },
-                                )
-                                .clicked()
-                                {
-                                    self.coop_max_players = n;
-                                    self.coop_session_mode = CoopSessionMode::Multiplayer { max_players: n };
-                                }
-                            }
-                        }
-                        ui.add_space(8.0);
-                        pixel_checkbox(ui, &mut self.coop_encrypt_traffic, "端到端加密 (X25519 + ChaCha20-Poly1305)");
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(i18n::localize_str("我的昵称：").as_ref()).size(12.5).color(INK_MUTED));
-                        ui.add_sized(
-                            Vec2::new(150.0, 26.0),
-                            egui::TextEdit::singleline(&mut self.coop_display_name).hint_text(i18n::localize_str("农场主").as_ref()),
-                        );
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(i18n::localize_str("房间名（房主可见）：").as_ref()).size(12.5).color(INK_MUTED));
-                        ui.add_sized(
-                            Vec2::new(190.0, 26.0),
-                            egui::TextEdit::singleline(&mut self.coop_room_name).hint_text(i18n::localize_str("默认使用昵称命名").as_ref()),
-                        );
-                    });
-                });
-                ui.add_space(gap);
-            }
-
-            // Tailscale Integration Card (Sign In, status, online peers)
-            if self.coop_transport == CoopTransportMode::Tailscale {
-                let ts_snap = self.tailscale.snapshot.clone();
-                stardew_panel(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        pixel_bold_label(ui, "Tailscale 异地组网", 15.0, INK_PRIMARY);
-                        pixel_badge(
-                            ui,
-                            ts_snap.backend.label(),
-                            if ts_snap.backend == TailscaleBackend::NotFound { BERRY_SOFT } else { HONEY_SOFT },
-                            if ts_snap.backend == TailscaleBackend::NotFound { BERRY_WARN } else { WOOD_DARK },
-                        );
-                        match &ts_snap.state {
-                            TailscaleState::Running => {
-                                let ip_txt = ts_snap
-                                    .self_ip
-                                    .map(|ip| format!("已在线 · {ip}"))
-                                    .unwrap_or_else(|| "已在线".into());
-                                pixel_badge(ui, &ip_txt, JUNIMO_SOFT, JUNIMO_LO);
-                            }
-                            TailscaleState::WaitingForSignIn { .. } => {
-                                pixel_badge(ui, "等待浏览器授权…", HONEY_SOFT, WOOD_DARK);
-                            }
-                            TailscaleState::LoggedOut => {
-                                pixel_badge(ui, "未登录", BERRY_SOFT, BERRY_LO);
-                            }
-                            TailscaleState::NotInstalled => {
-                                pixel_badge(ui, "需安装或打包内嵌 tsnet", BERRY_SOFT, BERRY_LO);
-                            }
-                            TailscaleState::Error(e) => {
-                                pixel_badge(ui, e, BERRY_SOFT, BERRY_LO);
-                            }
-                            TailscaleState::Unknown => {
-                                pixel_badge(ui, "检测中…", PARCHMENT_DIM, INK_MUTED);
-                            }
-                        }
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ts_snap.state == TailscaleState::Running {
-                                if pixel_chip_button(ui, "退出登录", PixelBtnStyle::Red).clicked() {
-                                    self.tailscale.logout();
-                                }
-                            } else if ts_snap.backend != TailscaleBackend::NotFound {
-                                if pixel_button(ui, "Tailscale 登录 (Sign In)", PixelBtnStyle::Green).clicked() {
-                                    self.tailscale_opened_url.clear();
-                                    self.tailscale.start_sign_in();
-                                }
-                            } else if pixel_chip_button(ui, "下载 Tailscale", PixelBtnStyle::Gold).clicked() {
-                                open_url_in_browser("https://tailscale.com/download");
-                            }
-                            if pixel_chip_button(ui, "刷新", PixelBtnStyle::Parchment).clicked() {
-                                self.tailscale.redetect();
-                            }
-                        });
-                    });
-
-                    if let TailscaleState::WaitingForSignIn { ref auth_url } = ts_snap.state {
-                        ui.add_space(6.0);
-                        stardew_card(ui, HONEY_SOFT, JUNIMO_GREEN, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(i18n::localize_str("请在浏览器完成 Tailscale Sign In 授权：").as_ref()).size(12.5).color(INK_PRIMARY));
-                                if pixel_chip_button(ui, "打开登录页", PixelBtnStyle::Green).clicked() {
-                                    open_url_in_browser(auth_url);
-                                }
-                                if pixel_chip_button(ui, "复制链接", PixelBtnStyle::Gold).clicked() {
-                                    ui.ctx().copy_text(auth_url.clone());
-                                    self.set_status("已复制 Tailscale 登录链接", false);
-                                }
-                            });
-                            ui.label(RichText::new(auth_url).size(11.5).color(INK_MUTED));
-                        });
-                    } else if ts_snap.backend == TailscaleBackend::NotFound {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(i18n::localize_str("未检测到系统 Tailscale 或内嵌 junimobox-tsnet 组件。安装 Tailscale 客户端或使用 tsnet_helper 编译内嵌组件后点击「刷新」即可一键 Sign In 组网。").as_ref())
-                                .size(12.0)
-                                .color(INK_MUTED),
-                        );
-                    } else if !ts_snap.peers.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "Tailnet 设备（{} 台，在线 {} 台）：",
-                                ts_snap.peers.len(),
-                                ts_snap.peers.iter().filter(|p| p.online).count()
-                            ))
-                            .size(12.0)
-                            .color(INK_MUTED),
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            for peer in ts_snap.peers.iter().take(8) {
-                                let lbl = format!(
-                                    "{} {} ({})",
-                                    if peer.online { "●" } else { "○" },
-                                    peer.hostname,
-                                    peer.ipv4
-                                );
-                                if pixel_chip_button(
-                                    ui,
-                                    &lbl,
-                                    if peer.online { PixelBtnStyle::Parchment } else { PixelBtnStyle::Gold },
-                                )
-                                .clicked()
-                                {
-                                    self.p2p_peer_input = format!("{}:", peer.ipv4);
-                                    self.set_status(format!("已填入 {} 的 Tailscale IP，补全对方端口或粘贴完整 JBOXTS 联机码", peer.hostname), false);
-                                }
-                            }
-                        });
-                    }
-                });
-                ui.add_space(gap);
-            }
-
-            // Role Selection (Host / Guest)
-            if self.p2p_role.is_none() {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    let half = (full_w - gap) * 0.5;
-                    let host_sub = match self.coop_transport {
-                        CoopTransportMode::Lan => "自动广播局域网房间，好友一键发现加入",
-                        CoopTransportMode::Tailscale => "生成 Tailscale 联机码，支持双人/多人加密接入",
-                        CoopTransportMode::StunP2p => "生成 STUN 打洞联机码发给好友",
-                    };
-                    let guest_sub = match self.coop_transport {
-                        CoopTransportMode::Lan => "自动搜索附近局域网房间或输入房主码",
-                        CoopTransportMode::Tailscale => "填入房主 Tailscale 联机码自动握手直连",
-                        CoopTransportMode::StunP2p => "填入房主 JunimoBox 联机码开始打洞",
-                    };
-                    for (role, title, sub) in [
-                        (P2pRole::Host, "我要建房（房主）", host_sub),
-                        (P2pRole::Guest, "我要加入（好友）", guest_sub),
-                    ] {
-                        let tile_min = ui.cursor().min;
-                        metro_tile(ui, half, 140.0, CREAM_CARD, Some(WOOD_BORDER), |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(10.0);
-                                draw_pixel_icon(ui, PixelIcon::Coop, 3.4);
-                                ui.add_space(6.0);
-                                pixel_bold_label(ui, title, 17.5, INK_PRIMARY);
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(i18n::localize_str(sub).as_ref()).size(12.5).color(INK_MUTED));
-                            });
-                        });
-                        let resp = ui
-                            .interact(
-                                egui::Rect::from_min_size(tile_min, Vec2::new(half, 140.0)),
-                                egui::Id::new(("p2p_role_card", title)),
-                                egui::Sense::click(),
-                            )
-                            .on_hover_cursor(CursorIcon::PointingHand);
-                        if resp.clicked() {
-                            self.launch_coop_role(role);
-                        }
-                    }
-                });
-
-                // Nearby LAN Rooms preview even before clicking Guest
-                if self.coop_transport == CoopTransportMode::Lan {
-                    let rooms = self.coop_lan_scanner.active_rooms();
-                    if !rooms.is_empty() {
-                        ui.add_space(gap);
-                        stardew_panel(ui, |ui| {
-                            pixel_bold_label(ui, &format!("附近局域网房间（{}）", rooms.len()), 15.0, INK_PRIMARY);
-                            ui.add_space(6.0);
-                            for rm in rooms {
-                                stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                                    ui.horizontal(|ui| {
-                                        pixel_bold_label(ui, &rm.room_name, 14.0, INK_PRIMARY);
-                                        pixel_badge(
-                                            ui,
-                                            &format!("{}/{} 人", rm.player_count, rm.max_players),
-                                            JUNIMO_SOFT,
-                                            JUNIMO_GREEN,
-                                        );
-                                        pixel_badge(
-                                            ui,
-                                            &format!("{} Mod · v{}", rm.mod_count, rm.app_version),
-                                            HONEY_SOFT,
-                                            WOOD_DARK,
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if pixel_button(ui, "一键加入", PixelBtnStyle::Green).clicked() {
-                                                self.launch_coop_role(P2pRole::Guest);
-                                                if let Some(h) = &self.p2p_handle {
-                                                    h.add_peer(rm.host_addr);
-                                                }
-                                            }
-                                        });
-                                    });
-                                });
-                                ui.add_space(4.0);
-                            }
-                        });
-                    }
-                }
-                return;
-            }
-
             if connected {
                 self.render_connected_room_summary(ui);
                 if self.p2p_role.is_none() { return; }
@@ -1089,8 +1075,9 @@ impl JunimoApp {
                         let role = if self.p2p_role == Some(P2pRole::Host) { "房主模式" } else { "好友模式" };
                         pixel_bold_label(ui, role, 17.0, INK_PRIMARY);
                         if pixel_chip_button(ui, "断开并返回", PixelBtnStyle::Red).clicked() {
+                            let guest = self.p2p_role == Some(P2pRole::Guest);
                             self.clear_coop_room();
-                            self.p2p_peer_input.clear();
+                            self.coop_lobby_step = if guest { CoopLobbyStep::GuestCode } else { CoopLobbyStep::HostRoute };
                         }
                     });
                     if self.p2p_role.is_none() { return; }
@@ -1104,13 +1091,14 @@ impl JunimoApp {
                         "正在准备房间码…"
                     } else if self.p2p_role == Some(P2pRole::Host) {
                         "把房间码发给好友。"
-                    } else if !self.coop_peers.is_empty() {
-                        "正在连接房间…"
+                    } else if self.coop_peers.iter().any(|peer| peer.encrypted && peer.crypto_check.status == CheckStatus::Pass && !peer.admitted && peer.rejected_reason.is_none()) {
+                        "正在等待房主确认…"
                     } else {
-                        "输入房主联机码。"
+                        "正在连接房间…"
                     };
                     ui.label(i18n::localize_str(progress).as_ref());
                     self.render_coop_connection_fields(ui);
+                    self.render_coop_encryption_status(ui);
                     if !self.p2p_nat_label.is_empty() || !self.p2p_status.is_empty() {
                         egui::CollapsingHeader::new(i18n::localize_str("连接详情").as_ref())
                             .id_salt("coop_setup_technical_details")
@@ -1204,6 +1192,127 @@ mod inline_room_tests {
     use super::*;
 
     #[test]
+    fn guided_lobby_only_shows_the_current_step_on_small_and_large_windows() {
+        fn label_rect(scene: &egui::FullOutput, key: &str) -> Option<egui::Rect> {
+            fn search(shape: &egui::Shape, text: &str) -> Option<egui::Rect> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                    egui::Shape::Vec(children) => children.iter().find_map(|child| search(child, text)),
+                    _ => None,
+                }
+            }
+            let translated = i18n::localize_str(key);
+            scene.shapes.iter().find_map(|shape| search(&shape.shape, translated.as_ref()))
+        }
+
+        for language in [AppLang::ZhHans, AppLang::En] {
+            for width in [340.0, 920.0] {
+                let ctx = egui::Context::default();
+                let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+                i18n::set_active_lang(language);
+                let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0));
+                let frame = |app: &mut JunimoApp, events| ctx.run(egui::RawInput {
+                    screen_rect: Some(view), events, ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.render_p2p_view(ui));
+                });
+                let click = |app: &mut JunimoApp, key: &str| {
+                    let rendered = frame(app, Vec::new());
+                    let button = label_rect(&rendered, key)
+                        .unwrap_or_else(|| panic!("{language:?} {width} {:?}: {key}", app.coop_lobby_step));
+                    assert!(view.contains_rect(button), "outside viewport: {key}");
+                    let pos = button.center();
+                    let event = |pressed| egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    };
+                    frame(app, vec![egui::Event::PointerMoved(pos), event(true), event(false)])
+                };
+
+                let start = frame(&mut app, Vec::new());
+                let host = label_rect(&start, "我要建房").unwrap();
+                let guest = label_rect(&start, "我要加入").unwrap();
+                assert!((host.center().x - view.center().x).abs() < 5.0);
+                assert!((guest.center().x - view.center().x).abs() < 5.0);
+                for key in ["选择房间类型", "房主联机码", "选择联机方式", "固定联机档案与在线请求"] {
+                    assert!(label_rect(&start, key).is_none());
+                }
+
+                click(&mut app, "我要建房");
+                assert_eq!(app.coop_lobby_step, CoopLobbyStep::HostSize);
+                let size = frame(&mut app, Vec::new());
+                assert!(label_rect(&size, "房间名称").is_none());
+                click(&mut app, "双人");
+                assert_eq!(app.coop_lobby_step, CoopLobbyStep::HostIdentity);
+                assert_eq!(app.coop_session_mode.max_guests(), 1);
+                click(&mut app, "返回");
+                click(&mut app, "多人");
+                for (capacity, label) in COOP_GROUP_CAPACITIES.into_iter().zip(["3", "4", "6", "8"]) {
+                    assert_eq!(app.coop_lobby_step, CoopLobbyStep::HostCapacity);
+                    click(&mut app, label);
+                    assert_eq!(app.coop_lobby_step, CoopLobbyStep::HostIdentity);
+                    assert_eq!(app.coop_session_mode.max_guests() + 1, capacity as usize);
+                    if capacity < 8 { click(&mut app, "返回"); }
+                }
+                app.coop_display_name = " ".into();
+                click(&mut app, "下一步");
+                assert_eq!(app.coop_lobby_step, CoopLobbyStep::HostIdentity);
+                app.coop_display_name = "Synthetic host".into();
+                app.coop_room_name = "Synthetic farm".into();
+                click(&mut app, "下一步");
+                assert_eq!(app.coop_lobby_step, CoopLobbyStep::HostRoute);
+                let route = frame(&mut app, Vec::new());
+                assert!(label_rect(&route, "显示端到端加密状态").is_some());
+                assert!(label_rect(&route, "加入前需房主确认").is_some());
+                assert!(label_rect(&route, "联机始终加密；此选项只控制是否显示加密状态。").is_some());
+                assert!(label_rect(&route, "房间名称").is_none());
+                assert!(app.coop_require_admission);
+                assert_eq!(app.coop_transport, CoopTransportMode::Lan);
+                click(&mut app, "互联网直连（P2P）");
+                assert_eq!(app.coop_host_transport, CoopTransportMode::StunP2p);
+                assert_eq!(app.coop_transport, CoopTransportMode::Lan);
+                click(&mut app, "显示端到端加密状态");
+                assert!(app.coop_show_encryption_status);
+                click(&mut app, "返回");
+                assert_eq!(app.coop_room_name, "Synthetic farm");
+                for _ in 0..3 { click(&mut app, "返回"); }
+                assert_eq!(app.coop_lobby_step, CoopLobbyStep::ChooseRole);
+                click(&mut app, "我要加入");
+                assert_eq!(app.coop_lobby_step, CoopLobbyStep::GuestCode);
+                app.p2p_peer_input = "invalid".into();
+                let guest = frame(&mut app, Vec::new());
+                assert!(label_rect(&guest, "房主联机码").is_some());
+                assert!(label_rect(&guest, "联机码无效，请核对后再试。").is_some());
+                assert!(label_rect(&guest, "复制联机码").is_none());
+                assert!(label_rect(&guest, "选择联机方式").is_none());
+                assert!(label_rect(&guest, "显示端到端加密状态").is_none());
+                click(&mut app, "加入房间");
+                assert!(app.p2p_role.is_none());
+                assert!(app.p2p_handle.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn lobby_infers_room_code_routes_and_keeps_legacy_address_support() {
+        use crate::p2p::encode_peer_code_for;
+        let addr = "192.168.1.20:12345".parse().unwrap();
+        for mode in [CoopTransportMode::Lan, CoopTransportMode::StunP2p, CoopTransportMode::Tailscale] {
+            let room_code = encode_peer_code_for(mode, addr);
+            assert_eq!(coop_join_target(&format!("  {room_code} ")), Some((mode, addr)));
+        }
+        let legacy = encode_peer_code_for(CoopTransportMode::StunP2p, addr).replace("JBOXCOOP:", "JBOXP2P:");
+        assert_eq!(coop_join_target(&legacy), Some((CoopTransportMode::StunP2p, addr)));
+        for (raw, mode) in [("192.168.1.20:12345", CoopTransportMode::Lan),
+                           ("100.64.11.12:12345", CoopTransportMode::Tailscale),
+                           ("192.0.2.1:12345", CoopTransportMode::StunP2p)] {
+            assert_eq!(coop_join_target(raw), Some((mode, raw.parse().unwrap())));
+        }
+        assert_eq!(coop_join_target("JBOXLAN:malformed"), None);
+        assert_eq!(coop_join_target("0.0.0.0:12345"), None);
+        assert_eq!(coop_join_target("127.0.0.1:0"), None);
+    }
+
+    #[test]
     fn room_page_draws_collaboration_only_after_encrypted_admission() {
         use crate::p2p::{HandshakeCheckItem, PeerHandshakeSnapshot};
         let ctx = egui::Context::default();
@@ -1286,7 +1395,8 @@ mod inline_room_tests {
                 });
                 let present = |scene: &egui::FullOutput, key: &str| !text_rects(&scene.shapes, i18n::localize_str(key).as_ref()).is_empty();
                 let before = frame(&mut app, Vec::new());
-                assert!(present(&before, "好友模式") && present(&before, "房主联机码"), "{locale:?} {width}");
+                assert!(present(&before, "好友模式") && present(&before, "正在连接房间…"), "{locale:?} {width}");
+                assert!(!present(&before, "房主联机码"));
                 assert!(!present(&before, "复制联机码") && !present(&before, "房间码")
                     && !present(&before, "队友通过加密握手后，房间协作会在这里自动显示。")
                     && !present(&before, "已加入房间"));
@@ -1344,6 +1454,25 @@ mod inline_room_tests {
                     assert!(right.top() > left.bottom() && (right.left() - left.left()).abs() < 4.0);
                 }
                 assert!(!present(&members, "房主联机码"));
+
+                let mut stale = app.coop_peers[0].clone();
+                stale.admitted = false;
+                stale.display_name = "Rejected extra".into();
+                stale.peer_addr.set_port(44112);
+                stale.rejected_reason = Some("Fixture refusal".into());
+                app.coop_peers.push(stale);
+                app.p2p_role = Some(P2pRole::Host);
+                app.coop_session_mode = CoopSessionMode::Duo;
+                let duo = frame(&mut app, Vec::new());
+                let left = text_rects(&duo.shapes, i18n::localize_str("成员确认").as_ref())[0];
+                let below = text_rects(&duo.shapes, i18n::localize_str("模组一致性").as_ref())[0];
+                assert!(below.top() > left.bottom() && (below.left() - left.left()).abs() < 4.0);
+                assert!(!present(&duo, "Rejected extra (Linux)")
+                    && !present(&duo, "正在查看 Mod") && !present(&duo, "查看 Mod 差异"));
+                app.coop_session_mode = CoopSessionMode::Multiplayer { max_players: 3 };
+                let group = frame(&mut app, Vec::new());
+                assert!(present(&group, "Rejected extra (Linux)") && present(&group, "正在查看 Mod"));
+
                 app.clear_coop_room();
                 app.p2p_role = Some(P2pRole::Host);
                 app.coop_transport = CoopTransportMode::StunP2p;

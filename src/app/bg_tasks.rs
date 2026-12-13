@@ -47,6 +47,11 @@ fn matches_active_download(
     downloading && selected == Some(received) && received.is_eligible_for(active)
 }
 
+// The room picker resets the previous code only when a new room starts.
+fn copy_fresh_host_room_code(role: Option<P2pRole>, previous: &str, current: &str) -> bool {
+    role == Some(P2pRole::Host) && previous.is_empty() && !current.is_empty()
+}
+
 impl JunimoApp {
     fn clear_update_offer(&mut self) {
         self.self_update_available = None;
@@ -746,8 +751,12 @@ impl JunimoApp {
             for ev in events {
                 match ev {
                     P2pEvent::EndpointReady { bind_addr, share_code, nat_type, .. } => {
+                        if copy_fresh_host_room_code(self.p2p_role, &self.p2p_my_code, &share_code) {
+                            ctx.copy_text(share_code.clone());
+                            self.set_status(i18n::localize_str("房间码已复制。"), false);
+                        }
                         self.p2p_my_code = share_code;
-                        self.p2p_nat_label = format!("{} ({bind_addr})", nat_type.label());
+                        self.p2p_nat_label = bind_addr.to_string();
                         self.p2p_nat_hard = nat_type == NatType::SymmetricHard;
                         self.p2p_status = if self.p2p_role == Some(P2pRole::Host) {
                             i18n::localize_str("把联机码发给好友。")
@@ -1345,5 +1354,21 @@ mod update_channel_poll_tests {
         let (events, closed) = drain_update_events(&rx);
         assert!(closed);
         assert!(matches!(events.as_slice(), [UpdateCheckEvent::DownloadProgress { .. }]));
+    }
+}
+
+#[cfg(test)]
+mod coop_invite_clipboard_tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_is_written_once_for_a_new_host_code_only() {
+        let host = Some(P2pRole::Host);
+        let guest = Some(P2pRole::Guest);
+        assert!(copy_fresh_host_room_code(host, "", "JBOXLAN:example"));
+        assert!(!copy_fresh_host_room_code(host, "JBOXLAN:example", "JBOXLAN:repeat"));
+        assert!(!copy_fresh_host_room_code(host, "", ""));
+        assert!(!copy_fresh_host_room_code(guest, "", "JBOXLAN:example"));
+        assert!(!copy_fresh_host_room_code(None, "", "JBOXLAN:example"));
     }
 }

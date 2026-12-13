@@ -116,18 +116,6 @@ pub enum NatType {
     Unknown,
 }
 
-impl NatType {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ConeFriendly => "圆锥型 NAT（适合零服务器直连）",
-            Self::SymmetricHard => "对称型 NAT（建议切换 Tailscale 异地组网）",
-            Self::LocalLan => "局域网直连（超低延迟）",
-            Self::TailscaleMesh => "Tailscale WireGuard 组网（穿透对称 NAT）",
-            Self::Unknown => "未知 NAT 类型（可尝试直连打洞）",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckStatus {
     Pending,
@@ -192,6 +180,7 @@ pub struct CoopStartConfig {
     pub tailscale_ip: Option<Ipv4Addr>,
     pub embedded: Option<crate::tailscale::PacketPipe>,
     pub encrypt_traffic: bool,
+    pub require_host_approval: bool,
     pub local_mods: Vec<PeerModSummary>,
 }
 
@@ -1320,21 +1309,19 @@ fn bind_session(cfg: &CoopStartConfig, tx: &mpsc::Sender<P2pEvent>) -> Result<(G
 
     let (share_addr, nat_type) = match cfg.transport {
         CoopTransportMode::Lan => {
-            let _ = tx.send(P2pEvent::Status("正在初始化局域网直连端点…".into()));
+            let _ = tx.send(P2pEvent::Status("正在准备局域网连接…".into()));
             let lan_ip = detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
             (SocketAddr::new(IpAddr::V4(lan_ip), bound_port), NatType::LocalLan)
         }
         CoopTransportMode::Tailscale => {
             let Some(ts_ip) = cfg.tailscale_ip else {
-                return Err("尚未获取到 Tailscale 组网 IP（100.x.y.z），请先完成 Tailscale Sign In 登录".into());
+                return Err("请先登录 Tailscale，再重试连接。".into());
             };
-            let _ = tx.send(P2pEvent::Status(format!(
-                "已绑定 Tailscale 异地组网地址 {ts_ip}:{bound_port}…"
-            )));
+            let _ = tx.send(P2pEvent::Status("正在准备异地组网连接…".into()));
             (SocketAddr::new(IpAddr::V4(ts_ip), bound_port), NatType::TailscaleMesh)
         }
         CoopTransportMode::StunP2p => {
-            let _ = tx.send(P2pEvent::Status("正在通过免费公共 STUN 探测公网地址与 NAT 类型…".into()));
+            let _ = tx.send(P2pEvent::Status("正在检查能否直连…".into()));
             let stun1 = stun_binding_query(&sock, "stun.l.google.com:19302")
                 .or_else(|_| stun_binding_query(&sock, "stun1.l.google.com:19302"));
             let stun2 = stun_binding_query(&sock, "stun.cloudflare.com:3478")
@@ -1351,8 +1338,8 @@ fn bind_session(cfg: &CoopStartConfig, tx: &mpsc::Sender<P2pEvent>) -> Result<(G
                 }
                 (Ok(a1), Err(_)) => (a1, NatType::Unknown),
                 (Err(_), Ok(a2)) => (a2, NatType::Unknown),
-                (Err(e), Err(_)) => {
-                    return Err(format!("STUN 探测失败（可尝试切换 Tailscale 或局域网模式）: {e}"))
+                (Err(_), Err(_)) => {
+                    return Err("无法准备直连。可改用 Tailscale；如果在同一网络，也可以用局域网直连。".into())
                 }
             }
         }
@@ -1523,13 +1510,19 @@ fn run_coop_worker(
                     let snap = session.snapshot();
                     peers.insert(addr, session);
                     let _ = tx.send(P2pEvent::PeerUpdated(Box::new(snap)));
-                    let _ = tx.send(P2pEvent::Status(format!(
-                        "正在向 {addr} 建立连接并发起 JunimoBox 握手…"
-                    )));
+                    let _ = tx.send(P2pEvent::Status("正在连接房间…".into()));
                 }
                 P2pCommand::ApprovePeer(addr) => {
                     if is_host {
                         if let Some(p) = peers.get_mut(&addr) {
+                            // Even explicit consent must never bypass protocol or encryption checks.
+                            if p.admitted || !p.crypto_confirmed
+                                || p.crypto_check.status != CheckStatus::Pass
+                                || p.version_check.status == CheckStatus::Fail
+                                || p.remote_mods.is_none()
+                            {
+                                continue;
+                            }
                             p.admitted = true;
                             p.rejected_reason = None;
                             let admit = HandshakeAdmit {
@@ -1718,10 +1711,10 @@ fn run_coop_worker(
             }
             let msg = match cfg.transport {
                 CoopTransportMode::StunP2p => {
-                    "P2P 打洞超时（存在对称 NAT 或防火墙），建议切换「Tailscale 异地组网」".to_string()
+                    "直连没有成功，可换用 Tailscale 异地组网。".to_string()
                 }
                 CoopTransportMode::Lan => "局域网连接超时，请确认双方在同一局域网且防火墙放行".to_string(),
-                CoopTransportMode::Tailscale => "Tailscale 连接超时，请确认双方已登录同一 Tailnet 或共享节点".to_string(),
+                CoopTransportMode::Tailscale => "Tailscale 连接超时，请确认双方已加入同一个共享网络。".to_string(),
             };
             let _ = tx.send(P2pEvent::PeerDisconnected { peer: addr, reason: msg });
         }
@@ -1927,6 +1920,7 @@ fn run_coop_worker(
 
                                         // Host auto-admits when version != Fail, crypto == Pass, and mods == Pass
                                         if is_host
+                                            && !cfg.require_host_approval
                                             && !p.admitted
                                             && p.version_check.status != CheckStatus::Fail
                                             && p.crypto_check.status == CheckStatus::Pass
@@ -2521,12 +2515,21 @@ mod room_payload_tests {
 
     #[test]
     fn admitted_companions_exchange_hub_updates_through_the_real_loopback_worker() {
+        exercise_room(false);
+    }
+
+    #[test]
+    fn host_review_blocks_room_access_until_explicit_approval() {
+        exercise_room(true);
+    }
+
+    fn exercise_room(require_host_approval: bool) {
         struct Stop(P2pTunnelHandle);
         impl Drop for Stop {
             fn drop(&mut self) { self.0.stop(); }
         }
 
-        fn connect_worker(role: P2pRole) -> Stop {
+        fn connect_worker(role: P2pRole, require_host_approval: bool) -> Stop {
             Stop(start_coop_session(CoopStartConfig {
                 role,
                 // This avoids LAN broadcast and public STUN. Use only a
@@ -2540,6 +2543,7 @@ mod room_payload_tests {
                 tailscale_ip: Some(Ipv4Addr::LOCALHOST),
                 embedded: None,
                 encrypt_traffic: true,
+                require_host_approval,
                 local_mods: Vec::new(),
             }))
         }
@@ -2554,8 +2558,8 @@ mod room_payload_tests {
             }
         }
 
-        let host = connect_worker(P2pRole::Host);
-        let guest = connect_worker(P2pRole::Guest);
+        let host = connect_worker(P2pRole::Host, require_host_approval);
+        let guest = connect_worker(P2pRole::Guest, false);
         let host_addr = event(&host.0, |e| match e {
             P2pEvent::EndpointReady { bind_addr, .. } => Some(bind_addr),
             _ => None,
@@ -2566,6 +2570,17 @@ mod room_payload_tests {
         });
 
         guest.0.add_peer(host_addr);
+        if require_host_approval {
+            event(&host.0, |e| match e {
+                P2pEvent::PeerUpdated(peer) if peer.peer_addr == guest_addr
+                    && peer.remote_mods.is_some() && peer.crypto_check.status == CheckStatus::Pass => {
+                    assert!(!peer.admitted && !peer.can_share_room());
+                    Some(())
+                }
+                _ => None,
+            });
+            host.0.approve_peer(guest_addr);
+        }
         for (handle, addr) in [(&host.0, guest_addr), (&guest.0, host_addr)] {
             event(handle, |e| match e {
                 P2pEvent::PeerUpdated(peer) if peer.peer_addr == addr && peer.can_share_room() => Some(()),
