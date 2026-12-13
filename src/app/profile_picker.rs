@@ -303,7 +303,12 @@ mod tests {
                 click(find(&labels, &i18n::localize_str("创建"))),
                 false,
             );
-            assert!(app.profile_picker.is_none());
+            assert!(
+                app.profile_picker.is_none(),
+                "creation did not close the picker at {width}pt; refusal: {:?}",
+                app.profile_picker.as_ref().and_then(|picker| picker.error)
+            );
+            assert_eq!(app.profiles.active().name, "Farm");
             assert_eq!(ProfileStore::load().active().name, "Farm");
             assert_eq!(app.profiles.active().enabled_mods, ["TestMod"]);
             assert!(!app.profiles.is_active_protected());
@@ -311,8 +316,34 @@ mod tests {
             frame(&mut app, click(footer), false);
             frame(&mut app, vec![], false);
             let (_, labels) = frame(&mut app, vec![], false);
+            // The same pointer action must refuse a pending launch without
+            // changing either the in-memory or persisted active profile.
+            app.pending_second_launch_at = Some((Instant::now(), PathBuf::new(), PathBuf::new()));
             frame(&mut app, click(find(&labels, "Protected")), false);
-            assert!(ProfileStore::load().is_active_protected());
+            assert_eq!(
+                app.profile_picker.as_ref().and_then(|picker| picker.error),
+                Some("请先退出游戏"),
+            );
+            assert_eq!(app.profiles.active().name, "Farm");
+            assert_eq!(ProfileStore::load().active().name, "Farm");
+
+            // After clearing this explicit blocker, the warning changes the
+            // modal height. Read the resulting button position, not a stale one.
+            app.pending_second_launch_at = None;
+            frame(&mut app, vec![], false);
+            let (_, labels) = frame(&mut app, vec![], false);
+            let target = find(&labels, "Protected");
+            frame(&mut app, click(target), false);
+            assert!(
+                app.profile_picker.is_none(),
+                "profile switch at {target:?} ({width}pt) did not close the picker; refusal: {:?}",
+                app.profile_picker.as_ref().and_then(|picker| picker.error)
+            );
+            assert_eq!(app.profiles.active_profile_id, "default");
+            let persisted = ProfileStore::load();
+            assert_eq!(persisted.active_profile_id, app.profiles.active_profile_id);
+            assert!(persisted.is_active_protected());
+            assert_eq!(persisted.active().enabled_mods, ["TestMod"]);
             assert_eq!(app.profiles.active().enabled_mods, ["TestMod"]);
             frame(&mut app, vec![], false);
             frame(&mut app, click(footer), false);

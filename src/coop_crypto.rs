@@ -779,6 +779,16 @@ impl CoopSessionCipher {
         })
     }
 
+    /// A displayed comparison code, not a credential. Bind fresh save-session
+    /// challenges in role order, independently of friend and Mod approval.
+    pub(crate) fn save_code(&self, host: u64, guest: u64) -> String {
+        let mut context = b"JunimoBox-Coop-Saves-v1-Compare".to_vec();
+        context.extend_from_slice(&host.to_be_bytes());
+        context.extend_from_slice(&guest.to_be_bytes());
+        let tag = hmac_sha256(&self.friend_pair_key.0, &context);
+        tag[..16].chunks_exact(4).map(hex_encode).collect::<Vec<_>>().join("-").to_ascii_uppercase()
+    }
+
     pub fn friend_pair_key(&self) -> FriendPairKey {
         self.friend_pair_key
     }

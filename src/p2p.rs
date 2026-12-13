@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod preflight;
+pub(crate) mod save_transfer;
 const STUN_PRIMARY: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
 
 pub const COOP_PROTO_VERSION: u16 = 2;
@@ -274,6 +275,8 @@ pub enum P2pEvent {
 }
 
 pub enum P2pCommand {
+    #[cfg(test)]
+    DropNextHubFrame(mpsc::Sender<Vec<u8>>),
     AddPeer(SocketAddr),
     ApprovePeer(SocketAddr),
     KickPeer(SocketAddr, String),
@@ -485,6 +488,7 @@ struct HandshakeAdmit {
 }
 
 pub struct P2pTunnelHandle {
+    saves: save_transfer::Client,
     stop_flag: Arc<AtomicBool>,
     pub rx: Receiver<P2pEvent>,
     cmd_tx: mpsc::Sender<P2pCommand>,
@@ -1263,6 +1267,7 @@ pub fn start_coop_session_with_auto_sync_source(
     source: Option<AutoSyncSource>,
 ) -> P2pTunnelHandle {
     let (ev_tx, ev_rx) = mpsc::channel();
+    let (saves, save_worker) = save_transfer::channel(cfg.role == P2pRole::Host);
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop_flag);
@@ -1270,12 +1275,13 @@ pub fn start_coop_session_with_auto_sync_source(
     let lan_codes_shared = Arc::clone(&lan_code_alternatives);
 
     thread::spawn(move || {
-        if let Err(err) = run_coop_worker(cfg, ev_tx.clone(), cmd_rx, stop_clone, lan_codes_shared, source) {
+        if let Err(err) = run_coop_worker(cfg, ev_tx.clone(), cmd_rx, stop_clone, lan_codes_shared, source, save_worker) {
             let _ = ev_tx.send(P2pEvent::Failed(err));
         }
     });
 
     P2pTunnelHandle {
+        saves,
         stop_flag,
         rx: ev_rx,
         cmd_tx,
@@ -1325,6 +1331,7 @@ struct PeerSession {
     hello_sent_at: Instant,
     remote_hello: Option<HandshakeHello>,
     cipher: Option<CoopSessionCipher>,
+    save_epoch: u64,
     crypto_confirmed: bool,
     encrypt_active: bool,
     version_check: HandshakeCheckItem,
@@ -1391,6 +1398,7 @@ impl PeerSession {
             hello_sent_at: now - Duration::from_secs(5),
             remote_hello: None,
             cipher: None,
+            save_epoch: 0,
             crypto_confirmed: false,
             encrypt_active: false,
             version_check: HandshakeCheckItem {
@@ -1492,6 +1500,9 @@ impl PeerSession {
         // present when the host admitted this peer, not to an address.
         self.admission_retry = None;
         self.shopping_retries.clear();
+        let mut epoch = [0; 8];
+        self.save_epoch = crate::coop_crypto::fill_random(&mut epoch)
+            .map(|_| u64::from_be_bytes(epoch)).unwrap_or(0);
         self.cipher = Some(cipher);
     }
 
@@ -2288,6 +2299,7 @@ fn run_coop_worker(
     stop: Arc<AtomicBool>,
     lan_codes_shared: Arc<Mutex<Vec<(Ipv4Addr, String)>>>,
     auto_source: Option<AutoSyncSource>,
+    mut saves: save_transfer::Worker,
 ) -> Result<(), String> {
     let (sock, share_addr, nat_type) = bind_session(&cfg, &tx)?;
 
@@ -2403,6 +2415,8 @@ fn run_coop_worker(
     let mut local_buf = [0u8; 65535];
     let max_guests = cfg.session_mode.max_guests();
 
+    #[cfg(test)]
+    let mut drop_next_hub = None;
     while !stop.load(Ordering::Relaxed) {
         // 1. Announce the room on each directly attached LAN subnet.
         // Alternate manual LAN codes still follow interface changes even in a private room.
@@ -2590,15 +2604,25 @@ fn run_coop_worker(
                         }
                     }
                 }
+                #[cfg(test)]
+                P2pCommand::DropNextHubFrame(tx) => drop_next_hub = Some(tx),
                 P2pCommand::SendHubPayload { peer, payload } => {
                     if let Some(pkt) = peers.get_mut(&peer)
                         .and_then(|p| p.seal_hub_update(&payload, Instant::now()))
                     {
+                        #[cfg(test)]
+                        if let Some(capture) = drop_next_hub.take() {
+                            let _ = capture.send(pkt);
+                            continue;
+                        }
                         let _ = sock.send_to(&pkt, peer);
                     }
                 }
             }
         }
+
+        if stop.load(Ordering::Relaxed) { break; }
+        saves.poll(&mut peers, &sock, Instant::now());
 
         // 3. Periodic punch, handshake hello, mod-manifest chunks, and file transfers per peer
         let mut timed_out = Vec::new();
@@ -2755,11 +2779,15 @@ fn run_coop_worker(
 
                 if let Some(p) = peers.get_mut(&from) {
                     let tag = &buf[..4];
-                    if tag != PKT_HELLO && tag != PKT_HELLO_ACK {
+                    if tag != PKT_HELLO && tag != PKT_HELLO_ACK && tag != save_transfer::TAG {
                         p.last_seen = Instant::now();
                     }
 
-                    if tag == PKT_PUNCH {
+                    if tag == save_transfer::TAG {
+                        if !stop.load(Ordering::Relaxed) {
+                            saves.receive(p, &sock, &buf[4..n], Instant::now());
+                        }
+                    } else if tag == PKT_PUNCH {
                         let _ = sock.send_to(PKT_ACK, from);
                         if !p.transport_up {
                             p.transport_up = true;
@@ -3831,7 +3859,11 @@ mod room_payload_tests {
 
         #[track_caller]
         fn event<T>(handle: &P2pTunnelHandle, find: impl Fn(P2pEvent) -> Option<T>) -> T {
-            let deadline = Instant::now() + Duration::from_secs(4);
+            event_until(handle, Instant::now() + Duration::from_secs(4), find)
+        }
+
+        #[track_caller]
+        fn event_until<T>(handle: &P2pTunnelHandle, deadline: Instant, find: impl Fn(P2pEvent) -> Option<T>) -> T {
             loop {
                 let evt = handle.rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                     .expect("timed out waiting for loopback co-op event");
@@ -3857,6 +3889,7 @@ mod room_payload_tests {
         struct TestForwarder {
             stop: Arc<AtomicBool>,
             positive_packets: Arc<std::sync::atomic::AtomicUsize>,
+            shopping: Receiver<Vec<u8>>,
             _thread: Option<std::thread::JoinHandle<()>>,
         }
         impl Drop for TestForwarder {
@@ -3872,11 +3905,11 @@ mod room_payload_tests {
             let stop = Arc::new(AtomicBool::new(false));
             let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let (stop_signal, counter) = (stop.clone(), count.clone());
+            let (report, shopping) = mpsc::channel();
             let thread = std::thread::spawn(move || {
                 let mut buf = [0; 65_535];
                 let mut original_hello: Option<Vec<u8>> = None;
                 let mut dropped_departure = false;
-                let mut dropped_shopping = false;
                 while !stop_signal.load(Ordering::Relaxed) {
                     let Ok((n, src)) = relay.recv_from(&mut buf) else { continue; };
                     if src == host_addr {
@@ -3896,9 +3929,10 @@ mod room_payload_tests {
                         }
                         let _ = relay.send_to(&buf[..n], guest_addr);
                     } else if src == guest_addr {
-                        // The only guest DATA in this fixture is the shopping edit.
-                        if buf[..n].starts_with(PKT_DATA) && !dropped_shopping {
-                            dropped_shopping = true;
+                        if buf[..n].starts_with(PKT_DATA) {
+                            // Forward every actual datagram, including any unexpected duplicates.
+                            relay.send_to(&buf[..n], host_addr).expect("relay could not forward shopping retry");
+                            let _ = report.send(buf[..n].to_vec());
                             continue;
                         }
                         if buf[..n].starts_with(PKT_HELLO) {
@@ -3914,7 +3948,7 @@ mod room_payload_tests {
                     }
                 }
             });
-            (Some(TestForwarder { stop, positive_packets: count, _thread: Some(thread) }), front, front)
+            (Some(TestForwarder { stop, positive_packets: count, shopping, _thread: Some(thread) }), front, front)
         } else {
             (None, host_addr, guest_addr)
         };
@@ -4014,8 +4048,23 @@ mod room_payload_tests {
         let msg = crate::coop_hub::CoopHubMessage::ShoppingCheckSync {
             item_key: "Tulip seeds".into(), checked: true, by: "Guest".into(), updated_at_ms: 123,
         };
+        // Dropping the first DATA *seen by the relay* discards the only
+        // retry if UDP already lost the original on the guest→relay leg.
+        // Drop at source after sealing and scheduling, never at the relay.
+        let (capture, original) = mpsc::channel();
+        if forwarder.is_some() {
+            guest.0.cmd_tx.send(P2pCommand::DropNextHubFrame(capture)).unwrap();
+        }
         guest.0.send_hub_payload(host_addr, msg.encode().unwrap());
-        let (sender, payload) = event(&host.0, |e| match e {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        if let Some(f) = &forwarder {
+            let first = original.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("guest failed to seal initial shopping edit");
+            let retry = f.shopping.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("relay never received and forwarded shopping retry");
+            assert_eq!(first, retry, "retry must be the identical sealed frame");
+        }
+        let (sender, payload) = event_until(&host.0, deadline, |e| match e {
             P2pEvent::HubPayload { peer, payload } => Some((peer, payload)),
             _ => None,
         });
@@ -4026,5 +4075,10 @@ mod room_payload_tests {
             P2pEvent::PeerDisconnected { peer, .. } if peer == host_addr => Some(()),
             _ => None,
         });
+        if let Some(f) = &forwarder {
+            assert!(f.shopping.try_recv().is_err(), "unexpected extra shopping retry");
+            assert!(!host.0.rx.try_iter().any(|e| matches!(e, P2pEvent::HubPayload { .. })),
+                "shopping edit was delivered twice");
+        }
     }
 }

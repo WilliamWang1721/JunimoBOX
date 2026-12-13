@@ -2235,6 +2235,7 @@ impl JunimoApp {
                     junimo_spinner(ui, 20.0);
                 }
                 if clicked && self.cloud_sync_rx.is_none() {
+                    if self.block_while_importing_save() { return; }
                     self.config.save();
                     self.cloud_sync_pulls_config = false;
                     self.cloud_sync_is_pulling = false;
@@ -2249,6 +2250,7 @@ impl JunimoApp {
                 if pixel_chip_button(ui, "⬇ 从云端拉取", PixelBtnStyle::Gold).clicked()
                     && self.cloud_sync_rx.is_none()
                 {
+                    if self.block_while_importing_save() { return; }
                     if self.is_game_running_any() || self.pending_second_launch_at.is_some() {
                         self.set_status("Close the game before pulling cloud data.", true);
                         return;
