@@ -42,7 +42,7 @@ impl JunimoApp {
     }
 
     pub(super) fn sync_native_game_exit_guard(&self) {
-        crate::macos_menu::set_managed_game_running(self.has_managed_game() || self.save_migration.writing());
+        crate::macos_menu::set_managed_game_running(self.has_managed_game() || self.save_migration.writing() || self.coop_auto.writing());
     }
 
     pub(super) fn poll_exit_requests(&mut self, ctx: &egui::Context) {
@@ -58,7 +58,7 @@ impl JunimoApp {
 
         // The root window event is already an exit request on all platforms.
         // A Cocoa Quit/⌘Q is a different event and arrives from the native hook.
-        if window_close && (self.has_managed_game() || self.save_migration.writing() || self.exit_gate.pending.is_some()) {
+        if window_close && (self.has_managed_game() || self.save_migration.writing() || self.coop_auto.writing() || self.exit_gate.pending.is_some()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         } else if window_close {
             self.exit_gate.closing = true;
@@ -74,7 +74,7 @@ impl JunimoApp {
     }
 
     pub(super) fn request_guarded_exit(&mut self, ctx: &egui::Context, intent: ExitIntent) {
-        if self.block_while_importing_save() { return; }
+        if self.block_while_importing_save() || self.block_while_applying_mods() { return; }
         let owns_game = self.has_managed_game();
         if let Some(intent) = self.exit_gate.request(intent, owns_game) {
             self.perform_guarded_exit(ctx, intent);
@@ -114,7 +114,7 @@ impl JunimoApp {
     }
 
     fn perform_guarded_exit(&mut self, ctx: &egui::Context, intent: ExitIntent) {
-        if self.block_while_importing_save() { return; }
+        if self.block_while_importing_save() || self.block_while_applying_mods() { return; }
         if let ExitIntent::ChangeLanguage(lang) = &intent {
             if *lang == i18n::active_lang() { return; }
             if let Some(reason) = self.language_restart_blocker() {

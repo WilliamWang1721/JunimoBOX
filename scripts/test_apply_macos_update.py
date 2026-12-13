@@ -3,7 +3,9 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 SCRIPT = Path(__file__).with_name("apply_macos_update.sh")
@@ -34,18 +36,61 @@ class MacBundleUpdateTests(unittest.TestCase):
             esac
             exec /bin/cp -R "$@"''',
         )
+        # This fake preserves the important semantics of open -W: it stays
+        # alive while the launched instance runs, even if it's slow to draw.
         self.utility(
             "open",
-            r'''if [ "${OPEN_EXIT:-0}" != 0 ]; then exit "$OPEN_EXIT"; fi
-            if [ "$1" = -n ] && [ "${ACK:-yes}" = yes ]; then
-                stage="$3.junimobox-update"
-                read -r token < "$stage/launch-token" || exit 1
-                [ "$5" = "--junimobox-update-ready=$token" ] || exit 1
-                touch "$stage/ready"
-            fi''',
+            r'''if [ "$1" = -a ]; then
+                if [ -d "$2.junimobox-update" ]; then touch "$TEST_ROOT/locked-at-relaunch"; fi
+                cat "$2/version" > "$TEST_ROOT/reopened"
+                exit 0
+            fi
+            [ "$1 $2 $3" = "-W -n -a" ] && [ "$5" = "--args" ] || exit 1
+            stage="$4.junimobox-update"
+            read -r token < "$stage/launch-token" || exit 1
+            [ "$6" = "--junimobox-update-ready=$token" ] || exit 1
+            touch "$TEST_ROOT/attempted"
+            if [ "${OPEN_EXIT:-0}" != 0 ]; then exit "$OPEN_EXIT"; fi
+            if [ "${DELAY:-no}" = yes ]; then
+                # At 30 ticks the supervisor must warn, not move a live app.
+                for spin in $(seq 1 150); do
+                    if [ -f "$TEST_ROOT/warned" ]; then break; fi
+                    /bin/sleep 0.01
+                done
+                [ -f "$TEST_ROOT/warned" ] || exit 1
+                [ "$(cat "$4/version")" = new ] || exit 1
+                [ "$(cat "$stage/previous/${4##*/}/version")" = old ] || exit 1
+                [ ! -f "$TEST_ROOT/reopened" ] || exit 1
+                touch "$TEST_ROOT/alive-at-timeout"
+            fi
+            if [ "${STARTUP_WRITE:-no}" = yes ]; then
+                printf 'startup-change' > "$4/Contents/MacOS/JunimoBoxData/config.json"
+            fi
+            if [ "${REPLACE:-no}" = yes ]; then
+                /bin/mv "$4" "$TEST_ROOT/displaced"
+                mkdir "$4"
+                printf 'other' > "$4/version"
+            fi
+            if [ "${ACK:-yes}" = yes ]; then touch "$stage/ready"; fi
+            if [ "${WAIT_AFTER_ACK:-no}" = yes ]; then
+                for spin in $(seq 1 150); do
+                    if [ ! -d "$stage" ]; then break; fi
+                    /bin/sleep 0.01
+                done
+                if [ -d "$stage" ]; then exit 1; fi
+                touch "$TEST_ROOT/waiter-exited"
+            fi
+            exit 0''',
         )
-        self.utility("sleep", "exit 0")
-        self.utility("osascript", "cat >/dev/null")
+        self.utility("sleep", "exec /bin/sleep 0.002")
+        self.utility("osascript", 'if [ "$1" = -e ]; then touch "$TEST_ROOT/warned"; else cat >/dev/null; fi')
+        self.utility(
+            "pgrep",
+            r'''if [ "${ACK_WHEN_REAPED:-no}" = yes ]; then touch "$TEST_ROOT/Junimo Box.app.junimobox-update/ready"; fi
+            exit "${PROCESS_RESULT:-1}"''',
+        )
+        if sys.platform != "darwin":
+            self.utility("stat", 'exec /usr/bin/stat -c "%d:%i" "$3"')
         self.utility(
             "mv",
             r'''case "$1" in
@@ -69,8 +114,8 @@ class MacBundleUpdateTests(unittest.TestCase):
 
     def run_update(self, **settings):
         return subprocess.run(
-            ["/bin/sh", SCRIPT, "2147483647", self.target, self.source, ""],
-            env={**os.environ, "PATH": str(self.bin) + ":" + os.environ["PATH"], **settings},
+            ["/bin/sh", "-c", SCRIPT.read_text(), "junimobox-macos-update", "2147483647", self.target, self.source, ""],
+            env={**os.environ, "PATH": str(self.bin) + ":" + os.environ["PATH"], "TEST_ROOT": str(self.root), **settings},
             capture_output=True,
             text=True,
             timeout=5,
@@ -123,17 +168,99 @@ class MacBundleUpdateTests(unittest.TestCase):
         self.assertIn(str(saved), result.stderr)
         self.assertEqual((saved / DATA / "config.json").read_text(), "my-config")
 
-    def test_launch_without_first_frame_keeps_one_recovery_and_blocks_next_update(self):
+    def test_launch_refusal_restores_reopens_and_allows_retry(self):
         self.put_data()
-        result = self.run_update(ACK="no")
-        self.assertEqual(result.returncode, 1)
+        result = self.run_update(OPEN_EXIT="1")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue((self.root / "attempted").is_file())
+        self.assert_old_restored()
+        self.assertEqual((self.root / "reopened").read_text(), "old")
+        self.assertFalse((self.root / "locked-at-relaunch").exists())
+        self.assertEqual(self.run_update().returncode, 0)
+        self.assertEqual((self.target / "version").read_text(), "new")
+
+    def test_exit_before_first_frame_keeps_both_portable_profiles(self):
+        self.put_data()
+        result = self.run_update(ACK="no", STARTUP_WRITE="yes")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assert_old_restored()
+        self.assertEqual((self.root / "reopened").read_text(), "old")
+        backup, = self.root.glob("Junimo Box.app.startup-data.*")
+        self.assertIn(str(backup), result.stderr)
+        self.assertEqual((backup / "JunimoBoxData/config.json").read_text(), "startup-change")
+        self.assertEqual(self.run_update().returncode, 0)
+
+    def test_slow_launch_exits_without_first_frame_before_rollback(self):
+        self.put_data()
+        result = self.run_update(ACK="no", DELAY="yes")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue((self.root / "alive-at-timeout").is_file())
+        self.assert_old_restored()
+
+    def test_late_first_frame_wins_without_running_a_second_copy(self):
+        self.put_data()
+        result = self.run_update(DELAY="yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.root / "alive-at-timeout").is_file())
+        self.assertFalse((self.root / "reopened").exists())
+        self.assertEqual((self.target / "version").read_text(), "new")
+        self.assertFalse(self.recovery.exists())
+
+    def test_first_frame_unlocks_while_app_is_still_running(self):
+        result = self.run_update(WAIT_AFTER_ACK="yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.recovery.exists())
+        marker = self.root / "waiter-exited"
+        for _ in range(150):
+            if marker.exists():
+                break
+            time.sleep(0.01)
+        self.assertTrue(marker.exists())
+        self.assertFalse((self.root / "reopened").exists())
+
+    def test_interrupted_launch_waiter_is_not_proof_of_exit(self):
+        self.put_data()
+        result = self.run_update(OPEN_EXIT="143")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        saved = self.recovery / "previous" / self.target.name
+        self.assertEqual((saved / DATA / "config.json").read_text(), "my-config")
+        self.assertEqual((self.target / "version").read_text(), "new")
+        self.assertFalse((self.root / "reopened").exists())
+
+    def test_acknowledgement_at_waiter_exit_wins(self):
+        result = self.run_update(ACK="no", ACK_WHEN_REAPED="yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.target / "version").read_text(), "new")
+        self.assertFalse((self.root / "reopened").exists())
+        self.assertFalse(self.recovery.exists())
+
+    def test_inconclusive_exit_never_swaps_or_restarts_another_live_copy(self):
+        self.put_data()
+        result = self.run_update(ACK="no", PROCESS_RESULT="0")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse((self.root / "reopened").exists())
+        self.assertEqual((self.target / "version").read_text(), "new")
+        saved = self.recovery / "previous" / self.target.name
+        self.assertEqual((saved / DATA / "config.json").read_text(), "my-config")
+        self.assertEqual(self.run_update().returncode, 1)
+
+    def test_rollback_after_failed_launch_preserves_old_when_move_fails(self):
+        self.put_data()
+        result = self.run_update(ACK="no", ROLLBACK_FAIL="yes")
+        self.assertEqual(result.returncode, 1, result.stderr)
         saved = self.recovery / "previous" / self.target.name
         self.assertIn(str(saved), result.stderr)
         self.assertEqual((saved / DATA / "config.json").read_text(), "my-config")
-        self.assertEqual((saved / "version").read_text(), "old")
-        self.assertEqual((self.target / "version").read_text(), "new")
-        self.assertEqual(self.run_update().returncode, 1)
+        self.assertFalse((self.root / "reopened").exists())
+
+    def test_other_bundle_taking_target_does_not_get_replaced(self):
+        self.put_data()
+        result = self.run_update(ACK="no", REPLACE="yes")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual((self.target / "version").read_text(), "other")
+        saved = self.recovery / "previous" / self.target.name
         self.assertEqual((saved / DATA / "config.json").read_text(), "my-config")
+        self.assertFalse((self.root / "reopened").exists())
 
     def test_refuses_to_copy_data_through_existing_target_contents_symlink(self):
         (self.target / "Contents/MacOS").rmdir()

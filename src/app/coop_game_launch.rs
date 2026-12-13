@@ -45,7 +45,6 @@ pub(super) struct CoopGameLaunchUi {
     guest_join_port: Option<std::num::NonZeroU16>,
     clipboard: Option<arboard::Clipboard>,
     copied_join_port: Option<std::num::NonZeroU16>,
-    host_notified: bool,
 }
 
 impl JunimoApp {
@@ -78,8 +77,11 @@ impl JunimoApp {
     }
 
     pub(super) fn poll_coop_game_launch(&mut self) {
-        if self.p2p_role == Some(P2pRole::Host) && self.smapi_proc.is_none() {
-            self.coop_game_launch.host_notified = false;
+        if let (Some(role), Some(handle)) = (self.p2p_role, &self.p2p_handle) {
+            let pid = self.smapi_proc.as_ref().map(|process| process.pid());
+            for frame in self.coop_hub.poll_launch_frames(role, pid, Instant::now()) {
+                handle.send_launch_frame(frame);
+            }
         }
         let token = self.coop_hub.room_guest_consent_token();
         let active_scope = self.coop_follow_scope();
@@ -192,36 +194,26 @@ impl JunimoApp {
         true
     }
 
-    fn coop_can_confirm_host_save(&self) -> bool {
-        self.p2p_role == Some(P2pRole::Host) && self.p2p_handle.is_some()
-            && self.smapi_proc.is_some() && !self.coop_game_launch.host_notified
-            && self.coop_launch_gate(false) != LaunchGate::Blocked
-    }
-
-    fn confirm_coop_host_save_opened(&mut self) {
-        if !self.coop_can_confirm_host_save() {
-            return;
-        }
-        self.coop_game_launch.host_notified = true;
-        let message = self.coop_hub.next_host_launch_notice();
-        self.send_coop_update(message);
-        self.set_status(i18n::localize_str("已发出启动提示。"), false);
-    }
-
     fn render_coop_host_confirm_load(&mut self, ui: &mut egui::Ui) {
-        if self.coop_game_launch.host_notified {
-            ui.weak(i18n::localize_str("已发出启动提示。").as_ref());
-            return;
+        let Some(process) = &self.smapi_proc else { return; };
+        let now = Instant::now();
+        let label = if let Some(progress) = self.coop_hub.host_notice_progress(now) {
+            ui.label(i18n::localize_str("确认收到启动提示：{count}/{total}")
+                .replace("{count}", &progress.received.to_string())
+                .replace("{total}", &progress.total.to_string()));
+            if !progress.can_retry { return; }
+            ui.weak(i18n::localize_str("旧版可能无法确认，成员仍可手动启动游戏。").as_ref());
+            "再次通知"
+        } else {
+            ui.label(i18n::localize_str("在游戏中选择「合作 → 主持」，打开所选存档，再通知成员。").as_ref());
+            "存档已打开，通知成员"
+        };
+        let allow = self.p2p_role == Some(P2pRole::Host) && self.p2p_handle.is_some()
+            && self.coop_launch_gate(false) != LaunchGate::Blocked;
+        if ui.add_enabled_ui(allow, |ui| pixel_chip_button(ui, label, PixelBtnStyle::Gold)).inner.clicked() {
+            self.coop_hub.begin_host_notice(process.pid(), now);
+            ui.ctx().request_repaint();
         }
-        if self.smapi_proc.is_none() {
-            return;
-        }
-        ui.label(i18n::localize_str("在游戏中选择「合作 → 主持」，打开所选存档，再通知成员。").as_ref());
-        let allow = self.coop_can_confirm_host_save();
-        if ui.add_enabled_ui(allow, |ui| pixel_chip_button(ui, "存档已打开，通知成员", PixelBtnStyle::Gold)).inner.clicked() {
-            self.confirm_coop_host_save_opened();
-        }
-
     }
 
     pub(super) fn render_coop_game_launch(&mut self, ui: &mut egui::Ui) {

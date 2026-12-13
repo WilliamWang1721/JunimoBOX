@@ -1775,7 +1775,7 @@ mod inline_room_tests {
             peer_addr: ([127, 0, 0, 1], 44229).into(), display_name: "Private teammate".into(),
             platform: "Linux".into(), app_version: String::new(), smapi_version: String::new(),
             rtt_ms: 0, version_check: pass.clone(), crypto_check: pass.clone(), mods_check: pass,
-            safety_fingerprint: "private fingerprint".into(), mod_trust_code: String::new(), encrypted: true, admitted: true,
+            safety_fingerprint: "private fingerprint".into(), mod_trust_code: String::new(), cipher_epoch: 1, encrypted: true, admitted: true,
             rejected_reason: None, remote_mods: None,
         };
         let local_saves = vec!["LocalFarm_123".into(), "OtherFarm_456".into()];
@@ -1832,7 +1832,7 @@ mod inline_room_tests {
             peer_addr: ([127, 0, 0, 1], 44222).into(), display_name: "Teammate".into(),
             platform: "Linux".into(), app_version: String::new(), smapi_version: String::new(),
             rtt_ms: 0, version_check: pass.clone(), crypto_check: pass.clone(), mods_check: pass,
-            safety_fingerprint: String::new(), mod_trust_code: String::new(), encrypted: true, admitted: true,
+            safety_fingerprint: String::new(), mod_trust_code: String::new(), cipher_epoch: 1, encrypted: true, admitted: true,
             rejected_reason: None, remote_mods: None,
         };
         assert!(app.coop_hub.admit_room_peer(P2pRole::Host, &guest));
@@ -1910,7 +1910,7 @@ mod inline_room_tests {
             display_name: "Fixture".into(),
             platform: String::new(), app_version: String::new(), smapi_version: String::new(),
             rtt_ms: 0, version_check: pass.clone(), crypto_check: pass.clone(), mods_check: pass,
-            safety_fingerprint: String::new(), mod_trust_code: String::new(),
+            safety_fingerprint: String::new(), mod_trust_code: String::new(), cipher_epoch: 1,
             encrypted: true, admitted: false, rejected_reason: None, remote_mods: None,
         };
         assert!(!can_present_coop_admission(&guest));
@@ -1930,6 +1930,21 @@ mod inline_room_tests {
         guest.admitted = true;
         assert!(app.coop_hub.admit_room_peer(P2pRole::Host, &guest));
         assert!(has_text(&render(&mut app), label.as_ref()));
+        #[cfg(unix)]
+        {
+            // The same room page must offer a way back after an unanswered
+            // notice, not claim success or require restarting the game.
+            app.smapi_proc = Some(SmapiProcess::spawn_test_child().unwrap());
+            let pid = app.smapi_proc.as_ref().unwrap().pid();
+            let expired = Instant::now() - Duration::from_secs(6);
+            app.coop_hub.begin_host_notice(pid, expired);
+            let scene = render(&mut app);
+            app.smapi_proc.as_mut().unwrap().stop();
+            app.smapi_proc = None;
+            assert!(has_text(&scene, "Start notice confirmed: 0/1"));
+            assert!(has_text(&scene, "Notify again"));
+            assert!(!has_text(&scene, "Start notice sent."));
+        }
         app.clear_coop_room();
         assert!(!has_text(&render(&mut app), label.as_ref()));
     }
@@ -1986,7 +2001,7 @@ mod inline_room_tests {
                     display_name: "Fixture host".into(),
                     platform: "Linux".into(), app_version: "4.3".into(), smapi_version: "4.3".into(),
                     rtt_ms: 2, version_check: pass.clone(), crypto_check: pass.clone(), mods_check: pass,
-                    safety_fingerprint: "fixture-fingerprint".into(), mod_trust_code: String::new(),
+                    safety_fingerprint: "fixture-fingerprint".into(), mod_trust_code: String::new(), cipher_epoch: 1,
                     encrypted: true, admitted: true, rejected_reason: None, remote_mods: Some(Vec::new()),
                 };
                 assert!(app.coop_hub.admit_room_peer(P2pRole::Guest, &host));

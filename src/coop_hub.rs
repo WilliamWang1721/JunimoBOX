@@ -10,7 +10,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -60,6 +60,8 @@ pub enum CoopHubMessage {
     /// An admitted host confirms opening the co-op save. No executable, path or
     /// arguments are accepted; only the recipient controls its own game.
     RoomStartRequested { sequence: u64 },
+    /// Receipt of a direct start notice only, never consent or a game state.
+    RoomStartReceived { sequence: u64 },
 }
 
 impl CoopHubMessage {
@@ -952,6 +954,7 @@ fn is_room_update(message: &CoopHubMessage) -> bool {
     !matches!(message, CoopHubMessage::RequestFullSync
         | CoopHubMessage::RoomRelay { .. } | CoopHubMessage::RoomMemberLeft { .. }
         | CoopHubMessage::RoomSharedInfo { .. } | CoopHubMessage::RoomStartRequested { .. }
+        | CoopHubMessage::RoomStartReceived { .. }
         | CoopHubMessage::PeerPanelUpdate(_)
         | CoopHubMessage::IntegrityReport(_) | CoopHubMessage::IntegrityHidden)
 }
@@ -998,6 +1001,8 @@ pub struct CoopHubRuntime {
     room_host: Option<SocketAddr>,
     room_shared_info_enabled: bool,
     local_launch_sequence: u64,
+    host_delivery: Option<HostDelivery>,
+    pending_receipt: Option<u64>,
     last_host_launch_sequence: u64,
     pending_host_launch: Option<(SocketAddr, std::time::Instant)>,
     departed_room_members: HashSet<String>,
@@ -1007,6 +1012,41 @@ pub struct CoopHubRuntime {
 struct RoomMember {
     id: String,
     name: String,
+    cipher_epoch: u64,
+    notice: NoticeState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeState {
+    NotInvited,
+    Waiting,
+    Received,
+}
+
+// One logical notice per running game. A retry sends the same sequence with
+// fresh transport framing so even a lost receipt can be recovered.
+#[derive(Debug, Clone)]
+struct HostDelivery {
+    pid: u32,
+    next: Instant,
+    until: Instant,
+    attempts: u8,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct NoticeProgress {
+    pub received: usize,
+    pub total: usize,
+    pub can_retry: bool,
+}
+
+/// Local queue metadata, never serialized or supplied by a remote client.
+#[derive(Debug)]
+pub(crate) struct LaunchFrame {
+    pub peer: SocketAddr,
+    pub cipher_epoch: u64,
+    pub message: CoopHubMessage,
+    pub until: Instant,
 }
 
 #[derive(Default)]
@@ -1035,6 +1075,8 @@ impl Default for CoopHubRuntime {
             room_host: None,
             room_shared_info_enabled: false,
             local_launch_sequence: 0,
+            host_delivery: None,
+            pending_receipt: None,
             last_host_launch_sequence: 0,
             pending_host_launch: None,
             departed_room_members: HashSet::new(),
@@ -1067,6 +1109,8 @@ impl CoopHubRuntime {
         self.local_audit_last_revision = None;
         self.room_shared_info_enabled = false;
         self.local_launch_sequence = 0;
+        self.host_delivery = None;
+        self.pending_receipt = None;
         self.last_host_launch_sequence = 0;
         self.pending_host_launch = None;
         self.integrity_reports.clear();
@@ -1096,9 +1140,64 @@ impl CoopHubRuntime {
         self.room_members.get(&self.room_host?).map(|member| member.id.as_str())
     }
 
-    pub fn next_host_launch_notice(&mut self) -> CoopHubMessage {
-        self.local_launch_sequence = self.local_launch_sequence.saturating_add(1);
-        CoopHubMessage::RoomStartRequested { sequence: self.local_launch_sequence }
+    pub(crate) fn host_notice_progress(&self, now: Instant) -> Option<NoticeProgress> {
+        let delivery = self.host_delivery.as_ref()?;
+        let received = self.room_members.values().filter(|m| m.notice == NoticeState::Received).count();
+        let total = self.room_members.len();
+        Some(NoticeProgress { received, total, can_retry: received < total && now >= delivery.until })
+    }
+
+    pub(crate) fn begin_host_notice(&mut self, pid: u32, now: Instant) {
+        if self.room_host.is_some() || self.room_members.is_empty() { return; }
+        self.retain_host_game(Some(pid));
+        if self.host_notice_progress(now).is_some_and(|status| !status.can_retry) { return; }
+        if self.host_delivery.is_none() {
+            self.local_launch_sequence = self.local_launch_sequence.saturating_add(1);
+        }
+        // Use the current membership only on an explicit click. A guest who
+        // joins or reconnects later is NOT added to an automatic retry.
+        for member in self.room_members.values_mut() {
+            if member.notice != NoticeState::Received { member.notice = NoticeState::Waiting; }
+        }
+        self.host_delivery = Some(HostDelivery {
+            pid, next: now, until: now + Duration::from_secs(5), attempts: 0,
+        });
+    }
+
+    fn retain_host_game(&mut self, pid: Option<u32>) {
+        if self.host_delivery.as_ref().is_some_and(|d| Some(d.pid) != pid) {
+            self.host_delivery = None;
+            for m in self.room_members.values_mut() { m.notice = NoticeState::NotInvited; }
+        }
+    }
+
+    pub(crate) fn poll_launch_frames(&mut self, role: P2pRole, pid: Option<u32>, now: Instant) -> Vec<LaunchFrame> {
+        self.retain_host_game(pid);
+        if role == P2pRole::Guest {
+            if let (Some(peer), Some(sequence)) = (self.room_host, self.pending_receipt.take()) {
+                if let Some(host) = self.room_members.get(&peer) {
+                    return vec![LaunchFrame {
+                        peer, cipher_epoch: host.cipher_epoch,
+                        message: CoopHubMessage::RoomStartReceived { sequence },
+                        until: now + Duration::from_secs(2),
+                    }];
+                }
+            }
+            return Vec::new();
+        }
+        let Some(delivery) = &mut self.host_delivery else { return Vec::new(); };
+        // At most three sends per explicit click, no burst on wake from sleep.
+        if now >= delivery.until || now < delivery.next || delivery.attempts >= 3 {
+            return Vec::new();
+        }
+        delivery.attempts += 1;
+        delivery.next = now + Duration::from_millis(if delivery.attempts == 1 { 500 } else { 1500 });
+        self.room_members.iter().filter(|(_, m)| m.notice == NoticeState::Waiting)
+            .map(|(&peer, m)| LaunchFrame {
+                peer, cipher_epoch: m.cipher_epoch,
+                message: CoopHubMessage::RoomStartRequested { sequence: self.local_launch_sequence },
+                until: delivery.until,
+            }).collect()
     }
 
     pub fn take_recent_host_launch(&mut self) -> Option<SocketAddr> {
@@ -1144,6 +1243,8 @@ impl CoopHubRuntime {
         self.room_members.insert(peer.peer_addr, RoomMember {
             id: make_unique_id("room-member"),
             name: peer.display_name.clone(),
+            cipher_epoch: peer.cipher_epoch,
+            notice: NoticeState::NotInvited,
         });
         true
     }
@@ -1206,10 +1307,24 @@ impl CoopHubRuntime {
                 // The transport admits only authenticated encrypted payloads.
                 // Never relay this marker or accept one from a guest endpoint.
                 if role == P2pRole::Guest && self.room_host == Some(peer)
-                    && sequence > self.last_host_launch_sequence
+                    && sequence != 0 && sequence >= self.last_host_launch_sequence
                 {
-                    self.last_host_launch_sequence = sequence;
-                    self.pending_host_launch = Some((peer, std::time::Instant::now()));
+                    // Confirm duplicates too, without reopening the prompt or
+                    // reusing the guest's one-shot local launch permission.
+                    self.pending_receipt = Some(sequence);
+                    if sequence > self.last_host_launch_sequence {
+                        self.last_host_launch_sequence = sequence;
+                        self.pending_host_launch = Some((peer, Instant::now()));
+                    }
+                }
+            }
+            CoopHubMessage::RoomStartReceived { sequence } => {
+                if role == P2pRole::Host && self.host_delivery.is_some()
+                    && sequence == self.local_launch_sequence && member.notice == NoticeState::Waiting
+                {
+                    if let Some(recipient) = self.room_members.get_mut(&peer) {
+                        recipient.notice = NoticeState::Received;
+                    }
                 }
             }
             CoopHubMessage::RoomSharedInfo { enabled } => {
@@ -1323,6 +1438,7 @@ impl CoopHubRuntime {
             CoopHubMessage::RequestFullSync
             | CoopHubMessage::RoomSharedInfo { .. }
             | CoopHubMessage::RoomStartRequested { .. }
+            | CoopHubMessage::RoomStartReceived { .. }
             | CoopHubMessage::PeerPanelUpdate(_)
             | CoopHubMessage::IntegrityReport(_)
             | CoopHubMessage::IntegrityHidden
@@ -1424,7 +1540,7 @@ mod tests {
             version_check: pass.clone(),
             crypto_check: pass.clone(),
             mods_check: pass,
-            safety_fingerprint: String::new(), mod_trust_code: String::new(),
+            safety_fingerprint: String::new(), mod_trust_code: String::new(), cipher_epoch: u64::from(port),
             encrypted,
             admitted,
             rejected_reason: None,
@@ -1531,8 +1647,117 @@ mod tests {
         let reflected = owner.receive_room_message(P2pRole::Host, other.peer_addr, message.clone());
         assert!(reflected.to_peer.is_empty() && reflected.to_other_peers.is_empty());
         assert!(owner.take_recent_host_launch().is_none());
-        assert_eq!(owner.next_host_launch_notice(), message);
-        assert_eq!(owner.next_host_launch_notice(), CoopHubMessage::RoomStartRequested { sequence: 2 });
+        let now = Instant::now();
+        owner.begin_host_notice(1, now);
+        assert_eq!(owner.poll_launch_frames(P2pRole::Host, Some(1), now)[0].message, message);
+        owner.begin_host_notice(2, now);
+        assert_eq!(owner.poll_launch_frames(P2pRole::Host, Some(2), now)[0].message,
+            CoopHubMessage::RoomStartRequested { sequence: 2 });
+    }
+
+    #[test]
+    fn launch_notice_counts_only_targeted_current_members_and_retries_once_per_due_tick() {
+        let mut room = CoopHubRuntime::default();
+        let a = test_member(43000, "A", true, true);
+        let b = test_member(43001, "B", true, true);
+        let c = test_member(43002, "C", true, true);
+        let now = Instant::now();
+        let poll = |room: &mut CoopHubRuntime, ms| {
+            room.poll_launch_frames(P2pRole::Host, Some(42), now + Duration::from_millis(ms))
+        };
+        let receipt = CoopHubMessage::RoomStartReceived { sequence: 1 };
+        assert!(room.admit_room_peer(P2pRole::Host, &a));
+        assert!(room.admit_room_peer(P2pRole::Host, &b));
+        room.begin_host_notice(42, now);
+        assert_eq!(poll(&mut room, 0).len(), 2);
+        assert!(room.admit_room_peer(P2pRole::Host, &c));
+        for (peer, msg) in [
+            (c.peer_addr, receipt.clone()),
+            (a.peer_addr, CoopHubMessage::RoomStartReceived { sequence: 2 }),
+            (b.peer_addr, CoopHubMessage::RoomRelay {
+                member_id: "room-member-9".into(), message: Box::new(receipt.clone()),
+            }),
+        ] {
+            let actions = room.receive_room_message(P2pRole::Host, peer, msg);
+            assert!(actions.to_peer.is_empty() && actions.to_other_peers.is_empty());
+        }
+        assert_eq!(room.host_notice_progress(now).unwrap().received, 0);
+        room.receive_room_message(P2pRole::Host, a.peer_addr, receipt.clone());
+        room.receive_room_message(P2pRole::Host, a.peer_addr, receipt.clone());
+        assert_eq!(room.host_notice_progress(now).unwrap(),
+            NoticeProgress { received: 1, total: 3, can_retry: false });
+        room.begin_host_notice(42, now); // rapid double-click must not arm C.
+        assert!(poll(&mut room, 499).is_empty());
+        let retries = poll(&mut room, 500);
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].peer, b.peer_addr);
+        assert_eq!(retries[0].cipher_epoch, b.cipher_epoch);
+        assert_eq!(poll(&mut room, 2000).len(), 1);
+        assert!(poll(&mut room, 4000).is_empty());
+        let expired = now + Duration::from_secs(5);
+        assert!(room.host_notice_progress(expired).unwrap().can_retry);
+        assert!(poll(&mut room, 5000).is_empty());
+        room.begin_host_notice(42, expired);
+        let manual = poll(&mut room, 5000);
+        assert_eq!(manual.len(), 2);
+        assert!(manual.iter().all(|m| m.peer != a.peer_addr && m.message == retries[0].message));
+        room.leave_room_peer(P2pRole::Host, b.peer_addr);
+        assert!(room.admit_room_peer(P2pRole::Host, &b));
+        room.receive_room_message(P2pRole::Host, b.peer_addr, receipt);
+        assert_eq!(room.host_notice_progress(expired).unwrap().received, 1);
+        let retries = poll(&mut room, 5500);
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].peer, c.peer_addr);
+        assert!(room.poll_launch_frames(P2pRole::Host, None, expired + Duration::from_secs(2)).is_empty());
+        assert!(room.host_notice_progress(expired).is_none());
+        room.begin_host_notice(43, expired);
+        assert!(room.poll_launch_frames(P2pRole::Host, Some(43), expired + Duration::from_secs(10)).is_empty());
+        room.reset_room();
+        assert!(room.host_notice_progress(expired).is_none());
+    }
+
+    #[test]
+    fn legacy_launch_notice_stays_unconfirmed_and_manual_retry_cannot_restart_the_guest() {
+        // The previous app only understood this variant and de-duplicated
+        // requests by sequence, with no response or negotiated capability.
+        #[derive(serde::Deserialize)]
+        enum LegacyMessage { RoomStartRequested { sequence: u64 } }
+        let host = test_member(43000, "Host", true, true);
+        let guest = test_member(43001, "Guest", true, true);
+        let mut owner = CoopHubRuntime::default();
+        assert!(owner.admit_room_peer(P2pRole::Host, &guest));
+        let start = Instant::now();
+        owner.begin_host_notice(7, start);
+        let mut last = 0;
+        let mut launches = 0;
+        for ms in [0, 500, 2000, 6000] {
+            let now = start + Duration::from_millis(ms);
+            if ms == 6000 {
+                assert_eq!(owner.host_notice_progress(now).unwrap(),
+                    NoticeProgress { received: 0, total: 1, can_retry: true });
+                owner.begin_host_notice(7, now);
+            }
+            let frame = owner.poll_launch_frames(P2pRole::Host, Some(7), now).pop().unwrap();
+            let LegacyMessage::RoomStartRequested { sequence } =
+                serde_json::from_slice(&frame.message.encode().unwrap()).unwrap();
+            if sequence > last { last = sequence; launches += 1; }
+        }
+        assert_eq!(launches, 1);
+
+        // New guest, old host: unknown receipts are ignored. A room change
+        // between the request and the UI tick must drop any outstanding reply.
+        let mut visitor = CoopHubRuntime::default();
+        visitor.admit_room_peer(P2pRole::Guest, &host);
+        let notice = CoopHubMessage::RoomStartRequested { sequence: 1 };
+        visitor.receive_room_message(P2pRole::Guest, host.peer_addr, notice.clone());
+        let ack = visitor.poll_launch_frames(P2pRole::Guest, None, start).pop().unwrap();
+        assert!(serde_json::from_slice::<LegacyMessage>(&ack.message.encode().unwrap()).is_err());
+        assert_eq!(visitor.take_recent_host_launch(), Some(host.peer_addr));
+        visitor.receive_room_message(P2pRole::Guest, host.peer_addr, notice);
+        visitor.leave_room_peer(P2pRole::Guest, host.peer_addr);
+        visitor.admit_room_peer(P2pRole::Guest, &host);
+        assert!(visitor.poll_launch_frames(P2pRole::Guest, None, start).is_empty());
+        assert_eq!(visitor.take_recent_host_launch(), None);
     }
 
     #[test]

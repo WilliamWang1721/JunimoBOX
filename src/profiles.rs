@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModProfile {
     pub id: String,
     pub name: String,
@@ -23,7 +23,7 @@ pub struct ModProfile {
     pub collection_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProfileStore {
     pub active_profile_id: String,
     pub profiles: Vec<ModProfile>,
@@ -54,7 +54,7 @@ impl ProfileStore {
         crate::config::AppConfig::data_root_dir()
     }
 
-    fn store_path() -> PathBuf {
+    pub(crate) fn store_path() -> PathBuf {
         Self::root_dir().join("profiles.json")
     }
 
@@ -77,13 +77,12 @@ impl ProfileStore {
     }
 
     pub fn save(&self) {
-        let path = Self::store_path();
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = crate::config::atomic_write(&path, json);
-        }
+        let _ = self.save_at(&Self::store_path());
+    }
+
+    pub(crate) fn save_at(&self, path: &Path) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        crate::config::atomic_write(path, json)
     }
 
     pub fn active(&self) -> &ModProfile {

@@ -1071,9 +1071,22 @@ fn preserve_version(item: &InstalledMod) -> Result<(), String> {
 /// every target before changing any live directory. Keep the previous trees
 /// until the last rename succeeds so that a later failure can undo the rest.
 fn commit_managed_mods(
+    mods: Vec<PreparedMod>,
+    keep_old_version: bool,
+    preserve_old: impl FnMut(&InstalledMod) -> Result<(), String>,
+) -> Result<Vec<String>, String> {
+    commit_managed_mods_guarded(mods, keep_old_version, preserve_old, || Ok(()), |_| Ok(()))
+}
+
+// The co-op worker can spend seconds copying payloads and taking snapshots.
+// Revalidate permission immediately before publishing, not just when it starts.
+// Keep every old tree until the profile has also been durably updated.
+fn commit_managed_mods_guarded(
     mut mods: Vec<PreparedMod>,
     keep_old_version: bool,
     mut preserve_old: impl FnMut(&InstalledMod) -> Result<(), String>,
+    authorize: impl FnOnce() -> Result<(), String>,
+    save_profile: impl FnOnce(&[String]) -> Result<(), String>,
 ) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     let mut seen = HashSet::new();
@@ -1089,28 +1102,30 @@ fn commit_managed_mods(
             preserve_old(item).map_err(|e| format!("保存旧版本失败，已取消更新: {e}"))?;
         }
     }
-    for i in 0..mods.len() {
-        let item = &mut mods[i];
-        if let Err(mut error) = promote_staged_mod(
-            &mut item.stage, &item.payload, &item.target, item.previous.is_some(),
-        ) {
-            for done in mods[..i].iter_mut().rev() {
-                let rollback = fs::rename(&done.target, &done.payload).and_then(|_| {
-                    if done.previous.is_some() {
-                        fs::rename(done.stage.path().join("previous"), &done.target)?;
-                    }
-                    Ok(())
-                });
-                if let Err(e) = rollback {
-                    done.stage.disarm();
-                    error.push_str(&format!(
-                        "；回退 {} 失败: {e}。暂存目录已保留: {}",
-                        done.target.display(), done.stage.path().display(),
-                    ));
+    authorize()?;
+    let mut promoted = 0;
+    let result = mods.iter_mut().try_for_each(|item| {
+        promote_staged_mod(&mut item.stage, &item.payload, &item.target, item.previous.is_some())?;
+        promoted += 1;
+        Ok::<(), String>(())
+    }).and_then(|()| save_profile(&names));
+    if let Err(mut error) = result {
+        for done in mods[..promoted].iter_mut().rev() {
+            let rollback = fs::rename(&done.target, &done.payload).and_then(|_| {
+                if done.previous.is_some() {
+                    fs::rename(done.stage.path().join("previous"), &done.target)?;
                 }
+                Ok(())
+            });
+            if let Err(e) = rollback {
+                done.stage.disarm();
+                error.push_str(&format!(
+                    "；回退 {} 失败: {e}。暂存目录已保留: {}",
+                    done.target.display(), done.stage.path().display(),
+                ));
             }
-            return Err(error);
         }
+        return Err(error);
     }
     Ok(names)
 }
@@ -1185,7 +1200,18 @@ pub(crate) fn install_verified_coop_folders(
     folders: &[VerifiedCoopFolder<'_>],
     root: &Path,
 ) -> Result<Vec<String>, String> {
+    install_verified_coop_folders_guarded(folders, root, || Ok(()), || Ok(()), |_| Ok(()))
+}
+
+pub(crate) fn install_verified_coop_folders_guarded(
+    folders: &[VerifiedCoopFolder<'_>],
+    root: &Path,
+    check_cancel: impl Fn() -> Result<(), String>,
+    authorize: impl FnOnce() -> Result<(), String>,
+    save_profile: impl FnOnce(&[String]) -> Result<(), String>,
+) -> Result<Vec<String>, String> {
     let _lock = MOD_INSTALL_LOCK.lock().map_err(|_| "Mod installation was interrupted.")?;
+    check_cancel()?;
     fs::create_dir_all(root).map_err(|err| format!("Could not create the Mod library: {err}"))?;
     if !ordinary_dir(root)? {
         return Err("The Mod library does not exist.".into());
@@ -1200,6 +1226,7 @@ pub(crate) fn install_verified_coop_folders(
     let mut prepared = Vec::with_capacity(folders.len());
     let mut previous_fingerprints = std::collections::HashMap::new();
     for request in folders {
+        check_cancel()?;
         if crate::coop_sync::canonical_mod_id(request.name).as_deref() != Some(request.name)
             || request.name != request.expected_source.unique_id
             || !ordinary_dir(request.source)?
@@ -1234,6 +1261,7 @@ pub(crate) fn install_verified_coop_folders(
             }
             _ => return Err("The Mod library changed during room preparation; nothing was overwritten.".into()),
         };
+        check_cancel()?;
         let stage = create_install_stage(&root)?;
         let payload = stage.path().join("merged");
         copy_mod_tree(&source, &payload, 0)?;
@@ -1244,13 +1272,14 @@ pub(crate) fn install_verified_coop_folders(
         prepared.push(PreparedMod { stage, payload, target, previous });
     }
 
-    commit_managed_mods(prepared, true, |item| {
+    commit_managed_mods_guarded(prepared, true, |item| {
         // Preserve the exact label, but reserve a distinct restore point even
         // when an existing snapshot has that label or equal transferable bytes.
+        check_cancel()?;
         let expected = previous_fingerprints.get(&item.path).ok_or("No verified previous Mod found.")?;
         require_coop_fingerprint(&item.path, expected, "Unable to verify the Mod before taking its recovery snapshot")?;
         crate::mod_versions::archive_mod_version_unique(&item.mod_key, &item.version, &item.path).map(|_| ())
-    })
+    }, authorize, save_profile)
 }
 
 pub fn install_folder_with_history(src_dir: &Path, mods_dir: &Path, keep_old: bool) -> Result<String, String> {
@@ -2254,6 +2283,26 @@ mod tests {
         });
         assert!(result.unwrap_err().contains("vault full"));
         assert_eq!(archived, ["example.A", "example.B"]);
+        check_old();
+
+        // A lost room before publication, or a failed profile write after
+        // publication, must leave both original directories intact.
+        let cancelled = commit_managed_mods_guarded(
+            prepare(), true, |_| Ok(()), || Err("lost room".into()),
+            |_| panic!("no persistence without approval"),
+        );
+        assert_eq!(cancelled.unwrap_err(), "lost room");
+        check_old();
+        let write_failed = commit_managed_mods_guarded(
+            prepare(), true, |_| Ok(()), || Ok(()), |names| {
+                assert_eq!(names, ["A", "B"]);
+                for name in names {
+                    assert_eq!(fs::read_to_string(lib.join(name).join("version.txt")).unwrap(), "new");
+                }
+                Err("profile write failed".into())
+            },
+        );
+        assert_eq!(write_failed.unwrap_err(), "profile write failed");
         check_old();
 
         // A late promotion error must restore both the failed item and A.

@@ -1,5 +1,6 @@
 //! Room-scoped, consensual host-authoritative Mod preparation.
 use super::*;
+mod commit;
 use crate::coop_sync::{self, LocalModEvidence, ReadinessInput, SyncAction, SyncPlan};
 use crate::coop_sync_archive::{self, ModFingerprint};
 use crate::p2p::{AutoModOffer, CoopStartConfig};
@@ -40,6 +41,8 @@ struct StagedPackage {
 struct ProfileScope {
     profile: String,
     library: PathBuf,
+    game: Option<PathBuf>,
+    library_id: Option<String>,
 }
 
 struct GuestAutoSync {
@@ -92,6 +95,7 @@ type PackResult = (SocketAddr, AutoModOffer, Result<Vec<u8>, String>);
 
 #[derive(Default)]
 pub(super) struct CoopAutoMods {
+    commit: Option<commit::Pending>,
     host_paths: BTreeMap<String, PathBuf>,
     host_scope: Option<ProfileScope>,
     outgoing: Vec<mpsc::Receiver<PackResult>>,
@@ -103,7 +107,11 @@ pub(super) struct CoopAutoMods {
 
 impl CoopAutoMods {
     pub(super) fn reset_room(&mut self) {
-        *self = Self::default();
+        // Losing the room must not release the application-wide guard while a
+        // worker still owns the library, or authorize an uncommitted batch.
+        let commit = self.commit.take();
+        if let Some(job) = &commit { job.cancel(); }
+        *self = Self { commit, ..Self::default() };
     }
 }
 
@@ -228,7 +236,10 @@ impl JunimoApp {
     }
 
     fn auto_mod_scope(&self) -> ProfileScope {
-        ProfileScope { profile: self.profiles.active_profile_id.clone(), library: self.library_dir.clone() }
+        ProfileScope {
+            profile: self.profiles.active_profile_id.clone(), library: self.library_dir.clone(),
+            game: self.paths.game_dir.clone(), library_id: self.config.active_library_id.clone(),
+        }
     }
 
     fn mod_dirs_used_by_other_profiles(&self) -> HashSet<String> {
@@ -386,62 +397,8 @@ impl JunimoApp {
         room.scanned = Some(scan);
     }
 
-    fn activate_coop_packages(&mut self, room: &GuestAutoSync) -> Result<(), String> {
-        let scan = room.scanned.as_ref().ok_or("No verified local Mod inventory.")?;
-        if scan.captured_ui_inventory != self.current_coop_inventory_key() {
-            return Err("The local Mod inventory changed during preparation.".into());
-        }
-        let elsewhere = self.mod_dirs_used_by_other_profiles();
-        for item in &scan.plan.items {
-            if let SyncAction::Enable { local_index } = item.action {
-                let expected = &scan.entries[local_index];
-                if elsewhere.contains(&expected.folder.to_ascii_lowercase()) {
-                    return Err("A different profile now uses this Mod.".into());
-                }
-                if scan.fingerprints[local_index].as_ref() != Some(&coop_sync_archive::fingerprint_mod(&expected.path)?) {
-                    return Err("The local Mod changed during preparation.".into());
-                }
-            }
-        }
-        let fingerprints = room.staged.iter().map(|entry| fingerprint(&entry.offer)).collect::<Vec<_>>();
-        let mut folders = Vec::with_capacity(room.staged.len());
-        for (entry, expected_source) in room.staged.iter().zip(&fingerprints) {
-            let index = room.offers.iter().position(|offer| offer == &entry.offer)
-                .ok_or("Unexpected Mod package.")?;
-            let instruction = scan.plan.items.iter().find(|item| item.host_index == index)
-                .ok_or("Unexpected Mod package.")?;
-            let SyncAction::Transfer { replace_local_index, .. } = instruction.action else {
-                return Err("Unexpected Mod action.".into());
-            };
-            if replace_local_index.is_none() && elsewhere.contains(expected_source.unique_id.as_str()) {
-                return Err("Another profile already references this Mod folder.".into());
-            }
-            let expected_previous = replace_local_index.map(|index| {
-                let prior = &scan.entries[index];
-                if elsewhere.contains(&prior.folder.to_ascii_lowercase()) {
-                    return Err("A different profile now uses this Mod.");
-                }
-                let fingerprint = scan.fingerprints[index].as_ref().ok_or("Missing original Mod fingerprint.")?;
-                Ok((prior.path.as_path(), fingerprint))
-            }).transpose()?;
-            folders.push(crate::mods::VerifiedCoopFolder {
-                source: &entry.dir,
-                name: expected_source.unique_id.as_str(),
-                expected_source,
-                expected_previous,
-            });
-        }
-        let installed = if folders.is_empty() { Vec::new() } else {
-            crate::mods::install_verified_coop_folders(&folders, &self.library_dir)?
-        };
-        for name in room.enable_only.iter().chain(&installed) {
-            self.profiles.set_enabled_in_active(name, true);
-        }
-        self.reload_mods();
-        Ok(())
-    }
-
     pub(super) fn poll_coop_auto_mods(&mut self) {
+        if self.coop_auto.writing() { return; }
         let mut results = Vec::new();
         self.coop_auto.outgoing.retain(|rx| match rx.try_recv() {
             Ok(result) => { results.push(result); false }
@@ -517,17 +474,14 @@ impl JunimoApp {
                     } else { room.abort(); }
                 } else {
                     let needs_commit = !room.staged.is_empty() || !room.enable_only.is_empty();
-                    let commit = if needs_commit { self.activate_coop_packages(&room) } else { Ok(()) };
-                    if let Err(error) = commit {
-                        room.failure_detail = Some(error);
-                        room.abort();
+                    if needs_commit {
+                        if let Err(error) = self.start_commit(&mut room, ProfileStore::store_path()) {
+                            room.failure_detail = Some(error);
+                            room.abort();
+                        }
                     } else if let Some(scan) = room.scanned.take() {
-                        room.staged.clear();
-                        room.enable_only.clear();
                         room.verified = Some(scan.plan);
-                        // Compute readiness only from the actually committed files.
-                        if needs_commit { self.start_coop_inventory_check(&mut room); }
-                        else { room.verified_library = Some(scan.captured_ui_inventory); }
+                        room.verified_library = Some(scan.captured_ui_inventory);
                     }
                 }
             }
@@ -555,22 +509,25 @@ impl JunimoApp {
             admitted: snap.is_some_and(|peer| peer.can_share_room()),
             compatible: snap.is_some_and(|peer| peer.version_check.status == CheckStatus::Pass),
             host_manifest_verified: true,
-            pending_apply: room.scan.is_some() || room.scanned.is_some(),
+            pending_apply: self.coop_auto.writing() || room.scan.is_some() || room.scanned.is_some(),
             failed_apply: room.failed || !prerequisites_ok,
-            plan: room.verified.as_ref().or_else(|| room.scanned.as_ref().map(|scan| &scan.plan)),
+            plan: room.verified.as_ref().or_else(|| room.scanned.as_ref().map(|scan| &scan.plan))
+                .or_else(|| self.coop_auto.commit.as_ref().map(|job| &job.plan)),
         }).percent
     }
 
     pub(super) fn coop_launch_mods_verified_for_peer(&self, peer: &PeerHandshakeSnapshot) -> bool {
-        if !self.is_admitted_coop_peer(peer.peer_addr) || peer.version_check.status != CheckStatus::Pass {
+        if self.coop_auto.writing() || !self.is_admitted_coop_peer(peer.peer_addr) || peer.version_check.status != CheckStatus::Pass {
             return false;
         }
         let current = self.current_coop_inventory_key();
         // Locally verified post-sync hashes are useful, but a received
         // percentage is never evidence for launching without a warning.
         if let Some(room) = self.coop_auto.guest.as_ref().filter(|room| room.peer == peer.peer_addr) {
-            if room.verified_library.as_ref() == Some(&current) && self.guest_coop_readiness(room) == 100 {
-                return true;
+            // Once a sync was accepted, the opening snapshot can no longer
+            // excuse a failed, cancelled or still unverified attempt.
+            if room.consent.is_some() {
+                return room.verified_library.as_ref() == Some(&current) && self.guest_coop_readiness(room) == 100;
             }
         }
         !self.coop_auto.opening_inventory_changed
@@ -746,5 +703,159 @@ mod tests {
         assert!(matches!(update.plan.items[0].action, SyncAction::Transfer {
             replace_local_index: Some(0), reason: coop_sync::TransferReason::VersionDiffers,
         }));
+    }
+
+    // Exercise the real disk worker and the desktop poll path using an isolated
+    // library, profile file and loopback-only worker. No game or user profiles.
+    fn pending_batch(ctx: &egui::Context) -> (TempPathGuard, JunimoApp) {
+        use crate::p2p::HandshakeCheckItem;
+        let root = scratch_dir();
+        let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.profiles = ProfileStore::default();
+        app.library_dir = root.path().join("Library");
+        fs::create_dir(&app.library_dir).unwrap();
+        let existing = mod_dir(&app.library_dir, "Existing", "Test.Existing", "1.0");
+        app.mods = scan_library_mods(&app.library_dir, &[]);
+        let offer = |source: &LocalPackage| {
+            let f = coop_sync_archive::fingerprint_mod(&source.path).unwrap();
+            AutoModOffer { unique_id: f.unique_id, version: f.version, sha256: f.sha256 }
+        };
+        let incoming = mod_dir(root.path(), "Incoming", "Test.New", "1.0");
+        let new_offer = offer(&incoming);
+        let bytes = coop_sync_archive::pack_mod(&incoming.path, &fingerprint(&new_offer)).unwrap();
+        let prepared = prepare_received_package(new_offer.clone(), bytes).unwrap();
+
+        let (handle, _) = crate::p2p::save_transfer::tests::endpoint(P2pRole::Guest);
+        app.p2p_handle = Some(handle);
+        app.p2p_role = Some(P2pRole::Guest);
+        let peer = SocketAddr::from(([127, 0, 0, 1], 23201));
+        let pass = || HandshakeCheckItem { status: CheckStatus::Pass, summary: String::new() };
+        let code = "A".repeat(32);
+        app.coop_peers = vec![PeerHandshakeSnapshot {
+            peer_addr: peer, display_name: "Host".into(), platform: String::new(),
+            app_version: String::new(), smapi_version: String::new(), rtt_ms: 2,
+            version_check: pass(), crypto_check: pass(), mods_check: pass(),
+            safety_fingerprint: String::new(), mod_trust_code: code.clone(), cipher_epoch: 1,
+            encrypted: true, admitted: true, rejected_reason: None, remote_mods: Some(vec![]),
+        }];
+        let mut room = GuestAutoSync::new(peer, vec![offer(&existing), new_offer]);
+        room.consent = Some(app.auto_mod_scope());
+        room.trust_confirmed = Some(code);
+        let mut scan = scan_and_plan(room.offers.clone(), vec![existing]);
+        scan.captured_ui_inventory = app.current_coop_inventory_key();
+        JunimoApp::split_coop_plan(&mut room, scan);
+        assert_eq!(room.enable_only, ["Existing"]);
+        assert_eq!(room.remaining.pop_front().as_ref(), Some(&prepared.offer));
+        room.staged.push(prepared);
+        app.coop_auto.opening_inventory = Some(app.current_coop_inventory_key());
+        app.start_commit(&mut room, root.path().join("profiles.json")).unwrap();
+        app.coop_auto.guest = Some(room);
+        (root, app)
+    }
+
+    fn pump_commit(ctx: &egui::Context, app: &mut JunimoApp) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.coop_auto.writing() {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                if app.coop_auto.writing() { app.update_desk(ctx); }
+            });
+            assert!(Instant::now() < deadline, "mod commit did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn worker_keeps_ui_live_and_guards_launch_until_files_and_profile_commit() {
+        use crate::app::exit_guard::ExitIntent;
+        let ctx = egui::Context::default();
+        let (root, mut app) = pending_batch(&ctx);
+        let saved = root.path().join("profiles.json");
+        let installed = app.library_dir.join("test.new");
+        // Withhold the UI's final permit while still drawing progress and
+        // exercising the same launch, profile, and exit gates used in the app.
+        for _ in 0..3 {
+            let out = ctx.run(egui::RawInput::default(), |ctx| app.render_coop_commit(ctx));
+            assert!(!out.shapes.is_empty());
+            assert!(!installed.exists() && !saved.exists());
+            assert!(app.coop_auto.writing());
+            assert!(app.block_game_start_during_cloud_pull());
+            assert!(app.apply_profile_choice(None).is_err());
+            assert!(!app.coop_launch_mods_verified_for_peer(&app.coop_peers[0]));
+            assert!(app.guest_coop_readiness(app.coop_auto.guest.as_ref().unwrap()) < 100);
+            app.request_guarded_exit(&ctx, ExitIntent::Quit);
+            assert!(!app.exit_gate.closing && app.exit_gate.pending.is_none());
+        }
+        pump_commit(&ctx, &mut app);
+        let room = app.coop_auto.guest.as_ref().unwrap();
+        assert!(!room.failed, "{:?}", room.failure_detail);
+        assert!(room.scan.is_some() && app.guest_coop_readiness(room) < 100);
+        assert!(installed.join("manifest.json").is_file());
+        assert_eq!(app.profiles.active().enabled_mods, ["Existing", "test.new"]);
+        assert_eq!(serde_json::from_slice::<ProfileStore>(&fs::read(saved).unwrap()).unwrap(), app.profiles);
+        assert_eq!(app.mods.len(), 2);
+        assert!(app.mods.iter().all(|m| m.enabled));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.poll_coop_auto_mods();
+            if app.guest_coop_readiness(app.coop_auto.guest.as_ref().unwrap()) == 100 { break; }
+            assert!(Instant::now() < deadline, "file verification did not complete");
+            thread::sleep(Duration::from_millis(10));
+        }
+        app.p2p_handle.take().unwrap().stop();
+    }
+
+    #[test]
+    fn room_departure_after_final_permit_keeps_local_result_but_no_room_readiness() {
+        let ctx = egui::Context::default();
+        let (root, mut app) = pending_batch(&ctx);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.coop_auto.commit.as_ref().is_some_and(|job| !job.publishing) {
+            app.poll_coop_commit(&ctx);
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.coop_auto.writing());
+        app.coop_auto.reset_room();
+        assert!(app.coop_auto.writing());
+        pump_commit(&ctx, &mut app);
+        let saved = fs::read(root.path().join("profiles.json")).unwrap();
+        assert_eq!(app.profiles.active().enabled_mods, ["Existing", "test.new"]);
+        assert_eq!(serde_json::from_slice::<ProfileStore>(&saved).unwrap(), app.profiles);
+        assert!(app.coop_auto.guest.is_none());
+        app.p2p_handle.take().unwrap().stop();
+    }
+
+    #[test]
+    fn stale_or_cancelled_jobs_never_publish_or_mutate_a_new_profile() {
+        let ctx = egui::Context::default();
+        for case in ["cancel", "depart", "replace", "readonly", "owner", "library", "reset", "disk"] {
+            let (root, mut app) = pending_batch(&ctx);
+            let saved = root.path().join("profiles.json");
+            match case {
+                "cancel" => app.coop_auto.commit.as_ref().unwrap().cancel(),
+                "depart" => app.co_op_auto_peer_gone(app.coop_peers[0].peer_addr),
+                "replace" => app.co_op_auto_offers(app.coop_peers[0].peer_addr, vec![]),
+                "readonly" => app.profiles.active_mut().protected = true,
+                "owner" => {
+                    let mut other = app.profiles.active().clone();
+                    other.id = "other".into();
+                    other.enabled_mods = vec!["Existing".into()];
+                    app.profiles.profiles.push(other);
+                }
+                "library" => app.library_dir = root.path().join("other"),
+                "reset" => app.coop_auto.reset_room(),
+                "disk" => fs::write(&saved, "other profile").unwrap(),
+                _ => unreachable!(),
+            }
+            assert!(app.coop_auto.writing());
+            pump_commit(&ctx, &mut app);
+            assert!(!root.path().join("Library/test.new").exists(), "{case}");
+            assert_eq!(fs::read_dir(root.path().join("Library")).unwrap().count(), 1, "{case}");
+            assert!(app.profiles.active().enabled_mods.is_empty(), "{case}");
+            if case == "cancel" { assert!(!app.coop_launch_mods_verified_for_peer(&app.coop_peers[0])); }
+            if case == "disk" { assert_eq!(fs::read_to_string(&saved).unwrap(), "other profile"); }
+            else { assert!(!saved.exists(), "{case}"); }
+            app.p2p_handle.take().unwrap().stop();
+        }
     }
 }

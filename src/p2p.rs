@@ -162,6 +162,8 @@ pub struct PeerHandshakeSnapshot {
     pub mods_check: HandshakeCheckItem,
     pub safety_fingerprint: String,
     pub(crate) mod_trust_code: String,
+    /// Local generation assigned once when installing a new session cipher.
+    pub(crate) cipher_epoch: u64,
     pub encrypted: bool,
     pub admitted: bool,
     pub rejected_reason: Option<String>,
@@ -291,6 +293,7 @@ pub enum P2pCommand {
     SendHubPayload {
         peer: SocketAddr,
         payload: Vec<u8>,
+        launch_scope: Option<(u64, Instant)>,
     },
 }
 
@@ -556,7 +559,15 @@ impl P2pTunnelHandle {
     }
 
     pub fn send_hub_payload(&self, peer: SocketAddr, payload: Vec<u8>) {
-        let _ = self.cmd_tx.send(P2pCommand::SendHubPayload { peer, payload });
+        let _ = self.cmd_tx.send(P2pCommand::SendHubPayload { peer, payload, launch_scope: None });
+    }
+
+    pub(crate) fn send_launch_frame(&self, frame: crate::coop_hub::LaunchFrame) {
+        if let Ok(payload) = frame.message.encode() {
+            let _ = self.cmd_tx.send(P2pCommand::SendHubPayload {
+                peer: frame.peer, payload, launch_scope: Some((frame.cipher_epoch, frame.until)),
+            });
+        }
     }
 
     pub fn stop(&self) {
@@ -1482,6 +1493,7 @@ impl PeerSession {
             crypto_check: self.crypto_check.clone(),
             mods_check: self.mods_check.clone(),
             safety_fingerprint,
+            cipher_epoch: self.save_epoch,
             mod_trust_code: self.cipher.as_ref().map(|cipher| cipher.mod_trust_code.clone()).unwrap_or_default(),
             encrypted: self.encrypt_active && self.crypto_confirmed && self.cipher.is_some(),
             admitted: self.admitted,
@@ -1504,6 +1516,14 @@ impl PeerSession {
         self.save_epoch = crate::coop_crypto::fill_random(&mut epoch)
             .map(|_| u64::from_be_bytes(epoch)).unwrap_or(0);
         self.cipher = Some(cipher);
+    }
+
+    // Recheck the actual cipher generation at the socket, not just the
+    // address visible to the UI when the launch notice/receipt was queued.
+    fn accepts_launch(&self, epoch: u64, until: Instant, now: Instant) -> bool {
+        now < until && epoch != 0 && self.save_epoch == epoch && self.can_share_room()
+            && self.rejected_reason.is_none()
+            && matches!(self.version_check.status, CheckStatus::Pass | CheckStatus::Warn)
     }
 
     fn seal_hub_update(&mut self, payload: &[u8], now: Instant) -> Option<Vec<u8>> {
@@ -2606,9 +2626,11 @@ fn run_coop_worker(
                 }
                 #[cfg(test)]
                 P2pCommand::DropNextHubFrame(tx) => drop_next_hub = Some(tx),
-                P2pCommand::SendHubPayload { peer, payload } => {
+                P2pCommand::SendHubPayload { peer, payload, launch_scope } => {
+                    let now = Instant::now();
                     if let Some(pkt) = peers.get_mut(&peer)
-                        .and_then(|p| p.seal_hub_update(&payload, Instant::now()))
+                        .filter(|p| launch_scope.is_none_or(|(epoch, until)| p.accepts_launch(epoch, until, now)))
+                        .and_then(|p| p.seal_hub_update(&payload, now))
                     {
                         #[cfg(test)]
                         if let Some(capture) = drop_next_hub.take() {
@@ -3719,6 +3741,89 @@ mod room_payload_tests {
             p.version_check.status = CheckStatus::Pass;
         }
         (host, guest)
+    }
+
+    #[test]
+    fn launch_frames_expire_and_do_not_follow_address_reuse_or_readmission() {
+        let (mut peer, _) = encrypted_peers();
+        let epoch = peer.snapshot().cipher_epoch;
+        let now = Instant::now();
+        let until = now + Duration::from_secs(1);
+        assert!(!peer.accepts_launch(epoch, until, now));
+        peer.admitted = true;
+        assert!(peer.accepts_launch(epoch, until, now));
+        assert!(!peer.accepts_launch(epoch, until, until));
+        peer.version_check.status = CheckStatus::Fail;
+        assert!(!peer.accepts_launch(epoch, until, now));
+        peer.version_check.status = CheckStatus::Pass;
+        peer.set_handshake_cipher(peer.cipher.clone().unwrap());
+        assert!(!peer.accepts_launch(epoch, until, now));
+    }
+
+    #[test]
+    fn launch_notice_recovers_lost_request_and_receipt_once_on_loopback() {
+        use crate::coop_hub::{CoopHubMessage, CoopHubRuntime};
+        use crate::p2p::save_transfer::tests::endpoint;
+        fn next<T>(handle: &P2pTunnelHandle, pick: impl Fn(P2pEvent) -> Option<T>) -> T {
+            let end = Instant::now() + Duration::from_secs(6);
+            loop {
+                let event = handle.rx.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap();
+                if let Some(value) = pick(event) { return value; }
+            }
+        }
+        let (host, h) = endpoint(P2pRole::Host);
+        let (guest, g) = endpoint(P2pRole::Guest);
+        let mut owner = CoopHubRuntime::default();
+        let mut visitor = CoopHubRuntime::default();
+        guest.add_peer(h);
+        next(&host, |ev| match ev {
+            P2pEvent::PeerUpdated(p) if p.crypto_check.status == CheckStatus::Pass
+                && p.remote_mods.is_some() => Some(()),
+            _ => None,
+        });
+        host.approve_peer(g);
+        let admitted = |ev| match ev {
+            P2pEvent::PeerUpdated(p) if p.can_share_room() => Some(p),
+            _ => None,
+        };
+        assert!(owner.admit_room_peer(P2pRole::Host, &next(&host, admitted)));
+        assert!(visitor.admit_room_peer(P2pRole::Guest, &next(&guest, admitted)));
+        let drop_frame = |handle: &P2pTunnelHandle, frame| {
+            let (capture, rx) = mpsc::channel();
+            handle.cmd_tx.send(P2pCommand::DropNextHubFrame(capture)).unwrap();
+            handle.send_launch_frame(frame);
+            rx.recv_timeout(Duration::from_secs(3)).expect("first frame was not queued");
+        };
+        let notice = |ev| match ev {
+            P2pEvent::HubPayload { peer, payload } => Some((peer, CoopHubMessage::decode(&payload).unwrap())),
+            _ => None,
+        };
+        let start = Instant::now();
+        owner.begin_host_notice(7, start);
+        drop_frame(&host, owner.poll_launch_frames(P2pRole::Host, Some(7), start).pop().unwrap());
+        for ms in [500, 2000] {
+            let now = start + Duration::from_millis(ms);
+            host.send_launch_frame(owner.poll_launch_frames(P2pRole::Host, Some(7), now).pop().unwrap());
+            let (from, msg) = next(&guest, notice);
+            assert_eq!(from, h);
+            visitor.receive_room_message(P2pRole::Guest, from, msg);
+            assert_eq!(visitor.take_recent_host_launch(), (ms == 500).then_some(h));
+            let ack = visitor.poll_launch_frames(P2pRole::Guest, None, Instant::now()).pop().unwrap();
+            if ms == 500 {
+                drop_frame(&guest, ack);
+            } else {
+                guest.send_launch_frame(ack);
+            }
+        }
+        let (from, ack) = next(&host, notice);
+        assert_eq!(from, g);
+        owner.receive_room_message(P2pRole::Host, from, ack);
+        let done = owner.host_notice_progress(start + Duration::from_secs(6)).unwrap();
+        assert_eq!(done.received, 1);
+        assert!(!done.can_retry);
+        assert!(!owner.room_snapshot(true).iter().any(|msg| matches!(
+            msg, CoopHubMessage::RoomStartRequested { .. } | CoopHubMessage::RoomStartReceived { .. }
+        )));
     }
 
     #[test]

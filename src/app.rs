@@ -1432,19 +1432,28 @@ impl JunimoApp {
     }
 
     fn reload_mods(&mut self) {
-        self.keybind_map = Heatmap::default();
-        self.local_peer_mods_cache = None;
         self.paths.refresh();
         self.library_dir = self.config.active_library_path();
-        self.mods = scan_library_mods(&self.library_dir, &self.profiles.active().enabled_mods);
+        let mods = scan_library_mods(&self.library_dir, &self.profiles.active().enabled_mods);
+        let weights = estimate_mod_load_weights(&mods, 8);
+        let conflicts = detect_mod_conflicts(&mods);
+        self.apply_library_snapshot(mods, weights, conflicts);
+    }
+
+    fn apply_library_snapshot(
+        &mut self, mods: Vec<ModEntry>, weights: Vec<(String, f64)>, conflicts: Vec<ModConflict>,
+    ) {
+        self.keybind_map = Heatmap::default();
+        self.local_peer_mods_cache = None;
+        self.mods = mods;
         self.mod_translations.invalidate();
         self.mark_coop_inventory_changed();
         retain_applicable_updates(&mut self.available_updates, &self.mods);
         for alert in &mut self.smart_alerts {
             alert.resolve_installed_update(&self.mods);
         }
-        self.cached_mod_load_weights = estimate_mod_load_weights(&self.mods, 8);
-        self.conflicts = detect_mod_conflicts(&self.mods);
+        self.cached_mod_load_weights = weights;
+        self.conflicts = conflicts;
         self.confirm_delete = None;
         self.refresh_config_bridge_conflict();
     }
@@ -1594,7 +1603,7 @@ impl JunimoApp {
     }
 
     fn block_game_start_during_cloud_pull(&mut self) -> bool {
-        if self.block_while_importing_save() {
+        if self.block_while_importing_save() || self.block_while_applying_mods() {
             return true;
         }
         let pulling = self.cloud_sync_is_pulling && self.cloud_sync_rx.is_some();
@@ -2531,7 +2540,19 @@ impl JunimoApp {
         }
         self.poll_primary_saves(ctx);
         self.tour_anchors.clear();
+        if self.coop_auto.writing() {
+            let _ = drain_menu_actions();
+            if let Some(bridge) = &self.theme_bridge { let _ = bridge.drain_commands(); }
+            // A cancel click in this frame wins over an arriving publish request.
+            self.render_coop_commit(ctx);
+            self.poll_background_tasks(ctx);
+            return;
+        }
         self.poll_background_tasks(ctx);
+        if self.coop_auto.writing() {
+            self.render_coop_commit(ctx);
+            return;
+        }
         self.enforce_editor_access();
         self.poll_coop_game_launch();
         self.sync_native_game_exit_guard();

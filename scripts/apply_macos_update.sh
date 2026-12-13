@@ -32,16 +32,70 @@ report() {
     if [ "${2:-}" != keep-open ]; then
         open -a "$recovery" >/dev/null 2>&1 || true
     fi
-    osascript - "$recovery" >/dev/null 2>&1 <<'APPLESCRIPT' || true
+    extra=${3:-}
+    if [ -n "$extra" ]; then
+        printf '%s\n' "Data from the incomplete startup was also retained at: $extra" >&2
+    fi
+    osascript - "$recovery" "$extra" >/dev/null 2>&1 <<'APPLESCRIPT' || true
 on run argv
     set recoveryPath to item 1 of argv
-    display alert "JunimoBOX 更新未安装 / Update not installed" message ("原应用与数据已保留 / Previous app and data kept at:" & return & recoveryPath)
+    set detail to "原应用与数据已保留 / Previous app and data kept at:" & return & recoveryPath
+    if (item 2 of argv) is not "" then set detail to detail & return & "新版启动时的数据副本 / Additional startup data:" & return & (item 2 of argv)
+    display alert "JunimoBOX 更新未安装 / Update not installed" message detail
 end run
 APPLESCRIPT
 }
 
 fail() {
     report "$target"
+    exit 1
+}
+
+# Use the bundle directory's device and inode, not just its name. Another
+# installation may have taken that name while Launch Services was running.
+bundle_id() {
+    [ -d "$1" ] && [ ! -L "$1" ] && stat -f '%d:%i' "$1"
+}
+
+vacant() {
+    [ ! -e "$1" ] && [ ! -L "$1" ]
+}
+
+rollback_launch() {
+    # The old bundle stays protected even if either rename fails. Never
+    # overwrite a replacement, discard the only good copy or run two apps.
+    if [ "$(bundle_id "$target")" != "$new_id" ] ||
+       [ "$(bundle_id "$old")" != "$old_id" ] ||
+       ! vacant "$candidate" || ! mv "$target" "$candidate" ||
+       [ "$(bundle_id "$candidate")" != "$new_id" ] ||
+       ! vacant "$target" || ! mv "$old" "$target"; then
+        report "$old" keep-open
+        exit 1
+    fi
+    if [ "$(bundle_id "$target")" != "$old_id" ]; then
+        # A concurrent directory creation could cause mv to nest the source.
+        report "$target/$app_name" keep-open
+        exit 1
+    fi
+
+    # A failed startup may already have written into the portable profile.
+    # Keep that copy separately, without replacing the original profile or
+    # leaving the transaction lock behind on a successful rollback.
+    extra=
+    if ! vacant "$candidate/$layout"; then
+        if [ -L "$candidate/Contents" ] || [ -L "$candidate/Contents/MacOS" ] ||
+           ! extra=$(mktemp -d "$target.startup-data.XXXXXXXX") ||
+           ! mv "$candidate/$layout" "$extra/JunimoBoxData"; then
+            report "$target" reopen "$candidate/$layout"
+            exit 1
+        fi
+    fi
+    retained=
+    # Release the update lock before reopening. An alert can stay on screen
+    # indefinitely; its exit trap must never clean up a later transaction.
+    cleanup || true
+    stage=
+    report "$target" reopen "$extra"
     exit 1
 }
 
@@ -86,28 +140,52 @@ fi
 token_path=$(mktemp "$stage/token.XXXXXXXX") || fail
 token=${token_path##*.}
 printf '%s\n' "$token" > "$stage/launch-token" || fail
-mv "$target" "$old" || fail
+old_id=$(bundle_id "$target") || fail
+new_id=$(bundle_id "$candidate") || fail
 retained=1
+if ! mv "$target" "$old"; then
+    if vacant "$old" && [ "$(bundle_id "$target")" = "$old_id" ]; then retained=; fi
+    fail
+fi
 if [ -e "$target" ] || [ -L "$target" ] || ! mv "$candidate" "$target"; then
     if [ ! -e "$target" ] && [ ! -L "$target" ] && mv "$old" "$target"; then
         retained=
         fail
     fi
     # A target conflict or second failure must not authorize deletion of old.
-    report "$old"
+    report "$old" keep-open
     exit 1
 fi
-# Keep the predecessor if launch is refused or if the new app cannot draw
-# an initial frame. Avoid starting two copies on a slow, unacknowledged launch.
-if ! open -n -a "$target" --args "--junimobox-update-ready=$token"; then
-    report "$old"
-    exit 1
-fi
-for tick in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
-    [ -f "$stage/ready" ] && break
+# -n starts an independent instance; -W keeps the waiter alive until that
+# instance exits. A timeout alone is NOT permission to swap out a live app.
+# Detach its stdio so a successful update needn't wait for the app to quit.
+open -W -n -a "$target" --args "--junimobox-update-ready=$token" </dev/null >/dev/null 2>&1 &
+waiter=$!
+ticks=0
+while [ ! -f "$stage/ready" ] && kill -0 "$waiter" 2>/dev/null; do
     sleep 1
+    ticks=$((ticks + 1))
+    if [ "$ticks" -eq 30 ] && [ ! -f "$stage/ready" ]; then
+        printf '%s\n' "JunimoBOX is still starting. If startup fails, quit it to restore the previous version." >&2
+        osascript -e 'display notification "新版还在启动。若一直没有响应，请退出新版，系统会自动恢复旧版。 / If startup stalls, quit the app to restore the previous version." with title "JunimoBOX"' >/dev/null 2>&1 || true
+    fi
 done
 if [ ! -f "$stage/ready" ]; then
+    status=0
+    wait "$waiter" || status=$?
+    # A killed waiter is not proof of exit. Also leave the transaction
+    # untouched if another copy is running or we cannot check the process list.
+    running=0
+    pgrep -ix junimobox >/dev/null 2>&1 || running=$?
+    if [ ! -f "$stage/ready" ]; then
+        if [ "$status" -gt 128 ] || [ "$running" -ne 1 ]; then
+            report "$old" keep-open
+            exit 1
+        fi
+        rollback_launch
+    fi
+fi
+if [ "$(bundle_id "$target")" != "$new_id" ]; then
     report "$old" keep-open
     exit 1
 fi

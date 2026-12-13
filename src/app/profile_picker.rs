@@ -52,6 +52,9 @@ impl JunimoApp {
         &mut self,
         target: Option<String>,
     ) -> Result<bool, &'static str> {
+        if self.coop_auto.writing() {
+            return Err("正在对齐模组，请稍候。");
+        }
         if let Some(id) = target.as_ref() {
             if self.profiles.active_profile_id == *id
                 || !self.profiles.profiles.iter().any(|p| p.id == *id)

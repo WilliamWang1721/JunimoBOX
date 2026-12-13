@@ -63,6 +63,13 @@ impl JunimoApp {
     }
 
     pub(super) fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        if self.coop_auto.writing() {
+            // Keep disconnects, changed offers and revocations live while the
+            // rest of the desk cannot race the install lock or reload a stage.
+            self.poll_coop_network_events(ctx);
+            self.poll_coop_commit(ctx);
+            return;
+        }
         self.coop_preflight.poll(ctx);
         // Periodic auto-refresh of Mods directory (every 3s) to sync external manual add/remove
         if self.last_mods_watch_at.elapsed() >= Duration::from_secs(3) {
@@ -762,6 +769,13 @@ impl JunimoApp {
         }
 
         self.poll_saved_coop_invites(ctx);
+        self.poll_coop_network_events(ctx);
+        self.poll_save_migration(ctx);
+        self.poll_coop_auto_mods();
+        if !self.coop_auto.writing() { self.poll_after_coop(ctx); }
+    }
+
+    fn poll_coop_network_events(&mut self, ctx: &egui::Context) {
         if self.p2p_handle.is_some() {
             let events: Vec<P2pEvent> = self
                 .p2p_handle
@@ -891,6 +905,10 @@ impl JunimoApp {
                     }
                     P2pEvent::ModTransferReceived { peer: _, mod_name, zip_bytes } => {
                         self.p2p_transfer_progress = None;
+                        if self.coop_auto.writing() {
+                            self.set_status(i18n::localize_str("同步结束后，请重新接收模组。"), true);
+                            continue;
+                        }
                         let tmp_zip = std::env::temp_dir().join(format!(
                             "junimobox_p2p_{}.zip",
                             std::time::SystemTime::now()
@@ -942,9 +960,9 @@ impl JunimoApp {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
+    }
 
-        self.poll_save_migration(ctx);
-        self.poll_coop_auto_mods();
+    fn poll_after_coop(&mut self, ctx: &egui::Context) {
         self.tick_coop_recovery(ctx);
 
         // Unified Single-Channel Companion Gateway: state telemetry, push receiver, GMCM, screenshots & live commands
