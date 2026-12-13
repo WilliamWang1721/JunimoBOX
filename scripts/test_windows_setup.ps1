@@ -36,6 +36,7 @@ $Normal = Join-Path $Scratch "JunimoBOX installed"
 $Portable = Join-Path $Scratch "JunimoBOX portable"
 $Uninstaller = Join-Path $Normal "unins000.exe"
 $BaseArguments = @("/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
+$Uninstalled = $false
 try {
     Expand-Archive -LiteralPath $Archive -DestinationPath $Expected
 
@@ -64,16 +65,27 @@ try {
     $Extra = Join-Path $Normal "local-user-file.txt"
     Set-Content -LiteralPath $Extra "do not remove"
     Invoke-TestSetup $Uninstaller @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
+    $Uninstalled = $true
     if (!(Test-Path -LiteralPath $Extra) -or (Test-Path -LiteralPath $Registry) -or
         (Test-Path -LiteralPath $Shortcut)) {
         throw "Uninstall did not preserve user files and remove app registration."
     }
     Write-Host "Windows Setup passed: matched ZIP bytes, bilingual install, portable data, and uninstall."
 } finally {
-    if (Test-Path -LiteralPath $Uninstaller) {
+    # Inno Setup removes its own executable asynchronously after a successful
+    # uninstall. Its temporary presence does not mean we should execute it again.
+    if (!$Uninstalled -and (Test-Path -LiteralPath $Uninstaller) -and
+        (Test-Path -LiteralPath $Registry)) {
         Invoke-TestSetup $Uninstaller @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
     }
-    if (Test-Path -LiteralPath $Scratch) {
-        Remove-Item -LiteralPath $Scratch -Recurse -Force
+    for ($Attempt = 1; $Attempt -le 20; $Attempt++) {
+        if (!(Test-Path -LiteralPath $Scratch)) { break }
+        try {
+            Remove-Item -LiteralPath $Scratch -Recurse -Force
+            break
+        } catch {
+            if ($Attempt -eq 20) { throw }
+            Start-Sleep -Milliseconds 250
+        }
     }
 }

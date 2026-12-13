@@ -1464,7 +1464,6 @@ impl JunimoApp {
             ui,
             PixelIcon::Chest,
             "MOD 库",
-            "磁贴管理 · 多语言合并 · 依赖检查",
             |ui| {
                 if pixel_button(ui, "+ 添加 Mod", PixelBtnStyle::Green).clicked() {
                     do_open_add = true;

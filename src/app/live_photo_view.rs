@@ -27,7 +27,6 @@ impl JunimoApp {
             ui,
             PixelIcon::Sparkle,
             "Live Photo 实况摄影棚",
-            "伴生 MOD 游戏内同步倒计时 · 兼容 iOS Live Photo / Android 实况照片 / 电脑版 MP4 · 支持 JunimoBOX 边框",
             |ui| {
                 if is_live {
                     pixel_badge(

@@ -756,7 +756,6 @@ impl JunimoApp {
                 ui,
                 PixelIcon::Coop,
                 "联机",
-                "局域网 / P2P 打洞 / Tailscale 异地组网 · 双人与多人联机 · 版本/加密/Mod 四重握手",
                 |_| {},
             );
         }

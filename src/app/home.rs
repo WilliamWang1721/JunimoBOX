@@ -897,7 +897,7 @@ impl JunimoApp {
     // Page header (plain text, outside any card) and the slim alert bar
     // ------------------------------------------------------------------------
     fn home_header(&mut self, ui: &mut egui::Ui, w: f32, time: f32) {
-        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 54.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::hover());
         let p = ui.painter();
         let now = crate::seasons::local_now();
         let greeting = match now.hour {
@@ -927,28 +927,6 @@ impl JunimoApp {
         let sep = if i18n::active_lang().is_chinese() { "，" } else { ", " };
         let title = format!("{}{sep}{}", i18n::localize_str(greeting), i18n::localize_str(status));
         text(p, Pos2::new(tx, r.top() + 17.0), Align2::LEFT_CENTER, &title, 22.0, INK_PRIMARY, true, None);
-        let enabled_cnt = self
-            .mods
-            .iter()
-            .filter(|m| m.enabled && !is_smapi_builtin_mod(m) && m.category != ModCategory::Framework)
-            .count();
-        let date_str = if i18n::active_lang().is_chinese() {
-            format!("{}月{}日 {}", now.month, now.day, now.weekday_label())
-        } else {
-            const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-            let m_lbl = MONTHS.get(now.month.saturating_sub(1) as usize).copied().unwrap_or("Jan");
-            format!("{m_lbl} {} ({})", now.day, now.weekday_label())
-        };
-        let sub = format!(
-            "{date_str} · {} · {} {} · {} {}",
-            now.season().label(),
-            i18n::localize_str("方案"),
-            self.profiles.active().name,
-            enabled_cnt,
-            i18n::localize_str("个 Mod 已启用")
-        );
-        text(p, Pos2::new(tx, r.top() + 42.0), Align2::LEFT_CENTER, &sub, 12.5, INK_MUTED, false, None);
-
         let slot = Rect::from_min_max(Pos2::new(r.right() - 380.0, r.top() + 6.0), Pos2::new(r.right(), r.top() + 32.0));
         let mut c = ui.new_child(UiBuilder::new().max_rect(slot).layout(Layout::right_to_left(Align::Center)));
         let layout_btn_lbl = if self.home_edit_mode {

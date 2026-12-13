@@ -240,7 +240,6 @@ pub fn render_predictor_panel(
         ui,
         PixelIcon::Sparkle,
         "运势与种子预测",
-        "自动同步当前存档 · 每日运势与矿层预报 · 晶球开箱 · 旅行货车 · 夜间事件 · 垃圾桶",
         |ui| {
             if has_live {
                 let (lbl, btn_style) = if state.follow_live {

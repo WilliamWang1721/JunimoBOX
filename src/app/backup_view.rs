@@ -9,7 +9,6 @@ impl JunimoApp {
             ui,
             PixelIcon::SaveBox,
             "存档备份与回滚",
-            "点击卡片即可切换策略 · 自动保护防坏档",
             |ui| {
                 if pixel_button(ui, "立即备份", PixelBtnStyle::Green).clicked() {
                     self.run_save_backup("手动备份");

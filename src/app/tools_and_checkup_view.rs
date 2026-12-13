@@ -305,7 +305,6 @@ impl JunimoApp {
             ui,
             PixelIcon::Stardrop,
             "祝尼魔进度中心",
-            "自动监听本地存档 · 1.6 完美度与精通 · 爷爷评价 · 农场产值精算师",
             |ui| {
                 if pixel_button(ui, "重新扫描存档", PixelBtnStyle::Gold).clicked() {
                     do_refresh = true;
@@ -694,7 +693,6 @@ impl JunimoApp {
             ui,
             PixelIcon::Sparkle,
             "农场工坊",
-            "规划农场、制作延迟摄影、截取游戏画面。",
             |ui| {
                 if pixel_button(
                     ui,
@@ -877,7 +875,6 @@ impl JunimoApp {
             ui,
             PixelIcon::Gear,
             "全站与 Mod 快捷键热力图",
-            "一眼看清系统快捷键、星露谷原版键位与所有已启用 Mod 的按键占用和冲突",
             |ui| {
                 if pixel_button(ui, "重新扫描快捷键", PixelBtnStyle::Gold).clicked() {
                     do_rescan = true;

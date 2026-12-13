@@ -61,7 +61,6 @@ impl JunimoApp {
             ui,
             PixelIcon::Coin,
             "上帝编辑器",
-            "编辑金币、技能和农场存档",
             (picker_width, |ui: &mut egui::Ui| {
                 open_save_picker = god_editor_save_picker(ui, mode).clicked();
             }),
@@ -737,7 +736,7 @@ mod editor_header_tests {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     title_band = ui.clip_rect();
                     crate::theme::page_header_banner_with_primary(
-                        ui, PixelIcon::Coin, "God Editor", "Edit gold, skills, and farm saves",
+                        ui, PixelIcon::Coin, "God Editor",
                         (god_editor_picker_width(ui, Some(true)), |ui: &mut egui::Ui| {
                             picker_rect = god_editor_save_picker(ui, Some(true)).rect;
                         }),

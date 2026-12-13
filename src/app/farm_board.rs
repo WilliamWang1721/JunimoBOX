@@ -109,11 +109,7 @@ impl JunimoApp {
         freshness: CacheFreshness,
         state: Option<&RawGameState>,
     ) {
-        let subtitle = match state {
-            Some(st) => format!("{} · {}", st.farm_name, st.player_name),
-            None => "今日运势 · 明日天气 · 收益 · 村民 · 献祭进度".to_string(),
-        };
-        page_header_banner(ui, PixelIcon::Sparkle, "游戏实时看板", &subtitle, |ui| {
+        page_header_banner(ui, PixelIcon::Sparkle, "游戏实时看板", |ui| {
             let alerts_on = self.config.notify_desktop_enabled || self.config.notify_ingame_enabled;
             let alert_btn_txt = format!(
                 "{} ▾",

@@ -392,9 +392,6 @@ export default function App() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h1 className="text-xl font-semibold tracking-tight">概览</h1>
-                    <p className="text-sm text-muted-foreground">
-                      当前方案：{state.active_profile_name}
-                    </p>
                   </div>
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <Button variant="outline" size="sm" onClick={() => setView("wiki")}>
@@ -515,9 +512,6 @@ export default function App() {
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h1 className="text-xl font-semibold tracking-tight">MOD 库</h1>
-                    <p className="text-sm text-muted-foreground">
-                      当前配置方案：{state.active_profile_name}
-                    </p>
                   </div>
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <Button
@@ -641,9 +635,6 @@ export default function App() {
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <h1 className="text-xl font-semibold tracking-tight">百科</h1>
-                    <p className="text-sm text-muted-foreground">
-                      通过 MediaWiki API 直接抓取富文本、表格与多媒体到本地缓存（零浏览器内核）
-                    </p>
                   </div>
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <Button
@@ -943,9 +934,6 @@ export default function App() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h1 className="text-xl font-semibold tracking-tight">系统设置</h1>
-                    <p className="text-sm text-muted-foreground">
-                      外观主题管理 · 开放主题接入标准 · 系统行为配置
-                    </p>
                   </div>
                   <Button
                     variant="outline"

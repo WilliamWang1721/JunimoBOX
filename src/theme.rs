@@ -506,15 +506,14 @@ mod quiet_scroll_tests {
     }
 }
 
-/// Page header wooden ribbon with pixel icon, bold title, and subtitle for strong visual hierarchy.
+/// Page header wooden ribbon with a pixel icon, title and optional actions.
 pub fn page_header_banner(
     ui: &mut Ui,
     icon: PixelIcon,
     title: &str,
-    subtitle: &str,
     right_slot: impl FnOnce(&mut Ui),
 ) {
-    page_header_banner_impl(ui, icon, title, subtitle, None::<(f32, fn(&mut Ui))>, right_slot);
+    page_header_banner_impl(ui, icon, title, None::<(f32, fn(&mut Ui))>, right_slot);
 }
 
 /// Header with a primary action kept visible even when secondary actions move into the menu.
@@ -522,18 +521,16 @@ pub fn page_header_banner_with_primary(
     ui: &mut Ui,
     icon: PixelIcon,
     title: &str,
-    subtitle: &str,
     primary: (f32, impl FnOnce(&mut Ui)),
     right_slot: impl FnOnce(&mut Ui),
 ) {
-    page_header_banner_impl(ui, icon, title, subtitle, Some(primary), right_slot);
+    page_header_banner_impl(ui, icon, title, Some(primary), right_slot);
 }
 
 fn page_header_banner_impl(
     ui: &mut Ui,
     icon: PixelIcon,
     title: &str,
-    subtitle: &str,
     primary: Option<(f32, impl FnOnce(&mut Ui))>,
     right_slot: impl FnOnce(&mut Ui),
 ) {
@@ -549,7 +546,6 @@ fn page_header_banner_impl(
                 draw_pixel_icon(ui, icon, 2.8);
                 ui.add_space(6.0);
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
                     let max_title_w = if ultra_narrow {
                         (avail_w - 110.0).max(120.0)
                     } else {
@@ -564,10 +560,6 @@ fn page_header_banner_impl(
                     ui.set_max_width(max_title_w);
                     let loc_title = crate::i18n::localize_str(title);
                     ui.add(egui::Label::new(egui::RichText::new(loc_title.as_ref()).size(19.0).color(INK_PRIMARY)).truncate());
-                    if avail_w >= 460.0 {
-                        let loc_sub = crate::i18n::localize_str(subtitle);
-                        ui.add(egui::Label::new(egui::RichText::new(loc_sub.as_ref()).size(12.5).color(INK_MUTED)).truncate());
-                    }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some((_, primary)) = primary {

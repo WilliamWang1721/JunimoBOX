@@ -3,7 +3,6 @@
 use super::*;
 
 const WIKI_HEADER_TITLE: &str = "百科";
-const WIKI_HEADER_DESCRIPTION: &str = "查阅物品、村民和地点。";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WikiHeaderAction {
@@ -42,7 +41,6 @@ fn render_wiki_header(
         const GAP: f32 = 8.0;
         const ICON: f32 = 26.0;
         const TITLE_SIZE: f32 = 19.0;
-        const DESC_SIZE: f32 = 12.5;
         let width = ui.available_width().max(1.0);
         ui.set_min_width(width);
         ui.spacing_mut().item_spacing.x = GAP;
@@ -53,8 +51,7 @@ fn render_wiki_header(
                 INK_PRIMARY,
             ).size().x.ceil()
         };
-        let title_width = measure(WIKI_HEADER_TITLE, TITLE_SIZE)
-            .max(measure(WIKI_HEADER_DESCRIPTION, DESC_SIZE)) + ICON + GAP + 4.0;
+        let title_width = measure(WIKI_HEADER_TITLE, TITLE_SIZE) + ICON + GAP + 4.0;
         let action_widths: Vec<f32> = actions.iter().map(|(_, text, _)| {
             (measure(text, 14.0) + 18.0).min(width)
         }).collect();
@@ -68,13 +65,8 @@ fn render_wiki_header(
                 if width >= ICON * 2.0 {
                     draw_pixel_icon(ui, PixelIcon::Scroll, ICON / 10.0);
                 }
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.add(egui::Label::new(RichText::new(i18n::localize_str(WIKI_HEADER_TITLE).as_ref())
-                        .size(TITLE_SIZE).color(INK_PRIMARY)).truncate());
-                    ui.add(egui::Label::new(RichText::new(i18n::localize_str(WIKI_HEADER_DESCRIPTION).as_ref())
-                        .size(DESC_SIZE).color(INK_MUTED)).truncate());
-                });
+                ui.add(egui::Label::new(RichText::new(i18n::localize_str(WIKI_HEADER_TITLE).as_ref())
+                    .size(TITLE_SIZE).color(INK_PRIMARY)).truncate());
             });
         };
         let mut render_button = |ui: &mut egui::Ui, index: usize| {
@@ -1155,7 +1147,7 @@ mod wiki_header_tests {
     }
 
     #[test]
-    fn wiki_header_separates_description_from_every_action_and_keeps_controls_clickable() {
+    fn wiki_header_has_one_title_and_keeps_controls_clickable() {
         for locale in i18n::AppLang::all() {
             i18n::set_active_lang(locale);
             for (width, language) in [(250.0, WikiLang::En), (560.0, WikiLang::Zh), (780.0, WikiLang::Zh), (1070.0, WikiLang::En)] {
@@ -1181,13 +1173,12 @@ mod wiki_header_tests {
                 let mut description = Vec::new();
                 for shape in out.shapes {
                     painted_text(&mut title, &shape.shape, i18n::localize_str(WIKI_HEADER_TITLE).as_ref());
-                    painted_text(&mut description, &shape.shape, i18n::localize_str(WIKI_HEADER_DESCRIPTION).as_ref());
+                    painted_text(&mut description, &shape.shape, i18n::localize_str("查阅物品、村民和地点。").as_ref());
                 }
                 assert_eq!(title.len(), 1, "locale {locale:?}, width {width}");
-                assert_eq!(description.len(), 1, "locale {locale:?}, width {width}");
+                assert!(description.is_empty(), "subtitle rendered at {locale:?}, width {width}");
                 for (index, (action, rect)) in controls.iter().enumerate() {
                     assert!(bounds.contains_rect(*rect), "{action:?}: {rect:?}, locale {locale:?}, width {width}");
-                    assert!(!description[0].intersects(*rect), "{action:?} overlapped subtitle at {locale:?}, width {width}");
                     assert!(!title[0].intersects(*rect), "{action:?} overlapped title at {locale:?}, width {width}");
                     for (_, other) in &controls[index + 1..] {
                         assert!(!rect.intersects(*other), "{action:?} overlapped another action at {locale:?}, width {width}");

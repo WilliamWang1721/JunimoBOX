@@ -282,7 +282,6 @@ impl JunimoApp {
             ui,
             PixelIcon::Alert,
             "排障工具",
-            "SMAPI 日志短链 · 网页日志解析 · 常见故障方案库 · 开发者日志包",
             |_| {},
         );
         let uploading = self.shortlink_rx.is_some();
