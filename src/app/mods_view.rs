@@ -2,6 +2,114 @@
 
 use super::*;
 
+fn mod_detail_section<T>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    heading: RichText,
+    content: impl FnOnce(&mut egui::Ui) -> T,
+) -> egui::collapsing_header::CollapsingResponse<T> {
+    egui::CollapsingHeader::new(heading)
+        .id_salt(id_salt)
+        .default_open(false)
+        .show(ui, content)
+}
+
+
+// Keep a control's own width out of the label's budget. Long translations
+// and narrow panes stack label and control instead of squeezing either away.
+fn gmcm_control_row(ui: &mut egui::Ui, label: &str, tip: &str, control: impl FnOnce(&mut egui::Ui)) {
+    let text = RichText::new(label).size(13.0).color(INK_PRIMARY);
+    let label_width = ui.fonts(|fonts| {
+        fonts.layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), INK_PRIMARY).size().x
+    });
+    if ui.available_width() >= 210.0 + label_width {
+        ui.horizontal(|ui| {
+            ui.label(text).on_hover_text(tip);
+            ui.with_layout(Layout::right_to_left(Align::Center), control);
+        });
+    } else {
+        ui.vertical(|ui| {
+            ui.add(egui::Label::new(text).wrap()).on_hover_text(tip);
+            control(ui);
+        });
+    }
+}
+
+fn mod_settings_modal_width(viewport: f32, multiple_sections: bool) -> f32 {
+    let desired: f32 = if multiple_sections { 760.0 } else { 640.0 };
+    // Reserve frame padding, outline and edge breathing room.
+    desired.min((viewport - 52.0).max(1.0))
+}
+
+#[cfg(test)]
+mod detail_section_tests {
+    use super::*;
+
+    #[test]
+    fn gmcm_control_rows_keep_long_labels_and_controls_in_view() {
+        for width in [320.0, 460.0, 640.0, 860.0] {
+            for label in ["Enabled", "Die extrem lange Einstellung für die geräteübergreifende automatische Konfiguration",
+                          "用于测试长标签是否正确换行并避免按钮越界的非常非常长的模组设置文本"] {
+                let ctx = egui::Context::default();
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 360.0));
+                let body = mod_settings_modal_width(width, true);
+                let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_ui_with_layout(egui::vec2(body, 0.0), Layout::top_down(Align::Min), |ui| {
+                            ui.set_max_width(body);
+                            let bounds = ui.max_rect();
+                            let mut button = None;
+                            gmcm_control_row(ui, label, label, |ui| button = Some(ui.button("Toggle").rect));
+                            assert!(button.unwrap().right() <= bounds.right() + 1.0, "{width}: {label}");
+                            assert!(ui.min_rect().right() <= bounds.right() + 1.0, "{width}: {label}");
+                        });
+                    });
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn detail_sections_start_closed_and_can_be_opened_independently() {
+        let ctx = egui::Context::default();
+        let mut click_at = egui::Pos2::ZERO;
+        let mut expanded = [false; 2];
+        for frame in 0..5 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 300.0))),
+                time: Some(frame as f64 * 0.1),
+                ..Default::default()
+            };
+            if frame == 1 || frame == 2 {
+                input.events.push(egui::Event::PointerMoved(click_at));
+                input.events.push(egui::Event::PointerButton {
+                    pos: click_at,
+                    button: egui::PointerButton::Primary,
+                    pressed: frame == 1,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    for (i, title) in ["Dependencies", "Translations"].into_iter().enumerate() {
+                        let section = mod_detail_section(ui, ("fixture-mod", i), RichText::new(title), |ui| {
+                            ui.label("Details");
+                        });
+                        if i == 0 && frame == 0 {
+                            click_at = section.header_response.rect.center();
+                        }
+                        expanded[i] = section.body_returned.is_some();
+                    }
+                });
+            });
+            if frame == 0 {
+                assert_eq!(expanded, [false, false]);
+            }
+        }
+        assert_eq!(expanded, [true, false]);
+    }
+}
+
 impl JunimoApp {
     pub(super) fn render_mod_settings_modal(&mut self, ctx: &egui::Context, target_dir: &str) {
         let direct_gmcm_id = target_dir.strip_prefix("gmcm::");
@@ -16,10 +124,7 @@ impl JunimoApp {
             if let Some(gid) = direct_gmcm_id {
                 self.gmcm_mods.iter().position(|g| g.mod_id.eq_ignore_ascii_case(gid))
             } else if let Some(me) = &mod_entry_opt {
-                self.gmcm_mods.iter().position(|g| {
-                    me.unique_ids.iter().any(|u| u.eq_ignore_ascii_case(&g.mod_id))
-                        || g.name.eq_ignore_ascii_case(&me.name)
-                })
+                crate::gmcm::find_live_schema(&self.gmcm_mods, &me.unique_ids, &me.name)
             } else {
                 None
             }
@@ -92,14 +197,8 @@ impl JunimoApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
 
-        let has_interactive_gmcm = live_gmcm_idx
-            .map(|i| {
-                self.gmcm_mods[i]
-                    .options
-                    .iter()
-                    .any(|o| matches!(o.kind.as_str(), "bool" | "int" | "float" | "text" | "keybind"))
-            })
-            .unwrap_or(false);
+        let title_screen_only = live_gmcm_idx.is_some_and(|i| self.gmcm_mods[i].title_screen_only);
+        let has_interactive_gmcm = live_gmcm_idx.is_some_and(|i| self.gmcm_mods[i].has_controls());
         let live_gmcm_active = if has_interactive_gmcm && !self.mod_settings_force_json {
             live_gmcm_idx
         } else {
@@ -113,7 +212,7 @@ impl JunimoApp {
                 if o.kind == "section" {
                     if cur_has_ctrl { cnt += 1; }
                     cur_has_ctrl = false;
-                } else if matches!(o.kind.as_str(), "bool" | "int" | "float" | "text" | "keybind") {
+                } else if o.is_editable() {
                     cur_has_ctrl = true;
                 }
             }
@@ -122,7 +221,10 @@ impl JunimoApp {
         } else {
             0
         };
-        let modal_w = if use_live_gmcm && gmcm_section_count >= 2 { 760.0 } else { 640.0 };
+        let viewport = ctx.screen_rect();
+        let modal_w = mod_settings_modal_width(viewport.width(), use_live_gmcm && gmcm_section_count >= 2);
+        let compact = modal_w < 620.0;
+        let pane_h = (viewport.height() * 0.59).clamp(80.0, 410.0);
 
         egui::Area::new(egui::Id::new("unified_mod_settings_modal"))
             .order(egui::Order::Foreground)
@@ -130,21 +232,30 @@ impl JunimoApp {
             .show(ctx, |ui| {
                 ui.set_width(modal_w);
                 stardew_panel(ui, |ui| {
+                    ui.set_width(modal_w);
+                    egui::ScrollArea::vertical().id_salt("mod_settings_outer")
+                        .max_height((viewport.height() - 55.0).max(65.0))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
                     let title_zh = self.translator.get_or_request(&mod_entry.name, auto_tr).to_string();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         draw_pixel_icon(ui, PixelIcon::Gear, 2.4);
-                        pixel_bold_label(ui, &format!("{} · {title_zh}", crate::i18n::localize_str("模组详情")), 17.5, INK_PRIMARY);
+                        ui.add(egui::Label::new(RichText::new(format!("{} · {title_zh}", i18n::localize_str("模组详情")))
+                            .size(17.5).strong().color(INK_PRIMARY)).wrap());
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
+                            close_modal = true;
+                        }
                         if use_live_gmcm {
                             pixel_badge(ui, "● 游戏运行中 · 实时生效", JUNIMO_SOFT, JUNIMO_LO);
+                        } else if title_screen_only {
+                            pixel_badge(ui, "只能在游戏标题界面编辑", HONEY_SOFT, WOOD_DARK);
                         } else if self.mod_settings_cfg_path.is_some() {
                             pixel_badge(ui, "config.json 本地配置", HONEY_SOFT, WOOD_DARK);
                         } else if live_gmcm_idx.is_some() {
                             pixel_badge(ui, "无标准可编辑控件", BERRY_SOFT, BERRY_LO);
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
-                                close_modal = true;
-                            }
                             if tr_total > 0 {
                                 let (pill_lbl, pill_style, pill_tip) = if !self.gmcm_show_translated {
                                     ("翻译设置".to_string(), PixelBtnStyle::Parchment, "点击异步全量翻译并本地缓存")
@@ -160,12 +271,11 @@ impl JunimoApp {
                                     self.gmcm_show_translated = !self.gmcm_show_translated;
                                 }
                             }
-                        });
                     });
 
                     ui.add_space(10.0);
 
-                    // Integrated Mod Details quick bar: Versions & Dependencies always visible inside Details!
+                    // Keep version actions visible; dependency and translation lists are opt-in.
                     if !mod_entry.dir_name.is_empty() && !mod_entry.dir_name.starts_with("gmcm::") {
                         let mkey = mod_entry
                             .unique_ids
@@ -202,43 +312,49 @@ impl JunimoApp {
                                             mod_entry.path.clone(),
                                         ));
                                     }
-                                    let dep_lbl = if miss_cnt > 0 {
-                                        format!("{} ({dep_cnt} · {miss_cnt}!)", crate::i18n::localize_str("依赖关系"))
-                                    } else {
-                                        format!("{} ({dep_cnt})", crate::i18n::localize_str("依赖关系"))
-                                    };
-                                    if pixel_chip_button(
-                                        ui,
-                                        &dep_lbl,
-                                        if miss_cnt > 0 { PixelBtnStyle::Red } else { PixelBtnStyle::Parchment },
-                                    ).clicked() {
-                                        self.dep_board_mod_dir = Some(mod_entry.dir_name.clone());
-                                    }
                                 });
                             });
-                            if !mod_entry.required_deps.is_empty() {
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(format!("{}:", crate::i18n::localize_str("依赖关系"))).size(11.5).color(INK_MUTED));
-                                    for dep in &mod_entry.required_deps {
-                                        let is_missing = mod_entry.missing_deps.iter().any(|md| md.eq_ignore_ascii_case(dep));
-                                        pixel_badge(
-                                            ui,
-                                            dep,
-                                            if is_missing { BERRY_SOFT } else { JUNIMO_SOFT },
-                                            if is_missing { BERRY_LO } else { JUNIMO_LO },
-                                        );
-                                    }
-                                });
-                            }
+                            ui.add_space(4.0);
+                            let dep_lbl = if miss_cnt > 0 {
+                                format!("{} ({dep_cnt} · {miss_cnt}!)", crate::i18n::localize_str("依赖关系"))
+                            } else {
+                                format!("{} ({dep_cnt})", crate::i18n::localize_str("依赖关系"))
+                            };
+                            mod_detail_section(
+                                ui,
+                                (&mkey, "dependencies"),
+                                RichText::new(dep_lbl).size(12.0).color(if miss_cnt > 0 { BERRY_LO } else { INK_PRIMARY }),
+                                |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for dep in &mod_entry.required_deps {
+                                            let is_missing = mod_entry.missing_deps.iter().any(|md| md.eq_ignore_ascii_case(dep));
+                                            pixel_badge(
+                                                ui,
+                                                dep,
+                                                if is_missing { BERRY_SOFT } else { JUNIMO_SOFT },
+                                                if is_missing { BERRY_LO } else { JUNIMO_LO },
+                                            );
+                                        }
+                                        if pixel_chip_button(ui, "依赖关系", PixelBtnStyle::Parchment).clicked() {
+                                            self.dep_board_mod_dir = Some(mod_entry.dir_name.clone());
+                                        }
+                                    });
+                                },
+                            );
                             if !mod_entry.translations.is_empty() {
-                                ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(crate::i18n::localize_str("已匹配汉化:").as_ref()).size(11.5).color(INK_MUTED));
-                                    for tr in &mod_entry.translations {
-                                        pixel_badge(ui, tr, JUNIMO_SOFT, JUNIMO_LO);
-                                    }
-                                });
+                                let label = format!("{} {}", crate::i18n::localize_str("已匹配汉化:"), mod_entry.translations.len());
+                                mod_detail_section(
+                                    ui,
+                                    (&mkey, "translations"),
+                                    RichText::new(label).size(12.0).color(INK_PRIMARY),
+                                    |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            for tr in &mod_entry.translations {
+                                                pixel_badge(ui, tr, JUNIMO_SOFT, JUNIMO_LO);
+                                            }
+                                        });
+                                    },
+                                );
                             }
                         });
                         ui.add_space(6.0);
@@ -269,7 +385,7 @@ impl JunimoApp {
                                 let t = self.translator.get_or_request(&opt.name, auto_tr).to_string();
                                 cur_title = if t.trim().is_empty() { i18n::localize_str("常规设置").into_owned() } else { t };
                             } else {
-                                if matches!(opt.kind.as_str(), "bool" | "int" | "float" | "text" | "keybind") {
+                                if opt.is_editable() {
                                     cur_ctrls += 1;
                                 }
                                 cur_indices.push(idx);
@@ -294,6 +410,9 @@ impl JunimoApp {
                                 format!("{}
 {}", opt.name, opt.tooltip)
                             };
+                            if opt.kind != "paragraph" && !opt.is_editable() {
+                                return;
+                            }
                             match opt.kind.as_str() {
                                 "paragraph" => {
                                     ui.label(RichText::new(&opt_label).size(12.0).color(INK_MUTED));
@@ -301,15 +420,12 @@ impl JunimoApp {
                                 }
                                 "bool" => {
                                     let mut cur = opt.value.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(&opt_label).size(13.0).color(INK_PRIMARY)).on_hover_text(&tip);
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    gmcm_control_row(ui, &opt_label, &tip, |ui| {
                                             if toggle_switch(ui, cur).clicked() {
                                                 cur = !cur;
                                                 opt.value = Some(Value::Bool(cur));
                                                 pending.push((mid.clone(), opt.field_id.clone(), Value::Bool(cur)));
                                             }
-                                        });
                                     });
                                     ui.add_space(3.0);
                                 }
@@ -317,11 +433,13 @@ impl JunimoApp {
                                     let mut cur = opt.value.as_ref().and_then(|v| v.as_i64()).unwrap_or(0);
                                     let min = opt.min.unwrap_or(-9999.0) as i64;
                                     let max = opt.max.unwrap_or(9999.0) as i64;
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(&opt_label).size(13.0).color(INK_PRIMARY)).on_hover_text(&tip);
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            let ch = if opt.min.is_some() && opt.max.is_some() {
-                                                ui.add(egui::Slider::new(&mut cur, min..=max)).changed()
+                                    gmcm_control_row(ui, &opt_label, &tip, |ui| {
+                                            let ch = if opt.min.is_some() && opt.max.is_some() && min <= max {
+                                                let mut slider = egui::Slider::new(&mut cur, min..=max);
+                                                if let Some(step) = opt.interval.filter(|x| x.is_finite() && *x > 0.0) {
+                                                    slider = slider.step_by(step);
+                                                }
+                                                ui.add(slider).changed()
                                             } else {
                                                 ui.add(egui::DragValue::new(&mut cur)).changed()
                                             };
@@ -329,7 +447,6 @@ impl JunimoApp {
                                                 opt.value = Some(Value::from(cur));
                                                 pending.push((mid.clone(), opt.field_id.clone(), Value::from(cur)));
                                             }
-                                        });
                                     });
                                     ui.add_space(3.0);
                                 }
@@ -337,11 +454,13 @@ impl JunimoApp {
                                     let mut cur = opt.value.as_ref().and_then(|v| v.as_f64()).unwrap_or(0.0);
                                     let min = opt.min.unwrap_or(-999.0);
                                     let max = opt.max.unwrap_or(999.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(&opt_label).size(13.0).color(INK_PRIMARY)).on_hover_text(&tip);
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            let ch = if opt.min.is_some() && opt.max.is_some() {
-                                                ui.add(egui::Slider::new(&mut cur, min..=max)).changed()
+                                    gmcm_control_row(ui, &opt_label, &tip, |ui| {
+                                            let ch = if opt.min.is_some() && opt.max.is_some() && min <= max {
+                                                let mut slider = egui::Slider::new(&mut cur, min..=max);
+                                                if let Some(step) = opt.interval.filter(|x| x.is_finite() && *x > 0.0) {
+                                                    slider = slider.step_by(step);
+                                                }
+                                                ui.add(slider).changed()
                                             } else {
                                                 ui.add(egui::DragValue::new(&mut cur).speed(0.1)).changed()
                                             };
@@ -351,18 +470,15 @@ impl JunimoApp {
                                                     pending.push((mid.clone(), opt.field_id.clone(), Value::Number(num)));
                                                 }
                                             }
-                                        });
                                     });
                                     ui.add_space(3.0);
                                 }
                                 "text" | "keybind" => {
                                     let mut cur = opt.value.as_ref().and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new(&opt_label).size(13.0).color(INK_PRIMARY)).on_hover_text(&tip);
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    gmcm_control_row(ui, &opt_label, &tip, |ui| {
                                             if let Some(allowed) = &opt.allowed_values {
                                                 egui::ComboBox::from_id_salt(("m_gmcm", &mid, &opt.field_id))
-                                                    .selected_text(&cur)
+                                                    .selected_text(truncate_ellipsis(&cur, 26))
                                                     .show_ui(ui, |ui| {
                                                         for choice in allowed {
                                                             if ui.selectable_label(&cur == choice, choice).clicked() {
@@ -372,11 +488,19 @@ impl JunimoApp {
                                                             }
                                                         }
                                                     });
-                                            } else if ui.add(egui::TextEdit::singleline(&mut cur).desired_width(140.0)).lost_focus() {
-                                                opt.value = Some(Value::String(cur.clone()));
-                                                pending.push((mid.clone(), opt.field_id.clone(), Value::String(cur)));
+                                            } else {
+                                                // Keep edits through repaints and the three-second schema refresh.
+                                                let id = ui.make_persistent_id(("gmcm_edit", &mid, &opt.field_id));
+                                                let mut draft = ui.data_mut(|d| d.remove_temp::<String>(id))
+                                                    .unwrap_or_else(|| cur.clone());
+                                                let editor = ui.add(egui::TextEdit::singleline(&mut draft).id(id).desired_width(ui.available_width().clamp(50.0, 140.0)));
+                                                if editor.has_focus() {
+                                                    ui.data_mut(|d| d.insert_temp(id, draft));
+                                                } else if editor.lost_focus() && draft != cur {
+                                                    opt.value = Some(Value::String(draft.clone()));
+                                                    pending.push((mid.clone(), opt.field_id.clone(), Value::String(draft)));
+                                                }
                                             }
-                                        });
                                     });
                                     ui.add_space(3.0);
                                 }
@@ -384,14 +508,14 @@ impl JunimoApp {
                             }
                         };
 
-                        if sections.len() >= 2 {
+                        if sections.len() >= 2 && !compact {
                             ui.horizontal_top(|ui| {
                                 // Left clickable category sidebar
                                 ui.vertical(|ui| {
                                     ui.set_width(178.0);
                                     egui::ScrollArea::vertical()
                                         .id_salt("modal_gmcm_sec_nav")
-                                        .max_height(400.0)
+                                        .max_height(pane_h)
                                         .show(ui, |ui| {
                                             let all_lbl = format!("{} ({total_ctrls})", i18n::localize_str("全部选项"));
                                             if pixel_button_sized(
@@ -421,10 +545,10 @@ impl JunimoApp {
                                 ui.add_space(8.0);
                                 // Right interactive controls pane
                                 ui.vertical(|ui| {
-                                    ui.set_width((modal_w - 220.0).max(340.0));
+                                    ui.set_width(ui.available_width());
                                     egui::ScrollArea::vertical()
                                         .id_salt(("modal_gmcm_sc", self.mod_settings_section_idx))
-                                        .max_height(400.0)
+                                        .max_height(pane_h)
                                         .show(ui, |ui| {
                                             if self.mod_settings_section_idx == 0 {
                                                 for sec in &sections {
@@ -450,12 +574,33 @@ impl JunimoApp {
                                 });
                             });
                         } else {
+                            if sections.len() >= 2 {
+                                let selected = self.mod_settings_section_idx;
+                                let selected_label = selected.checked_sub(1)
+                                    .and_then(|i| sections.get(i))
+                                    .map(|s| truncate_ellipsis(&s.title, 24))
+                                    .unwrap_or_else(|| i18n::localize_str("全部选项").into_owned());
+                                egui::ComboBox::from_id_salt(("gmcm_section_select", &mid))
+                                    .selected_text(selected_label)
+                                    .width(ui.available_width().min(230.0))
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut self.mod_settings_section_idx, 0, i18n::localize_str("全部选项"));
+                                        for (idx, sec) in sections.iter().enumerate() {
+                                            ui.selectable_value(&mut self.mod_settings_section_idx, idx + 1, truncate_ellipsis(&sec.title, 32))
+                                                .on_hover_text(&sec.title);
+                                        }
+                                    });
+                            }
                             egui::ScrollArea::vertical()
-                                .id_salt("modal_gmcm_sc")
-                                .max_height(410.0)
+                                .id_salt(("modal_gmcm_sc_compact", self.mod_settings_section_idx))
+                                .max_height(pane_h)
                                 .show(ui, |ui| {
                                     stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                                        for opt in &mut m.options {
+                                        let indices = self.mod_settings_section_idx.checked_sub(1)
+                                            .and_then(|i| sections.get(i)).map(|s| s.indices.clone())
+                                            .unwrap_or_else(|| (0..m.options.len()).collect());
+                                        for index in indices {
+                                            let opt = &mut m.options[index];
                                             if opt.kind == "section" {
                                                 let lbl = self.translator.get_or_request(&opt.name, auto_tr).to_string();
                                                 ui.add_space(4.0);
@@ -469,7 +614,7 @@ impl JunimoApp {
                         }
 
                         ui.add_space(10.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if pixel_button(ui, "恢复默认设置", PixelBtnStyle::Red).clicked() {
                                 reset_gmcm_id = Some(mid);
                             }
@@ -479,26 +624,33 @@ impl JunimoApp {
                                 }
                             }
                         });
+                    } else if title_screen_only {
+                        stardew_card(ui, HONEY_SOFT, HONEY_GOLD, |ui| {
+                            ui.label(i18n::localize_str("只能在游戏标题界面编辑").as_ref());
+                        });
                     } else if let Some(mut val) = self.mod_settings_cfg_val.clone() {
                         if live_gmcm_idx.is_some() && !has_interactive_gmcm {
                             stardew_card(ui, HONEY_SOFT, HONEY_GOLD, |ui| {
                                 ui.label(
-                                    RichText::new(i18n::localize_str("该 Mod 的游戏内 GMCM 菜单未暴露标准控件（可能使用自定义界面或伴生 MOD 待更新），已自动切换为 config.json 可视化编辑。").as_ref())
+                                    RichText::new(i18n::localize_str("伴生 MOD 未返回可编辑的 GMCM 选项。这里仅修改 config.json，不会实时应用。请在游戏内用 GMCM 调整。").as_ref())
                                         .size(12.0)
                                         .color(WOOD_DARK),
                                 );
+                                if pixel_chip_button(ui, "重新拉取 GMCM 选项", PixelBtnStyle::Gold).clicked() {
+                                    self.companion.request_gmcm_mods();
+                                }
                             });
                             ui.add_space(6.0);
                         }
                         egui::ScrollArea::vertical()
                             .id_salt("modal_cfg_sc")
-                            .max_height(390.0)
+                            .max_height(pane_h)
                             .show(ui, |ui| {
                                 render_json_visual_fields_translated(ui, &mut val, "", Some(&mut self.translator), auto_tr);
                             });
                         self.mod_settings_cfg_val = Some(val);
                         ui.add_space(10.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if pixel_button(ui, "保存设置", PixelBtnStyle::Green).clicked() {
                                 save_cfg_now = true;
                             }
@@ -515,9 +667,7 @@ impl JunimoApp {
                     } else {
                         stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
                             if live_gmcm_idx.is_some() && !has_interactive_gmcm {
-                                pixel_bold_label(ui, "该 Mod 仅注册了标题或自定义界面，暂无可直接调控的标准选项", 13.5, INK_PRIMARY);
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(i18n::localize_str("请确认已更新并重启新版伴生 MOD（支持同步 GMCM 全部页面），或在游戏内打开该 Mod 的原生配置界面。").as_ref()).size(12.0).color(INK_MUTED));
+                                ui.label(i18n::localize_str("伴生 MOD 未返回可编辑的 GMCM 选项。请在游戏内用 GMCM 调整。").as_ref());
                                 ui.add_space(6.0);
                                 if pixel_chip_button(ui, "重新拉取 GMCM 选项", PixelBtnStyle::Gold).clicked() {
                                     self.companion.request_gmcm_mods();
@@ -528,6 +678,7 @@ impl JunimoApp {
                             }
                         });
                     }
+                    });
                 });
             });
 
@@ -536,7 +687,6 @@ impl JunimoApp {
         }
         if let Some(mid) = reset_gmcm_id {
             self.companion.reset_gmcm_mod(mid);
-            self.set_status("已恢复该 Mod 默认参数", false);
         }
         if save_cfg_now {
             if let (Some(p), Some(v)) = (&self.mod_settings_cfg_path, &self.mod_settings_cfg_val) {
@@ -620,7 +770,7 @@ impl JunimoApp {
         }
 
         // Integrated Sub-Tab Switcher: MOD Library & MOD Presets merged cleanly!
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             if pixel_chip_button(
                 ui,
@@ -676,13 +826,30 @@ impl JunimoApp {
             {
                 self.mods_sub_tab = 4;
             }
+            let running_cnt = self.bg_tasks.iter().filter(|t| t.status == BgTaskStatus::Running).count();
+            let tasks = i18n::localize_str("后台任务");
+            let task_lbl = if running_cnt > 0 {
+                format!("{tasks} ({running_cnt})")
+            } else {
+                tasks.into_owned()
+            };
+            // Right-aligned actions need a full group of space. Right-to-left
+            // layout alone can place them on top of the tabs already in this row.
+            let action_width = |label| {
+                ui.painter()
+                    .layout_no_wrap(
+                        i18n::localize_str(label).into_owned(),
+                        egui::FontId::proportional(13.5),
+                        Color32::WHITE,
+                    )
+                    .size()
+                    .x + 18.0
+            };
+            let actions_w = action_width(&task_lbl) + action_width("刷新目录") + ui.spacing().item_spacing.x;
+            if actions_w + 1.0 > ui.available_size_before_wrap().x {
+                ui.end_row();
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let running_cnt = self.bg_tasks.iter().filter(|t| t.status == BgTaskStatus::Running).count();
-                let task_lbl = if running_cnt > 0 {
-                    format!("后台任务 ({running_cnt})")
-                } else {
-                    "后台任务".to_string()
-                };
                 if pixel_chip_button(
                     ui,
                     &task_lbl,

@@ -5,11 +5,20 @@
 #   SKIP_CARGO_BUILD=1   Reuse existing target/release/junimobox binary
 #   REQUIRE_APPIMAGE=1   Fail if appimagetool is unavailable (used in CI)
 #   REQUIRE_COMPANION=1  Fail if a compatible Companion DLL cannot be included
+#   JUNIMO_REQUIRE_FRESH_COMPANION=1  Require the verified release artifact (no fallback)
 #   INCLUDE_EXPERIMENTAL_TSNET=1  Bundle the login/status-only test sidecar
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
+
+RELEASE_COMPANION_DLL=""
+if [ "${JUNIMO_REQUIRE_FRESH_COMPANION:-0}" = "1" ]; then
+  : "${JUNIMO_COMPANION_ARTIFACT_DIR:?Missing source-built Companion artifact directory}"
+  : "${JUNIMO_COMPANION_EXPECTED_COMMIT:?Missing Companion source commit}"
+  python3 scripts/release_companion.py verify "$JUNIMO_COMPANION_ARTIFACT_DIR" "$JUNIMO_COMPANION_EXPECTED_COMMIT"
+  RELEASE_COMPANION_DLL="$JUNIMO_COMPANION_ARTIFACT_DIR/JunimoBox.Companion.dll"
+fi
 
 APP_NAME="JunimoBOX"
 BIN_NAME="junimobox"
@@ -48,12 +57,12 @@ COMPANION_STAGE="$STAGE_DIR/Companion"
 mkdir -p "$COMPANION_STAGE/src"
 cp companion_mod/{JunimoBox.Companion.csproj,ModEntry.cs,IGenericModConfigMenuApi.cs,manifest.json,THIRD_PARTY_NOTICES.md} "$COMPANION_STAGE/src/"
 cp companion_mod/{manifest.json,THIRD_PARTY_NOTICES.md} "$COMPANION_STAGE/"
-COMPANION_DLL_SRC=""
+COMPANION_DLL_SRC="$RELEASE_COMPANION_DLL"
 COMPANION_BUILD_ARGS=()
 if [ -n "${STARDEW_GAME_PATH:-}" ]; then
   COMPANION_BUILD_ARGS+=("-p:GamePath=$STARDEW_GAME_PATH")
 fi
-if command -v dotnet >/dev/null 2>&1 && dotnet build companion_mod/JunimoBox.Companion.csproj -c Release "${COMPANION_BUILD_ARGS[@]}"; then
+if [ -z "$COMPANION_DLL_SRC" ] && command -v dotnet >/dev/null 2>&1 && dotnet build companion_mod/JunimoBox.Companion.csproj -c Release "${COMPANION_BUILD_ARGS[@]}"; then
   candidate=companion_mod/bin/Release/net6.0/JunimoBox.Companion.dll
   if python3 scripts/check_companion_dll.py "$candidate"; then COMPANION_DLL_SRC="$candidate"; fi
 fi

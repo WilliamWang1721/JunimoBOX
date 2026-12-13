@@ -746,11 +746,17 @@ pub fn delete_mod(entry: &ModEntry) -> io::Result<()> {
 const MOD_INSTALL_STAGE_PREFIX: &str = ".junimobox-install-";
 static MOD_INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Clone, Copy)]
-struct InstallPolicy {
+#[derive(Debug, Clone, Copy)]
+pub struct InstallPolicy {
     nexus_id: Option<u64>,
     keep_old_version: bool,
     is_update: bool,
+}
+
+impl InstallPolicy {
+    pub fn new(nexus_id: Option<u64>, keep_old_version: bool) -> Self {
+        Self { nexus_id, keep_old_version, is_update: false }
+    }
 }
 
 struct InstalledMod {
@@ -770,7 +776,7 @@ fn ordinary_dir(path: &Path) -> Result<bool, String> {
 
 /// Merge only ordinary files/directories into a private staging tree. A copy
 /// error is never ignored and cannot result in promoting an incomplete tree.
-fn copy_mod_tree(source: &Path, target: &Path, depth: usize) -> Result<(), String> {
+pub(crate) fn copy_mod_tree(source: &Path, target: &Path, depth: usize) -> Result<(), String> {
     if depth > 64 {
         return Err("Mod 目录层级过深".into());
     }
@@ -895,20 +901,19 @@ fn extracted_payload(
     Ok((archive_folder_name(archive), extract_root.to_path_buf()))
 }
 
-/// An automatic update targets a verified manifest, not the remote archive's
-/// basename (which often includes the version, or is just a temporary file).
-fn match_install_destination(
-    root: &Path,
-    incoming: &Path,
-    policy: InstallPolicy,
-) -> Result<Option<InstalledMod>, String> {
-    let mut new = Vec::new();
-    collect_manifests(incoming, 0, &mut new);
-    let new_ids: HashSet<_> = new.iter().filter_map(|(_, m)| {
-        m.unique_id.as_ref().map(|id| id.to_ascii_lowercase())
-    }).collect();
-    let mut matches = Vec::new();
-    let mut installed_nexus_id = false;
+struct InstalledFolder {
+    path: PathBuf,
+    manifests: Vec<(PathBuf, RawManifest)>,
+}
+
+/// Scan the library once per transaction, not once per FOMOD component.
+struct InstallIndex {
+    installed: Vec<InstalledFolder>,
+    incoming_ids: HashSet<String>,
+}
+
+fn index_installed_mods(root: &Path) -> Result<InstallIndex, String> {
+    let mut installed = Vec::new();
     for entry in fs::read_dir(root).map_err(|e| format!("读取 Mod 库失败: {e}"))? {
         let entry = entry.map_err(|e| format!("读取 Mod 库条目失败: {e}"))?;
         let path = entry.path();
@@ -918,19 +923,45 @@ fn match_install_destination(
         {
             continue;
         }
-        let mut previous = Vec::new();
-        collect_manifests(&path, 0, &mut previous);
+        let mut manifests = Vec::new();
+        collect_manifests(&path, 0, &mut manifests);
+        if !manifests.is_empty() {
+            installed.push(InstalledFolder { path, manifests });
+        }
+    }
+    Ok(InstallIndex { installed, incoming_ids: HashSet::new() })
+}
+
+/// An automatic update targets a verified manifest, not the remote archive's
+/// basename (which often includes the version, or is just a temporary file).
+fn match_install_destination(
+    index: &mut InstallIndex,
+    incoming: &Path,
+    policy: InstallPolicy,
+) -> Result<Option<InstalledMod>, String> {
+    let mut new = Vec::new();
+    collect_manifests(incoming, 0, &mut new);
+    let new_ids: HashSet<_> = new.iter().filter_map(|(_, m)| {
+        m.unique_id.as_ref().map(|id| id.to_ascii_lowercase())
+    }).collect();
+    if !index.incoming_ids.is_disjoint(&new_ids) {
+        return Err("多个安装组件包含相同 Mod 标识，已取消安装".into());
+    }
+    index.incoming_ids.extend(new_ids.iter().cloned());
+    let mut matches = Vec::new();
+    let mut installed_nexus_id = false;
+    for InstalledFolder { path, manifests: previous } in &index.installed {
         let nexus_matches = previous.iter().any(|(_, m)| policy.nexus_id.is_some() && extract_nexus_id(&m.update_keys) == policy.nexus_id);
         installed_nexus_id |= nexus_matches;
 
         let mut overlap = Vec::new();
-        for (old_manifest, m) in &previous {
+        for (old_manifest, m) in previous {
             let Some(id) = m.unique_id.as_deref() else { continue };
             if new_ids.contains(&id.to_ascii_lowercase()) {
                 if policy.nexus_id.zip(extract_nexus_id(&m.update_keys)).is_some_and(|(expected, actual)| expected != actual) {
                     return Err("同一 Mod 标识已关联到其他 Nexus 项目；未覆盖".into());
                 }
-                let old_rel = old_manifest.strip_prefix(&path).ok();
+                let old_rel = old_manifest.strip_prefix(path).ok();
                 let same_layout = new.iter().any(|(new_manifest, n)| {
                     n.unique_id.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(id))
                         && new_manifest.strip_prefix(incoming).ok() == old_rel
@@ -944,10 +975,10 @@ fn match_install_destination(
         if let Some(match_key) = overlap.first().and_then(|m| m.unique_id.clone()) {
             // Use the same primary manifest and vault key as the installed Mod
             // list; comparison manifests may include multiple content packs.
-            previous.sort_by_key(|(p, _)| (p.components().count(), p.clone()));
-            let primary = &previous[0].1;
+            let Some((_, primary)) = previous.iter().min_by_key(|(p, _)| (p.components().count(), p))
+            else { continue };
             matches.push(InstalledMod {
-                path,
+                path: path.clone(),
                 mod_key: primary.unique_id.clone().unwrap_or(match_key),
                 version: format_version(primary.version.as_ref()),
             });
@@ -962,57 +993,142 @@ fn match_install_destination(
     }
 }
 
-fn install_archive_transaction(
-    archive: &Path,
-    root: &Path,
-    policy: Option<InstallPolicy>,
-    preserve_old: impl FnOnce(&InstalledMod) -> Result<(), String>,
-) -> Result<String, String> {
-    let _lock = MOD_INSTALL_LOCK.lock().map_err(|_| "Mod 安装事务已中断")?;
+fn create_install_stage(root: &Path) -> Result<crate::util::TempPathGuard, String> {
     fs::create_dir_all(root).map_err(|e| format!("创建 Mod 库失败: {e}"))?;
     if !ordinary_dir(root)? {
         return Err("Mod 库目录不存在".into());
     }
-    let stage_path = root.join(format!(
+    let stage = root.join(format!(
         "{MOD_INSTALL_STAGE_PREFIX}{}-{}", std::process::id(), crate::util::next_unique_seq()
     ));
-    fs::create_dir(&stage_path).map_err(|e| format!("创建 Mod 安装暂存区失败: {e}"))?;
-    let mut stage = crate::util::TempPathGuard::new(stage_path);
-    let extracted = stage.path().join("archive");
-    extract_archive_to_dir(archive, &extracted)?;
-    let (default_name, incoming) = extracted_payload(archive, &extracted)?;
-    let previous = if let Some(policy) = policy {
-        match_install_destination(root, &incoming, policy)?
-    } else {
-        None
-    };
-    let target = previous.as_ref().map(|item| item.path.clone()).unwrap_or_else(|| root.join(&default_name));
+    fs::create_dir(&stage).map_err(|e| format!("创建 Mod 安装暂存区失败: {e}"))?;
+    Ok(crate::util::TempPathGuard::new(stage))
+}
+
+struct PreparedMod {
+    stage: crate::util::TempPathGuard,
+    payload: PathBuf,
+    target: PathBuf,
+    previous: Option<InstalledMod>,
+}
+
+fn prepare_managed_mod(
+    root: &Path,
+    index: &mut InstallIndex,
+    stage: crate::util::TempPathGuard,
+    incoming: &Path,
+    default_name: &str,
+    policy: InstallPolicy,
+) -> Result<PreparedMod, String> {
+    let previous = match_install_destination(index, incoming, policy)?;
+    let target = previous.as_ref().map(|m| m.path.clone()).unwrap_or_else(|| root.join(default_name));
     let replacing = ordinary_dir(&target)?;
-    if replacing && policy.is_some() && previous.is_none() {
+    if replacing && previous.is_none() {
         return Err("下载文件与已安装目录同名但无相同 Mod 标识；未覆盖".into());
     }
-    let merged = stage.path().join("merged");
-    let overlay = policy.is_none() && archive.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
-    if replacing && overlay {
-        // Legacy ZIP overlay semantics keep files that are not in the update,
-        // including any local config/data. The active tree stays untouched.
-        copy_mod_tree(&target, &merged, 0)?;
+    let payload = stage.path().join("merged");
+    copy_mod_tree(incoming, &payload, 0)?;
+    if replacing {
+        retain_mod_settings(&target, &payload, 0)?;
     }
-    copy_mod_tree(&incoming, &merged, 0)?;
-    if replacing && !overlay {
-        retain_mod_settings(&target, &merged, 0)?;
+    Ok(PreparedMod { stage, payload, target, previous })
+}
+
+fn preserve_version(item: &InstalledMod) -> Result<(), String> {
+    crate::mod_versions::archive_mod_version(&item.mod_key, &item.version, &item.path).map(|_| ())
+}
+
+/// Multiple top-level FOMOD folders are one selection: prepare and archive
+/// every target before changing any live directory. Keep the previous trees
+/// until the last rename succeeds so that a later failure can undo the rest.
+fn commit_managed_mods(
+    mut mods: Vec<PreparedMod>,
+    keep_old_version: bool,
+    mut preserve_old: impl FnMut(&InstalledMod) -> Result<(), String>,
+) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for item in &mods {
+        let name = item.target.file_name().and_then(|n| n.to_str()).ok_or("无法识别文件夹名称")?;
+        if !seen.insert(name.to_lowercase()) {
+            return Err(format!("多个安装组件指向同一目录，已取消安装: {name}"));
+        }
+        names.push(name.to_owned());
     }
-    if let (Some(item), Some(policy)) = (&previous, policy) {
-        if policy.keep_old_version {
+    if keep_old_version {
+        for item in mods.iter().filter_map(|m| m.previous.as_ref()) {
             preserve_old(item).map_err(|e| format!("保存旧版本失败，已取消更新: {e}"))?;
         }
     }
-    promote_staged_mod(&mut stage, &merged, &target, replacing)?;
-    Ok(target.file_name().and_then(|n| n.to_str()).unwrap_or(&default_name).into())
+    for i in 0..mods.len() {
+        let item = &mut mods[i];
+        if let Err(mut error) = promote_staged_mod(
+            &mut item.stage, &item.payload, &item.target, item.previous.is_some(),
+        ) {
+            for done in mods[..i].iter_mut().rev() {
+                let rollback = fs::rename(&done.target, &done.payload).and_then(|_| {
+                    if done.previous.is_some() {
+                        fs::rename(done.stage.path().join("previous"), &done.target)?;
+                    }
+                    Ok(())
+                });
+                if let Err(e) = rollback {
+                    done.stage.disarm();
+                    error.push_str(&format!(
+                        "；回退 {} 失败: {e}。暂存目录已保留: {}",
+                        done.target.display(), done.stage.path().display(),
+                    ));
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(names)
 }
 
-pub fn install_folder(src_dir: &Path, mods_dir: &Path) -> Result<String, String> {
-    install_folder_with_history(src_dir, mods_dir, false)
+fn install_archive_transaction(
+    archive: &Path,
+    root: &Path,
+    policy: InstallPolicy,
+    preserve_old: impl FnMut(&InstalledMod) -> Result<(), String>,
+) -> Result<String, String> {
+    let _lock = MOD_INSTALL_LOCK.lock().map_err(|_| "Mod 安装事务已中断")?;
+    let stage = create_install_stage(root)?;
+    let extracted = stage.path().join("archive");
+    extract_archive_to_dir(archive, &extracted)?;
+    let (default_name, incoming) = extracted_payload(archive, &extracted)?;
+    let mut index = index_installed_mods(root)?;
+    let item = prepare_managed_mod(root, &mut index, stage, &incoming, &default_name, policy)?;
+    let mut names = commit_managed_mods(vec![item], policy.keep_old_version, preserve_old)?;
+    names.pop().ok_or_else(|| "无法识别文件夹名称".into())
+}
+
+/// Install already assembled FOMOD outputs or a collection's bundled folder
+/// under the same identity, history and replacement rules as a managed archive.
+pub fn install_managed_folders(
+    folders: &[(&Path, &str)],
+    root: &Path,
+    policy: InstallPolicy,
+) -> Result<Vec<String>, String> {
+    let _lock = MOD_INSTALL_LOCK.lock().map_err(|_| "Mod 安装事务已中断")?;
+    fs::create_dir_all(root).map_err(|e| format!("创建 Mod 库失败: {e}"))?;
+    ordinary_dir(root)?;
+    let dest = root.canonicalize().map_err(|e| format!("读取 Mod 库失败: {e}"))?;
+    let mut index = index_installed_mods(root)?;
+    let mut mods = Vec::with_capacity(folders.len());
+    for &(src, name) in folders {
+        let name = name.trim_start_matches('.');
+        if name.is_empty() || name.contains(['/', '\\', ':']) || !ordinary_dir(src)? {
+            return Err("所选路径不是有效文件夹".into());
+        }
+        let source = src.canonicalize().map_err(|e| format!("读取 Mod 目录失败: {e}"))?;
+        if dest.starts_with(&source) {
+            return Err("所选路径不是有效文件夹".into());
+        }
+        let stage = create_install_stage(root)?;
+        mods.push(prepare_managed_mod(root, &mut index, stage, &source, name, policy)?);
+    }
+    commit_managed_mods(mods, policy.keep_old_version, preserve_version)
 }
 
 pub fn install_folder_with_history(src_dir: &Path, mods_dir: &Path, keep_old: bool) -> Result<String, String> {
@@ -1025,7 +1141,21 @@ pub fn install_folder_with_history(src_dir: &Path, mods_dir: &Path, keep_old: bo
         .map(|s| s.trim_start_matches('.'))
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "无法识别文件夹名称".to_string())?;
+    install_folder_as(src_dir, mods_dir, folder_name, keep_old, |_| Ok(()))
+}
 
+/// Named embedded bundles use the same fresh staging and rollback as manual installs.
+/// Validate the staged files before merging any previous settings or replacing a live mod.
+pub(crate) fn install_folder_as(
+    src_dir: &Path,
+    mods_dir: &Path,
+    folder_name: &str,
+    keep_old: bool,
+    validate: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<String, String> {
+    if Path::new(folder_name).file_name() != Some(std::ffi::OsStr::new(folder_name)) {
+        return Err("无法识别文件夹名称".into());
+    }
     let _lock = MOD_INSTALL_LOCK.lock().map_err(|_| "Mod 安装事务已中断")?;
     if !ordinary_dir(src_dir)? {
         return Err("所选路径不是有效文件夹".into());
@@ -1039,6 +1169,7 @@ pub fn install_folder_with_history(src_dir: &Path, mods_dir: &Path, keep_old: bo
     if replacing {
         let existing = dst.canonicalize().map_err(|e| format!("读取目标目录失败 {}: {e}", dst.display()))?;
         if source == existing {
+            validate(&source)?;
             return Ok(folder_name.to_string());
         }
     }
@@ -1046,13 +1177,10 @@ pub fn install_folder_with_history(src_dir: &Path, mods_dir: &Path, keep_old: bo
     if root.starts_with(&source) {
         return Err("所选路径不是有效文件夹".into());
     }
-    let stage = root.join(format!(
-        "{MOD_INSTALL_STAGE_PREFIX}{}-{}", std::process::id(), crate::util::next_unique_seq()
-    ));
-    fs::create_dir(&stage).map_err(|e| format!("创建 Mod 安装暂存区失败: {e}"))?;
-    let mut stage_guard = crate::util::TempPathGuard::new(stage);
+    let mut stage_guard = create_install_stage(&root)?;
     let payload = stage_guard.path().join("folder");
     copy_mod_tree(&source, &payload, 0)?;
+    validate(&payload)?;
     if replacing {
         retain_mod_settings(&dst, &payload, 0)?;
         if keep_old {
@@ -1412,10 +1540,10 @@ fn zip_has_fomod_manifest(archive_path: &Path) -> Option<bool> {
 pub fn install_archive_or_prepare_fomod(
     archive_path: &Path,
     dst_root: &Path,
-    keep_old_version: bool,
+    policy: InstallPolicy,
 ) -> Result<ArchiveInstallOutcome, String> {
     if zip_has_fomod_manifest(archive_path) == Some(false) {
-        let installed = install_managed_archive(archive_path, dst_root, None, keep_old_version, false)?;
+        let installed = install_archive_transaction(archive_path, dst_root, policy, preserve_version)?;
         return Ok(ArchiveInstallOutcome::Installed(vec![installed]));
     }
     let tmp_dir = crate::util::unique_temp_path("junimobox_fomod_chk", "");
@@ -1441,15 +1569,11 @@ pub fn install_archive_or_prepare_fomod(
     }
 
     drop(tmp_guard);
-    let installed = install_managed_archive(archive_path, dst_root, None, keep_old_version, false)?;
+    let installed = install_archive_transaction(archive_path, dst_root, policy, preserve_version)?;
     Ok(ArchiveInstallOutcome::Installed(vec![installed]))
 }
 
 /// Multi-format archive installer: native Rust zip + system bsdtar/7z/unar/unrar.
-pub fn install_archive(archive_path: &Path, dst_root: &Path) -> Result<String, String> {
-    install_archive_transaction(archive_path, dst_root, None, |_| Ok(()))
-}
-
 pub fn install_managed_archive(
     archive_path: &Path,
     dst_root: &Path,
@@ -1459,8 +1583,8 @@ pub fn install_managed_archive(
 ) -> Result<String, String> {
     install_archive_transaction(
         archive_path, dst_root,
-        Some(InstallPolicy { nexus_id, keep_old_version, is_update }),
-        |item| crate::mod_versions::archive_mod_version(&item.mod_key, &item.version, &item.path).map(|_| ()),
+        InstallPolicy { nexus_id, keep_old_version, is_update },
+        preserve_version,
     )
 }
 
@@ -1844,14 +1968,15 @@ mod tests {
         fs::write(installed.join("Assets/retained.txt"), "local data").unwrap();
         fs::write(installed.join("manifest.json"), r#"{"Name":"Example","Version":"1.0","UniqueID":"example.Mod"}"#).unwrap();
 
-        // This is a valid ordinary package, but cannot be overlaid on this
-        // installation because a local directory now occupies a file's path.
+        // The archive itself has a file/directory collision. Managed installs
+        // no longer overlay stale files from the old installation.
         let zip = base.join("new.zip");
         archive_fixture(&zip, &[
             ("ExampleMod/manifest.json", r#"{"Name":"Example","Version":"2.0","UniqueID":"example.Mod"}"#),
+            ("ExampleMod/Assets/new.txt", "new data"),
             ("ExampleMod/Assets", "a normal text file"),
         ]);
-        assert!(install_archive(&zip, &library).is_err());
+        assert!(install_managed_archive(&zip, &library, None, false, false).is_err());
         assert_eq!(fs::read_to_string(installed.join("Assets/retained.txt")).unwrap(), "local data");
         assert_eq!(format_version(parse_manifest(&installed.join("manifest.json")).unwrap().version.as_ref()), "1.0");
         assert_eq!(fs::read_dir(&library).unwrap().count(), 1);
@@ -1873,7 +1998,7 @@ mod tests {
             ("DifferentFolder/manifest.json", r#"{"Name":"Example","Version":"2.0","UniqueID":"example.Mod","UpdateKeys":["Nexus:42"]}"#),
             ("DifferentFolder/assets.txt", "updated"),
         ]);
-        let policy = Some(InstallPolicy { nexus_id: Some(42), keep_old_version: true, is_update: true });
+        let policy = InstallPolicy { nexus_id: Some(42), keep_old_version: true, is_update: true };
         let failed = install_archive_transaction(&zip, &library, policy, |_| Err("unavailable vault".into()));
         assert!(failed.is_err());
         assert_eq!(format_version(parse_manifest(&installed.join("manifest.json")).unwrap().version.as_ref()), "1.0");
@@ -1895,6 +2020,62 @@ mod tests {
         assert_eq!(format_version(parse_manifest(&installed.join("manifest.json")).unwrap().version.as_ref()), "2.0");
         assert!(!library.join("DifferentFolder").exists());
         assert_eq!(fs::read_dir(&library).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn managed_batch_archives_before_commit_and_rolls_back_earlier_folders() {
+        let base = crate::util::unique_temp_path("junimobox_fomod_batch", "");
+        let _guard = crate::util::TempPathGuard::new(base.clone());
+        let lib = base.join("library");
+        let policy = InstallPolicy::new(None, true);
+        for name in ["A", "B"] {
+            let old = lib.join(name);
+            let new = base.join(name);
+            fs::create_dir_all(&old).unwrap();
+            fs::create_dir_all(&new).unwrap();
+            let manifest = format!(r#"{{"UniqueID":"example.{name}","Version":"1"}}"#);
+            fs::write(old.join("manifest.json"), &manifest).unwrap();
+            fs::write(new.join("manifest.json"), &manifest).unwrap();
+            fs::write(old.join("version.txt"), "old").unwrap();
+            fs::write(new.join("version.txt"), "new").unwrap();
+        }
+        let prepare = || {
+            let mut index = index_installed_mods(&lib).unwrap();
+            ["A", "B"].into_iter().map(|name| {
+                let stage = create_install_stage(&lib).unwrap();
+                prepare_managed_mod(&lib, &mut index, stage, &base.join(name), name, policy).unwrap()
+            }).collect::<Vec<_>>()
+        };
+        let check_old = || {
+            for name in ["A", "B"] {
+                assert_eq!(fs::read_to_string(lib.join(name).join("version.txt")).unwrap(), "old");
+            }
+        };
+        let mut archived = Vec::new();
+        let result = commit_managed_mods(prepare(), true, |item| {
+            check_old();
+            archived.push(item.mod_key.clone());
+            if item.mod_key == "example.B" { Err("vault full".into()) } else { Ok(()) }
+        });
+        assert!(result.unwrap_err().contains("vault full"));
+        assert_eq!(archived, ["example.A", "example.B"]);
+        check_old();
+
+        // A late promotion error must restore both the failed item and A.
+        let items = prepare();
+        fs::rename(&items[1].payload, items[1].stage.path().join("unavailable")).unwrap();
+        assert!(commit_managed_mods(items, false, |_| panic!("history disabled")).is_err());
+        check_old();
+        assert_eq!(fs::read_dir(&lib).unwrap().count(), 2);
+
+        // If A was a new install, rollback must remove it, not create a placeholder.
+        fs::rename(lib.join("A"), base.join("old-a")).unwrap();
+        let items = prepare();
+        fs::rename(&items[1].payload, items[1].stage.path().join("unavailable")).unwrap();
+        assert!(commit_managed_mods(items, false, |_| panic!("history disabled")).is_err());
+        assert!(!lib.join("A").exists());
+        assert_eq!(fs::read_to_string(lib.join("B/version.txt")).unwrap(), "old");
+        assert_eq!(fs::read_dir(lib).unwrap().count(), 1);
     }
 
     #[test]
@@ -1927,11 +2108,11 @@ mod tests {
         fs::write(installed.join("manifest.json"), b"v1").unwrap();
         fs::write(incoming.join("manifest.json"), b"v2").unwrap();
         fs::write(installed.join("Assets/obsolete.dll"), b"old asset").unwrap();
-        assert_eq!(install_folder(&incoming, &library).unwrap(), "ExampleMod");
+        assert_eq!(install_folder_with_history(&incoming, &library, false).unwrap(), "ExampleMod");
         assert_eq!(fs::read(installed.join("manifest.json")).unwrap(), b"v2");
         assert_eq!(fs::read(installed.join("config.json")).unwrap(), b"local settings");
         assert!(!installed.join("Assets/obsolete.dll").exists());
-        assert_eq!(install_folder(&installed, &library).unwrap(), "ExampleMod");
+        assert_eq!(install_folder_with_history(&installed, &library, false).unwrap(), "ExampleMod");
         assert_eq!(fs::read_dir(&library).unwrap().count(), 1);
     }
 
@@ -2044,7 +2225,7 @@ mod tests {
         fs::write(incoming.join("manifest.json"), r#"{"Name":"Cool","UniqueID":"me.cool"}"#).unwrap();
         fs::write(incoming.join(".DS_Store"), "junk").unwrap();
 
-        let installed = install_folder(&incoming, &mods_dir).unwrap();
+        let installed = install_folder_with_history(&incoming, &mods_dir, false).unwrap();
         assert_eq!(installed, "MyCoolMod");
         assert!(mods_dir.join("MyCoolMod/manifest.json").is_file());
         assert!(!mods_dir.join("MyCoolMod/.DS_Store").exists());

@@ -36,6 +36,7 @@ pub(super) struct FomodModalSession {
     pub temp_extract_dir: PathBuf,
     pub content_root: PathBuf,
     pub fallback_name: String,
+    pub policy: crate::mods::InstallPolicy,
     pub state: FomodWizardState,
     pub collection_ctx: Option<(String, usize, Option<PathBuf>)>,
     pub preview_tex: Option<(String, egui::TextureHandle)>,
@@ -130,6 +131,7 @@ impl JunimoApp {
             link.clone(),
             self.config.nexus_api_key.clone(),
             self.library_dir.clone(),
+            self.config.keep_old_mod_version,
         ));
         self.view = ActiveView::Mods;
         self.mods_sub_tab = 4;
@@ -230,9 +232,19 @@ impl JunimoApp {
                     content_root,
                     fomod_xml,
                     fallback_name,
+                    policy,
                     preset_choices,
                     cached_archive,
                 } => {
+                    // The download is finished. Leave a retryable item if the
+                    // wizard is cancelled or its managed install is rejected.
+                    if let Some(s) = self.collections.sessions.iter_mut().find(|s| s.id == session_id) {
+                        if let Some(it) = s.items.get_mut(item_index) {
+                            it.status = CollectionItemStatus::Pending;
+                            it.cached_archive = cached_archive.clone();
+                        }
+                        CollectionStore::save_session(s);
+                    }
                     match parse_fomod_file(&fomod_xml) {
                         Ok(cfg) => {
                             let mut state = FomodWizardState::new(cfg);
@@ -243,6 +255,7 @@ impl JunimoApp {
                                 temp_extract_dir,
                                 content_root,
                                 fallback_name,
+                                policy,
                                 state,
                                 collection_ctx: Some((session_id, item_index, cached_archive)),
                                 preview_tex: None,
@@ -887,6 +900,7 @@ impl JunimoApp {
                     session_snapshot.clone(),
                     self.config.nexus_api_key.clone(),
                     self.library_dir.clone(),
+                    self.config.keep_old_mod_version,
                     cancel,
                 ));
             }
@@ -989,6 +1003,7 @@ impl JunimoApp {
                         item.spec.clone(),
                         url.clone(),
                         self.library_dir.clone(),
+                        self.config.keep_old_mod_version,
                     ));
                 }
             }
@@ -1003,14 +1018,15 @@ impl JunimoApp {
                     let sid = session_snapshot.id.clone();
                     let spec = item.spec.clone();
                     let lib = self.library_dir.clone();
+                    let keep_old_version = self.config.keep_old_mod_version;
                     std::thread::spawn(move || {
                         install_cached_archive_for_item(
                             &sid,
                             idx,
                             &spec,
                             &path,
-                            spec.source.expected_md5(),
                             &lib,
+                            keep_old_version,
                             &tx,
                             false,
                         );
@@ -1033,6 +1049,7 @@ impl JunimoApp {
                         &item.spec.name,
                         Some((session_snapshot.id.clone(), idx, Some(arc.clone()))),
                         item.spec.fomod_choices.as_deref(),
+                        item.spec.install_policy(self.config.keep_old_mod_version),
                     );
                 }
             }
@@ -1062,6 +1079,7 @@ impl JunimoApp {
         fallback_name: &str,
         collection_ctx: Option<(String, usize, Option<PathBuf>)>,
         preset_choices: Option<&[FomodStepChoice]>,
+        policy: crate::mods::InstallPolicy,
     ) {
         let tmp_dir = crate::util::unique_temp_path("junimobox_fomod_ui", "");
         if let Err(e) = crate::mods::extract_archive_to_dir(archive_path, &tmp_dir) {
@@ -1083,6 +1101,7 @@ impl JunimoApp {
                     temp_extract_dir: tmp_dir,
                     content_root,
                     fallback_name: fallback_name.to_string(),
+                    policy,
                     state,
                     collection_ctx,
                     preview_tex: None,
@@ -1379,6 +1398,7 @@ impl JunimoApp {
                     &m.state,
                     &self.library_dir,
                     &m.fallback_name,
+                    m.policy,
                 );
                 let exported_choices = m.state.export_choices();
                 let col_ctx = m.collection_ctx.clone();

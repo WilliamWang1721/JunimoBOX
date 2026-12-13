@@ -144,6 +144,18 @@ pub(super) fn tile_bg(p: &egui::Painter, rect: Rect, fill: Color32, hovered: boo
     body
 }
 
+/// The board can scroll behind the page header. Restrict both painting and hit
+/// testing to the visible part of the tile, including its nested scroll areas.
+fn running_tile_ui(ui: &mut egui::Ui, body: Rect) -> egui::Ui {
+    let inner = Rect::from_min_max(
+        Pos2::new(body.left() + 10.0, body.top() + 8.0),
+        Pos2::new(body.right() - 10.0, body.bottom() - 6.0),
+    );
+    let mut child = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
+    child.shrink_clip_rect(body.shrink(2.0));
+    child
+}
+
 fn tile_header(p: &egui::Painter, body: Rect, icon: PixelIcon, label: &str, fg: Color32, shadow: Option<Color32>) {
     paint_pixel_icon_at(p, icon, Pos2::new(body.left() + 11.0, body.top() + 9.0), 2.0);
     text(p, Pos2::new(body.left() + 37.0, body.top() + 19.0), Align2::LEFT_CENTER, &i18n::localize_str(label), 13.5, fg, true, shadow);
@@ -220,6 +232,77 @@ pub(super) fn weather_icon(p: &egui::Painter, c: Pos2, label: &str, time: f32) {
         notched_fill(&mut sh, Rect::from_center_size(Pos2::new(x, y), Vec2::splat(r * 2.0 - 4.0)), GOLD_HI, 4.0);
     }
     sh.paint(p);
+}
+
+/// A single wheel notch or trackpad gesture advances one digest page. The
+/// enclosing vertical ScrollArea reads the *smoothed* delta after its widgets.
+#[derive(Clone, Copy, Default)]
+struct DigestPager {
+    page: usize,
+    since: f32,
+    slide: f32,
+    last_wheel: Option<f32>,
+    travel: f32,
+    latched: bool,
+}
+
+impl DigestPager {
+    const PAGES: usize = 3;
+
+    fn update(&mut self, ui: &mut egui::Ui, hovered: bool, time: f32) {
+        if !hovered {
+            self.last_wheel = None;
+            if time - self.since > 4.5 {
+                self.step(1, time);
+            }
+            return;
+        }
+        // Pause auto-rotation while reading, without resetting the slide animation.
+        self.since = self.since.max(time - 0.4);
+        if !ui.is_enabled() {
+            return;
+        }
+        let delta = ui.input_mut(|input| {
+            let m = input.modifiers;
+            if !input.focused || m.ctrl || m.command || m.mac_cmd || m.alt || input.pointer.any_down() {
+                return Vec2::ZERO;
+            }
+            let raw = input.raw_scroll_delta;
+            if input.smooth_scroll_delta == Vec2::ZERO {
+                return Vec2::ZERO; // Zoom or already handled by another widget.
+            }
+            // Count only raw movement. Consume its smoothed tail too, otherwise
+            // the outer home page drifts after the digest has already switched.
+            if raw != Vec2::ZERO || self.last_wheel.is_some_and(|last| time - last < 0.35) {
+                input.smooth_scroll_delta = Vec2::ZERO;
+            }
+            raw
+        });
+        let movement = if delta.x.abs() > delta.y.abs() { delta.x } else { delta.y };
+        if movement == 0.0 {
+            return;
+        }
+        // Trackpads send many small deltas (including inertia); a deliberate
+        // reversal or a pause begins a new gesture, not every rendered frame.
+        if self.last_wheel.is_none_or(|last| time - last > 0.16)
+            || self.travel.signum() != movement.signum()
+        {
+            self.travel = 0.0;
+            self.latched = false;
+        }
+        self.last_wheel = Some(time);
+        self.travel += movement;
+        if !self.latched && self.travel.abs() >= 12.0 {
+            self.step(if self.travel < 0.0 { 1 } else { -1 }, time);
+            self.latched = true;
+        }
+    }
+
+    fn step(&mut self, step: isize, time: f32) {
+        self.page = (self.page as isize + step).rem_euclid(Self::PAGES as isize) as usize;
+        self.slide = step.signum() as f32;
+        self.since = time;
+    }
 }
 
 impl JunimoApp {
@@ -1156,7 +1239,7 @@ impl JunimoApp {
             let body = cell_bg(ui.painter(), bottom[k], PARCHMENT_CARD, false);
             let inner = body.shrink2(Vec2::new(8.0, 4.0));
             let mut c = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
-            c.set_clip_rect(body.shrink(2.0));
+            c.shrink_clip_rect(body.shrink(2.0));
             c.spacing_mut().item_spacing.y = 2.0;
             let latest = &self.perf_history.latest;
             let val_sz = if inner.height() < 54.0 { 14.0 } else { 16.0 };
@@ -1188,24 +1271,9 @@ impl JunimoApp {
         }
     }
 
-    /// Redesigned "挂机与快捷控制" control deck:
-    /// Combines the group_card + inset cell language of SMAPI/Monitor with two prominent
-    /// hero-style beveled pixel action tiles (Freeze/Resume + Quick Sleep & Save) plus a clean AFK strip.
+    /// Give the full card to its controls; only show timing information on the actions it describes.
     fn tile_rest(&mut self, ui: &mut egui::Ui, r: Rect, time: f32) {
-        let frozen_now = self.freeze_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-        let total_frozen = self.total_frozen_secs + if self.game_frozen { frozen_now } else { 0 };
-        let status_right = if self.afk_active {
-            let el = self.afk_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-            format!("● {} {} / {} {}", i18n::localize_str("挂机"), format_duration_hms(el), self.afk_target_minutes, i18n::localize_str("分"))
-        } else if self.game_frozen {
-            format!("● {} {}", i18n::localize_str("已冻结"), format_duration_hms(frozen_now))
-        } else if total_frozen > 0 {
-            format!("{} {}", i18n::localize_str("累计冻结"), format_duration_hms(total_frozen))
-        } else {
-            i18n::localize_str("省电 · 挂机 · 一键回床").into_owned()
-        };
-
-        let inner = group_card(ui.painter(), r, PixelIcon::Sparkle, "挂机与快捷控制", &status_right);
+        let inner = tile_bg(ui.painter(), r, PARCHMENT_BG, false, false).shrink(7.0);
 
         let armed = self
             .quick_exit_armed_at
@@ -1236,7 +1304,7 @@ impl JunimoApp {
             let body = tile_bg(ui.painter(), slot, paint_fill, hovered, pressed);
             let (fg, subc, shadow) = ink_on(fill);
             let cp = ui.painter().with_clip_rect(body.shrink(2.0));
-            let tall = body.height() >= 86.0;
+            let tall = body.height() >= 108.0;
             let narrow = body.width() < 155.0;
 
             if tall {
@@ -1294,8 +1362,14 @@ impl JunimoApp {
             resp.clicked()
         };
 
+        let freeze_timer;
         let (freeze_fill, freeze_badge, freeze_title, freeze_sub) = if self.game_frozen {
-            (COOP_BLUE, "已挂起", "恢复运行", "解除冻结并恢复窗口")
+            let elapsed = self.freeze_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            freeze_timer = format!("{} {}", i18n::localize_str("已冻结"), format_duration_hms(elapsed));
+            (COOP_BLUE, "已挂起", "恢复运行", freeze_timer.as_str())
+        } else if self.total_frozen_secs > 0 {
+            freeze_timer = format!("{} {}", i18n::localize_str("累计冻结"), format_duration_hms(self.total_frozen_secs));
+            (GOLD_COIN, "CPU 0%", "冻结省电", freeze_timer.as_str())
         } else {
             (GOLD_COIN, "CPU 0%", "冻结省电", "暂停进程 · 隐藏窗口")
         };
@@ -1305,7 +1379,7 @@ impl JunimoApp {
             (JUNIMO_GREEN, "安全存档", "回床保存退出", "自动回家睡觉并保存")
         };
 
-        let show_bottom_afk = inner.height() >= 100.0;
+        let show_bottom_afk = inner.height() >= 98.0 && inner.width() >= 210.0;
         let gap = 8.0;
         if show_bottom_afk {
             let afk_h = 44.0_f32.min((inner.height() * 0.30).max(38.0));
@@ -1328,9 +1402,13 @@ impl JunimoApp {
             let afk_body = cell_bg(ui.painter(), afk_rect, afk_fill, false);
             let afk_inner = afk_body.shrink2(Vec2::new(10.0, 4.0));
             let mut c = ui.new_child(UiBuilder::new().max_rect(afk_inner).layout(Layout::left_to_right(Align::Center)));
-            c.set_clip_rect(afk_body.shrink(2.0));
-            draw_pixel_icon(&mut c, PixelIcon::Calendar, 1.7);
-            pixel_bold_label(&mut c, "定时挂机", 13.0, INK_PRIMARY);
+            c.shrink_clip_rect(afk_body.shrink(2.0));
+            // Always reserve the duration and the start/stop button before
+            // spending space on the label, progress bar or preset shortcuts.
+            if afk_inner.width() >= 300.0 {
+                draw_pixel_icon(&mut c, PixelIcon::Calendar, 1.7);
+                pixel_bold_label(&mut c, "定时挂机", 13.0, INK_PRIMARY);
+            }
 
             c.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1349,9 +1427,11 @@ impl JunimoApp {
                     let el = self.afk_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                     let tot = (self.afk_target_minutes as u64 * 60).max(1);
                     let ratio = (el as f32 / tot as f32).clamp(0.0, 1.0);
-                    let bar_w = (ui.available_width() - 96.0).clamp(48.0, 120.0);
-                    let (br, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0), Sense::hover());
-                    mini_bar(ui.painter(), br, ratio, COOP_BLUE, PARCHMENT_DIM);
+                    if ui.available_width() >= 144.0 {
+                        let bar_w = (ui.available_width() - 96.0).min(120.0);
+                        let (br, _) = ui.allocate_exact_size(Vec2::new(bar_w, 10.0), Sense::hover());
+                        mini_bar(ui.painter(), br, ratio, COOP_BLUE, PARCHMENT_DIM);
+                    }
                     ui.label(
                         RichText::new(format!("{} / {}m", format_duration_hms(el), self.afk_target_minutes))
                             .size(11.5)
@@ -1398,7 +1478,7 @@ impl JunimoApp {
 
                     ui.add(egui::DragValue::new(&mut self.afk_target_minutes).range(1..=600).suffix(crate::i18n::localize_str(" 分").as_ref()));
 
-                    if afk_inner.width() >= 340.0 {
+                    if ui.available_width() >= 126.0 {
                         for preset in [60u32, 30, 15] {
                             let active = self.afk_target_minutes == preset;
                             let sty = if active { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment };
@@ -1410,20 +1490,25 @@ impl JunimoApp {
                 }
             });
         } else {
-            let cols = split_cols(inner, 3, gap);
-            if draw_action_tile(ui, cols[0], "freeze_c", PixelIcon::Sparkle, freeze_fill, freeze_badge, freeze_title, freeze_sub) {
+            let slots = if inner.width() < 300.0 { split_rows(inner, 3, gap) } else { split_cols(inner, 3, gap) };
+            if draw_action_tile(ui, slots[0], "freeze_c", PixelIcon::Sparkle, freeze_fill, freeze_badge, freeze_title, freeze_sub) {
                 self.toggle_freeze();
             }
-            if draw_action_tile(ui, cols[1], "sleep_c", PixelIcon::SaveBox, sleep_fill, sleep_badge, sleep_title, sleep_sub) {
+            if draw_action_tile(ui, slots[1], "sleep_c", PixelIcon::SaveBox, sleep_fill, sleep_badge, sleep_title, sleep_sub) {
                 self.trigger_quick_sleep_exit(armed);
             }
-            let afk_sub_buf = format!("{} 分钟", self.afk_target_minutes);
-            let (afk_fill, afk_badge, afk_title, afk_sub) = if self.afk_active {
-                (BERRY_WARN, "计时中", "停止挂机", "正在计时挂机")
+            let afk_sub_buf = if self.afk_active {
+                let elapsed = self.afk_started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                format!("{} / {}m", format_duration_hms(elapsed), self.afk_target_minutes)
             } else {
-                (COOP_BLUE, "定时", "定时挂机", afk_sub_buf.as_str())
+                format!("{} 分钟", self.afk_target_minutes)
             };
-            if draw_action_tile(ui, cols[2], "afk_c", PixelIcon::Calendar, afk_fill, afk_badge, afk_title, afk_sub) {
+            let (afk_fill, afk_badge, afk_title) = if self.afk_active {
+                (BERRY_WARN, "计时中", "停止挂机")
+            } else {
+                (COOP_BLUE, "定时", "定时挂机")
+            };
+            if draw_action_tile(ui, slots[2], "afk_c", PixelIcon::Calendar, afk_fill, afk_badge, afk_title, &afk_sub_buf) {
                 if self.afk_active {
                     self.stop_afk_mode();
                 } else if self.game_frozen {
@@ -1690,34 +1775,31 @@ impl JunimoApp {
         sh.paint(&p);
         p.galley(Pos2::new(br.left() + 6.0, br.center().y - bg.size().y * 0.5), bg, bfg);
 
-        // Page rotation (paused while hovered); dots are clickable
-        const PAGES: usize = 3;
-        const PERIOD: f32 = 4.5;
         let mem = Id::new("home_digest_page");
-        let (mut page, mut since) = ui.data(|m| m.get_temp::<(usize, f32)>(mem)).unwrap_or((0, time));
-        if hovered {
-            since = since.max(time - 0.4);
-        } else if time - since > PERIOD {
-            page = (page + 1) % PAGES;
-            since = time;
-        }
+        let mut pager = ui.data(|m| m.get_temp::<DigestPager>(mem)).unwrap_or(DigestPager {
+            since: time, slide: 1.0, ..Default::default()
+        });
+        pager.update(ui, hovered, time);
         let dots_y = body.bottom() - 12.0;
-        for i in 0..PAGES {
-            let dr = Rect::from_center_size(Pos2::new(body.right() - 16.0 - (PAGES - 1 - i) as f32 * 12.0, dots_y), Vec2::splat(12.0));
+        for i in 0..DigestPager::PAGES {
+            let dr = Rect::from_center_size(Pos2::new(body.right() - 16.0 - (DigestPager::PAGES - 1 - i) as f32 * 12.0, dots_y), Vec2::splat(12.0));
             let dresp = ui.interact(dr, Id::new(("home_digest_dot", i)), Sense::click());
-            if dresp.clicked() {
-                page = i;
-                since = time;
+            if dresp.clicked() && i != pager.page {
+                pager.step(i as isize - pager.page as isize, time);
             }
             let mut s = PixelShapes::new();
-            let c = if i == page { GOLD_COIN } else { mix(fill, WOOD_MID, 0.35) };
+            let c = if i == pager.page { GOLD_COIN } else { mix(fill, WOOD_MID, 0.35) };
             pixel_box(&mut s, Rect::from_center_size(dr.center(), Vec2::splat(7.0)), c, WOOD_OUTLINE, 1.0, 0.0);
             s.paint(&p);
         }
-        ui.data_mut(|m| m.insert_temp(mem, (page, since)));
+        ui.data_mut(|m| m.insert_temp(mem, pager));
 
-        let e = 1.0 - (1.0 - ((time - since) / 0.35).clamp(0.0, 1.0)).powi(3);
-        let dx = ((1.0 - e) * 24.0).round();
+        let page = pager.page;
+        let e = 1.0 - (1.0 - ((time - pager.since) / 0.35).clamp(0.0, 1.0)).powi(3);
+        if e < 1.0 {
+            ui.ctx().request_repaint();
+        }
+        let dx = (pager.slide * (1.0 - e) * 24.0).round();
         let cp = p.with_clip_rect(Rect::from_min_max(Pos2::new(body.left() + 4.0, body.top() + 30.0), Pos2::new(body.right() - 4.0, body.bottom() - 4.0)));
         let x0 = body.left() + 12.0 + dx;
         let ink = INK_PRIMARY.gamma_multiply(e);
@@ -1764,7 +1846,7 @@ impl JunimoApp {
         tile_header(&p, body, PixelIcon::Book, "星露谷百科", INK_PRIMARY, None);
         let inner = Rect::from_min_max(Pos2::new(body.left() + 12.0, body.top() + 32.0), Pos2::new(body.right() - 12.0, body.bottom() - 8.0));
         let mut child = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
-        child.set_clip_rect(inner.expand(2.0));
+        child.shrink_clip_rect(inner.expand(2.0));
         let mut searched = false;
         // Custom pixel-styled recessed search bar with leading icon, clear button & docked Go button
         let bar_h = 32.0;
@@ -1961,9 +2043,8 @@ impl JunimoApp {
 
     fn tile_loaded(&mut self, ui: &mut egui::Ui, r: Rect) {
         let body = tile_bg(ui.painter(), r, PARCHMENT_CARD, false, false);
-        let inner = Rect::from_min_max(Pos2::new(body.left() + 10.0, body.top() + 8.0), Pos2::new(body.right() - 10.0, body.bottom() - 6.0));
-        let mut c = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
-        c.set_clip_rect(body.shrink(2.0));
+        let mut c = running_tile_ui(ui, body);
+        let inner = c.max_rect();
         let n = self.runtime_status.active_mods.len();
         c.horizontal(|ui| {
             draw_pixel_icon(ui, PixelIcon::Chest, 1.8);
@@ -1998,9 +2079,8 @@ impl JunimoApp {
 
     fn tile_profiler(&mut self, ui: &mut egui::Ui, r: Rect) {
         let body = tile_bg(ui.painter(), r, PARCHMENT_CARD, false, false);
-        let inner = Rect::from_min_max(Pos2::new(body.left() + 10.0, body.top() + 8.0), Pos2::new(body.right() - 10.0, body.bottom() - 6.0));
-        let mut c = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
-        c.set_clip_rect(body.shrink(2.0));
+        let mut c = running_tile_ui(ui, body);
+        let inner = c.max_rect();
         let (live_rows, src_tag) = self.profiler_data.best_live_metrics(120);
         let (rows, weight_mode, badge) = if !live_rows.is_empty() {
             (live_rows, false, src_tag)
@@ -2073,9 +2153,8 @@ impl JunimoApp {
 
     fn tile_gmcm(&mut self, ui: &mut egui::Ui, r: Rect, act: &mut HomeActions) {
         let body = tile_bg(ui.painter(), r, PARCHMENT_CARD, false, false);
-        let inner = Rect::from_min_max(Pos2::new(body.left() + 10.0, body.top() + 8.0), Pos2::new(body.right() - 10.0, body.bottom() - 6.0));
-        let mut c = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
-        c.set_clip_rect(body.shrink(2.0));
+        let mut c = running_tile_ui(ui, body);
+        let inner = c.max_rect();
         let in_game_ready = self.companion.connected || self.runtime_status.game_ready;
         c.horizontal(|ui| {
             draw_pixel_icon(ui, PixelIcon::Gear, 1.8);
@@ -2253,6 +2332,37 @@ mod tests {
     use super::pack;
 
     #[test]
+    fn scrolled_tile_clips_header_and_nested_mod_buttons_to_the_board() {
+        use super::{pixel_chip_button, running_tile_ui, PixelBtnStyle};
+        use egui::{pos2, vec2, Rect, ScrollArea, Sense};
+
+        egui::__run_test_ui(|ui| {
+            // A scrolled GMCM tile: header offscreen, first row partly visible.
+            let viewport = Rect::from_min_max(pos2(12.0, 80.0), pos2(410.0, 145.0));
+            ui.shrink_clip_rect(viewport);
+            let body = Rect::from_min_size(pos2(20.0, 16.0), vec2(400.0, 230.0));
+            let mut child = running_tile_ui(ui, body);
+            assert_eq!(child.clip_rect(), viewport.intersect(body.shrink(2.0)));
+            let refresh = pixel_chip_button(&mut child, "Refresh", PixelBtnStyle::Parchment);
+            assert!(!refresh.interact_rect.is_positive());
+
+            ScrollArea::vertical().max_height(150.0).show(&mut child, |ui| {
+                assert!(viewport.contains_rect(ui.painter().clip_rect()));
+                let mut rows = Vec::new();
+                for _ in 0..4 {
+                    let (_, response) = ui.allocate_exact_size(vec2(160.0, 40.0), Sense::click());
+                    rows.push(response);
+                }
+                assert!(rows[0].rect.top() < viewport.top());
+                assert_eq!(rows[0].interact_rect.top(), viewport.top());
+                assert!(rows[0].interact_rect.is_positive());
+                assert_eq!(rows[1].interact_rect, rows[1].rect);
+                assert!(!rows[3].interact_rect.is_positive());
+            });
+        });
+    }
+
+    #[test]
     fn packs_tiles_densely_without_overlap() {
         let spans = [(2, 2), (2, 1), (1, 1), (1, 1), (2, 1), (1, 1), (1, 1), (4, 1)];
         let (pos, rows) = pack(4, &spans);
@@ -2271,6 +2381,89 @@ mod tests {
                 for x in c..c + w {
                     assert!(cells.insert((x, y)));
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::DigestPager;
+    use egui::{vec2, Context, Event, Modifiers, MouseWheelUnit, Pos2, RawInput, Rect, Vec2};
+
+    /// Run the actual egui wheel conversion and parent ScrollArea, including
+    /// frame-to-frame smoothing. A page turn should never scroll both.
+    fn frame(
+        ctx: &Context,
+        pager: &mut DigestPager,
+        time: f32,
+        pointer: Pos2,
+        delta: Vec2,
+        modifiers: Modifiers,
+        enabled: bool,
+    ) -> f32 {
+        let mut events = vec![Event::PointerMoved(pointer)];
+        if delta != Vec2::ZERO {
+            events.push(Event::MouseWheel { unit: MouseWheelUnit::Point, delta, modifiers });
+        }
+        let mut offset = 0.0;
+        let _ = ctx.run(RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+            time: Some(time.into()), events, modifiers, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                offset = egui::ScrollArea::vertical().show(ui, |ui| {
+                    let tile = Rect::from_min_size(ui.min_rect().min, vec2(240.0, 112.0));
+                    ui.add_enabled_ui(enabled, |ui| {
+                        pager.update(ui, ui.rect_contains_pointer(tile), time);
+                    });
+                    ui.set_min_size(vec2(375.0, 700.0));
+                }).state.offset.y;
+            });
+        });
+        offset
+    }
+
+    #[test]
+    fn digest_wheel_cycles_both_ways_without_scrolling_home() {
+        let ctx = Context::default();
+        let mut pager = DigestPager::default();
+        let inside = Pos2::new(80.0, 50.0);
+        let mut turn = |time, delta, page| {
+            assert_eq!(frame(&ctx, &mut pager, time, inside, delta, Modifiers::NONE, true), 0.0);
+            assert_eq!(pager.page, page);
+        };
+        turn(0.0, Vec2::ZERO, 0);
+        turn(0.1, vec2(0.0, -40.0), 1);
+        turn(0.12, Vec2::ZERO, 1);
+        turn(0.14, vec2(40.0, 1.0), 0);
+        turn(0.4, vec2(0.0, 40.0), 2);
+        turn(0.65, vec2(-40.0, 0.0), 0);
+        for n in 1..=12 {
+            turn(1.0 + n as f32 * 0.016, vec2(-4.0, 0.0), usize::from(n >= 3));
+        }
+        // Hover keeps the manual selection; leaving resumes timed rotation.
+        turn(6.0, Vec2::ZERO, 1);
+        frame(&ctx, &mut pager, 11.0, Pos2::new(320.0, 50.0), Vec2::ZERO, Modifiers::NONE, true);
+        assert_eq!(pager.page, 2);
+    }
+
+    #[test]
+    fn digest_does_not_intercept_scroll_outside_or_during_layout_edit_and_zoom() {
+        for (x, enabled, modifiers) in [
+            (320.0, true, Modifiers::NONE),
+            (80.0, false, Modifiers::NONE),
+            (80.0, true, Modifiers::CTRL),
+            (80.0, true, Modifiers::COMMAND),
+        ] {
+            let ctx = Context::default();
+            let mut pager = DigestPager::default();
+            let pos = Pos2::new(x, 50.0);
+            frame(&ctx, &mut pager, 0.0, pos, Vec2::ZERO, modifiers, enabled);
+            let offset = frame(&ctx, &mut pager, 0.1, pos, vec2(0.0, -40.0), modifiers, enabled);
+            assert_eq!(pager.page, 0);
+            if modifiers == Modifiers::NONE {
+                assert!(offset > 0.0);
             }
         }
     }

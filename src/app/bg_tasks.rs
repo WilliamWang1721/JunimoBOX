@@ -7,6 +7,11 @@ impl JunimoApp {
         // Periodic auto-refresh of Mods directory (every 3s) to sync external manual add/remove
         if self.last_mods_watch_at.elapsed() >= Duration::from_secs(3) {
             self.last_mods_watch_at = Instant::now();
+            // A startup sync or manual replacement can change the installed Companion
+            // while settings are open. Never scan the DLLs in the render loop.
+            if self.view == ActiveView::Guide && self.settings_category == 3 {
+                self.companion_install_status = inspect_companion_status(self.paths.game_dir.as_deref());
+            }
             let watch_dir = if self.library_dir.is_dir() {
                 self.library_dir.clone()
             } else if let Some(md) = self.paths.mods_dir.clone() {
@@ -36,6 +41,11 @@ impl JunimoApp {
             }
         }
         for act in drain_menu_actions() {
+            // Native macOS accelerators bypass egui's shortcut handler. Drop
+            // blocked actions rather than running them after the dialog closes.
+            if self.is_fullscreen_or_modal_active() {
+                continue;
+            }
             match act {
                 MenuAction::ImportArchive => self.pick_and_install_archive(),
                 MenuAction::ImportFolder => self.pick_and_install_folder(),
@@ -67,7 +77,6 @@ impl JunimoApp {
                         &self.smart_alerts,
                         &self.console_logs,
                         &self.profiler_data,
-                        self.config.enable_debug_mode,
                     ) {
                         Self::open_in_finder(&p);
                         self.set_status("已导出全量诊断报告", false);
@@ -1098,6 +1107,18 @@ impl JunimoApp {
                     Err(_) => {
                         self.gmcm_connected = false;
                     }
+                },
+                CompanionEvent::GmcmWrite { reset, state } => match state {
+                    crate::gmcm::WriteState::Unconfirmed => {
+                        self.set_status("GMCM 未确认更改，请在游戏内检查设置。", true);
+                        self.companion.request_gmcm_mods();
+                    }
+                    crate::gmcm::WriteState::Applied if reset => {
+                        self.set_status("已恢复该 Mod 默认参数", false);
+                        self.companion.request_gmcm_mods();
+                    }
+                    // Old Companion builds can only acknowledge queueing; reconcile on the next poll.
+                    _ => {}
                 },
                 CompanionEvent::TerrainResetResult(res) => {
                     self.terrain_reset_busy = false;

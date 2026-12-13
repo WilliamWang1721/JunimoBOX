@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react"
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   Archive,
   ArrowLeft,
@@ -75,6 +75,10 @@ const QUICK_TOPICS: Record<"zh" | "en", { label: string; target: string }[]> = {
 
 export default function App() {
   const [view, setView] = useState<NavView>("home")
+  const mainViewport = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    if (mainViewport.current) mainViewport.current.scrollTop = 0
+  }, [view])
   const [state, setState] = useState<BridgeStateSnapshot>(FALLBACK_STATE)
   const [live, setLive] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
@@ -83,6 +87,8 @@ export default function App() {
   const [modSearch, setModSearch] = useState("")
   const [modCategory, setModCategory] = useState("all")
   const [gridMode, setGridMode] = useState(true)
+  const [pendingMod, setPendingMod] = useState<string | null>(null)
+  const modAction = useRef({ pending: false, revision: 0 })
 
   // Wiki reader state (default zh, 1-click switch to en)
   const [wikiLang, setWikiLang] = useState<"zh" | "en">("zh")
@@ -98,7 +104,10 @@ export default function App() {
   const safeExternalUrl = (url?: string) => (url && /^https?:\/\//i.test(url) ? url : undefined)
 
   const syncState = async () => {
+    const { pending, revision } = modAction.current
+    if (pending) return
     const res = await fetchBridgeState()
+    if (modAction.current.pending || revision !== modAction.current.revision) return
     setState(res.state)
     setLive(res.live)
   }
@@ -166,13 +175,42 @@ export default function App() {
     openWikiPage(targetLang, targetTitle)
   }
 
-  const handleToggleMod = async (modId: string) => {
-    setState((prev) => ({
-      ...prev,
-      mods: prev.mods.map((m) => (m.id === modId ? { ...m, enabled: !m.enabled } : m)),
-    }))
-    await postBridgeAction({ action: "toggle_mod", mod_id: modId })
-    setTimeout(syncState, 300)
+  const handleToggleMod = async (modId: string, enabled: boolean) => {
+    if (!live || modAction.current.pending) return
+
+    modAction.current = { pending: true, revision: modAction.current.revision + 1 }
+    setPendingMod(modId)
+    setNotice(null)
+    const controller = new AbortController()
+    const deadline = window.setTimeout(() => controller.abort(), 7000)
+    try {
+      const queued = await postBridgeAction({ action: "toggle_mod", mod_id: modId }, controller.signal)
+      if (!queued) {
+        setNotice(controller.signal.aborted
+          ? "未能确认模组状态，请检查桌面端后再重试。"
+          : "未能提交模组状态更改，请检查桌面端连接。")
+        return
+      }
+      // HTTP success means the desktop queued the request, not that the profile
+      // changed. Keep showing the last confirmed switch value until the next
+      // authoritative snapshot matches, and never re-send a non-idempotent toggle.
+      while (!controller.signal.aborted) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 400))
+        const res = await fetchBridgeState(controller.signal)
+        if (!res.live) continue
+        setState(res.state)
+        if (res.state.active_profile_name !== state.active_profile_name) {
+          setNotice("当前配置方案已切换，无法确认原方案的模组状态。")
+          return
+        }
+        if (res.state.mods.find((m) => m.id === modId)?.enabled === enabled) return
+      }
+      setNotice("未能确认模组状态，请检查桌面端后再重试。")
+    } finally {
+      window.clearTimeout(deadline)
+      modAction.current.pending = false
+      setPendingMod(null)
+    }
   }
 
   const handleSelectTheme = async (themeId: string, name: string) => {
@@ -271,11 +309,11 @@ export default function App() {
     })
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
+    <div className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground sm:flex-row">
       {/* Left Sidebar — 1:1 layout parity, pure shadcn/ui minimal chrome */}
-      <aside className="flex w-56 shrink-0 flex-col border-r bg-muted/20">
-        <div className="flex h-14 items-center justify-between px-4">
-          <div className="flex items-center gap-2">
+      <aside className="flex min-h-0 w-full shrink-0 flex-col border-b bg-muted/20 sm:w-56 sm:border-b-0 sm:border-r">
+        <div className="flex h-10 shrink-0 items-center justify-between px-3 sm:h-14 sm:px-4">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <div className="flex h-7 w-7 items-center justify-center rounded-md bg-primary text-xs font-semibold text-primary-foreground">
               JB
             </div>
@@ -289,23 +327,24 @@ export default function App() {
         </div>
         <Separator />
 
-        <ScrollArea className="flex-1 px-3 py-3">
-          <nav className="flex flex-col gap-1">
+        <ScrollArea className="min-h-0 px-2 py-1 sm:flex-1 sm:px-3 sm:py-3">
+          <nav aria-label="主导航" className="grid grid-cols-4 gap-1 sm:flex sm:flex-col">
             {navItems.map((item) => {
               const active = view === item.id
               return (
                 <Button
                   key={item.id}
                   variant={active ? "secondary" : "ghost"}
-                  className="w-full justify-between px-3 font-normal"
+                  aria-current={active ? "page" : undefined}
+                  className="h-auto min-h-8 min-w-0 justify-center whitespace-normal px-1 py-1 text-xs font-normal sm:h-9 sm:justify-between sm:px-3 sm:text-sm"
                   onClick={() => setView(item.id)}
                 >
-                  <span className="flex items-center gap-2.5">
-                    {item.icon}
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <span aria-hidden="true" className="hidden shrink-0 sm:inline-flex">{item.icon}</span>
                     <span>{item.label}</span>
                   </span>
                   {typeof item.badge === "number" && (
-                    <Badge variant="outline" className="ml-auto text-[11px]">
+                    <Badge variant="outline" className="ml-auto hidden shrink-0 text-[11px] sm:inline-flex">
                       {item.badge}
                     </Badge>
                   )}
@@ -316,15 +355,15 @@ export default function App() {
         </ScrollArea>
 
         <Separator />
-        <div className="space-y-2 p-3">
+        <div className="flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 sm:block sm:space-y-2 sm:p-3">
           <div className="flex items-center justify-between text-xs text-muted-foreground">
-            <span>桥接状态</span>
+            <span className="hidden sm:inline">桥接状态</span>
             <Badge variant={live ? "default" : "secondary"}>
               {live ? "已连接核心" : "预览模式"}
             </Badge>
           </div>
           <Button
-            className="w-full"
+            className="sm:w-full"
             size="sm"
             onClick={() => postBridgeAction({ action: "launch_game" })}
           >
@@ -335,29 +374,29 @@ export default function App() {
       </aside>
 
       {/* Main Content Workspace */}
-      <main className="flex flex-1 flex-col overflow-hidden">
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
         {notice && (
-          <div className="flex items-center justify-between border-b bg-muted/40 px-6 py-2 text-xs text-foreground">
-            <span>{notice}</span>
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b bg-muted/40 px-3 py-2 text-xs text-foreground sm:px-6">
+            <span role="status" className="min-w-0 [overflow-wrap:anywhere]">{notice}</span>
             <Button variant="ghost" size="sm" onClick={() => setNotice(null)}>
               关闭
             </Button>
           </div>
         )}
 
-        <ScrollArea className="flex-1">
-          <div className="mx-auto max-w-6xl space-y-5 p-6">
+        <ScrollArea viewportRef={mainViewport} className="min-h-0 flex-1">
+          <div className="mx-auto min-w-0 max-w-6xl space-y-5 p-3 [overflow-wrap:anywhere] sm:p-6">
             {/* VIEW 1: HOME (3:2 Bento + 4-stage pipeline + 2:3 bottom tiles) */}
             {view === "home" && (
               <>
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h1 className="text-xl font-semibold tracking-tight">概览</h1>
                     <p className="text-sm text-muted-foreground">
                       当前方案：{state.active_profile_name}
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <Button variant="outline" size="sm" onClick={() => setView("wiki")}>
                       <BookOpen className="h-4 w-4" />
                       打开百科
@@ -372,7 +411,7 @@ export default function App() {
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-5">
                   <Card className="lg:col-span-3">
                     <CardHeader>
-                      <div className="flex items-center justify-between">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <CardTitle className="text-base">运行状态</CardTitle>
                         <Badge variant={state.game_running ? "default" : "secondary"}>
                           {state.game_running ? "运行中" : "待机就绪"}
@@ -413,8 +452,8 @@ export default function App() {
                             key={m.id}
                             className="flex items-center justify-between rounded-md border px-3 py-1.5 text-sm"
                           >
-                            <span className="truncate font-medium">{m.name}</span>
-                            <Badge variant="outline">v{m.version}</Badge>
+                            <span className="min-w-0 font-medium">{m.name}</span>
+                            <Badge variant="outline" className="max-w-[45%]">v{m.version}</Badge>
                           </div>
                         ))}
                     </CardContent>
@@ -427,7 +466,7 @@ export default function App() {
                   </CardHeader>
                   <CardContent className="space-y-3">
                     <Progress value={state.game_running ? 100 : state.smapi_installed ? 50 : 25} />
-                    <div className="grid grid-cols-4 gap-2 text-xs text-muted-foreground">
+                    <div className="grid grid-cols-2 gap-2 text-xs text-muted-foreground lg:grid-cols-4">
                       <div>1. 环境与路径校验</div>
                       <div>2. 隔离目录映射</div>
                       <div>3. SMAPI 模组加载</div>
@@ -457,7 +496,7 @@ export default function App() {
                         自动备份与多配置隔离已启用，所有操作与 Rust 原生核心实时同步。
                       </CardDescription>
                     </CardHeader>
-                    <CardContent className="flex gap-2">
+                    <CardContent className="flex flex-wrap gap-2">
                       <Button variant="outline" size="sm" onClick={() => setView("backup")}>
                         查看备份策略
                       </Button>
@@ -480,7 +519,7 @@ export default function App() {
                       当前配置方案：{state.active_profile_name}
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <Button
                       variant="outline"
                       size="sm"
@@ -520,20 +559,21 @@ export default function App() {
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <Tabs value={modCategory} onValueChange={setModCategory}>
-                    <TabsList>
+                  <Tabs value={modCategory} onValueChange={setModCategory} className="min-w-0 max-w-full">
+                    <TabsList aria-label="模组类别" className="h-auto max-w-full flex-wrap justify-start">
                       <TabsTrigger value="all">全部</TabsTrigger>
                       <TabsTrigger value="expansion">大型扩展</TabsTrigger>
                       <TabsTrigger value="utility">功能便利</TabsTrigger>
                       <TabsTrigger value="framework">前置框架</TabsTrigger>
                     </TabsList>
                   </Tabs>
-                  <div className="flex items-center gap-2">
-                    <div className="relative w-64">
+                  <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto sm:max-w-full">
+                    <div className="relative min-w-0 flex-1 sm:w-64">
                       <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
                       <Input
                         value={modSearch}
                         onChange={(e) => setModSearch(e.target.value)}
+                        aria-label="搜索模组名称或作者"
                         placeholder="搜索模组名称或作者…"
                         className="pl-8"
                       />
@@ -541,6 +581,8 @@ export default function App() {
                     <Button
                       variant="outline"
                       size="icon"
+                      className="shrink-0"
+                      aria-label={gridMode ? "切换到列表视图" : "切换到网格视图"}
                       onClick={() => setGridMode((v) => !v)}
                       title="切换网格/列表视图"
                     >
@@ -549,6 +591,9 @@ export default function App() {
                   </div>
                 </div>
 
+                <p role="status" className={pendingMod === null ? "sr-only" : "text-sm text-muted-foreground"}>
+                  {pendingMod !== null && "正在等待桌面端确认模组状态…"}
+                </p>
                 <div
                   className={
                     gridMode ? "grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3" : "space-y-2"
@@ -559,14 +604,18 @@ export default function App() {
                       <CardHeader className="pb-3">
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
-                            <CardTitle className="truncate text-sm">{m.name}</CardTitle>
+                            <CardTitle className="text-sm">{m.name}</CardTitle>
                             <CardDescription className="mt-0.5 text-xs">
                               {m.author} · v{m.version}
                             </CardDescription>
                           </div>
                           <Switch
+                            aria-label={`启用模组：${m.name}`}
                             checked={m.enabled}
-                            onCheckedChange={() => handleToggleMod(m.id)}
+                            aria-disabled={!live || pendingMod !== null}
+                            aria-busy={m.id === pendingMod}
+                            className="aria-disabled:cursor-not-allowed aria-disabled:opacity-60"
+                            onCheckedChange={(enabled) => handleToggleMod(m.id, enabled)}
                           />
                         </div>
                       </CardHeader>
@@ -596,10 +645,11 @@ export default function App() {
                       通过 MediaWiki API 直接抓取富文本、表格与多媒体到本地缓存（零浏览器内核）
                     </p>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <Button
                       variant="outline"
                       size="sm"
+                      aria-label="上一篇百科词条"
                       disabled={wikiHistIdx <= 0}
                       onClick={() => {
                         const prev = wikiHistory[wikiHistIdx - 1]
@@ -614,6 +664,7 @@ export default function App() {
                     <Button
                       variant="outline"
                       size="sm"
+                      aria-label="下一篇百科词条"
                       disabled={wikiHistIdx + 1 >= wikiHistory.length}
                       onClick={() => {
                         const next = wikiHistory[wikiHistIdx + 1]
@@ -659,16 +710,17 @@ export default function App() {
                 <Card>
                   <CardContent className="space-y-3 pt-5">
                     <form onSubmit={handleWikiSearch} className="flex gap-2">
-                      <div className="relative flex-1">
+                      <div className="relative min-w-0 flex-1">
                         <Search className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
                         <Input
                           value={wikiQuery}
                           onChange={(e) => setWikiQuery(e.target.value)}
+                          aria-label="搜索百科词条"
                           placeholder="搜索词条（如：铱锭、潘妮、姜岛、收集包…）"
                           className="pl-8"
                         />
                       </div>
-                      <Button type="submit">搜索</Button>
+                      <Button type="submit" className="shrink-0">搜索</Button>
                     </form>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-xs text-muted-foreground">常用词条：</span>
@@ -711,7 +763,7 @@ export default function App() {
                             >
                               {h.title}
                             </button>
-                            <span className="truncate text-xs text-muted-foreground">
+                            <span className="min-w-0 truncate text-xs text-muted-foreground">
                               {h.snippet}
                             </span>
                           </div>
@@ -739,8 +791,8 @@ export default function App() {
                   <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
                     <Card className="lg:col-span-8">
                       <CardHeader>
-                        <div className="flex items-center justify-between gap-2">
-                          <CardTitle className="text-xl">{wikiPage.display_title}</CardTitle>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <CardTitle className="min-w-0 text-xl">{wikiPage.display_title}</CardTitle>
                           <Badge variant={wikiPage.from_cache ? "secondary" : "default"}>
                             {wikiPage.from_cache ? "本地缓存" : "实时 API"}
                           </Badge>
@@ -815,7 +867,7 @@ export default function App() {
                                     </TableHeader>
                                   )}
                                   <TableBody>
-                                    {block.rows.slice(0, 30).map((row, ri) => (
+                                    {block.rows.map((row, ri) => (
                                       <TableRow key={ri}>
                                         {row.map((cell, ci) => (
                                           <TableCell key={ci}>{cell}</TableCell>
@@ -888,7 +940,7 @@ export default function App() {
             {/* VIEW 8: SYSTEM SETTINGS + THEME MANAGER */}
             {view === "settings" && (
               <>
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h1 className="text-xl font-semibold tracking-tight">系统设置</h1>
                     <p className="text-sm text-muted-foreground">
@@ -907,8 +959,8 @@ export default function App() {
 
                 <Card>
                   <CardHeader>
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
                         <Palette className="h-4 w-4" />
                         <CardTitle className="text-base">外观与主题</CardTitle>
                       </div>
@@ -927,8 +979,8 @@ export default function App() {
                           key={t.manifest.id}
                           className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4"
                         >
-                          <div className="space-y-1">
-                            <div className="flex items-center gap-2">
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex min-w-0 flex-wrap items-center gap-2">
                               <span className="text-sm font-semibold">{t.manifest.name}</span>
                               <Badge variant="outline">
                                 {t.manifest.engine === "native-egui"
@@ -978,7 +1030,7 @@ export default function App() {
                           防止中文输入法导致快捷键失效
                         </div>
                       </div>
-                      <Switch checked={state.auto_switch_english_ime} disabled />
+                      <Switch aria-label="启动游戏自动切换英文输入法" checked={state.auto_switch_english_ime} disabled />
                     </div>
                     <div className="flex items-center justify-between py-3 text-sm">
                       <div>
@@ -987,7 +1039,7 @@ export default function App() {
                           实时统计模组加载与运行耗时
                         </div>
                       </div>
-                      <Switch checked={state.show_mod_profiler} disabled />
+                      <Switch aria-label="模组性能分析" checked={state.show_mod_profiler} disabled />
                     </div>
                   </CardContent>
                 </Card>
@@ -1008,7 +1060,7 @@ export default function App() {
                     该模块已由 Rust 原生核心托管，并通过本地桥接共享配置与数据目录。
                   </CardDescription>
                 </CardHeader>
-                <CardContent className="flex items-center gap-2">
+                <CardContent className="flex flex-wrap items-center gap-2">
                   <Button variant="outline" size="sm" onClick={() => setView("mods")}>
                     前往 MOD 库
                   </Button>

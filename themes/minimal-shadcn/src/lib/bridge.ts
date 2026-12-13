@@ -180,9 +180,9 @@ export const FALLBACK_STATE: BridgeStateSnapshot = {
   ],
 }
 
-export async function fetchBridgeState(): Promise<{ state: BridgeStateSnapshot; live: boolean }> {
+export async function fetchBridgeState(signal?: AbortSignal): Promise<{ state: BridgeStateSnapshot; live: boolean }> {
   try {
-    const res = await fetch("/api/v1/state")
+    const res = await fetch("/api/v1/state", { signal })
     if (!res.ok) throw new Error("bridge offline")
     const data = (await res.json()) as BridgeStateSnapshot
     return { state: data, live: true }
@@ -191,12 +191,13 @@ export async function fetchBridgeState(): Promise<{ state: BridgeStateSnapshot; 
   }
 }
 
-export async function postBridgeAction(payload: Record<string, unknown>): Promise<boolean> {
+export async function postBridgeAction(payload: Record<string, unknown>, signal?: AbortSignal): Promise<boolean> {
   try {
     const res = await fetch("/api/v1/action", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+      signal,
     })
     return res.ok
   } catch {

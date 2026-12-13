@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -707,6 +707,7 @@ pub fn execute_fomod_install(
     state: &FomodWizardState,
     library_dir: &Path,
     fallback_mod_name: &str,
+    policy: crate::mods::InstallPolicy,
 ) -> Result<Vec<String>, String> {
     let files = state.collect_install_files();
     if files.is_empty() {
@@ -723,19 +724,20 @@ pub fn execute_fomod_install(
     for item in &files {
         let src_rel = normalize_fomod_rel_path(&item.source);
         let dst_rel = normalize_fomod_rel_path(&item.destination);
-        let Some(src_path) = resolve_case_insensitive(content_root, &src_rel) else {
-            continue;
-        };
+        let src_path = resolve_case_insensitive(content_root, &src_rel)
+            .ok_or_else(|| format!("找不到选中的 FOMOD 组件: {}", item.source))?;
         let target_base = if dst_rel.as_os_str().is_empty() {
             stage_dir.clone()
         } else {
             stage_dir.join(&dst_rel)
         };
-        if item.is_folder || src_path.is_dir() {
-            if src_path.is_dir() {
-                crate::util::copy_dir_recursive(&src_path, &target_base)?;
-            }
-        } else if src_path.is_file() {
+        let meta = fs::symlink_metadata(&src_path).map_err(|e| format!("读取 Mod 文件失败: {e}"))?;
+        if crate::util::is_symlink_or_reparse_point(&meta) {
+            return Err(format!("Mod 包含不能安全替换的链接: {}", src_path.display()));
+        }
+        if meta.is_dir() {
+            crate::mods::copy_mod_tree(&src_path, &target_base, 0)?;
+        } else if meta.is_file() && !item.is_folder {
             let dst_file = if dst_rel.as_os_str().is_empty() {
                 let fname = src_path
                     .file_name()
@@ -753,18 +755,19 @@ pub fn execute_fomod_install(
                 fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
             }
             fs::copy(&src_path, &dst_file).map_err(|e| format!("复制 FOMOD 文件失败: {e}"))?;
+        } else {
+            return Err(format!("Mod 包含不支持的文件类型: {}", src_path.display()));
         }
     }
 
     // Decide how to place staged content into library_dir:
     // If stage_dir itself has manifest.json, wrap it in `fallback_mod_name`.
     // Otherwise if top-level entries are folders (each a SMAPI mod or pack), install each folder cleanly.
-    let mut installed_dirs = Vec::new();
     let has_root_manifest = stage_dir.join("manifest.json").is_file();
-    let top_entries: Vec<PathBuf> = fs::read_dir(&stage_dir)
+    let mut top_entries: Vec<PathBuf> = fs::read_dir(&stage_dir)
+        .and_then(|rd| rd.map(|e| e.map(|entry| entry.path())).collect::<std::io::Result<Vec<_>>>())
         .map_err(|e| format!("读取 FOMOD 装配结果失败: {e}"))?
-        .flatten()
-        .map(|e| e.path())
+        .into_iter()
         .filter(|p| {
             let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             n != ".DS_Store" && n != "__MACOSX"
@@ -775,26 +778,18 @@ pub fn execute_fomod_install(
         return Err("FOMOD 装配完成后未产出有效文件".into());
     }
 
-    let all_dirs = top_entries.iter().all(|p| p.is_dir());
-    if !has_root_manifest && all_dirs {
-        for dir in top_entries {
-            let name = crate::mods::install_folder(&dir, library_dir)?;
-            installed_dirs.push(name);
+    if !has_root_manifest && top_entries.iter().all(|p| p.is_dir()) {
+        top_entries.sort();
+        let mut folders = Vec::new();
+        for dir in &top_entries {
+            let name = dir.file_name().and_then(|n| n.to_str()).ok_or("无法识别文件夹名称")?;
+            folders.push((dir.as_path(), name));
         }
+        crate::mods::install_managed_folders(&folders, library_dir, policy)
     } else {
-        let safe_name = sanitize_folder_name(fallback_mod_name);
-        let dst = library_dir.join(&safe_name);
-        if dst.exists() {
-            let _ = fs::remove_dir_all(&dst);
-        }
-        crate::util::copy_dir_recursive(&stage_dir, &dst)?;
-        installed_dirs.push(safe_name);
+        let name = sanitize_folder_name(fallback_mod_name);
+        crate::mods::install_managed_folders(&[(&stage_dir, &name)], library_dir, policy)
     }
-
-    // Deduplicate while keeping order
-    let mut seen = HashSet::new();
-    installed_dirs.retain(|d| seen.insert(d.to_lowercase()));
-    Ok(installed_dirs)
 }
 
 pub fn resolve_preview_image_path(content_root: &Path, xml_image_path: &str) -> Option<PathBuf> {
@@ -1249,7 +1244,9 @@ mod tests {
         let mut state = FomodWizardState::new(cfg);
         state.toggle_plugin(0, 0, 1);
 
-        let dirs = execute_fomod_install(&src, &state, &lib, "VibrantRecolor").unwrap();
+        let dirs = execute_fomod_install(
+            &src, &state, &lib, "VibrantRecolor", crate::mods::InstallPolicy::new(None, false),
+        ).unwrap();
         assert_eq!(dirs, vec!["VibrantRecolor".to_string()]);
         assert!(lib.join("VibrantRecolor/manifest.json").is_file());
         assert!(lib.join("VibrantRecolor/assets/palette.png").is_file());

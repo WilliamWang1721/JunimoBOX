@@ -430,38 +430,48 @@ impl JunimoApp {
         let right_txt = format!("{} {}", i18n::localize_str("矿井最深"), raw.deepest_mine_level);
         let inner = group_card(ui.painter(), right, PixelIcon::Heart, "农夫", &right_txt);
         let p = ui.painter();
-        let bar_w = inner.width() - 92.0;
-        for (k, (lbl, v, max, col)) in [
-            ("体力", raw.stamina, raw.max_stamina, JUNIMO_GREEN),
-            ("生命", raw.health, raw.max_health, BERRY_WARN),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        // A fixed 30pt gutter works for two Chinese characters, but the bars
+        // would cover the ends of e.g. “Energy” and “Foraging”. Align every
+        // meter to the widest translated label, using the actual pixel font.
+        let label = |s: &str, size| {
+            p.layout_no_wrap(i18n::localize_str(s).into_owned(), egui::FontId::proportional(size), INK_MUTED)
+        };
+        let vitals = [
+            (label("体力", 11.5), raw.stamina, raw.max_stamina, JUNIMO_GREEN),
+            (label("生命", 11.5), raw.health, raw.max_health, BERRY_WARN),
+        ];
+        let skills = [
+            (label("耕种", 11.0), raw.farming_level),
+            (label("采矿", 11.0), raw.mining_level),
+            (label("采集", 11.0), raw.foraging_level),
+            (label("钓鱼", 11.0), raw.fishing_level),
+            (label("战斗", 11.0), raw.combat_level),
+        ];
+        let gutter = vitals.iter().map(|(g, ..)| g.size().x)
+            .chain(skills.iter().map(|(g, _)| g.size().x))
+            .fold(23.0_f32, f32::max).ceil() + 7.0;
+        let meter_x = inner.left() + gutter;
+        let bar_w = (inner.width() - gutter - 62.0).max(2.0);
+        for (k, (g, v, max, col)) in vitals.into_iter().enumerate() {
             let y = inner.top() + 2.0 + k as f32 * 17.0;
-            text(p, Pos2::new(inner.left(), y + 6.0), Align2::LEFT_CENTER, &i18n::localize_str(lbl), 11.5, INK_MUTED, false, None);
+            let pos = Align2::LEFT_CENTER.anchor_size(Pos2::new(inner.left(), y + 6.0), g.size());
+            p.galley(pos.min, g, INK_MUTED);
             let ratio = if max > 0 { v as f32 / max as f32 } else { 0.0 };
-            mini_bar(p, Rect::from_min_size(Pos2::new(inner.left() + 30.0, y + 1.0), Vec2::new(bar_w, 10.0)), ratio, col, PARCHMENT_DIM);
+            mini_bar(p, Rect::from_min_size(Pos2::new(meter_x, y + 1.0), Vec2::new(bar_w, 10.0)), ratio, col, PARCHMENT_DIM);
             text(p, Pos2::new(inner.right(), y + 6.0), Align2::RIGHT_CENTER, &format!("{v}/{max}"), 11.5, INK_PRIMARY, false, None);
         }
         // Skills: 10 pips each
-        let skills = [
-            ("耕种", raw.farming_level),
-            ("采矿", raw.mining_level),
-            ("采集", raw.foraging_level),
-            ("钓鱼", raw.fishing_level),
-            ("战斗", raw.combat_level),
-        ];
         let sk_top = inner.top() + 40.0;
         let row_h = 13.0;
-        let pip_w = ((inner.width() - 30.0 - 26.0) / 10.0).clamp(5.0, 14.0).floor();
+        let pip_w = ((inner.width() - gutter - 26.0) / 10.0).clamp(5.0, 14.0).floor();
         let mut sh = PixelShapes::new();
-        for (k, (lbl, lv)) in skills.iter().enumerate() {
+        for (k, (g, lv)) in skills.into_iter().enumerate() {
             let y = sk_top + k as f32 * row_h;
-            text(p, Pos2::new(inner.left(), y + 5.0), Align2::LEFT_CENTER, &i18n::localize_str(lbl), 11.0, INK_MUTED, false, None);
+            let pos = Align2::LEFT_CENTER.anchor_size(Pos2::new(inner.left(), y + 5.0), g.size());
+            p.galley(pos.min, g, INK_MUTED);
             for i in 0..10 {
-                let x = inner.left() + 30.0 + i as f32 * pip_w;
-                let on = (i as i64) < *lv;
+                let x = meter_x + i as f32 * pip_w;
+                let on = (i as i64) < lv;
                 sh.xywh(x, y + 1.0, pip_w - 2.0, 8.0, if on { mix(GOLD_COIN, JUNIMO_GREEN, i as f32 / 12.0) } else { PARCHMENT_DIM });
             }
             text(p, Pos2::new(inner.right(), y + 5.0), Align2::RIGHT_CENTER, &format!("Lv{lv}"), 11.0, INK_PRIMARY, false, None);
@@ -510,7 +520,7 @@ impl JunimoApp {
             format!("{} {}", i18n::localize_str("村民好感"), d.npcs_sorted.len())
         };
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             for (idx, lbl) in [
                 (0, format!("{} {}/{}", i18n::localize_str("献祭收集包"), d.completed_bundles, d.total_bundles)),
@@ -532,7 +542,7 @@ impl JunimoApp {
     }
 
     fn farm_bundles(&mut self, ui: &mut egui::Ui, raw: &RawGameState, d: &DerivedDashboard) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if toggle_switch(ui, self.dashboard_only_incomplete_bundles).clicked() {
                 self.dashboard_only_incomplete_bundles = !self.dashboard_only_incomplete_bundles;
             }
@@ -762,7 +772,7 @@ fn kpi_tile(
 
 fn bundle_room_card(ui: &mut egui::Ui, room: &BundleRoomSummary, only_incomplete: bool, mods: &[ModEntry]) {
     stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             pixel_bold_label(ui, &room.room_label, 14.0, INK_PRIMARY);
             let done = room.completed == room.total;
             pixel_badge(
@@ -1031,7 +1041,7 @@ fn farm_quests(ui: &mut egui::Ui, raw: &RawGameState) {
         for (i, q) in raw.quests.iter().enumerate() {
             let ui = &mut cols[i % ncols];
             stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     pixel_bold_label(ui, &q.title, 14.0, INK_PRIMARY);
                     if q.days_left > 0 {
                         pixel_badge(ui, &format!("{} {} {}", i18n::localize_str("剩"), q.days_left, i18n::localize_str("天")), HONEY_SOFT, WOOD_DARK);
@@ -1047,4 +1057,88 @@ fn farm_quests(ui: &mut egui::Ui, raw: &RawGameState) {
             ui.add_space(6.0);
         }
     });
+}
+
+#[cfg(test)]
+mod dashboard_layout_tests {
+    use super::*;
+    use crate::companion::{compute_derived_with_gifts, RawBundleInfo, RawBundleItem};
+
+    fn viewport(width: f32) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1024.0))),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn badges_move_to_the_next_row_as_a_unit() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_stardew_theme(&ctx);
+        let _ = ctx.run(viewport(228.0), |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                assert_eq!(ui.available_width(), 228.0);
+                for label in ["金色椰子 ×0", "Golden Coconut ×123", "✓ The Missing"] {
+                    ui.horizontal_wrapped(|ui| {
+                        let width = ui.available_width();
+                        let (first, _) = ui.allocate_exact_size(Vec2::new(width - 32.0, 21.0), Sense::hover());
+                        let next = pixel_badge(ui, label, PARCHMENT_HI, INK_PRIMARY).rect;
+                        assert!(next.top() >= first.bottom(), "badge should move as a unit: {first:?} {next:?}");
+                        assert!(next.height() <= 32.0 && next.width() > 50.0, "{next:?}");
+                        let long = pixel_badge(ui, &"Long mod item ".repeat(15), PARCHMENT_HI, INK_PRIMARY).rect;
+                        assert!(long.width() <= width + 0.5 && long.height() < 30.0, "{long:?}");
+                    });
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn trackers_and_bundle_rooms_never_widen_the_dashboard() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_stardew_theme(&ctx);
+        let dashboard = compute_derived_with_gifts(&RawGameState::default(), &crate::gift_guide::GiftCatalog::builtin());
+        let room = BundleRoomSummary {
+            room_label: "其他房间".into(),
+            completed: 0,
+            total: 1,
+            bundles: vec![RawBundleInfo {
+                name: "The Missing".into(),
+                required_count: 6,
+                items: ["果酒（银星）", "恐龙蛋黄酱", "五彩碎片", "上古水果（金星）×5", "虚空鲑鱼（金星）", "鱼子酱"]
+                    .into_iter()
+                    .map(|name| RawBundleItem { display_name: name.into(), ..Default::default() })
+                    .collect(),
+                ..Default::default()
+            }],
+        };
+        let mut modded = room.clone();
+        modded.bundles[0].name = "Long custom bundle ".repeat(10);
+        modded.bundles[0].items[0].display_name = "长名称物品".repeat(30);
+        for width in [644.0, 760.0, 761.0, 900.0, 904.0, 1140.0] {
+            let _ = ctx.run(viewport(width), |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    assert_eq!(ui.available_width(), width);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let limit = ui.available_width() + 0.5;
+                        tracker_cards::render_tool_geode_order_cards(ui, &dashboard);
+                        assert!(ui.min_size().x <= limit, "trackers: {:?} vs {limit}", ui.min_size());
+                        assert!(ui.min_size().y < 440.0, "geode badges must wrap, not stack vertically");
+                        let count = if width > 760.0 { 2 } else { 1 };
+                        ui.columns(count, |cols| {
+                            for col in cols {
+                                let col_width = col.available_width();
+                                bundle_room_card(col, &room, true, &[]);
+                                assert!(col.min_size().x <= col_width + 0.5, "room: {:?} vs {col_width}", col.min_size());
+                                assert!(col.min_size().y < 160.0, "bundle badges must wrap, not stack vertically");
+                                bundle_room_card(col, &modded, true, &[]);
+                                assert!(col.min_size().x <= col_width + 0.5, "custom bundle escaped its column");
+                            }
+                        });
+                        assert!(ui.min_size().x <= limit, "dashboard: {:?} vs {limit}", ui.min_size());
+                    });
+                });
+            });
+        }
+    }
 }

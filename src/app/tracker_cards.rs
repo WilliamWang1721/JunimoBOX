@@ -330,7 +330,7 @@ fn render_single_special_order(
     };
 
     stardew_card(ui, card_fill, border, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let title = if order.title.is_empty() {
                 &order.quest_key
             } else {
@@ -344,32 +344,30 @@ fn render_single_special_order(
                         .color(INK_MUTED),
                 );
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if order.is_complete {
-                    pixel_badge(ui, "✓ 已完成", JUNIMO_GREEN, Color32::WHITE);
-                } else if order.days_left <= 1 {
-                    let lbl = if active_lang().is_chinese() {
-                        format!("剩 {} 天 · 紧急", order.days_left.max(0))
-                    } else {
-                        format!("{}d left · URGENT", order.days_left.max(0))
-                    };
-                    pixel_badge(ui, &lbl, BERRY_WARN, Color32::WHITE);
-                } else if order.days_left <= 2 {
-                    let lbl = if active_lang().is_chinese() {
-                        format!("剩 {} 天 · 即将到期", order.days_left)
-                    } else {
-                        format!("{}d left · Soon", order.days_left)
-                    };
-                    pixel_badge(ui, &lbl, GOLD_COIN, INK_PRIMARY);
+            if order.is_complete {
+                pixel_badge(ui, "✓ 已完成", JUNIMO_GREEN, Color32::WHITE);
+            } else if order.days_left <= 1 {
+                let lbl = if active_lang().is_chinese() {
+                    format!("剩 {} 天 · 紧急", order.days_left.max(0))
                 } else {
-                    let lbl = if active_lang().is_chinese() {
-                        format!("剩 {} 天", order.days_left)
-                    } else {
-                        format!("{}d left", order.days_left)
-                    };
-                    pixel_badge(ui, &lbl, PARCHMENT_DIM, INK_PRIMARY);
-                }
-            });
+                    format!("{}d left · URGENT", order.days_left.max(0))
+                };
+                pixel_badge(ui, &lbl, BERRY_WARN, Color32::WHITE);
+            } else if order.days_left <= 2 {
+                let lbl = if active_lang().is_chinese() {
+                    format!("剩 {} 天 · 即将到期", order.days_left)
+                } else {
+                    format!("{}d left · Soon", order.days_left)
+                };
+                pixel_badge(ui, &lbl, GOLD_COIN, INK_PRIMARY);
+            } else {
+                let lbl = if active_lang().is_chinese() {
+                    format!("剩 {} 天", order.days_left)
+                } else {
+                    format!("{}d left", order.days_left)
+                };
+                pixel_badge(ui, &lbl, PARCHMENT_DIM, INK_PRIMARY);
+            }
         });
 
         if !order.objectives.is_empty() {

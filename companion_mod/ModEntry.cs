@@ -40,7 +40,7 @@ namespace JunimoBox.Companion
         private const int GatewayProtocolVersion = 2;
         private static readonly string[] SupportedCapabilities =
         {
-            "health", "handshake", "state", "subscribe", "gmcm", "terrain_reset",
+            "health", "handshake", "state", "subscribe", "gmcm", "gmcm_live_callbacks", "terrain_reset",
             "god", "command", "screenshot", "livephoto", "quick_sleep_exit", "hud"
         };
         private static readonly int[] SkillXpThresholds = { 0, 100, 380, 770, 1300, 2150, 3300, 4800, 6900, 10000, 15000 };
@@ -65,7 +65,7 @@ namespace JunimoBox.Companion
         private static readonly HashSet<string> MirroredMethodNames = new(StringComparer.Ordinal)
         {
             "Register", "Unregister", "AddSectionTitle", "AddSubHeader", "AddParagraph", "AddBoolOption", "AddNumberOption",
-            "AddTextOption", "AddKeybind", "AddKeybindList", "AddPage", "OnFieldChanged"
+            "AddTextOption", "AddKeybind", "AddKeybindList", "AddPage", "OnFieldChanged", "SetTitleScreenOnlyForNextOptions"
         };
         private readonly ConcurrentQueue<Action> _mainThreadQueue = new();
 
@@ -170,7 +170,11 @@ namespace JunimoBox.Companion
 
             _configMode = ReadConfigMode(helper);
             if (_configMode == "sync")
+            {
+                _gmcm.LocateMenu = () => AccessTools.TypeByName("GenericModConfigMenu.Mod");
+                _gmcm.Warn = msg => Monitor.Log(msg, LogLevel.Warn);
                 InstallMirror();
+            }
             else if (_configMode == "standalone")
                 InstallStandaloneApi();
 
@@ -266,8 +270,7 @@ namespace JunimoBox.Companion
                 var apiType = AccessTools.TypeByName("GenericModConfigMenu.Framework.Api");
                 if (apiType is null)
                 {
-                    Monitor.Log("Junimo Config sync mode: the standalone menu's API type was not found; sync is off this session.", LogLevel.Warn);
-                    _configMode = "off";
+                    Monitor.Log("Junimo Config: menu API not found; using registered GMCM controls only.", LogLevel.Warn);
                     return;
                 }
 
@@ -293,8 +296,7 @@ namespace JunimoBox.Companion
             }
             catch (Exception ex)
             {
-                Monitor.Log($"Junimo Config sync mode failed to start: {ex}", LogLevel.Warn);
-                _configMode = "off";
+                Monitor.Log($"Junimo Config: mirroring incomplete; using registered GMCM controls where available: {ex}", LogLevel.Warn);
             }
         }
 
@@ -2070,7 +2072,7 @@ namespace JunimoBox.Companion
                 // 7. GMCM Bridge (Unified under /v1/gmcm/* + legacy /gmcm/* compatibility)
                 if (method == "GET" && (path == "/v1/gmcm/mods" || path == "/gmcm/mods"))
                 {
-                    WriteJson(ctx.Response, 200, _gmcm.SnapshotAllMods());
+                    WriteJson(ctx.Response, 200, _gmcm.OnGameThread(_gmcm.SnapshotAllMods));
                     return;
                 }
 
@@ -2082,8 +2084,8 @@ namespace JunimoBox.Companion
                         WriteJson(ctx.Response, 400, new { ok = false, error = "invalid payload" });
                         return;
                     }
-                    var err = _gmcm.EnqueueSetOption(req.ModId, req.FieldId, req.Value);
-                    WriteJson(ctx.Response, err is null ? 200 : 400, new { ok = err is null, error = err });
+                    var err = _gmcm.OnGameThread(() => _gmcm.SetOption(req.ModId, req.FieldId, req.Value));
+                    WriteJson(ctx.Response, err is null ? 200 : 400, new { ok = err is null, applied = err is null, error = err });
                     return;
                 }
 
@@ -2095,8 +2097,8 @@ namespace JunimoBox.Companion
                         WriteJson(ctx.Response, 400, new { ok = false, error = "invalid payload" });
                         return;
                     }
-                    var err = _gmcm.EnqueueResetMod(req.ModId);
-                    WriteJson(ctx.Response, err is null ? 200 : 400, new { ok = err is null, error = err });
+                    var err = _gmcm.OnGameThread(() => _gmcm.ResetMod(req.ModId));
+                    WriteJson(ctx.Response, err is null ? 200 : 400, new { ok = err is null, applied = err is null, error = err });
                     return;
                 }
 
@@ -2574,6 +2576,7 @@ namespace JunimoBox.Companion
         public List<OptionEntry> Options { get; } = new();
         public List<Action<string, object>> ChangeHandlers { get; } = new();
         public string CurrentPageId { get; set; } = "";
+        public bool TitleOnly { get; set; }
 
         public ModConfigRecord(IManifest manifest, Action reset, Action save)
         {
@@ -2591,6 +2594,8 @@ namespace JunimoBox.Companion
         public Func<string>? Tooltip { get; init; }
         public Func<object?>? Getter { get; init; }
         public Action<JsonElement>? Setter { get; init; }
+        public Action? AfterSave { get; init; }
+        public bool TitleOnly { get; set; }
         public double? Min { get; init; }
         public double? Max { get; init; }
         public double? Interval { get; init; }
@@ -2603,24 +2608,47 @@ namespace JunimoBox.Companion
         private readonly Dictionary<string, ModConfigRecord> _mods = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentQueue<Action> _mainThreadQueue = new();
 
-        public int RegisteredCount { get { lock (_lock) { return _mods.Count; } } }
+        public int RegisteredCount { get { lock (_lock) { return _mods.Count + _native.Keys.Count(id => !_mods.ContainsKey(id)); } } }
+
+        // HTTP workers must not read a mod's state or invoke any GMCM delegate.
+        // Bound the wait below the desktop's read timeout. Cancel work that has
+        // not started; a delayed game tick must never apply a timed-out edit.
+        internal T OnGameThread<T>(Func<T> action, int timeoutMs = 950)
+        {
+            var done = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int pending = 1;
+            _mainThreadQueue.Enqueue(() =>
+            {
+                if (Interlocked.Exchange(ref pending, 0) == 0) return;
+                try { done.TrySetResult(action()); }
+                catch (Exception ex) { done.TrySetException(ex); }
+            });
+            try { return done.Task.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs)).GetAwaiter().GetResult(); }
+            catch (TimeoutException) when (!done.Task.IsCompleted)
+            {
+                if (Interlocked.Exchange(ref pending, 0) == 1)
+                    throw new TimeoutException("GMCM request cancelled before the next game tick.");
+                throw new TimeoutException("GMCM callback started but did not confirm completion in time.");
+            }
+        }
 
         public void DrainMainThreadActions()
         {
-            while (_mainThreadQueue.TryDequeue(out var act))
-            {
-                try { act(); } catch { }
-            }
+            while (_mainThreadQueue.TryDequeue(out var act)) act();
         }
 
         public void Register(IManifest mod, Action reset, Action save, bool titleScreenOnly = false)
         {
-            lock (_lock) { _mods[mod.UniqueID] = new ModConfigRecord(mod, reset, save); }
+            lock (_lock)
+            {
+                _native.Remove(mod.UniqueID);
+                _mods[mod.UniqueID] = new ModConfigRecord(mod, reset, save) { TitleOnly = titleScreenOnly };
+            }
         }
 
         public void Unregister(IManifest mod)
         {
-            lock (_lock) { _mods.Remove(mod.UniqueID); }
+            lock (_lock) { _mods.Remove(mod.UniqueID); _native.Remove(mod.UniqueID); }
         }
 
         public void AddSectionTitle(IManifest mod, Func<string> text, Func<string>? tooltip = null)
@@ -2643,7 +2671,7 @@ namespace JunimoBox.Companion
                 Getter = () => getValue(),
                 Setter = el =>
                 {
-                    var v = el.ValueKind == JsonValueKind.True || (el.ValueKind == JsonValueKind.String && bool.TryParse(el.GetString(), out var b) && b);
+                    var v = el.ValueKind == JsonValueKind.String ? bool.Parse(el.GetString() ?? "") : el.GetBoolean();
                     setValue(v);
                     NotifyChanged(mod.UniqueID, id, v);
                 }
@@ -2692,6 +2720,8 @@ namespace JunimoBox.Companion
                 Setter = el =>
                 {
                     var v = el.GetString() ?? "";
+                    if (allowedValues is { Length: > 0 } && !allowedValues.Contains(v))
+                        throw new ArgumentException("Invalid GMCM choice.");
                     setValue(v);
                     NotifyChanged(mod.UniqueID, id, v);
                 }
@@ -2707,11 +2737,9 @@ namespace JunimoBox.Companion
                 Getter = () => getValue().ToString(),
                 Setter = el =>
                 {
-                    if (Enum.TryParse<SButton>(el.GetString(), true, out var btn))
-                    {
-                        setValue(btn);
-                        NotifyChanged(mod.UniqueID, id, btn);
-                    }
+                    var btn = Enum.Parse<SButton>(el.GetString() ?? "", true);
+                    setValue(btn);
+                    NotifyChanged(mod.UniqueID, id, btn);
                 }
             });
         }
@@ -2750,7 +2778,10 @@ namespace JunimoBox.Companion
             Action? beforeMenuOpened = null, Action? beforeSave = null, Action? afterSave = null, Action? beforeReset = null, Action? afterReset = null, Action? beforeMenuClosed = null,
             Func<IEnumerable<ClickableComponent>>? snapRegionsOverride = null, Func<bool>? snapRegionsNeedRefreshing = null, Func<bool?>? usingGamepadMovement = null,
             Func<int>? height = null, string? fieldId = null) { }
-        public void SetTitleScreenOnlyForNextOptions(IManifest mod, bool titleScreenOnly) { }
+        public void SetTitleScreenOnlyForNextOptions(IManifest mod, bool titleScreenOnly)
+        {
+            lock (_lock) { if (_mods.TryGetValue(mod.UniqueID, out var rec)) rec.TitleOnly = titleScreenOnly; }
+        }
 
         public void OnFieldChanged(IManifest mod, Action<string, object> onChange)
         {
@@ -2763,7 +2794,12 @@ namespace JunimoBox.Companion
 
         private void AddOpt(IManifest mod, OptionEntry entry)
         {
-            lock (_lock) { if (_mods.TryGetValue(mod.UniqueID, out var rec)) rec.Options.Add(entry); }
+            lock (_lock)
+            {
+                if (!_mods.TryGetValue(mod.UniqueID, out var rec)) return;
+                entry.TitleOnly = rec.TitleOnly;
+                rec.Options.Add(entry);
+            }
         }
 
         private string NextId(IManifest mod, string? fieldId)
@@ -2782,213 +2818,187 @@ namespace JunimoBox.Companion
             }
         }
 
-        /// <summary>
-        /// Direct reflection fallback for Sync mode: if standalone GMCM holds mods or interactive options
-        /// that were registered before Harmony mirroring attached (or via legacy overloads), import them
-        /// into _mods so JunimoBox always shows real editable controls instead of empty section lists.
-        /// </summary>
+        // Sync mode only. GMCM can already have registrations by the time Harmony
+        // attaches, and some APIs don't pass through the mirrored overloads.
+        internal Func<Type?>? LocateMenu { get; set; }
+        internal Action<string>? Warn { get; set; }
+        private Type? _menuType;
+        private readonly Dictionary<string, ModConfigRecord> _native = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _reported = new(StringComparer.Ordinal);
+        private const BindingFlags Members = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+        private const BindingFlags Statics = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+        private void ReportOnce(string name, Exception ex)
+        {
+            if (_reported.Add(name))
+                Warn?.Invoke($"GMCM sync skipped {name}: {ex.GetBaseException().Message}");
+        }
+
+        private static object? Read(object target, string name)
+            => target.GetType().GetProperty(name, Members)?.GetValue(target)
+                ?? target.GetType().GetField(name, Members)?.GetValue(target);
+
+        // Bind a real callback; never expose a write-only cache, or a no-op Save.
+        private static Action? BindAction(object target, string name)
+            => Read(target, name) as Action
+                ?? target.GetType().GetMethod(name, Members, null, Type.EmptyTypes, null)?.CreateDelegate<Action>(target);
+
+        private System.Collections.IEnumerable? GetConfigs()
+        {
+            var type = _menuType ??= LocateMenu?.Invoke();
+            var instance = (type?.GetField("instance", Statics) ?? type?.GetField("Instance", Statics))?.GetValue(null);
+            var manager = instance is null ? null : Read(instance, "ConfigManager");
+            return manager?.GetType().GetMethod("GetAll", Members, null, Type.EmptyTypes, null)
+                ?.Invoke(manager, null) as System.Collections.IEnumerable;
+        }
+
         private void TrySyncFromStandaloneGmcm()
         {
+            _native.Clear();
+            if (LocateMenu is null) return;
             try
             {
-                var modType = AccessTools.TypeByName("GenericModConfigMenu.Mod");
-                if (modType is null) return;
-                var instField = AccessTools.Field(modType, "instance") ?? AccessTools.Field(modType, "Instance");
-                var modInst = instField?.GetValue(null);
-                if (modInst is null) return;
-
-                var mgrProp = AccessTools.Property(modType, "ConfigManager") ?? (MemberInfo?)AccessTools.Field(modType, "ConfigManager");
-                object? mgr = mgrProp switch
-                {
-                    PropertyInfo pi => pi.GetValue(modInst),
-                    FieldInfo fi => fi.GetValue(modInst),
-                    _ => null
-                };
-                if (mgr is null) return;
-
-                var getAll = AccessTools.Method(mgr.GetType(), "GetAll");
-                if (getAll?.Invoke(mgr, null) is not System.Collections.IEnumerable configs) return;
-
+                if (GetConfigs() is not { } configs) return;
                 foreach (var cfg in configs)
                 {
                     if (cfg is null) continue;
-                    var cfgType = cfg.GetType();
-                    var manifest = AccessTools.Property(cfgType, "ModManifest")?.GetValue(cfg) as IManifest;
-                    if (manifest is null) continue;
-
-                    var pagesObj = AccessTools.Property(cfgType, "Pages")?.GetValue(cfg) as System.Collections.IDictionary;
-                    if (pagesObj is null) continue;
-
-                    var extracted = new List<OptionEntry>();
-                    int idx = 0;
-                    foreach (System.Collections.DictionaryEntry pageEntry in pagesObj)
+                    string id = cfg.GetType().Name;
+                    try
                     {
-                        var page = pageEntry.Value;
-                        if (page is null) continue;
-                        var pageType = page.GetType();
-                        var pageTitleFn = AccessTools.Property(pageType, "PageTitle")?.GetValue(page) as Func<string>;
-                        var pageId = pageEntry.Key?.ToString() ?? "";
-                        if (!string.IsNullOrWhiteSpace(pageId) || pageTitleFn is not null)
+                        if (Read(cfg, "ModManifest") is not IManifest manifest) continue;
+                        id = manifest.UniqueID;
+                        if (Read(cfg, "Pages") is not System.Collections.IDictionary pages) continue;
+                        var reset = BindAction(cfg, "Reset");
+                        var save = BindAction(cfg, "Save");
+                        if (reset is null || save is null) continue;
+
+                        var record = new ModConfigRecord(manifest, reset, save);
+                        foreach (System.Collections.DictionaryEntry entry in pages)
                         {
-                            var pt = pageTitleFn ?? (() => pageId);
-                            var titleVal = SafeCall(pt, pageId);
-                            if (!string.IsNullOrWhiteSpace(titleVal))
-                                extracted.Add(new OptionEntry { FieldId = $"page_{idx++}", Kind = "section", Name = () => titleVal });
+                            var page = entry.Value;
+                            if (page is null || Read(page, "Options") is not System.Collections.IEnumerable options) continue;
+                            string pageId = entry.Key?.ToString() ?? "";
+                            if (pageId.Length != 0)
+                                record.Options.Add(new OptionEntry
+                                {
+                                    FieldId = $"page_{pageId}", Kind = "section",
+                                    Name = Read(page, "PageTitle") as Func<string> ?? (() => pageId)
+                                });
+                            foreach (var option in options)
+                            {
+                                if (option is null) continue;
+                                try
+                                {
+                                    if (ImportOption(option) is { } item)
+                                        record.Options.Add(item);
+                                }
+                                catch (Exception ex) { ReportOnce($"{id}/{option.GetType().Name}", ex); }
+                            }
                         }
 
-                        if (AccessTools.Property(pageType, "Options")?.GetValue(page) is not System.Collections.IEnumerable opts)
-                            continue;
-
-                        foreach (var opt in opts)
-                        {
-                            if (opt is null) continue;
-                            var ot = opt.GetType();
-                            var tn = ot.Name;
-                            var fid = AccessTools.Property(ot, "FieldId")?.GetValue(opt) as string;
-                            var nameFn = AccessTools.Property(ot, "Name")?.GetValue(opt) as Func<string>;
-                            var tipFn = AccessTools.Property(ot, "Tooltip")?.GetValue(opt) as Func<string>;
-                            var fidClean = string.IsNullOrWhiteSpace(fid) ? $"ref_{idx++}" : fid;
-
-                            if (tn.Contains("SectionTitle"))
-                            {
-                                var textFn = AccessTools.Property(ot, "Text")?.GetValue(opt) as Func<string> ?? nameFn;
-                                if (textFn is not null)
-                                    extracted.Add(new OptionEntry { FieldId = fidClean, Kind = "section", Name = textFn, Tooltip = tipFn });
-                                continue;
-                            }
-                            if (tn.Contains("Paragraph"))
-                            {
-                                var textFn = AccessTools.Property(ot, "Text")?.GetValue(opt) as Func<string> ?? nameFn;
-                                if (textFn is not null)
-                                    extracted.Add(new OptionEntry { FieldId = fidClean, Kind = "paragraph", Name = textFn });
-                                continue;
-                            }
-                            if (tn.Contains("SimpleOption") || tn.Contains("NumberOption") || tn.Contains("TextOption") || tn.Contains("Keybind"))
-                            {
-                                var valType = ot.IsGenericType ? ot.GetGenericArguments()[0] : AccessTools.Property(ot, "Type")?.GetValue(opt) as Type;
-                                var getValProp = AccessTools.Property(ot, "Value") ?? AccessTools.Property(ot, "GetValue");
-                                var getMethod = AccessTools.Method(ot, "GetValue");
-                                var setMethod = AccessTools.Method(ot, "SetValue");
-                                if (valType is null || (getValProp is null && getMethod is null)) continue;
-
-                                Func<object?> getter = () =>
-                                {
-                                    if (getMethod is not null && getMethod.GetParameters().Length == 0)
-                                        return getMethod.Invoke(opt, null);
-                                    return getValProp?.GetValue(opt);
-                                };
-                                Action<object?> rawSetter = v =>
-                                {
-                                    if (setMethod is not null && setMethod.GetParameters().Length == 1)
-                                        setMethod.Invoke(opt, new[] { v });
-                                    else if (getValProp is not null && getValProp.CanWrite)
-                                        getValProp.SetValue(opt, v);
-                                };
-
-                                if (valType == typeof(bool))
-                                {
-                                    extracted.Add(new OptionEntry
-                                    {
-                                        FieldId = fidClean, Kind = "bool", Name = nameFn ?? (() => fidClean), Tooltip = tipFn,
-                                        Getter = getter,
-                                        Setter = el => rawSetter(el.ValueKind == JsonValueKind.True || (el.ValueKind == JsonValueKind.String && bool.TryParse(el.GetString(), out var b) && b))
-                                    });
-                                }
-                                else if (valType == typeof(int))
-                                {
-                                    double? min = ToNullableDouble(AccessTools.Property(ot, "Min")?.GetValue(opt));
-                                    double? max = ToNullableDouble(AccessTools.Property(ot, "Max")?.GetValue(opt));
-                                    double? interval = ToNullableDouble(AccessTools.Property(ot, "Interval")?.GetValue(opt));
-                                    extracted.Add(new OptionEntry
-                                    {
-                                        FieldId = fidClean, Kind = "int", Name = nameFn ?? (() => fidClean), Tooltip = tipFn,
-                                        Min = min, Max = max, Interval = interval, Getter = getter,
-                                        Setter = el => rawSetter(el.ValueKind == JsonValueKind.Number ? (int)Math.Round(el.GetDouble()) : int.Parse(el.GetString() ?? "0"))
-                                    });
-                                }
-                                else if (valType == typeof(float))
-                                {
-                                    double? min = ToNullableDouble(AccessTools.Property(ot, "Min")?.GetValue(opt));
-                                    double? max = ToNullableDouble(AccessTools.Property(ot, "Max")?.GetValue(opt));
-                                    double? interval = ToNullableDouble(AccessTools.Property(ot, "Interval")?.GetValue(opt));
-                                    extracted.Add(new OptionEntry
-                                    {
-                                        FieldId = fidClean, Kind = "float", Name = nameFn ?? (() => fidClean), Tooltip = tipFn,
-                                        Min = min, Max = max, Interval = interval, Getter = getter,
-                                        Setter = el => rawSetter(el.ValueKind == JsonValueKind.Number ? (float)el.GetDouble() : float.Parse(el.GetString() ?? "0"))
-                                    });
-                                }
-                                else if (valType == typeof(string))
-                                {
-                                    var allowed = AccessTools.Property(ot, "AllowedValues")?.GetValue(opt) as string[];
-                                    extracted.Add(new OptionEntry
-                                    {
-                                        FieldId = fidClean, Kind = "text", Name = nameFn ?? (() => fidClean), Tooltip = tipFn,
-                                        AllowedValues = allowed, Getter = getter,
-                                        Setter = el => rawSetter(el.GetString() ?? "")
-                                    });
-                                }
-                                else if (valType == typeof(SButton))
-                                {
-                                    extracted.Add(new OptionEntry
-                                    {
-                                        FieldId = fidClean, Kind = "keybind", Name = nameFn ?? (() => fidClean), Tooltip = tipFn,
-                                        Getter = () => getter()?.ToString() ?? "",
-                                        Setter = el => { if (Enum.TryParse<SButton>(el.GetString(), true, out var btn)) rawSetter(btn); }
-                                    });
-                                }
-                                else if (valType == typeof(KeybindList))
-                                {
-                                    extracted.Add(new OptionEntry
-                                    {
-                                        FieldId = fidClean, Kind = "keybind", Name = nameFn ?? (() => fidClean), Tooltip = tipFn,
-                                        Getter = () => getter()?.ToString() ?? "",
-                                        Setter = el => rawSetter(KeybindList.Parse(el.GetString() ?? ""))
-                                    });
-                                }
-                            }
-                        }
+                        // In sync mode the real registration is authoritative,
+                        // even if a Harmony mirror captured the same number of fields.
+                        // Field IDs, page metadata and native callbacks can differ.
+                        _native[id] = record;
                     }
-
-                    int newInteractive = extracted.Count(o => o.Kind is "bool" or "int" or "float" or "text" or "keybind");
-                    if (newInteractive == 0) continue;
-
-                    var resetMethod = AccessTools.Method(cfgType, "Reset");
-                    var saveMethod = AccessTools.Method(cfgType, "Save");
-                    lock (_lock)
-                    {
-                        bool shouldReplace = !_mods.TryGetValue(manifest.UniqueID, out var existing)
-                            || existing.Options.Count(o => o.Kind is "bool" or "int" or "float" or "text" or "keybind") < newInteractive;
-                        if (shouldReplace)
-                        {
-                            var rec = new ModConfigRecord(
-                                manifest,
-                                () => { try { resetMethod?.Invoke(cfg, null); } catch { } },
-                                () => { try { saveMethod?.Invoke(cfg, null); } catch { } }
-                            );
-                            rec.Options.AddRange(extracted);
-                            _mods[manifest.UniqueID] = rec;
-                        }
-                    }
+                    catch (Exception ex) { ReportOnce(id, ex); }
                 }
             }
-            catch { }
+            catch (Exception ex) { ReportOnce("ConfigManager", ex); }
+        }
+
+        private static Type? SimpleBase(Type? type)
+        {
+            while (type is not null && !(type.IsGenericType && type.Name == "SimpleModOption`1"))
+                type = type.BaseType;
+            return type;
+        }
+
+        private static OptionEntry? ImportOption(object option)
+        {
+            string? field = Read(option, "FieldId") as string;
+            if (string.IsNullOrWhiteSpace(field)) return null;
+            var name = Read(option, "Name") as Func<string> ?? Read(option, "Text") as Func<string> ?? (() => field);
+            var tip = Read(option, "Tooltip") as Func<string>;
+            var type = option.GetType();
+            if (type.Name is "SectionTitleModOption" or "SectionSubHeaderModOption" or "ParagraphModOption")
+                return new OptionEntry
+                {
+                    FieldId = field, Kind = type.Name == "ParagraphModOption" ? "paragraph" : "section",
+                    Name = name, Tooltip = tip
+                };
+
+            // NumericModOption<T> and ChoiceModOption<T> both derive from
+            // SimpleModOption<T>. Complex widgets are never fabricated as fields.
+            var simple = SimpleBase(type);
+            if (simple is null) return null;
+
+            var dataType = simple.GetGenericArguments()[0];
+            var choices = Read(option, "Choices") as string[];
+            var onOpen = BindAction(option, "BeforeMenuOpened");
+            var beforeSave = BindAction(option, "BeforeSave");
+            var afterSave = BindAction(option, "AfterSave");
+            if (onOpen is null || beforeSave is null || afterSave is null) return null;
+
+            OptionEntry? Bind<T>(string kind, Func<JsonElement, T> parse)
+            {
+                // GMCM's Value is an editor cache. Poll the backing mod's getter
+                // without disturbing a native menu's unsaved edits. Only the
+                // edited control may run BeforeSave; flushing all fields here
+                // would write stale values for unrelated settings.
+                if (simple.GetField("GetValue", Members)?.GetValue(option) is not Func<T> get
+                    || type.GetProperty("Value", Members)?.SetMethod is not { } method) return null;
+                var set = method.CreateDelegate<Action<T>>(option);
+                return new OptionEntry
+                {
+                    FieldId = field, Kind = kind, Name = name, Tooltip = tip,
+                    TitleOnly = Read(option, "IsTitleScreenOnly") is true,
+                    Min = ToNullableDouble(Read(option, "Minimum")),
+                    Max = ToNullableDouble(Read(option, "Maximum")),
+                    Interval = ToNullableDouble(Read(option, "Interval")),
+                    AllowedValues = choices,
+                    Getter = () => kind == "keybind" ? get()?.ToString() ?? "" : get(),
+                    Setter = element =>
+                    {
+                        T value = parse(element);
+                        if (choices is not null && value is string text && !choices.Contains(text))
+                            throw new ArgumentException("Invalid GMCM choice.");
+                        onOpen();
+                        set(value); // GMCM enforces ranges, intervals and OnFieldChanged.
+                        beforeSave(); // forwards the cached value to the mod's setValue callback.
+                    },
+                    AfterSave = afterSave
+                };
+            }
+
+            if (dataType == typeof(bool)) return Bind("bool", el => el.GetBoolean());
+            if (dataType == typeof(int)) return Bind("int", el => el.GetInt32());
+            if (dataType == typeof(float)) return Bind("float", el =>
+            {
+                float value = el.GetSingle();
+                return float.IsFinite(value) ? value : throw new ArgumentException("Expected a finite number.");
+            });
+            if (dataType == typeof(string)) return Bind("text", el => el.GetString() ?? "");
+            if (dataType == typeof(SButton)) return Bind("keybind", el => Enum.Parse<SButton>(el.GetString() ?? "", true));
+            if (dataType == typeof(KeybindList)) return Bind("keybind", el => KeybindList.Parse(el.GetString() ?? ""));
+            return null;
         }
 
         private static double? ToNullableDouble(object? v) => v switch
         {
             int i => i,
-            float f => f,
-            double d => d,
+            float f when float.IsFinite(f) => f,
+            double d when double.IsFinite(d) => d,
             _ => null
         };
 
         public object SnapshotAllMods()
         {
-            TrySyncFromStandaloneGmcm();
             lock (_lock)
             {
-                return _mods.Values
+                TrySyncFromStandaloneGmcm();
+                var menus = LocateMenu is null ? _mods.Values : _native.Values;
+                return menus
                     .OrderBy(m => m.Manifest.Name, StringComparer.OrdinalIgnoreCase)
                     .Select(m => new
                     {
@@ -2996,47 +3006,87 @@ namespace JunimoBox.Companion
                         name = m.Manifest.Name,
                         author = m.Manifest.Author,
                         version = m.Manifest.Version.ToString(),
-                        options = m.Options.Select(o => new
+                        titleScreenOnly = Context.IsWorldReady
+                            && m.Options.Any(o => o.TitleOnly && o.Setter is not null)
+                            && !m.Options.Any(o => !o.TitleOnly && o.Setter is not null),
+                        options = m.Options.Where(o => !o.TitleOnly || !Context.IsWorldReady).Select(o => new
                         {
                             fieldId = o.FieldId,
                             kind = o.Kind,
                             name = SafeCall(o.Name, o.FieldId),
                             tooltip = o.Tooltip is not null ? SafeCall(o.Tooltip, "") : "",
                             value = o.Getter is not null ? SafeObj(o.Getter) : null,
-                            min = o.Min,
-                            max = o.Max,
-                            interval = o.Interval,
+                            min = ToNullableDouble(o.Min),
+                            max = ToNullableDouble(o.Max),
+                            interval = ToNullableDouble(o.Interval),
                             allowedValues = o.AllowedValues
                         }).ToList()
                     }).ToList();
             }
         }
 
-        public string? EnqueueSetOption(string modId, string fieldId, JsonElement value)
+        private ModConfigRecord? CurrentRecord(string modId)
+        {
+            if (LocateMenu is null)
+                return _mods.TryGetValue(modId, out var rec) ? rec : null;
+            // Re-read the authoritative schema before writes. Never fall back to
+            // mirror callbacks for a mod that was removed or re-registered.
+            TrySyncFromStandaloneGmcm();
+            if (_menuType?.GetProperty("ActiveConfigMenu", Statics)?.GetValue(null)?.GetType().Name == "SpecificModConfigMenu")
+                throw new InvalidOperationException("Close the in-game GMCM editor before changing its settings.");
+            return _native.TryGetValue(modId, out var live) ? live : null;
+        }
+
+        internal string? SetOption(string modId, string fieldId, JsonElement value)
         {
             ModConfigRecord? rec;
             OptionEntry? opt;
             lock (_lock)
             {
-                if (!_mods.TryGetValue(modId, out rec)) return "Mod not registered";
-                opt = rec.Options.FirstOrDefault(o => o.FieldId == fieldId);
-                if (opt?.Setter is null) return "Option not editable";
+                rec = CurrentRecord(modId);
+                if (rec is null) return "Mod not registered";
+                var matches = rec.Options.Where(o => o.FieldId == fieldId && o.Setter is not null).Take(2).ToArray();
+                if (matches.Length != 1) return "Option not editable or ambiguous";
+                opt = matches[0];
+                if (opt.TitleOnly && Context.IsWorldReady) return "Title screen only";
             }
-            var cloned = value.Clone();
-            _mainThreadQueue.Enqueue(() => { opt.Setter(cloned); rec.Save(); });
+            opt.Setter!(value);
+            rec.Save();
+            opt.AfterSave?.Invoke();
             return null;
         }
 
-        public string? EnqueueResetMod(string modId)
+        internal string? ResetMod(string modId)
         {
             ModConfigRecord? rec;
-            lock (_lock) { if (!_mods.TryGetValue(modId, out rec)) return "Mod not registered"; }
-            _mainThreadQueue.Enqueue(() => { rec.Reset(); rec.Save(); });
+            lock (_lock)
+            {
+                rec = CurrentRecord(modId);
+                if (rec is null) return "Mod not registered";
+                if (Context.IsWorldReady && rec.Options.Any(o => o.TitleOnly && o.Setter is not null))
+                    return "Title screen only";
+            }
+            // The next snapshot reads through the backing getters, not the old
+            // menu cache. Never flush the old options over the newly reset model.
+            rec.Reset();
+            rec.Save();
             return null;
         }
 
         private static string SafeCall(Func<string> f, string fallback) { try { return f() ?? fallback; } catch { return fallback; } }
-        private static object? SafeObj(Func<object?> f) { try { return f(); } catch { return null; } }
+        private static object? SafeObj(Func<object?> f)
+        {
+            try
+            {
+                return f() switch
+                {
+                    float number when !float.IsFinite(number) => null,
+                    double number when !double.IsFinite(number) => null,
+                    var value => value
+                };
+            }
+            catch { return null; }
+        }
     }
 
     internal sealed class LivePhotoStartDto

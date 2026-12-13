@@ -4,6 +4,14 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
+RELEASE_COMPANION_DLL=""
+if [ "${JUNIMO_REQUIRE_FRESH_COMPANION:-0}" = "1" ]; then
+  : "${JUNIMO_COMPANION_ARTIFACT_DIR:?Missing source-built Companion artifact directory}"
+  : "${JUNIMO_COMPANION_EXPECTED_COMMIT:?Missing Companion source commit}"
+  python3 scripts/release_companion.py verify "$JUNIMO_COMPANION_ARTIFACT_DIR" "$JUNIMO_COMPANION_EXPECTED_COMMIT"
+  RELEASE_COMPANION_DLL="$JUNIMO_COMPANION_ARTIFACT_DIR/JunimoBox.Companion.dll"
+fi
+
 APP_NAME="JunimoBOX"
 BIN_NAME="junimobox"
 DIST_DIR="$ROOT_DIR/dist"
@@ -79,9 +87,9 @@ DOTNET_BIN="$(command -v dotnet || true)"
 if [ -z "$DOTNET_BIN" ] && [ -x "/opt/homebrew/bin/dotnet" ]; then DOTNET_BIN="/opt/homebrew/bin/dotnet"; fi
 if [ -z "$DOTNET_BIN" ] && [ -x "/usr/local/share/dotnet/dotnet" ]; then DOTNET_BIN="/usr/local/share/dotnet/dotnet"; fi
 
-COMPANION_DLL_SRC=""
-if [ -n "$DOTNET_BIN" ] && [ -f "companion_mod/JunimoBox.Companion.csproj" ]; then
-  GAME_PATH_ARG=""
+COMPANION_DLL_SRC="$RELEASE_COMPANION_DLL"
+GAME_PATH_ARG="" # Also used by DebugMode below, including strict release mode.
+if [ -z "$COMPANION_DLL_SRC" ] && [ -n "$DOTNET_BIN" ] && [ -f "companion_mod/JunimoBox.Companion.csproj" ]; then
   for candidate_game in     "${STARDEW_GAME_PATH:-}"     "$HOME/Library/Application Support/Steam/steamapps/common/Stardew Valley/Contents/MacOS"     "/Applications/Stardew Valley.app/Contents/MacOS" \
     /Volumes/*/SteamLibrary/steamapps/common/"Stardew Valley"/Contents/MacOS \
     /Volumes/*/Steam/steamapps/common/"Stardew Valley"/Contents/MacOS; do

@@ -14,6 +14,8 @@ pub struct ModProfilerData {
     /// Recent Debug Mode / Profiler diagnostic lines for technical reports
     pub debug_notes: Vec<String>,
     pub profiler_detected: bool,
+    /// Files staged for the last successful launch, not proof SMAPI loaded the mod.
+    pub debug_mode_injected: bool,
     /// Fallback wall-clock milliseconds attributed via SMAPI [HH:MM:SS] log timestamps
     pub smapi_wall_ms: HashMap<String, f64>,
     last_log_secs: Option<f64>,
@@ -128,35 +130,92 @@ impl ModProfilerData {
 
 }
 
-/// Injects or removes the bundled MIT `SinZ.Profiler` mod in the active isolated Mods directory.
+/// Profiler's SMAPI timestamp fallback still works without the optional DLL.
 pub fn ensure_profiler_injected(isolated_mods_dir: &Path, enabled: bool) -> Result<(), String> {
-    ensure_embedded_mod(isolated_mods_dir, "Profiler", "JunimoBoxProfiler", "Profiler.dll", enabled)
-}
-
-/// Injects or removes the bundled MIT `Pathoschild.DebugMode` mod in the active isolated Mods directory.
-pub fn ensure_debug_mode_injected(isolated_mods_dir: &Path, enabled: bool) -> Result<(), String> {
-    ensure_embedded_mod(isolated_mods_dir, "DebugMode", "JunimoBoxDebugMode", "DebugMode.dll", enabled)
-}
-
-fn ensure_embedded_mod(
-    isolated_mods_dir: &Path,
-    resource_subdir: &str,
-    target_folder: &str,
-    expected_dll: &str,
-    enabled: bool,
-) -> Result<(), String> {
-    let dest = isolated_mods_dir.join(target_folder);
+    let dest = isolated_mods_dir.join("JunimoBoxProfiler");
     if !enabled {
-        if dest.exists() {
-            let _ = fs::remove_dir_all(&dest);
-        }
-        return Ok(());
+        return remove_embedded_mod(&dest);
     }
-    let Some(src) = locate_embedded_mod_dir(resource_subdir, expected_dll) else {
-        return Ok(());
-    };
-    crate::util::copy_dir_recursive(&src, &dest)?;
+    if let Some(src) = locate_embedded_mod_dir("Profiler", "Profiler.dll") {
+        crate::util::copy_dir_recursive(&src, &dest)?;
+    }
     Ok(())
+}
+
+fn remove_embedded_mod(dest: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(dest) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("{}: {err}", dest.display())),
+    }
+}
+
+pub fn debug_mode_available() -> bool {
+    locate_embedded_mod_dir("DebugMode", "DebugMode.dll").is_some()
+}
+
+pub fn debug_mode_unavailable_message() -> String {
+    crate::i18n::localize_str("缺少 DebugMode.dll 或 manifest.json，无法启用调试模式。").into_owned()
+}
+
+/// An opt-in Debug Mode has no fallback: never report a missing bundle as installed.
+pub fn ensure_debug_mode_injected(isolated_mods_dir: &Path, enabled: bool) -> Result<(), String> {
+    ensure_debug_mode_from(isolated_mods_dir, enabled, || {
+        locate_embedded_mod_dir("DebugMode", "DebugMode.dll")
+    })
+}
+
+fn ensure_debug_mode_from(
+    isolated_mods_dir: &Path,
+    enabled: bool,
+    locate: impl FnOnce() -> Option<PathBuf>,
+) -> Result<(), String> {
+    let dest = isolated_mods_dir.join("JunimoBoxDebugMode");
+    if !enabled {
+        return remove_embedded_mod(&dest);
+    }
+    let src = locate().ok_or_else(debug_mode_unavailable_message)?;
+    crate::mods::install_folder_as(&src, isolated_mods_dir, "JunimoBoxDebugMode", false, |staged| {
+        // Never count a DLL left by a previous launch as part of the new bundle.
+        if !embedded_files_present(staged, "DebugMode.dll") {
+            return Err(debug_mode_unavailable_message());
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// On an unexpected setup failure, keep a prior injection (including player
+/// settings) outside Mods. This is not the explicit "disable and remove" path.
+pub fn preserve_stale_debug_mode(mods: &Path) -> Result<Option<PathBuf>, String> {
+    let old = mods.join("JunimoBoxDebugMode");
+    match fs::symlink_metadata(&old) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("{}: {err}", old.display())),
+        Ok(meta) if !meta.is_dir() || crate::util::is_symlink_or_reparse_point(&meta) => {
+            return Err(format!("{}: expected a regular directory", old.display()));
+        }
+        Ok(_) => {}
+    }
+    let backup = mods.with_file_name(format!(
+        "DebugMode-backup-{}-{}-{}",
+        crate::util::now_unix_secs(), std::process::id(), crate::util::next_unique_seq()
+    ));
+    fs::create_dir(&backup).map_err(|err| format!("{}: {err}", backup.display()))?;
+    let saved = backup.join("JunimoBoxDebugMode");
+    if let Err(err) = fs::rename(&old, &saved) {
+        let _ = fs::remove_dir(backup);
+        return Err(format!("{}: {err}", old.display()));
+    }
+    Ok(Some(saved))
+}
+
+fn embedded_files_present(dir: &Path, dll: &str) -> bool {
+    ["manifest.json", dll].iter().all(|name| {
+        fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| {
+            meta.is_file() && meta.len() > 0 && !crate::util::is_symlink_or_reparse_point(&meta)
+        })
+    })
 }
 
 fn locate_embedded_mod_dir(resource_subdir: &str, expected_dll: &str) -> Option<PathBuf> {
@@ -173,7 +232,7 @@ fn locate_embedded_mod_dir(resource_subdir: &str, expected_dll: &str) -> Option<
     }
     candidates
         .into_iter()
-        .find(|p| p.join("manifest.json").is_file() && p.join(expected_dll).is_file())
+        .find(|p| embedded_files_present(p, expected_dll))
 }
 
 fn parse_hms_seconds(hms: &str) -> Option<f64> {
@@ -241,4 +300,104 @@ fn quick_dir_bytes(dir: &Path, depth: u8) -> u64 {
         }
     }
     sum
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::{unique_temp_path, TempPathGuard};
+
+    fn fixture() -> TempPathGuard {
+        let root = TempPathGuard::new(unique_temp_path("junimobox_debug_mode", ""));
+        fs::create_dir(root.path()).unwrap();
+        root
+    }
+
+    #[test]
+    fn missing_debug_mode_bundle_is_not_a_successful_injection() {
+        let root = fixture();
+        let err = ensure_debug_mode_from(root.path(), true, || None).unwrap_err();
+        assert!(err.contains("DebugMode.dll") && err.contains("manifest.json"));
+        assert!(!root.path().join("JunimoBoxDebugMode").exists());
+    }
+
+    #[test]
+    fn debug_mode_requires_both_files_and_checks_the_copy() {
+        let root = fixture();
+        let src = root.path().join("DebugMode");
+        fs::create_dir(&src).unwrap();
+        fs::write(src.join("manifest.json"), b"{}").unwrap();
+        assert!(!embedded_files_present(&src, "DebugMode.dll"));
+        // Simulate a DLL disappearing between discovery and copy.
+        assert!(ensure_debug_mode_from(root.path(), true, || Some(src.clone())).is_err());
+        fs::write(src.join("DebugMode.dll"), b"").unwrap();
+        assert!(!embedded_files_present(&src, "DebugMode.dll"));
+        fs::write(src.join("DebugMode.dll"), b"fixture").unwrap();
+        assert!(embedded_files_present(&src, "DebugMode.dll"));
+        ensure_debug_mode_from(root.path(), true, || Some(src.clone())).unwrap();
+        let dest = root.path().join("JunimoBoxDebugMode");
+        assert_eq!(fs::read(dest.join("DebugMode.dll")).unwrap(), b"fixture");
+        assert_eq!(fs::read(dest.join("manifest.json")).unwrap(), b"{}");
+        fs::remove_file(src.join("manifest.json")).unwrap();
+        assert!(!embedded_files_present(&src, "DebugMode.dll"));
+    }
+
+    #[test]
+    fn stale_debug_mode_files_never_satisfy_a_new_bundle() {
+        let root = fixture();
+        let src = root.path().join("DebugMode");
+        let dest = root.path().join("JunimoBoxDebugMode");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(src.join("manifest.json"), b"new").unwrap();
+        fs::write(dest.join("manifest.json"), b"old").unwrap();
+        fs::write(dest.join("DebugMode.dll"), b"old DLL").unwrap();
+        fs::write(dest.join("config.json"), b"custom").unwrap();
+        let result = ensure_debug_mode_from(root.path(), true, || Some(src.clone()));
+        assert!(result.unwrap_err().contains("DebugMode.dll"));
+        assert_eq!(fs::read(dest.join("manifest.json")).unwrap(), b"old");
+        assert_eq!(fs::read(dest.join("DebugMode.dll")).unwrap(), b"old DLL");
+        fs::write(src.join("DebugMode.dll"), b"new DLL").unwrap();
+        ensure_debug_mode_from(root.path(), true, || Some(src)).unwrap();
+        assert_eq!(fs::read(dest.join("DebugMode.dll")).unwrap(), b"new DLL");
+        assert_eq!(fs::read(dest.join("config.json")).unwrap(), b"custom");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn fallback_preserves_stale_injection_and_config_outside_mods() {
+        let root = fixture();
+        let mods = root.path().join("Mods");
+        let dest = mods.join("JunimoBoxDebugMode");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("DebugMode.dll"), b"old DLL").unwrap();
+        fs::write(dest.join("config.json"), b"custom").unwrap();
+        let saved = preserve_stale_debug_mode(&mods).unwrap().unwrap();
+        assert!(!dest.exists() && !saved.starts_with(&mods));
+        assert_eq!(fs::read(saved.join("config.json")).unwrap(), b"custom");
+        assert_eq!(fs::read(saved.join("DebugMode.dll")).unwrap(), b"old DLL");
+        assert_eq!(preserve_stale_debug_mode(&mods).unwrap(), None);
+    }
+
+    #[test]
+    fn debug_mode_disable_cleans_stale_files_without_a_bundle_and_is_idempotent() {
+        let root = fixture();
+        let dest = root.path().join("JunimoBoxDebugMode");
+        fs::create_dir(&dest).unwrap();
+        fs::write(dest.join("DebugMode.dll"), b"stale").unwrap();
+        ensure_debug_mode_injected(root.path(), false).unwrap();
+        assert!(!dest.exists());
+        ensure_debug_mode_injected(root.path(), false).unwrap();
+    }
+
+    #[test]
+    fn debug_mode_copy_and_cleanup_errors_are_not_hidden() {
+        let root = fixture();
+        let dest = root.path().join("JunimoBoxDebugMode");
+        fs::write(&dest, b"keep").unwrap();
+        assert!(ensure_debug_mode_from(root.path(), true, || Some(root.path().into())).is_err());
+        assert!(preserve_stale_debug_mode(root.path()).is_err());
+        assert!(ensure_debug_mode_injected(root.path(), false).is_err());
+        assert_eq!(fs::read(dest).unwrap(), b"keep");
+    }
 }

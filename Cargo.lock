@@ -1515,6 +1515,7 @@ dependencies = [
  "rfd",
  "ring",
  "same-file",
+ "semver",
  "serde",
  "serde_json",
  "ureq",

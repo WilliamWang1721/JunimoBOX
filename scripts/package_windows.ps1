@@ -1,5 +1,15 @@
 $ErrorActionPreference = "Stop"
 
+$ReleaseCompanionDll = $null
+if ($env:JUNIMO_REQUIRE_FRESH_COMPANION -eq "1") {
+    if (!$env:JUNIMO_COMPANION_ARTIFACT_DIR -or !$env:JUNIMO_COMPANION_EXPECTED_COMMIT) {
+        throw "Missing source-built Companion artifact directory or source commit."
+    }
+    & python (Join-Path $PSScriptRoot "release_companion.py") verify $env:JUNIMO_COMPANION_ARTIFACT_DIR $env:JUNIMO_COMPANION_EXPECTED_COMMIT
+    if ($LASTEXITCODE -ne 0) { throw "Source-built Companion artifact verification failed." }
+    $ReleaseCompanionDll = Join-Path $env:JUNIMO_COMPANION_ARTIFACT_DIR "JunimoBox.Companion.dll"
+}
+
 Write-Host "Building JunimoBOX Single-File Executable for Windows (opt-level=3, thin LTO, PE hardened)..." -ForegroundColor Green
 cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
@@ -22,7 +32,9 @@ foreach ($File in @("JunimoBox.Companion.csproj", "ModEntry.cs", "IGenericModCon
 Copy-Item (Join-Path $CompSource "manifest.json") $CompStage -Force
 Copy-Item (Join-Path $CompSource "THIRD_PARTY_NOTICES.md") $CompStage -Force
 $CompCandidates = @()
-if (Get-Command dotnet -ErrorAction SilentlyContinue) {
+if ($ReleaseCompanionDll) {
+    $CompCandidates += $ReleaseCompanionDll
+} elseif (Get-Command dotnet -ErrorAction SilentlyContinue) {
     $CompArgs = @("build", (Join-Path $CompSource "JunimoBox.Companion.csproj"), "-c", "Release")
     if ($env:STARDEW_GAME_PATH) { $CompArgs += "-p:GamePath=$env:STARDEW_GAME_PATH" }
     & dotnet @CompArgs
@@ -30,7 +42,7 @@ if (Get-Command dotnet -ErrorAction SilentlyContinue) {
         $CompCandidates += (Join-Path $CompSource "bin\Release\net6.0\JunimoBox.Companion.dll")
     }
 }
-$CompCandidates += (Join-Path $CompSource "prebuilt\JunimoBox.Companion.dll")
+if (!$ReleaseCompanionDll) { $CompCandidates += (Join-Path $CompSource "prebuilt\JunimoBox.Companion.dll") }
 $CompBundled = $false
 if (Get-Command python -ErrorAction SilentlyContinue) {
     foreach ($Candidate in $CompCandidates) {
@@ -44,7 +56,7 @@ if (Get-Command python -ErrorAction SilentlyContinue) {
     }
 }
 if (!$CompBundled) {
-    if ($env:REQUIRE_COMPANION -eq "1") { throw "Required compatible Companion DLL not found." }
+    if ($ReleaseCompanionDll -or $env:REQUIRE_COMPANION -eq "1") { throw "Required compatible Companion DLL not found." }
     Write-Warning "Companion source included, but no compatible DLL (bundled file was rejected or unavailable)."
 }
 

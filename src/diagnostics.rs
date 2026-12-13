@@ -18,7 +18,6 @@ pub fn export_full_error_report(
     alerts: &[SmartAlert],
     logs: &[LogLine],
     profiler: &ModProfilerData,
-    debug_mode_enabled: bool,
 ) -> Result<PathBuf, String> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -109,7 +108,8 @@ pub fn export_full_error_report(
     }
 
     md.push_str("## 6. Debug Mode 与终端技术摘要\n");
-    md.push_str(&format!("- 内置 Debug Mode: `{}`\n", if debug_mode_enabled { "已开启" } else { "关闭" }));
+    md.push_str(&format!("- 内置 Debug Mode（本次启动）: `{}`\n",
+        if profiler.debug_mode_injected { "已注入，加载结果请查看 SMAPI 日志" } else { "未注入" }));
     if !profiler.debug_notes.is_empty() {
         for note in profiler.debug_notes.iter().take(25) {
             md.push_str(&format!("- `{note}`\n"));

@@ -1,8 +1,11 @@
 use crate::fomod::{
-    detect_fomod_root, execute_fomod_install, parse_fomod_file, FomodGroupChoice,
+    execute_fomod_install, parse_fomod_file, FomodGroupChoice,
     FomodPluginChoice, FomodStepChoice, FomodWizardState,
 };
-use crate::mods::{extract_archive_to_dir, install_archive, install_folder, ModEntry};
+use crate::mods::{
+    extract_archive_to_dir, install_archive_or_prepare_fomod, install_managed_folders,
+    ArchiveInstallOutcome, InstallPolicy, ModEntry,
+};
 use crate::nexus::{fetch_official_nexus_download_url, nexus_mod_file_download_page, NxmLink};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -210,6 +213,13 @@ pub struct CollectionModSpec {
     pub fomod_choices: Option<Vec<FomodStepChoice>>,
     #[serde(default)]
     pub instructions: Option<String>,
+}
+
+impl CollectionModSpec {
+    pub fn install_policy(&self, keep_old_version: bool) -> InstallPolicy {
+        // A collection can install several distinct files from the same Nexus project.
+        InstallPolicy::new(self.source.nexus_ids().map(|(id, _)| id), keep_old_version)
+    }
 }
 
 fn default_domain() -> String {
@@ -1244,6 +1254,7 @@ pub enum CollectionWorkerEvent {
         content_root: PathBuf,
         fomod_xml: PathBuf,
         fallback_name: String,
+        policy: InstallPolicy,
         preset_choices: Option<Vec<FomodStepChoice>>,
         cached_archive: Option<PathBuf>,
     },
@@ -1283,6 +1294,7 @@ pub fn spawn_premium_batch_install(
     session: CollectionSession,
     api_key: String,
     library_dir: PathBuf,
+    keep_old_version: bool,
     cancel: Arc<AtomicBool>,
 ) -> Receiver<CollectionWorkerEvent> {
     let (tx, rx) = mpsc::channel();
@@ -1320,7 +1332,9 @@ pub fn spawn_premium_batch_install(
                         label: format!("正在安装合集内置组件「{}」…", item.spec.name),
                         ratio: 0.4,
                     });
-                    match install_bundled_item(bundled_root.as_deref(), bundled_path, &library_dir) {
+                    match install_bundled_item(
+                        bundled_root.as_deref(), bundled_path, &library_dir, &item.spec, keep_old_version,
+                    ) {
                         Ok(dirs) => {
                             let _ = tx.send(CollectionWorkerEvent::ItemInstalled {
                                 session_id: session_id.clone(),
@@ -1339,15 +1353,15 @@ pub fn spawn_premium_batch_install(
                     }
                     continue;
                 }
-                ModSourceSpec::Direct { url, md5, .. } => {
+                ModSourceSpec::Direct { url, .. } => {
                     process_download_and_install_item(
                         &session_id,
                         idx,
                         &item.spec,
                         url,
-                        md5.as_deref(),
                         item.cached_archive.as_deref(),
                         &library_dir,
+                        keep_old_version,
                         &tx,
                         true,
                     );
@@ -1355,7 +1369,6 @@ pub fn spawn_premium_batch_install(
                 ModSourceSpec::Nexus {
                     mod_id,
                     file_id,
-                    md5,
                     ..
                 } => {
                     let _ = tx.send(CollectionWorkerEvent::ItemProgress {
@@ -1378,9 +1391,9 @@ pub fn spawn_premium_batch_install(
                                 idx,
                                 &item.spec,
                                 &cdn_url,
-                                md5.as_deref(),
                                 item.cached_archive.as_deref(),
                                 &library_dir,
+                                keep_old_version,
                                 &tx,
                                 true,
                             );
@@ -1413,6 +1426,7 @@ pub fn spawn_free_nxm_takeover(
     link: NxmLink,
     api_key: String,
     library_dir: PathBuf,
+    keep_old_version: bool,
 ) -> Receiver<CollectionWorkerEvent> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -1436,9 +1450,9 @@ pub fn spawn_free_nxm_takeover(
                     item_index,
                     &spec,
                     &cdn_url,
-                    spec.source.expected_md5(),
                     None,
                     &library_dir,
+                    keep_old_version,
                     &tx,
                     false,
                 );
@@ -1466,6 +1480,7 @@ pub fn spawn_single_direct_install(
     spec: CollectionModSpec,
     url: String,
     library_dir: PathBuf,
+    keep_old_version: bool,
 ) -> Receiver<CollectionWorkerEvent> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -1474,9 +1489,9 @@ pub fn spawn_single_direct_install(
             item_index,
             &spec,
             &url,
-            spec.source.expected_md5(),
             None,
             &library_dir,
+            keep_old_version,
             &tx,
             false,
         );
@@ -1494,12 +1509,13 @@ fn process_download_and_install_item(
     item_index: usize,
     spec: &CollectionModSpec,
     cdn_url: &str,
-    expected_md5: Option<&str>,
     existing_cache: Option<&Path>,
     library_dir: &Path,
+    keep_old_version: bool,
     tx: &Sender<CollectionWorkerEvent>,
     auto_fomod_default_if_no_preset: bool,
 ) {
+    let expected_md5 = spec.source.expected_md5();
     let cache_path = if let Some(p) = existing_cache.filter(|p| p.is_file()) {
         p.to_path_buf()
     } else {
@@ -1572,8 +1588,8 @@ fn process_download_and_install_item(
         item_index,
         spec,
         &cache_path,
-        expected_md5,
         library_dir,
+        keep_old_version,
         tx,
         auto_fomod_default_if_no_preset,
     );
@@ -1585,12 +1601,12 @@ pub fn install_cached_archive_for_item(
     item_index: usize,
     spec: &CollectionModSpec,
     archive_path: &Path,
-    expected_md5: Option<&str>,
     library_dir: &Path,
+    keep_old_version: bool,
     tx: &Sender<CollectionWorkerEvent>,
     auto_fomod_default_if_no_preset: bool,
 ) {
-    if let Some(exp) = expected_md5.filter(|s| !s.trim().is_empty()) {
+    if let Some(exp) = spec.source.expected_md5().filter(|s| !s.trim().is_empty()) {
         let _ = tx.send(CollectionWorkerEvent::ItemProgress {
             session_id: session_id.to_string(),
             item_index,
@@ -1625,106 +1641,71 @@ pub fn install_cached_archive_for_item(
         ratio: 0.90,
     });
 
-    let tmp_dir = crate::util::unique_temp_path("junimobox_col_mod", "");
-    let mut tmp_guard = crate::util::TempPathGuard::new(tmp_dir.clone());
-    if let Err(e) = extract_archive_to_dir(archive_path, &tmp_dir) {
-        let _ = tx.send(CollectionWorkerEvent::ItemFailed {
+    let policy = spec.install_policy(keep_old_version);
+    let result = match install_archive_or_prepare_fomod(archive_path, library_dir, policy) {
+        Ok(ArchiveInstallOutcome::Installed(dirs)) => Ok(dirs),
+        Ok(ArchiveInstallOutcome::NeedsFomod {
+            temp_extract_dir, content_root, fomod_xml, ..
+        }) => {
+            let mut guard = crate::util::TempPathGuard::new(temp_extract_dir.clone());
+            if spec.fomod_choices.is_none() && !auto_fomod_default_if_no_preset {
+                if tx.send(CollectionWorkerEvent::ItemNeedsFomodWizard {
+                    session_id: session_id.to_string(),
+                    item_index,
+                    temp_extract_dir,
+                    content_root,
+                    fomod_xml,
+                    fallback_name: spec.name.clone(),
+                    policy,
+                    preset_choices: None,
+                    cached_archive: Some(archive_path.to_path_buf()),
+                }).is_ok() {
+                    guard.disarm();
+                }
+                return;
+            }
+            // A failed FOMOD install (including a failed backup) must not fall
+            // through to a second attempt installing the raw, unselected package.
+            install_collection_fomod(spec, &content_root, &fomod_xml, library_dir, policy)
+        }
+        Err(e) => Err(e),
+    };
+    let event = match result {
+        Ok(installed_dirs) => CollectionWorkerEvent::ItemInstalled {
             session_id: session_id.to_string(),
             item_index,
-            error: e,
-        });
-        return;
-    }
+            installed_dirs,
+            cached_archive: Some(archive_path.to_path_buf()),
+        },
+        Err(error) => CollectionWorkerEvent::ItemFailed {
+            session_id: session_id.to_string(),
+            item_index,
+            error,
+        },
+    };
+    let _ = tx.send(event);
+}
 
-    if let Some((content_root, fomod_xml)) = detect_fomod_root(&tmp_dir) {
-        // FOMOD detected!
-        if let Some(presets) = &spec.fomod_choices {
-            match parse_fomod_file(&fomod_xml) {
-                Ok(cfg) => {
-                    let mut state = FomodWizardState::new(cfg);
-                    state.apply_collection_choices(presets);
-                    match execute_fomod_install(&content_root, &state, library_dir, &spec.name) {
-                        Ok(dirs) => {
-                            let _ = tx.send(CollectionWorkerEvent::ItemInstalled {
-                                session_id: session_id.to_string(),
-                                item_index,
-                                installed_dirs: dirs,
-                                cached_archive: Some(archive_path.to_path_buf()),
-                            });
-                            return;
-                        }
-                        Err(e) => {
-                            let _ = tx.send(CollectionWorkerEvent::ItemFailed {
-                                session_id: session_id.to_string(),
-                                item_index,
-                                error: e,
-                            });
-                            return;
-                        }
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(CollectionWorkerEvent::ItemFailed {
-                        session_id: session_id.to_string(),
-                        item_index,
-                        error: e,
-                    });
-                    return;
-                }
-            }
-        } else if auto_fomod_default_if_no_preset {
-            if let Ok(cfg) = parse_fomod_file(&fomod_xml) {
-                let state = FomodWizardState::new(cfg);
-                if let Ok(dirs) = execute_fomod_install(&content_root, &state, library_dir, &spec.name) {
-                    let _ = tx.send(CollectionWorkerEvent::ItemInstalled {
-                        session_id: session_id.to_string(),
-                        item_index,
-                        installed_dirs: dirs,
-                        cached_archive: Some(archive_path.to_path_buf()),
-                    });
-                    return;
-                }
-            }
-        } else {
-            tmp_guard.disarm();
-            let _ = tx.send(CollectionWorkerEvent::ItemNeedsFomodWizard {
-                session_id: session_id.to_string(),
-                item_index,
-                temp_extract_dir: tmp_dir,
-                content_root,
-                fomod_xml,
-                fallback_name: spec.name.clone(),
-                preset_choices: spec.fomod_choices.clone(),
-                cached_archive: Some(archive_path.to_path_buf()),
-            });
-            return;
-        }
+fn install_collection_fomod(
+    spec: &CollectionModSpec,
+    content_root: &Path,
+    fomod_xml: &Path,
+    library_dir: &Path,
+    policy: InstallPolicy,
+) -> Result<Vec<String>, String> {
+    let mut state = FomodWizardState::new(parse_fomod_file(fomod_xml)?);
+    if let Some(presets) = &spec.fomod_choices {
+        state.apply_collection_choices(presets);
     }
-
-    drop(tmp_guard);
-    match install_archive(archive_path, library_dir) {
-        Ok(dir_name) => {
-            let _ = tx.send(CollectionWorkerEvent::ItemInstalled {
-                session_id: session_id.to_string(),
-                item_index,
-                installed_dirs: vec![dir_name],
-                cached_archive: Some(archive_path.to_path_buf()),
-            });
-        }
-        Err(e) => {
-            let _ = tx.send(CollectionWorkerEvent::ItemFailed {
-                session_id: session_id.to_string(),
-                item_index,
-                error: e,
-            });
-        }
-    }
+    execute_fomod_install(content_root, &state, library_dir, &spec.name, policy)
 }
 
 fn install_bundled_item(
     bundled_root: Option<&Path>,
     bundled_path: &str,
     library_dir: &Path,
+    spec: &CollectionModSpec,
+    keep_old_version: bool,
 ) -> Result<Vec<String>, String> {
     let root = bundled_root.ok_or_else(|| "缺少合集内置 bundled 目录".to_string())?;
     let clean_rel = bundled_path.replace('\\', "/");
@@ -1752,12 +1733,19 @@ fn install_bundled_item(
     if !canon_src.starts_with(&canon_root) {
         return Err(format!("非法合集内置路径（符号链接越界）: {bundled_path}"));
     }
+    let policy = spec.install_policy(keep_old_version);
     if canon_src.is_dir() {
-        let dir = install_folder(&canon_src, library_dir)?;
-        Ok(vec![dir])
-    } else {
-        let dir = install_archive(&canon_src, library_dir)?;
-        Ok(vec![dir])
+        let name = canon_src.file_name().and_then(|n| n.to_str()).ok_or("无法识别文件夹名称")?;
+        return install_managed_folders(&[(&canon_src, name)], library_dir, policy);
+    }
+    match install_archive_or_prepare_fomod(&canon_src, library_dir, policy)? {
+        ArchiveInstallOutcome::Installed(dirs) => Ok(dirs),
+        ArchiveInstallOutcome::NeedsFomod {
+            temp_extract_dir, content_root, fomod_xml, ..
+        } => {
+            let _guard = crate::util::TempPathGuard::new(temp_extract_dir);
+            install_collection_fomod(spec, &content_root, &fomod_xml, library_dir, policy)
+        }
     }
 }
 
@@ -2098,6 +2086,196 @@ mod tests {
         );
     }
 
+    fn test_spec() -> CollectionModSpec {
+        serde_json::from_str(r#"{
+            "index": 0, "name": "Example", "source": {"kind":"Nexus", "mod_id":42, "file_id":1}
+        }"#).unwrap()
+    }
+
+    fn package(path: &Path, files: &[(&str, &str)]) {
+        let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+        for (name, body) in files {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn collection_archive_tracks_manifest_and_rejects_wrong_nexus_project() {
+        let base = crate::util::unique_temp_path("junimobox_collection_managed", "");
+        let _guard = crate::util::TempPathGuard::new(base.clone());
+        let lib = base.join("library");
+        let old = lib.join("Renamed");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("manifest.json"), r#"{"UniqueID":"example.Mod","UpdateKeys":["Nexus:42"]}"#).unwrap();
+        fs::write(old.join("config.json"), "user").unwrap();
+        fs::write(old.join("obsolete.dll"), "old").unwrap();
+        let zip = base.join("nexus_42_1.zip");
+        package(&zip, &[("Changed/manifest.json", r#"{"UniqueID":"example.Mod","Version":"2.0"}"#)]);
+        let install = |spec: &CollectionModSpec| {
+            let (tx, rx) = mpsc::channel();
+            install_cached_archive_for_item("test", 0, spec, &zip, &lib, false, &tx, false);
+            rx.try_iter().last().unwrap()
+        };
+        let mut other = test_spec();
+        if let ModSourceSpec::Nexus { mod_id, .. } = &mut other.source {
+            *mod_id = 99;
+        }
+        assert!(matches!(install(&other), CollectionWorkerEvent::ItemFailed { .. }));
+        assert!(old.join("obsolete.dll").exists());
+        assert!(matches!(
+            install(&test_spec()), CollectionWorkerEvent::ItemInstalled { installed_dirs, .. }
+                if installed_dirs == ["Renamed"]
+        ));
+        assert_eq!(fs::read_to_string(old.join("config.json")).unwrap(), "user");
+        assert!(!old.join("obsolete.dll").exists());
+        assert_eq!(fs::read_dir(lib).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn collection_allows_distinct_nexus_siblings_but_rejects_overlapping_fomod_outputs() {
+        let base = crate::util::unique_temp_path("junimobox_collection_siblings", "");
+        let _guard = crate::util::TempPathGuard::new(base.clone());
+        let lib = base.join("library");
+        fs::create_dir_all(lib.join("Existing")).unwrap();
+        let manifest_a = r#"{"UniqueID":"author.A","UpdateKeys":["Nexus:42"]}"#;
+        let manifest_b = r#"{"UniqueID":"author.B","UpdateKeys":["Nexus:42"]}"#;
+        fs::write(lib.join("Existing/manifest.json"), manifest_a).unwrap();
+        fs::write(lib.join("Existing/old.txt"), "old").unwrap();
+        let zip = base.join("sibling.zip");
+        let install = || {
+            let (tx, rx) = mpsc::channel();
+            install_cached_archive_for_item("test", 0, &test_spec(), &zip, &lib, false, &tx, true);
+            rx.try_iter().last().unwrap()
+        };
+        package(&zip, &[("Sibling/manifest.json", manifest_b)]);
+        assert!(matches!(install(), CollectionWorkerEvent::ItemInstalled { installed_dirs, .. }
+            if installed_dirs == ["Sibling"]));
+        package(&zip, &[
+            ("fomod/ModuleConfig.xml", r#"<config><requiredInstallFiles>
+                <folder source="Core" destination="First" />
+                <folder source="Core" destination="Second" />
+            </requiredInstallFiles></config>"#),
+            ("Core/manifest.json", manifest_a),
+        ]);
+        assert!(matches!(install(), CollectionWorkerEvent::ItemFailed { .. }));
+        assert_eq!(fs::read_to_string(lib.join("Existing/old.txt")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(lib.join("Sibling/manifest.json")).unwrap(), manifest_b);
+        assert_eq!(fs::read_dir(lib).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn collection_history_covers_cached_bundle_and_fomod_entry_points() {
+        // The vault lives under AppConfig's process-wide data root. Use a child
+        // process so this test never rewrites HOME for concurrent tests.
+        const CHILD_HOME: &str = "JUNIMO_COLLECTION_TEST_HOME";
+        let Some(home) = std::env::var_os(CHILD_HOME) else {
+            let home = crate::util::unique_temp_path("junimobox_collection_vault", "");
+            fs::create_dir(&home).unwrap();
+            let _guard = crate::util::TempPathGuard::new(home.clone());
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "collections::tests::collection_history_covers_cached_bundle_and_fomod_entry_points"])
+                .env(CHILD_HOME, &home)
+                .env("HOME", &home)
+                .env("APPDATA", &home)
+                .env("USERPROFILE", &home)
+                .output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(home.join("checked").is_file());
+            return;
+        };
+        let home = PathBuf::from(home);
+        let vault = crate::mod_versions::mod_vault_root("test.History");
+        assert!(vault.starts_with(&home), "test vault must be isolated");
+        let lib = home.join("library");
+        let active = lib.join("LocalName");
+        let bundle = home.join("bundled");
+        let manifest = |n| format!(r#"{{"UniqueID":"test.History","Version":"{n}","UpdateKeys":["Nexus:42"]}}"#);
+        fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(bundle.join("Pack")).unwrap();
+        fs::write(active.join("manifest.json"), manifest(1)).unwrap();
+        fs::write(active.join("config.json"), "user").unwrap();
+        fs::write(bundle.join("Pack/manifest.json"), manifest(2)).unwrap();
+        package(&bundle.join("update.zip"), &[("Pack/manifest.json", &manifest(3))]);
+        let session = CollectionSession::from_manifest(serde_json::from_value(serde_json::json!({
+            "id": "test", "name": "Test", "bundled_root": bundle,
+            "mods": [
+                {"index":0, "name":"Folder", "source":{"kind":"Bundle","bundled_path":"Pack"}},
+                {"index":1, "name":"Archive", "source":{"kind":"Bundle","bundled_path":"update.zip"}}
+            ]
+        })).unwrap(), &[]);
+        let events = spawn_premium_batch_install(
+            session, String::new(), lib.clone(), true, Arc::new(AtomicBool::new(false)),
+        );
+        let mut installed = 0;
+        for event in events {
+            match event {
+                CollectionWorkerEvent::ItemInstalled { installed_dirs, .. } => {
+                    assert_eq!(installed_dirs, ["LocalName"]);
+                    installed += 1;
+                }
+                CollectionWorkerEvent::ItemFailed { error, .. } => panic!("{error}"),
+                _ => {}
+            }
+        }
+        assert_eq!(installed, 2);
+        let zip = home.join("download.zip");
+        let install = |keep, auto| {
+            let (tx, rx) = mpsc::channel();
+            install_cached_archive_for_item("test", 0, &test_spec(), &zip, &lib, keep, &tx, auto);
+            rx.try_iter().last().unwrap()
+        };
+        package(&zip, &[("Different/manifest.json", &manifest(4))]);
+        assert!(matches!(install(true, false), CollectionWorkerEvent::ItemInstalled { .. }));
+        let fomod = |version, dest: &str| {
+            let xml = format!(r#"<config><requiredInstallFiles>
+                <folder source="Core" destination="{dest}" />
+            </requiredInstallFiles></config>"#);
+            package(&zip, &[("fomod/ModuleConfig.xml", &xml), ("Core/manifest.json", &manifest(version))]);
+        };
+        fomod(5, "");
+        assert!(matches!(install(true, true), CollectionWorkerEvent::ItemInstalled { .. }));
+        fomod(6, "Named");
+        let CollectionWorkerEvent::ItemNeedsFomodWizard {
+            temp_extract_dir, content_root, fomod_xml, policy, ..
+        } = install(true, false) else { panic!("wizard not opened") };
+        let _guard = crate::util::TempPathGuard::new(temp_extract_dir);
+        let state = FomodWizardState::new(parse_fomod_file(&fomod_xml).unwrap());
+        let dirs = execute_fomod_install(&content_root, &state, &lib, "Named", policy).unwrap();
+        assert_eq!(dirs, ["LocalName"]);
+        fomod(7, "Named");
+        assert!(matches!(install(false, true), CollectionWorkerEvent::ItemInstalled { .. }));
+        assert_eq!(fs::read_to_string(active.join("manifest.json")).unwrap(), manifest(7));
+        assert_eq!(fs::read_to_string(active.join("config.json")).unwrap(), "user");
+        for n in 1..=5 {
+            let archived = vault.join(n.to_string()).join("payload/manifest.json");
+            assert_eq!(fs::read_to_string(archived).unwrap(), manifest(n));
+        }
+        assert!(!vault.join("6").exists(), "history was disabled");
+        assert_eq!(fs::read_dir(lib).unwrap().count(), 1);
+        fs::write(home.join("checked"), "").unwrap();
+    }
+
+    #[test]
+    fn failed_automatic_fomod_does_not_install_unselected_archive() {
+        let base = crate::util::unique_temp_path("junimobox_collection_fomod", "");
+        let _guard = crate::util::TempPathGuard::new(base.clone());
+        let lib = base.join("library");
+        fs::create_dir_all(&lib).unwrap();
+        let zip = base.join("automatic.zip");
+        package(&zip, &[
+            ("fomod/ModuleConfig.xml", r#"<config><requiredInstallFiles>
+                <folder source="Missing" destination="Example" />
+            </requiredInstallFiles></config>"#),
+            ("Unused/manifest.json", r#"{"UniqueID":"example.Unused"}"#),
+        ]);
+        let (tx, rx) = mpsc::channel();
+        install_cached_archive_for_item("test", 0, &test_spec(), &zip, &lib, true, &tx, true);
+        assert!(matches!(rx.try_iter().last(), Some(CollectionWorkerEvent::ItemFailed { .. })));
+        assert_eq!(fs::read_dir(lib).unwrap().count(), 0);
+    }
+
     #[test]
     fn install_bundled_item_rejects_path_traversal() {
         let base = std::env::temp_dir().join(format!("junimobox_bundled_sec_{}", std::process::id()));
@@ -2107,9 +2285,9 @@ mod tests {
         fs::create_dir_all(&bundled).unwrap();
         fs::create_dir_all(&lib).unwrap();
 
-        assert!(install_bundled_item(Some(&bundled), "../secret.zip", &lib).is_err());
-        assert!(install_bundled_item(Some(&bundled), "/etc/passwd", &lib).is_err());
-        assert!(install_bundled_item(Some(&bundled), "sub/../../escape", &lib).is_err());
+        assert!(install_bundled_item(Some(&bundled), "../secret.zip", &lib, &test_spec(), true).is_err());
+        assert!(install_bundled_item(Some(&bundled), "/etc/passwd", &lib, &test_spec(), true).is_err());
+        assert!(install_bundled_item(Some(&bundled), "sub/../../escape", &lib, &test_spec(), true).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

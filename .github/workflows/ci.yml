@@ -81,6 +81,40 @@ jobs:
       - name: Unit tests
         run: cargo test --locked
 
+  interaction-regressions:
+    name: GMCM contracts and Web theme interaction
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: GMCM regression without game binaries
+        run: python3 scripts/test_gmcm_bridge.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: themes/minimal-shadcn/package-lock.json
+      - name: Build bundled theme
+        working-directory: themes/minimal-shadcn
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Check narrow layouts and interaction in Chromium
+        working-directory: themes/minimal-shadcn
+        run: |
+          python3 -m venv "$RUNNER_TEMP/theme-python"
+          PY="$RUNNER_TEMP/theme-python/bin/python"
+          "$PY" -m pip install playwright==1.62.0
+          "$PY" -m playwright install --with-deps chromium
+          "$PY" tests/browser_layout.py
+
   release-build:
     name: Release build check (macOS)
     runs-on: macos-latest

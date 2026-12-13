@@ -63,7 +63,8 @@ use crate::p2p::{
 use crate::tailscale::{TailscaleBackend, TailscaleManager, TailscaleState};
 use crate::app_log;
 use crate::profiler_debug::{
-    ensure_debug_mode_injected, ensure_profiler_injected, estimate_mod_load_weights, ModProfilerData,
+    debug_mode_available, debug_mode_unavailable_message, ensure_debug_mode_injected,
+    ensure_profiler_injected, estimate_mod_load_weights, preserve_stale_debug_mode, ModProfilerData,
 };
 use crate::changelog::{load_bundled_changelog, ChangelogEntry};
 use crate::mod_org::{ModOrgStore, PRESET_TAG_COLORS};
@@ -493,6 +494,8 @@ pub struct JunimoApp {
 
     // Embedded MIT Profiler & JunimoBox Coop Mod-Sync state
     profiler_data: ModProfilerData,
+    // Check the optional bundle on startup, settings entry and launch, not every frame.
+    debug_mode_available: bool,
     peer_mods: Option<Vec<PeerModSummary>>,
     local_peer_mods_cache: Option<Vec<PeerModSummary>>,
 
@@ -958,6 +961,7 @@ impl JunimoApp {
                 .map(|e| e.nexus_id)
                 .collect(),
             profiler_data: ModProfilerData::default(),
+            debug_mode_available: debug_mode_available(),
             peer_mods: None,
             local_peer_mods_cache: None,
             wiki: initial_wiki,
@@ -1408,7 +1412,40 @@ impl JunimoApp {
         self.companion_watchdog_done = false;
         self.companion_install_status = inspect_companion_status(Some(&game_dir));
         let _ = ensure_profiler_injected(&isolated_mods_dir, self.config.show_mod_profiler);
-        let _ = ensure_debug_mode_injected(&isolated_mods_dir, self.config.enable_debug_mode);
+        // Materialization already marked the VFS session active. Track it before
+        // setup so a failed cleanup or spawn takes the same exit path as a game.
+        let overwrite = self.config.enable_vfs
+            .then(|| ProfileStore::profile_overwrite_dir(&self.profiles.active().id));
+        self.smapi_session_paths = Some((game_dir.clone(), isolated_mods_dir.clone(), overwrite));
+        let debug_requested = self.config.enable_debug_mode;
+        let debug_result = ensure_debug_mode_injected(&isolated_mods_dir, debug_requested);
+        let debug_injected = debug_requested && debug_result.is_ok();
+        if let Err(mut error) = debug_result {
+            let title = i18n::localize_str("调试模式设置失败");
+            if !debug_requested {
+                // Never start with a stale Debug Mode after the user opted out.
+                self.finish_smapi_session_if_idle();
+                self.show_important_notice(title, error, true);
+                return;
+            }
+            self.debug_mode_available = debug_mode_available();
+            // VFS preserves internal folders. Do not launch a stale copy or discard
+            // its settings merely because this build lacks the optional bundle.
+            match preserve_stale_debug_mode(&isolated_mods_dir) {
+                Ok(Some(path)) => error.push_str(&format!("\n{}: {}", i18n::localize_str("备份"), path.display())),
+                Ok(None) => {}
+                Err(cleanup) => {
+                    self.finish_smapi_session_if_idle();
+                    self.show_important_notice(title, format!("{error}\n{cleanup}"), true);
+                    return;
+                }
+            }
+            self.config.enable_debug_mode = false;
+            self.config.save();
+            self.show_important_notice(title, error, true);
+        } else if debug_requested {
+            self.debug_mode_available = true;
+        }
 
         self.console_logs.clear();
         self.smart_alerts.clear();
@@ -1421,10 +1458,8 @@ impl JunimoApp {
                 if self.config.auto_switch_english_ime {
                     switch_to_english_ime();
                 }
-                let overwrite = self.config.enable_vfs
-                    .then(|| ProfileStore::profile_overwrite_dir(&self.profiles.active().id));
-                self.smapi_session_paths = Some((game_dir.clone(), isolated_mods_dir, overwrite));
                 self.smapi_proc = Some(proc);
+                self.profiler_data.debug_mode_injected = debug_injected;
                 self.game_launched_at = Some(Instant::now());
                 if let Some(err) = self.companion_link_error.clone() {
                     self.push_console_line(&format!("[JunimoBox] 伴生 Mod 未能装入本次启动：{err}"));
@@ -1432,7 +1467,10 @@ impl JunimoApp {
                 self.view = ActiveView::Home;
                 self.set_status(format!("已按方案「{profile_name}」启动 SMAPI"), false);
             }
-            Err(err) => self.set_status(err, true),
+            Err(err) => {
+                self.set_status(err, true);
+                self.finish_smapi_session_if_idle();
+            }
         }
     }
 
@@ -1872,7 +1910,8 @@ impl JunimoApp {
                 self.set_status("仅支持 .zip/.7z/.rar/.tar.gz 或文件夹", true);
                 continue;
             }
-            match crate::mods::install_archive_or_prepare_fomod(path, &self.library_dir, self.config.keep_old_mod_version) {
+            let policy = crate::mods::InstallPolicy::new(None, self.config.keep_old_mod_version);
+            match crate::mods::install_archive_or_prepare_fomod(path, &self.library_dir, policy) {
                 Ok(crate::mods::ArchiveInstallOutcome::Installed(names)) => {
                     for name in names {
                         self.profiles.set_enabled_in_active(&name, true);
@@ -1891,6 +1930,7 @@ impl JunimoApp {
                                 temp_extract_dir,
                                 content_root,
                                 fallback_name,
+                                policy,
                                 state: crate::fomod::FomodWizardState::new(cfg),
                                 collection_ctx: None,
                                 preview_tex: None,
@@ -2055,9 +2095,12 @@ impl JunimoApp {
     }
 
     fn open_unified_mod_settings_by_gmcm_id(&mut self, mod_id: &str, mod_name: &str) {
-        if let Some(found) = self.mods.iter().find(|m| {
-            m.unique_ids.iter().any(|u| u.eq_ignore_ascii_case(mod_id))
-                || m.name.eq_ignore_ascii_case(mod_name)
+        // Keep the selected menu's ID when a folder bundles multiple live mods.
+        let found = self.mods.iter().find(|m| {
+            m.enabled && m.unique_ids.iter().any(|u| u.eq_ignore_ascii_case(mod_id))
+        });
+        if let Some(found) = found.filter(|m| {
+            crate::gmcm::find_live_schema(&self.gmcm_mods, &m.unique_ids, mod_name).is_some()
         }) {
             let dir = found.dir_name.clone();
             self.open_unified_mod_settings(&dir);
@@ -2087,7 +2130,7 @@ impl JunimoApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.show_onboarding || self.tour.is_some() {
+        if self.has_blocking_dialog() {
             return;
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
@@ -2456,7 +2499,6 @@ impl eframe::App for JunimoApp {
                                                 &self.smart_alerts,
                                                 &self.console_logs,
                                                 &self.profiler_data,
-                                                self.config.enable_debug_mode,
                                             ) {
                                                 Self::open_in_finder(&p);
                                                 self.set_status("已导出全量诊断报告", false);
@@ -3379,7 +3421,11 @@ impl JunimoApp {
             portable_mode: AppConfig::is_portable_active(),
             auto_switch_english_ime: self.config.auto_switch_english_ime,
             show_mod_profiler: self.config.show_mod_profiler,
-            enable_debug_mode: self.config.enable_debug_mode,
+            enable_debug_mode: if self.smapi_proc.is_some() || self.smapi_proc_second.is_some() {
+                self.profiler_data.debug_mode_injected
+            } else {
+                self.config.enable_debug_mode && self.debug_mode_available
+            },
             total_mods: visible_mods.len(),
             enabled_mods,
             issue_mods,
@@ -3494,9 +3540,18 @@ impl JunimoApp {
 
 
     fn is_fullscreen_or_modal_active(&self) -> bool {
+        self.command_palette.open || self.has_blocking_dialog()
+    }
+
+    // The palette owns its own key handling, including its global toggle.
+    // Other overlays must not start background actions or change page focus.
+    fn has_blocking_dialog(&self) -> bool {
         self.show_onboarding
             || self.tour.is_some()
-            || self.command_palette.open
+            || self.show_add_mod_popup
+            || self.pending_batch_delete.is_some()
+            || self.pending_rollback.is_some()
+            || self.editing_mod_org.is_some()
             || self.important_modal.is_some()
             || self.show_vortex_guide_modal
             || self.show_save_picker_modal

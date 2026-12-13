@@ -1,6 +1,38 @@
 //! Extracted view/controller submodule `settings_view` from `src/app.rs`.
 
 use super::*;
+use crate::companion::CompanionVersionStatus;
+
+fn render_companion_version_row(
+    ui: &mut egui::Ui,
+    installed: Option<&semver::Version>,
+    status: CompanionVersionStatus,
+) {
+    use CompanionVersionStatus::*;
+    let (label, bg, fg) = match status {
+        Current => ("已是最新版本", JUNIMO_SOFT, JUNIMO_LO),
+        Older => ("低于内置版本", HONEY_SOFT, WOOD_DARK),
+        Newer => ("高于内置版本", PARCHMENT_DIM, INK_PRIMARY),
+        DifferentBuild => ("与内置构建不同", HONEY_SOFT, WOOD_DARK),
+        VersionOnly => ("版本号一致，DLL 未比对", PARCHMENT_DIM, INK_PRIMARY),
+        Unknown => ("无法确认版本", PARCHMENT_DIM, INK_PRIMARY),
+        MissingDll => ("缺少 DLL", BERRY_SOFT, BERRY_WARN),
+        IncompatibleDll => ("DLL 不兼容", BERRY_SOFT, BERRY_WARN),
+    };
+    let version = installed.map_or_else(|| "—".into(), |v| format!("v{v}"));
+    ui.horizontal_wrapped(|ui| {
+        pixel_badge(ui, label, bg, fg);
+        let short = crate::theme::truncate_ellipsis(&version, 24);
+        let installed_label = format!("{} {short}", i18n::localize_str("已安装版本"));
+        // Keep each version with its label when narrow layouts wrap onto a second line.
+        let response = ui.add(egui::Label::new(RichText::new(installed_label).size(12.5).color(INK_PRIMARY)).truncate());
+        if short != version {
+            response.on_hover_text(version);
+        }
+        let bundled_label = format!("{} v{COMPANION_VERSION}", i18n::localize_str("内置版本"));
+        ui.add(egui::Label::new(RichText::new(bundled_label).size(12.5).color(INK_MUTED)).truncate());
+    });
+}
 
 impl JunimoApp {
     pub(super) fn render_guide_view(&mut self, ui: &mut egui::Ui) {
@@ -27,38 +59,85 @@ impl JunimoApp {
                     (6, "关于与致谢", "版本信息、更新日志、GitHub 与开源协议"),
                 ];
 
-                // 3x2 flush equal-width category selector tiles
-                let cols = 3usize;
-                let tile_w = (full_w - 8.0 * (cols as f32 - 1.0)) / cols as f32;
+                // Choose columns by the content width, not the window width
+                // (which still includes the sidebar). Measure wrapped title and
+                // description together before allocating a uniform row height.
+                let tile_gap = 8.0;
+                let cols = (((full_w + tile_gap) / (270.0 + tile_gap)) as usize).clamp(1, 3);
+                let tile_w = (full_w - tile_gap * (cols - 1) as f32) / cols as f32;
+                let inner_w = (tile_w - 24.0).max(1.0); // metro_tile accent + right padding
+                let active_label = i18n::localize_str("当前");
+                let badge_w = ui.painter().layout_no_wrap(
+                    active_label.into_owned(),
+                    egui::FontId::proportional(12.5),
+                    Color32::WHITE,
+                ).size().x + 16.0;
+                let badge_h = 23.0;
+                let selected_category = self.settings_category;
                 for row in categories.chunks(cols) {
+                    let text = row.iter().map(|&(idx, title, desc)| {
+                        let title_w = if selected_category == idx {
+                            (inner_w - badge_w - 7.0).max(1.0)
+                        } else {
+                            inner_w
+                        };
+                        let title = ui.painter().layout(
+                            i18n::localize_str(title).into_owned(),
+                            egui::FontId::proportional(14.5),
+                            INK_PRIMARY,
+                            title_w,
+                        );
+                        let desc = ui.painter().layout(
+                            i18n::localize_str(desc).into_owned(),
+                            egui::FontId::proportional(11.5),
+                            INK_MUTED,
+                            inner_w,
+                        );
+                        let header_h = if selected_category == idx {
+                            title.size().y.max(badge_h)
+                        } else {
+                            title.size().y
+                        };
+                        (title, desc, header_h)
+                    }).collect::<Vec<_>>();
+                    let tile_h = text.iter()
+                        .map(|(_, desc, header_h)| header_h + desc.size().y + 24.0)
+                        .fold(68.0_f32, f32::max);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        for &(idx, title, desc) in row {
-                            let active = self.settings_category == idx;
+                        ui.spacing_mut().item_spacing.x = tile_gap;
+                        for (&(idx, _, _), (title, desc, header_h)) in row.iter().zip(text) {
+                            let active = selected_category == idx;
                             let bg = if active { JUNIMO_SOFT } else { CREAM_CARD };
                             let border = if active { JUNIMO_GREEN } else { WOOD_BORDER };
                             let tile_min = ui.cursor().min;
-                            metro_tile(ui, tile_w, 68.0, bg, Some(border), |ui| {
-                                ui.horizontal(|ui| {
-                                    pixel_bold_label(ui, title, 14.5, INK_PRIMARY);
-                                    if active {
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            pixel_badge(ui, "当前", JUNIMO_GREEN, Color32::WHITE);
-                                        });
-                                    }
-                                });
-                                ui.add_space(3.0);
-                                ui.label(RichText::new(crate::i18n::localize_str(desc).as_ref()).size(11.5).color(INK_MUTED));
+                            metro_tile(ui, tile_w, tile_h, bg, Some(border), |ui| {
+                                let start = ui.cursor().min;
+                                ui.painter().galley(start, title, INK_PRIMARY);
+                                ui.painter().galley(start + Vec2::new(0.0, header_h + 4.0), desc, INK_MUTED);
+                                if active {
+                                    let rect = egui::Rect::from_min_size(
+                                        start + Vec2::new(inner_w - badge_w, 0.0),
+                                        Vec2::new(badge_w, badge_h),
+                                    );
+                                    let mut badge = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                                    badge.shrink_clip_rect(rect);
+                                    pixel_badge(&mut badge, "当前", JUNIMO_GREEN, Color32::WHITE);
+                                }
                             });
                             let resp = ui
                                 .interact(
-                                    egui::Rect::from_min_size(tile_min, Vec2::new(tile_w, 68.0)),
+                                    egui::Rect::from_min_size(tile_min, Vec2::new(tile_w, tile_h)),
                                     egui::Id::new(("settings_cat_tile", idx)),
                                     egui::Sense::click(),
                                 )
                                 .on_hover_cursor(CursorIcon::PointingHand);
                             if resp.clicked() {
                                 self.settings_category = idx;
+                                ui.ctx().request_repaint();
+                                if idx == 3 {
+                                    self.debug_mode_available = debug_mode_available();
+                                    self.companion_install_status = inspect_companion_status(self.paths.game_dir.as_deref());
+                                }
                             }
                         }
                     });
@@ -440,12 +519,21 @@ impl JunimoApp {
                             ui.horizontal(|ui| {
                                 pixel_bold_label(ui, "内置调试模式（Debug Mode）", 15.5, INK_PRIMARY);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if toggle_switch(ui, self.config.enable_debug_mode).clicked() {
-                                        self.config.enable_debug_mode = !self.config.enable_debug_mode;
-                                        self.config.save();
+                                    let on = self.config.enable_debug_mode && self.debug_mode_available;
+                                    if toggle_switch(ui, on).clicked() {
+                                        self.debug_mode_available = debug_mode_available();
+                                        if !on && !self.debug_mode_available {
+                                            self.set_status(debug_mode_unavailable_message(), true);
+                                        } else {
+                                            self.config.enable_debug_mode = !on;
+                                            self.config.save();
+                                        }
                                     }
                                 });
                             });
+                            if !self.debug_mode_available {
+                                ui.label(RichText::new(debug_mode_unavailable_message()).size(12.5).color(INK_MUTED));
+                            }
                         });
                     }
 
@@ -1467,7 +1555,7 @@ impl JunimoApp {
                     } else {
                         pixel_badge(
                             ui,
-                            &format!("版本偏旧 v{}", self.companion.handshake.mod_version),
+                            &format!("{} v{}", i18n::localize_str("网关不匹配"), self.companion.handshake.mod_version),
                             BERRY_SOFT,
                             BERRY_WARN,
                         );
@@ -1492,18 +1580,13 @@ impl JunimoApp {
             // ── Compact Install Info + High-Contrast Action Bar ──
             let mut open_companion_dir: Option<PathBuf> = None;
             stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                if let CompanionInstallStatus::Installed { version, version_status, .. } = &self.companion_install_status {
+                    render_companion_version_row(ui, version.as_ref(), *version_status);
+                    ui.add_space(4.0);
+                }
                 ui.horizontal(|ui| {
                     match &self.companion_install_status {
-                        CompanionInstallStatus::Installed { path, version, has_dll, .. } => {
-                            let dll_fresh = *has_dll && crate::companion::companion_dll_supports_latest(&path.join("JunimoBox.Companion.dll"));
-                            let (badge_txt, bg, fg) = if dll_fresh {
-                                (format!("v{version} · 就绪"), JUNIMO_SOFT, JUNIMO_LO)
-                            } else if *has_dll {
-                                (format!("v{version} · 待更新"), HONEY_SOFT, WOOD_DARK)
-                            } else {
-                                (format!("v{version} · 缺少 DLL"), BERRY_SOFT, BERRY_WARN)
-                            };
-                            pixel_badge(ui, &badge_txt, bg, fg);
+                        CompanionInstallStatus::Installed { path, .. } => {
                             let short_path = crate::theme::truncate_ellipsis(&path.display().to_string(), 42);
                             ui.label(RichText::new(short_path).size(11.5).color(INK_MUTED))
                                 .on_hover_text(path.display().to_string());

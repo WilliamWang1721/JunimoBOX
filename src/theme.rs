@@ -448,7 +448,62 @@ pub fn apply_stardew_theme(ctx: &egui::Context) {
     style.spacing.button_padding = Vec2::new(12.0, 6.0);
     style.spacing.combo_height = 240.0;
     style.spacing.interact_size.y = 28.0;
+    // Reveal a small drag affordance only at the scrollbar edge, not while
+    // the user is reading or scrolling the page. Floating bars reserve no width.
+    style.spacing.scroll = quiet_scroll_style();
     ctx.set_style(style);
+}
+
+fn quiet_scroll_style() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
+        bar_width: 7.0,
+        active_background_opacity: 0.0,
+        active_handle_opacity: 0.0,
+        interact_background_opacity: 0.18,
+        interact_handle_opacity: 0.75,
+        ..egui::style::ScrollStyle::floating()
+    }
+}
+
+#[cfg(test)]
+mod quiet_scroll_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_stays_hidden_over_content_but_wheel_scrolling_works() {
+        let ctx = egui::Context::default();
+        apply_stardew_theme(&ctx);
+        let style = ctx.style().spacing.scroll;
+        assert!(style.floating);
+        assert_eq!(style.floating_allocated_width, 0.0);
+        assert_eq!((style.dormant_handle_opacity, style.active_handle_opacity), (0.0, 0.0));
+        assert!(style.interact_handle_opacity > 0.0);
+
+        let mut offset = 0.0;
+        for frame in 0..5 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 220.0))),
+                time: Some(frame as f64 / 60.0),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(Pos2::new(120.0, 100.0)));
+            if frame == 1 {
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -120.0),
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    offset = egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.allocate_space(Vec2::new(120.0, 1100.0));
+                    }).state.offset.y;
+                });
+            });
+        }
+        assert!(offset > 0.0, "wheel did not move the content");
+    }
 }
 
 /// Page header wooden ribbon with pixel icon, bold title, and subtitle for strong visual hierarchy.
@@ -852,6 +907,16 @@ pub fn accessible_fg_for_bg(fill: Color32, fg: Color32) -> Color32 {
     }
 }
 
+/// One bounded line for a wrapped row. Reserve a point for font rounding
+/// (particularly at fractional column widths and non-integral display scales).
+fn wrapped_line(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
+    job.wrap.max_width = (width - 1.0).max(0.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    ui.painter().layout_job(job)
+}
+
 pub fn pixel_badge(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) -> Response {
     let fill = if fill == JUNIMO_GREEN && fg == Color32::WHITE {
         JUNIMO_BTN_GREEN
@@ -864,6 +929,22 @@ pub fn pixel_badge(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) -> Respo
     let has_check = raw.starts_with("✓ ") || raw.ends_with(" ✓") || raw == "✓";
     let clean = raw.trim_start_matches("✓ ").trim_end_matches(" ✓");
     let clean = if raw == "✓" { "" } else { clean };
+    // Frame::begin sizes itself from the *remainder* of this row. Move the
+    // whole badge first, or a trailing sliver can turn a label into a tower
+    // of individual glyphs and expand every subsequent dashboard column.
+    let label = if ui.layout().is_horizontal() && ui.layout().main_wrap() {
+        let check = if !has_check { 0.0 } else if clean.is_empty() { 10.0 } else { 14.0 };
+        let extras = 14.0 + check; // 7pt padding on each side, plus the check icon.
+        // Only a label wider than the entire row should elide. egui shows
+        // its full text on hover; other layouts retain their wrap behavior.
+        let galley = wrapped_line(ui, clean, FontId::proportional(12.5), fg, ui.available_width() - extras);
+        if ui.available_size_before_wrap().x < (galley.size().x + extras).min(ui.available_width()) {
+            ui.end_row();
+        }
+        egui::Label::new(galley)
+    } else {
+        egui::Label::new(egui::RichText::new(clean).size(12.5).color(fg))
+    };
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let resp = Frame::new()
         .inner_margin(Margin::symmetric(7, 2))
@@ -874,11 +955,11 @@ pub fn pixel_badge(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) -> Respo
                     let (cr, _) = ui.allocate_exact_size(Vec2::new(10.0, 12.0), Sense::hover());
                     paint_pixel_check(ui.painter(), cr.center(), 9.0, fg);
                     if !clean.is_empty() {
-                        ui.label(egui::RichText::new(clean).size(12.5).color(fg));
+                        ui.add(label);
                     }
                 });
             } else {
-                ui.label(egui::RichText::new(clean).size(12.5).color(fg));
+                ui.add(label);
             }
         })
         .response;
@@ -1163,6 +1244,14 @@ pub fn pixel_bold_label(ui: &mut Ui, text: &str, size: f32, color: Color32) {
     let check_w = if lead_check { size * 0.9 + 4.0 } else { 0.0 };
     let font = FontId::new(size, FontFamily::Proportional);
     let galley = ui.painter().layout_no_wrap(clean.to_string(), font.clone(), color);
+    // A mod-defined title can be wider than an entire wrapped column.
+    // Preserve the full text on hover rather than growing the column.
+    if ui.layout().is_horizontal() && ui.layout().main_wrap()
+        && galley.size().x + check_w + 2.0 > ui.available_width()
+    {
+        ui.add(egui::Label::new(wrapped_line(ui, raw, font, color, ui.available_width())));
+        return;
+    }
     let (rect, _) = ui.allocate_exact_size(
         Vec2::new(galley.size().x + check_w + 2.0, galley.size().y + 2.0),
         Sense::hover(),
