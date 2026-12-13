@@ -297,57 +297,519 @@ fn validate_sync_config(name: &str, bytes: &[u8]) -> Result<(), String> {
     result.map_err(|e| format!("同步配置 {name} 无效: {e}"))
 }
 
-fn unpack_sync_bundle_zip(
+// Pulls are overlays, not mirror deletions: files not present upstream remain
+// local. Stage the complete input first, then prepare each replacement on its
+// destination volume. An I/O error during activation rolls back in reverse order.
+struct PullFile {
+    incoming: PathBuf,
+    destination: PathBuf,
+    private: bool,
+    fingerprint: ring::digest::Digest,
+}
+
+// Hash only the bytes we actually staged. This is also used lazily during an
+// error rollback, to avoid discarding edits made by another process meanwhile.
+struct PullHashReader<R> {
+    reader: R,
+    hash: ring::digest::Context,
+}
+
+impl<R> PullHashReader<R> {
+    fn new(reader: R) -> Self {
+        Self { reader, hash: ring::digest::Context::new(&ring::digest::SHA256) }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for PullHashReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.reader.read(buf)?;
+        self.hash.update(&buf[..read]);
+        Ok(read)
+    }
+}
+
+fn pull_file_fingerprint(path: &Path) -> std::io::Result<ring::digest::Digest> {
+    let mut reader = PullHashReader::new(fs::File::open(path)?);
+    std::io::copy(&mut reader, &mut std::io::sink())?;
+    Ok(reader.hash.finish())
+}
+
+struct PullPlan {
+    staging: crate::util::TempPathGuard,
+    files: Vec<PullFile>,
+    destinations: std::collections::HashSet<PathBuf>,
+}
+
+fn transaction_dir(parent: &Path, prefix: &str) -> Result<crate::util::TempPathGuard, String> {
+    let path = parent.join(format!(
+        ".junimobox-{prefix}-{}-{}",
+        std::process::id(),
+        crate::util::next_unique_seq(),
+    ));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&path)
+        .map_err(|e| format!("无法建立同步暂存目录 {}: {e}", path.display()))?;
+    Ok(crate::util::TempPathGuard::new(path))
+}
+
+fn local_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if crate::util::is_symlink_or_reparse_point(&meta) => {
+            Err(format!("同步路径不能包含链接或重解析点: {}", path.display()))
+        }
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("无法检查同步路径 {}: {e}", path.display())),
+    }
+}
+
+// Canonicalize only the caller's chosen root or its existing ancestor. Paths
+// below that root are not followed through symlinks/reparse points.
+fn canonical_pull_root(root: &Path) -> Result<PathBuf, String> {
+    let absolute = std::path::absolute(root)
+        .map_err(|e| format!("同步目标目录无效 {}: {e}", root.display()))?;
+    let mut existing = absolute.as_path();
+    let mut suffix = Vec::new();
+    loop {
+        match fs::symlink_metadata(existing) {
+            Ok(_) => {
+                let mut base = existing.canonicalize()
+                    .map_err(|e| format!("无法访问同步目标 {}: {e}", existing.display()))?;
+                if !base.is_dir() {
+                    return Err(format!("同步目标不是目录: {}", base.display()));
+                }
+                while let Some(name) = suffix.pop() {
+                    base.push(name);
+                }
+                return Ok(base);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                suffix.push(existing.file_name()
+                    .ok_or_else(|| format!("同步目标目录无效: {}", absolute.display()))?);
+                existing = existing.parent()
+                    .ok_or_else(|| format!("同步目标目录无效: {}", absolute.display()))?;
+            }
+            Err(e) => return Err(format!("无法访问同步目标 {}: {e}", existing.display())),
+        }
+    }
+}
+
+fn private_stage_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn check_target_parent(parent: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut missing = Vec::new();
+    // Walk top-down. In particular do not examine a path through a junction
+    // before checking the junction itself.
+    let dirs: Vec<_> = parent.ancestors().filter(|p| p.has_root()).collect();
+    for path in dirs.into_iter().rev() {
+        match local_metadata(path)? {
+            Some(meta) if meta.is_dir() => {}
+            Some(_) => return Err(format!("同步目标的上级路径不是目录: {}", path.display())),
+            None => missing.push(path.to_path_buf()),
+        }
+    }
+    Ok(missing)
+}
+
+fn target_file_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    check_target_parent(path.parent().ok_or_else(|| format!("同步目标无效: {}", path.display()))?)?;
+    let meta = local_metadata(path)?;
+    if meta.as_ref().is_some_and(|m| !m.is_file()) {
+        return Err(format!("同步目标不是普通文件: {}", path.display()));
+    }
+    Ok(meta)
+}
+
+fn destination_key(path: &Path) -> PathBuf {
+    // Windows and default macOS volumes are case-insensitive. Reject alternate
+    // spellings rather than installing an ambiguous bundle.
+    #[cfg(any(windows, target_os = "macos"))]
+    { PathBuf::from(path.to_string_lossy().to_lowercase()) }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    { path.to_path_buf() }
+}
+
+impl PullPlan {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            staging: transaction_dir(&std::env::temp_dir(), "cloud-input")?,
+            files: Vec::new(),
+            destinations: std::collections::HashSet::new(),
+        })
+    }
+
+    fn stage_file(
+        &mut self,
+        base: &Path,
+        relative: &Path,
+        private: bool,
+        reader: impl std::io::Read,
+    ) -> Result<(), String> {
+        use std::io::Read;
+        use std::path::Component;
+        let mut reader = PullHashReader::new(reader);
+        let components: Vec<_> = relative.components().collect();
+        if components.is_empty() || components.len() > 65
+            || !components.iter().all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(format!("无效的同步文件路径: {}", relative.display()));
+        }
+        #[cfg(windows)]
+        for component in &components {
+            let value = component.as_os_str().to_string_lossy();
+            if value.contains(':') || value.ends_with('.') || value.ends_with(' ') {
+                return Err(format!("无效的 Windows 同步路径: {}", relative.display()));
+            }
+        }
+        let destination = base.join(relative);
+        if !self.destinations.insert(destination_key(&destination)) {
+            return Err(format!("同步包中有重复的目标文件: {}", destination.display()));
+        }
+        let incoming = self.staging.path().join(self.files.len().to_string());
+        let mut f = private_stage_file(&incoming)
+            .map_err(|e| format!("无法暂存同步文件 {}: {e}", relative.display()))?;
+        let config = if private {
+            matches!(relative.to_str(), Some("config.json" | "profiles.json"))
+        } else {
+            false
+        };
+        if config {
+            const MAX_CONFIG_BYTES: u64 = 32 * 1024 * 1024;
+            let bytes = std::io::copy(&mut (&mut reader).take(MAX_CONFIG_BYTES + 1), &mut f)
+                .map_err(|e| format!("无法完整读取同步配置 {}: {e}", relative.display()))?;
+            drop(f);
+            if bytes > MAX_CONFIG_BYTES {
+                return Err(format!("同步配置 {} 超出大小限制", relative.display()));
+            }
+            let bytes = fs::read(&incoming)
+                .map_err(|e| format!("读入同步配置 {} 失败: {e}", relative.display()))?;
+            validate_sync_config(relative.to_str().unwrap(), &bytes)?;
+        } else {
+            std::io::copy(&mut reader, &mut f)
+                .map_err(|e| format!("无法完整读取同步文件 {}: {e}", relative.display()))?;
+        }
+        self.files.push(PullFile {
+            incoming, destination, private, fingerprint: reader.hash.finish(),
+        });
+        Ok(())
+    }
+
+    fn apply(self, before_commit: impl FnOnce() -> Result<(), String>) -> Result<usize, String> {
+        for file in &self.files {
+            if file.destination.ancestors().skip(1)
+                .any(|p| self.destinations.contains(&destination_key(p)))
+            {
+                return Err(format!("同步包的目录与文件发生冲突: {}", file.destination.display()));
+            }
+        }
+        apply_pull_files(&self.files, before_commit, |_, _| Ok(()))
+    }
+}
+
+fn prepare_pull_tree(
+    plan: &mut PullPlan,
+    source: &Path,
+    destination: &Path,
+    relative: &Path,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 64 {
+        return Err(format!("同步目录层级超过限制: {}", source.display()));
+    }
+    let Some(meta) = local_metadata(source)? else { return Ok(()) };
+    if !meta.is_dir() {
+        return Err(format!("同步来源不是目录: {}", source.display()));
+    }
+    let entries = fs::read_dir(source).map_err(|e| format!("读取同步目录 {} 失败: {e}", source.display()))?;
+    for entry in entries {
+        let item = entry.map_err(|e| format!("读取同步目录项失败: {e}"))?;
+        if item.file_name() == ".DS_Store" || item.file_name() == "__MACOSX" {
+            continue;
+        }
+        let path = item.path();
+        let Some(meta) = local_metadata(&path)? else {
+            return Err(format!("同步来源在读取时消失: {}", path.display()));
+        };
+        let name = relative.join(item.file_name());
+        if meta.is_dir() {
+            prepare_pull_tree(plan, &path, destination, &name, depth + 1)?;
+        } else if meta.is_file() {
+            let f = fs::File::open(&path).map_err(|e| format!("读取同步文件 {} 失败: {e}", path.display()))?;
+            plan.stage_file(destination, &name, false, f)?;
+        } else {
+            return Err(format!("同步来源不是普通文件: {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn prepare_folder_pull(
+    remote: &Path,
+    saves_dir: Option<&Path>,
+    library_dir: &Path,
+    data_root: &Path,
+    cfg: &CloudSyncConfig,
+) -> Result<PullPlan, String> {
+    let mut plan = PullPlan::new()?;
+    if cfg.sync_config {
+        let src = remote.join("config");
+        if let Some(meta) = local_metadata(&src)? {
+            if !meta.is_dir() {
+                return Err(format!("同步配置来源不是目录: {}", src.display()));
+            }
+            let destination = canonical_pull_root(data_root)?;
+            for name in ["config.json", "profiles.json"] {
+                let path = src.join(name);
+                if let Some(meta) = local_metadata(&path)? {
+                    if !meta.is_file() {
+                        return Err(format!("同步配置不是普通文件: {}", path.display()));
+                    }
+                    let f = fs::File::open(&path).map_err(|e| format!("读取同步配置 {name} 失败: {e}"))?;
+                    plan.stage_file(&destination, Path::new(name), true, f)?;
+                }
+            }
+        }
+    }
+    if let Some(saves) = saves_dir.filter(|_| cfg.sync_saves) {
+        prepare_pull_tree(&mut plan, &remote.join("saves"), &canonical_pull_root(saves)?, Path::new(""), 0)?;
+    }
+    if cfg.sync_mods {
+        prepare_pull_tree(&mut plan, &remote.join("mods"), &canonical_pull_root(library_dir)?, Path::new(""), 0)?;
+    }
+    Ok(plan)
+}
+
+struct PreparedPullFile {
+    destination: PathBuf,
+    staging: crate::util::TempPathGuard,
+    existed: bool,
+    fingerprint: ring::digest::Digest,
+    saved_original: bool,
+    activated: bool,
+}
+
+impl PreparedPullFile {
+    fn stage(file: &PullFile, created_dirs: &mut Vec<PathBuf>) -> Result<Option<Self>, String> {
+        let prior = target_file_metadata(&file.destination)?;
+        if !file.private
+            && prior.as_ref().is_some_and(|m| fs::metadata(&file.incoming).is_ok_and(|s| s.len() == m.len()))
+            && file_content_matches(&file.incoming, &file.destination)?
+        {
+            return Ok(None);
+        }
+        let parent = file.destination.parent().unwrap();
+        for path in check_target_parent(parent)? {
+            fs::create_dir(&path)
+                .map_err(|e| format!("无法创建同步目标目录 {}: {e}", path.display()))?;
+            created_dirs.push(path);
+        }
+        let staging = transaction_dir(parent, "cloud-swap")?;
+        let incoming = staging.path().join("incoming");
+        let prepare = (|| -> std::io::Result<()> {
+            // Moving the spool is cheap when both are on the same volume.
+            // Otherwise copy once; the complete source already passed validation.
+            let out = match fs::rename(&file.incoming, &incoming) {
+                Ok(()) => fs::OpenOptions::new().write(true).open(&incoming)?,
+                Err(_) => {
+                    let mut out = private_stage_file(&incoming)?;
+                    let mut input = fs::File::open(&file.incoming)?;
+                    std::io::copy(&mut input, &mut out)?;
+                    out
+                }
+            };
+            if !file.private {
+                if let Some(meta) = &prior {
+                    // Preserve ordinary permissions on existing Mods/saves.
+                    // Clear privilege bits rather than reapply them to incoming content.
+                    let permissions = meta.permissions();
+                    #[cfg(unix)]
+                    let permissions = {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::Permissions::from_mode(permissions.mode() & 0o777)
+                    };
+                    out.set_permissions(permissions)?;
+                }
+            }
+            out.sync_all()
+        })();
+        prepare.map_err(|e| format!("无法完整写入同步暂存文件 {}: {e}", file.destination.display()))?;
+        Ok(Some(Self {
+            destination: file.destination.clone(),
+            staging,
+            existed: prior.is_some(),
+            fingerprint: file.fingerprint,
+            saved_original: false,
+            activated: false,
+        }))
+    }
+
+    fn activate(
+        &mut self,
+        inject: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let exists = target_file_metadata(&self.destination)?.is_some();
+        if self.existed != exists {
+            return Err(format!("同步目标在提交前已变化: {}", self.destination.display()));
+        }
+        if exists {
+            let previous = self.staging.path().join("previous");
+            fs::rename(&self.destination, &previous)
+                .map_err(|e| format!("无法保留同步目标原件 {}: {e}", self.destination.display()))?;
+            self.saved_original = true;
+        }
+        inject(&self.destination)?;
+        fs::rename(self.staging.path().join("incoming"), &self.destination)
+            .map_err(|e| format!("无法启用同步文件 {}: {e}", self.destination.display()))?;
+        self.activated = true;
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<(), String> {
+        if !self.activated && !self.saved_original {
+            return Ok(());
+        }
+        let outcome: Result<(), String> = (|| {
+            let current = target_file_metadata(&self.destination)?;
+            if self.activated && current.is_some() {
+                let installed = pull_file_fingerprint(&self.destination)
+                    .map_err(|e| format!("无法核对正在回滚的文件内容: {e}"))?;
+                if installed.as_ref() != self.fingerprint.as_ref() {
+                    return Err("同步文件在回滚前已被其他程序修改，未覆盖".into());
+                }
+                // Move the just-activated file aside rather than deleting the
+                // destination before we know we can restore an original.
+                fs::rename(&self.destination, self.staging.path().join("failed-incoming"))
+                    .map_err(|e| e.to_string())?;
+            } else if !self.activated && current.is_some() {
+                return Err("同步目标在回滚时被其他程序占用，未覆盖".into());
+            }
+            if self.saved_original {
+                let original = self.staging.path().join("previous");
+                fs::rename(&original, &self.destination).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = outcome {
+            if self.saved_original {
+                self.staging.disarm(); // do not clean up the only retained copy
+                return Err(format!(
+                    "无法完整回滚 {}: {e}。恢复文件保留在 {}",
+                    self.destination.display(), self.staging.path().display(),
+                ));
+            }
+            return Err(format!("无法完整回滚 {}: {e}", self.destination.display()));
+        }
+        Ok(())
+    }
+}
+
+fn file_content_matches(a: &Path, b: &Path) -> Result<bool, String> {
+    use std::io::{BufRead, BufReader};
+    let compare = (|| -> std::io::Result<bool> {
+        let mut a = BufReader::new(fs::File::open(a)?);
+        let mut b = BufReader::new(fs::File::open(b)?);
+        loop {
+            let left = a.fill_buf()?;
+            let right = b.fill_buf()?;
+            if left.is_empty() || right.is_empty() {
+                return Ok(left.is_empty() && right.is_empty());
+            }
+            let len = left.len().min(right.len());
+            if left[..len] != right[..len] {
+                return Ok(false);
+            }
+            a.consume(len);
+            b.consume(len);
+        }
+    })();
+    compare.map_err(|e| format!("无法比较本地同步文件 {}: {e}", b.display()))
+}
+
+fn apply_pull_files(
+    files: &[PullFile],
+    before_commit: impl FnOnce() -> Result<(), String>,
+    before_activate: impl Fn(usize, &Path) -> Result<(), String>,
+) -> Result<usize, String> {
+    let mut created_dirs = Vec::new();
+    let mut prepared = Vec::new();
+    let result: Result<usize, String> = (|| {
+        for file in files {
+            if let Some(prepared_file) = PreparedPullFile::stage(file, &mut created_dirs)? {
+                prepared.push(prepared_file);
+            }
+        }
+        before_commit()?;
+        for (index, file) in prepared.iter_mut().enumerate() {
+            file.activate(|path| before_activate(index, path))?;
+        }
+        Ok(prepared.len())
+    })();
+    match result {
+        Ok(count) => Ok(count),
+        Err(mut error) => {
+            for file in prepared.iter_mut().rev() {
+                if let Err(recovery) = file.rollback() {
+                    error.push_str(&format!("\n{recovery}"));
+                }
+            }
+            drop(prepared);
+            for path in created_dirs.iter().rev() {
+                let _ = fs::remove_dir(path); // leave any new content created by someone else
+            }
+            Err(error)
+        }
+    }
+}
+
+fn prepare_zip_pull(
     zip_path: &Path,
     saves_dir: Option<&Path>,
     library_dir: &Path,
     data_root: &Path,
     cfg: &CloudSyncConfig,
-) -> Result<usize, String> {
+) -> Result<PullPlan, String> {
     let f = fs::File::open(zip_path).map_err(|e| format!("打开同步包失败: {e}"))?;
     let mut za = zip::ZipArchive::new(f).map_err(|e| format!("解析同步包失败: {e}"))?;
-    let mut count = 0usize;
+    let mut plan = PullPlan::new()?;
+    let config_root = cfg.sync_config.then(|| canonical_pull_root(data_root)).transpose()?;
+    let saves_root = saves_dir.filter(|_| cfg.sync_saves).map(canonical_pull_root).transpose()?;
+    let mods_root = cfg.sync_mods.then(|| canonical_pull_root(library_dir)).transpose()?;
     for i in 0..za.len() {
-        let mut entry = za.by_index(i).map_err(|e| format!("{e}"))?;
-        let Some(enclosed) = entry.enclosed_name() else {
-            continue;
-        };
-        let (base, rel) = if let Ok(r) = enclosed.strip_prefix("config") {
-            if !cfg.sync_config { continue; }
-            (data_root, r)
+        let mut entry = za.by_index(i).map_err(|e| format!("读取同步包失败: {e}"))?;
+        let Some(enclosed) = entry.enclosed_name() else { continue; };
+        let (base, relative, private) = if let Ok(r) = enclosed.strip_prefix("config") {
+            (config_root.as_deref(), r, true)
         } else if let Ok(r) = enclosed.strip_prefix("saves") {
-            if !cfg.sync_saves { continue; }
-            let Some(sd) = saves_dir else { continue };
-            (sd, r)
+            (saves_root.as_deref(), r, false)
         } else if let Ok(r) = enclosed.strip_prefix("mods") {
-            if !cfg.sync_mods { continue; }
-            (library_dir, r)
+            (mods_root.as_deref(), r, false)
         } else {
             continue;
         };
-        let dst = base.join(rel);
-        if entry.is_dir() || rel.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(&dst);
+        let Some(base) = base else { continue; };
+        if entry.is_dir() || relative.as_os_str().is_empty() {
             continue;
         }
-        if let Some(parent) = dst.parent() {
-            let _ = fs::create_dir_all(parent);
+        if entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
+            return Err(format!("同步包不能包含链接: {}", relative.display()));
         }
-        if base == data_root {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes).map_err(|e| format!("{e}"))?;
-            if let Some(name) = rel.to_str() {
-                validate_sync_config(name, &bytes)?;
-            }
-            crate::config::atomic_write_private(&dst, bytes).map_err(|e| format!("{e}"))?;
-        } else {
-            let mut out = fs::File::create(&dst).map_err(|e| format!("{e}"))?;
-            std::io::copy(&mut entry, &mut out).map_err(|e| format!("{e}"))?;
-        }
-        count += 1;
+        plan.stage_file(base, relative, private, &mut entry)?;
     }
-    Ok(count)
+    Ok(plan)
 }
 
 pub fn spawn_cloud_sync(
@@ -359,18 +821,27 @@ pub fn spawn_cloud_sync(
 ) -> Receiver<Result<String, String>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let res = run_sync_blocking(&cfg, direction, saves_dir.as_deref(), &library_dir, &data_root);
+        let res = run_sync_blocking(&cfg, direction, saves_dir.as_deref(), &library_dir, &data_root, || {
+            // The UI prevents internal starts while a pull is active. Recheck a
+            // game launched elsewhere after the potentially long download/stage.
+            if crate::process_ctrl::is_stardew_process_running() {
+                Err("云端拉取提交前检测到游戏正在运行，未修改本地文件。请退出游戏后重试。".into())
+            } else {
+                Ok(())
+            }
+        });
         let _ = tx.send(res);
     });
     rx
 }
 
-pub fn run_sync_blocking(
+fn run_sync_blocking(
     cfg: &CloudSyncConfig,
     direction: SyncDirection,
     saves_dir: Option<&Path>,
     library_dir: &Path,
     data_root: &Path,
+    before_commit: impl FnOnce() -> Result<(), String>,
 ) -> Result<String, String> {
     let target = cfg.target_path_or_url.trim();
     if target.is_empty() {
@@ -380,10 +851,11 @@ pub fn run_sync_blocking(
     match cfg.protocol {
         SyncProtocol::ICloud | SyncProtocol::OneDrive | SyncProtocol::GoogleDrive | SyncProtocol::SmbFolder => {
             let remote_root = PathBuf::from(target);
-            fs::create_dir_all(&remote_root).map_err(|e| format!("无法访问同步目录 {}: {e}", remote_root.display()))?;
             let mut total_files = 0usize;
             match direction {
                 SyncDirection::Upload => {
+                    fs::create_dir_all(&remote_root)
+                        .map_err(|e| format!("无法访问同步目录 {}: {e}", remote_root.display()))?;
                     if cfg.sync_config {
                         let dst_cfg = remote_root.join("config");
                         fs::create_dir_all(&dst_cfg).map_err(|e| format!("创建配置同步目录失败: {e}"))?;
@@ -408,28 +880,12 @@ pub fn run_sync_blocking(
                     Ok(format!("✓ 已通过 {} 增量上传 {total_files} 个变更文件", cfg.protocol.label()))
                 }
                 SyncDirection::Download => {
-                    if cfg.sync_config {
-                        let src_cfg = remote_root.join("config");
-                        for fname in ["config.json", "profiles.json"] {
-                            let s = src_cfg.join(fname);
-                            if s.is_file() {
-                                let bytes = fs::read(&s).map_err(|e| format!("读取同步配置 {fname} 失败: {e}"))?;
-                                validate_sync_config(fname, &bytes)?;
-                                crate::config::atomic_write_private(&data_root.join(fname), bytes)
-                                    .map_err(|e| format!("下载 {fname} 失败: {e}"))?;
-                                total_files += 1;
-                            }
-                        }
+                    if !remote_root.is_dir() {
+                        return Err(format!("无法访问同步目录: {}", remote_root.display()));
                     }
-                    if cfg.sync_saves {
-                        if let Some(sd) = saves_dir {
-                            total_files += copy_tree_recursive(&remote_root.join("saves"), sd)?;
-                        }
-                    }
-                    if cfg.sync_mods {
-                        total_files += copy_tree_recursive(&remote_root.join("mods"), library_dir)?;
-                    }
-                    Ok(format!("✓ 已从 {} 增量拉取 {total_files} 个文件", cfg.protocol.label()))
+                    let count = prepare_folder_pull(&remote_root, saves_dir, library_dir, data_root, cfg)?
+                        .apply(before_commit)?;
+                    Ok(format!("✓ 已从 {} 增量拉取 {count} 个文件", cfg.protocol.label()))
                 }
             }
         }
@@ -470,7 +926,8 @@ pub fn run_sync_blocking(
                         let _ = fs::remove_file(&dl_zip);
                         return Err(format!("{} 拉取失败: {}", cfg.protocol.label(), String::from_utf8_lossy(&out.stderr).trim()));
                     }
-                    let res = unpack_sync_bundle_zip(&dl_zip, saves_dir, library_dir, data_root, cfg);
+                    let res = prepare_zip_pull(&dl_zip, saves_dir, library_dir, data_root, cfg)
+                        .and_then(|plan| plan.apply(before_commit));
                     let _ = fs::remove_file(&dl_zip);
                     let cnt = res?;
                     Ok(format!("✓ 已从 {} 拉取并恢复 {cnt} 个文件", cfg.protocol.label()))
@@ -500,7 +957,7 @@ mod tests {
             sync_mods: false,
             ..Default::default()
         };
-        assert!(run_sync_blocking(&cfg, SyncDirection::Upload, None, &data, &data).is_err());
+        assert!(run_sync_blocking(&cfg, SyncDirection::Upload, None, &data, &data, || Ok(())).is_err());
     }
 
     #[test]
@@ -523,7 +980,7 @@ mod tests {
             target_path_or_url: remote.display().to_string(),
             ..Default::default()
         };
-        let up = run_sync_blocking(&cfg, SyncDirection::Upload, Some(&saves), &lib, &data).unwrap();
+        let up = run_sync_blocking(&cfg, SyncDirection::Upload, Some(&saves), &lib, &data, || Ok(())).unwrap();
         assert!(up.contains("上传"));
         assert!(remote.join("mods/TestMod/config.json").is_file());
         assert!(remote.join("saves/Farm_1/Farm_1").is_file());
@@ -568,7 +1025,8 @@ mod review_tests {
             sync_mods: false,
             ..Default::default()
         };
-        let n = unpack_sync_bundle_zip(&zip_path, None, &lib_dir, &data_root, &cfg).unwrap();
+        let n = prepare_zip_pull(&zip_path, None, &lib_dir, &data_root, &cfg).unwrap()
+            .apply(|| Ok(())).unwrap();
         assert_eq!(n, 1);
         assert_eq!(fs::read_to_string(data_root.join("app.json")).unwrap(), r#"{"ok":true}"#);
         assert!(!base.join("evil.txt").exists());
@@ -579,5 +1037,231 @@ mod review_tests {
     fn curl_auth_config_escapes_special_chars_and_strips_newlines() {
         let cfg = format_curl_user_config(" alice ", "p@\"ss\\word\nurl = evil");
         assert_eq!(cfg, "user = \"alice:p@\\\"ss\\\\wordurl = evil\"\n");
+    }
+}
+
+#[cfg(test)]
+mod pull_transaction_tests {
+    use super::*;
+
+    fn fixture() -> crate::util::TempPathGuard {
+        transaction_dir(&std::env::temp_dir(), "cloud-test").unwrap()
+    }
+
+    fn config_bytes(player: &str) -> Vec<u8> {
+        let mut c = crate::config::AppConfig::default();
+        c.nexus_username = player.into();
+        serde_json::to_vec(&c).unwrap()
+    }
+
+    fn smb_cfg(target: &Path) -> CloudSyncConfig {
+        CloudSyncConfig {
+            protocol: SyncProtocol::SmbFolder,
+            target_path_or_url: target.display().to_string(),
+            sync_saves: true, sync_mods: true, sync_config: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn smb_invalid_late_profile_leaves_existing_config_and_data_untouched() {
+        let root = fixture();
+        let data = root.path().join("local-config");
+        let library = root.path().join("local-mods");
+        let saves = root.path().join("local-saves");
+        let remote = root.path().join("SMB");
+        for dir in [&data, &library, &saves, &remote.join("config"), &remote.join("saves"), &remote.join("mods")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let old_config = config_bytes("local");
+        fs::write(data.join("config.json"), &old_config).unwrap();
+        fs::write(saves.join("Farm"), b"old-save").unwrap();
+        fs::write(library.join("asset"), b"old-mod").unwrap();
+        fs::write(remote.join("config/config.json"), config_bytes("remote")).unwrap();
+        fs::write(remote.join("config/profiles.json"), b"}").unwrap();
+        fs::write(remote.join("saves/Farm"), b"new-save").unwrap();
+        fs::write(remote.join("mods/asset"), b"new-mod").unwrap();
+        let result = run_sync_blocking(
+            &smb_cfg(&remote), SyncDirection::Download, Some(&saves), &library, &data, || Ok(()),
+        );
+        assert!(result.unwrap_err().contains("profiles.json"));
+        assert_eq!(fs::read(data.join("config.json")).unwrap(), old_config);
+        assert_eq!(fs::read(saves.join("Farm")).unwrap(), b"old-save");
+        assert_eq!(fs::read(library.join("asset")).unwrap(), b"old-mod");
+    }
+
+    fn build_zip(path: &Path, items: &[(&str, &[u8])]) {
+        let out = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(out);
+        for &(name, bytes) in items {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn zip_invalid_late_profile_leaves_earlier_save_and_mod_untouched() {
+        let root = fixture();
+        let data = root.path().join("data");
+        let library = root.path().join("library");
+        let saves = root.path().join("saves");
+        for dir in [&data, &library, &saves] {
+            fs::create_dir(dir).unwrap();
+        }
+        let old = config_bytes("local");
+        fs::write(data.join("config.json"), &old).unwrap();
+        fs::write(saves.join("Farm"), b"old-save").unwrap();
+        let zip = root.path().join("bundle.zip");
+        let new = config_bytes("remote");
+        build_zip(&zip, &[
+            ("saves/Farm", b"new-save"),
+            ("mods/new", b"new-mod"),
+            ("config/config.json", &new),
+            ("config/profiles.json", b"{"),
+        ]);
+        let res = prepare_zip_pull(&zip, Some(&saves), &library, &data, &smb_cfg(root.path()));
+        assert!(res.err().unwrap().contains("profiles.json"));
+        assert_eq!(fs::read(data.join("config.json")).unwrap(), old);
+        assert_eq!(fs::read(saves.join("Farm")).unwrap(), b"old-save");
+        assert!(!library.join("new").exists());
+    }
+
+    #[test]
+    fn zip_late_activation_failure_restores_originals_and_removes_new_files() {
+        let root = fixture();
+        let data = root.path().join("data");
+        let library = root.path().join("library");
+        let saves = root.path().join("saves");
+        for dir in [&data, &library, &saves] {
+            fs::create_dir(dir).unwrap();
+        }
+        let old = config_bytes("local");
+        fs::write(data.join("config.json"), &old).unwrap();
+        fs::write(saves.join("Farm"), b"old").unwrap();
+        let zip = root.path().join("bundle.zip");
+        let new = config_bytes("remote");
+        build_zip(&zip, &[
+            ("config/config.json", &new),
+            ("mods/new/assets/example", b"created"),
+            ("saves/Farm", b"NEW"),
+        ]);
+        let plan = prepare_zip_pull(&zip, Some(&saves), &library, &data, &smb_cfg(root.path())).unwrap();
+        let err = apply_pull_files(&plan.files, || Ok(()), |i, dest| {
+            if i == 2 {
+                // The original has already been moved aside. Rollback must
+                // include this failing entry, not only earlier successful ones.
+                assert!(!dest.exists());
+                Err("simulated activation failure".into())
+            } else {
+                Ok(())
+            }
+        }).unwrap_err();
+        assert_eq!(err, "simulated activation failure");
+        assert_eq!(fs::read(data.join("config.json")).unwrap(), old);
+        assert_eq!(fs::read(saves.join("Farm")).unwrap(), b"old");
+        assert!(fs::read_dir(&library).unwrap().next().is_none());
+        assert!(!fs::read_dir(&data).unwrap().any(|x| x.unwrap().file_name().to_string_lossy().starts_with(".junimobox-")));
+        assert!(!fs::read_dir(&saves).unwrap().any(|x| x.unwrap().file_name().to_string_lossy().starts_with(".junimobox-")));
+    }
+
+    #[test]
+    fn rollback_failure_keeps_the_original_and_reports_the_recovery_path() {
+        let root = fixture();
+        let data = root.path().join("data");
+        let library = root.path().join("library");
+        fs::create_dir(&data).unwrap();
+        fs::create_dir(&library).unwrap();
+        let destination = library.join("asset");
+        fs::write(&destination, b"old").unwrap();
+        let zip = root.path().join("bundle.zip");
+        build_zip(&zip, &[("mods/asset", b"NEW")]);
+        let plan = prepare_zip_pull(&zip, None, &library, &data, &smb_cfg(root.path())).unwrap();
+        let err = apply_pull_files(&plan.files, || Ok(()), |_, dest| {
+            fs::write(dest, b"other writer").unwrap();
+            Err("simulated late activation failure".into())
+        }).unwrap_err();
+        assert_eq!(fs::read(&destination).unwrap(), b"other writer");
+        let recovery = fs::read_dir(&library).unwrap()
+            .map(|x| x.unwrap().path())
+            .find(|p| p.is_dir()).unwrap();
+        assert!(err.contains(&recovery.display().to_string()));
+        assert_eq!(fs::read(recovery.join("previous")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn earlier_target_edited_after_activation_is_not_clobbered_by_rollback() {
+        let root = fixture();
+        let data = root.path().join("data");
+        let library = root.path().join("library");
+        fs::create_dir(&data).unwrap();
+        fs::create_dir(&library).unwrap();
+        let destination = library.join("first");
+        fs::write(&destination, b"old").unwrap();
+        let zip = root.path().join("bundle.zip");
+        build_zip(&zip, &[("mods/first", b"NEW"), ("mods/second", b"error")]);
+        let plan = prepare_zip_pull(&zip, None, &library, &data, &smb_cfg(root.path())).unwrap();
+        let err = apply_pull_files(&plan.files, || Ok(()), |i, _| {
+            if i == 1 {
+                // Same length as the incoming update. An in-place write may
+                // also have the same timestamp on lower-resolution volumes.
+                fs::write(&destination, b"EXT").unwrap();
+                Err("simulated later activation failure".into())
+            } else {
+                Ok(())
+            }
+        }).unwrap_err();
+        assert_eq!(fs::read(&destination).unwrap(), b"EXT");
+        let recovery = fs::read_dir(&library).unwrap()
+            .map(|x| x.unwrap().path())
+            .find(|p| p.is_dir()).unwrap();
+        assert!(err.contains(&recovery.display().to_string()));
+        assert_eq!(fs::read(recovery.join("previous")).unwrap(), b"old");
+        assert!(!library.join("second").exists());
+    }
+
+    #[test]
+    fn precommit_guard_leaves_changes_unapplied_then_successful_pull_applies_them() {
+        let root = fixture();
+        let data = root.path().join("data");
+        let library = root.path().join("library");
+        let remote = root.path().join("remote");
+        fs::create_dir(&data).unwrap();
+        fs::create_dir_all(remote.join("mods")).unwrap();
+        fs::write(remote.join("mods/asset"), b"NEW").unwrap();
+        fs::create_dir_all(&library).unwrap();
+        fs::write(library.join("asset"), b"old").unwrap();
+        fs::write(library.join("not-in-remote"), b"retain").unwrap();
+        let cfg = smb_cfg(&remote);
+        let err = run_sync_blocking(&cfg, SyncDirection::Download, None, &library, &data, || {
+            Err("game started during staging".into())
+        }).unwrap_err();
+        assert_eq!(err, "game started during staging");
+        assert_eq!(fs::read(library.join("asset")).unwrap(), b"old");
+        run_sync_blocking(&cfg, SyncDirection::Download, None, &library, &data, || Ok(())).unwrap();
+        assert_eq!(fs::read(library.join("asset")).unwrap(), b"NEW");
+        assert_eq!(fs::read(library.join("not-in-remote")).unwrap(), b"retain");
+        let res = run_sync_blocking(&cfg, SyncDirection::Download, None, &library, &data, || Ok(())).unwrap();
+        assert!(res.contains("0 个文件"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_does_not_write_through_a_destination_directory_symlink() {
+        use std::os::unix::fs::symlink;
+        let root = fixture();
+        let library = root.path().join("library");
+        let data = root.path().join("data");
+        let unrelated = root.path().join("unrelated");
+        for dir in [&library, &data, &unrelated] {
+            fs::create_dir(dir).unwrap();
+        }
+        symlink(&unrelated, library.join("Mod")).unwrap();
+        fs::write(unrelated.join("asset"), b"original").unwrap();
+        let zip = root.path().join("bundle.zip");
+        build_zip(&zip, &[("mods/Mod/asset", b"updated")]);
+        let res = prepare_zip_pull(&zip, None, &library, &data, &smb_cfg(root.path())).unwrap().apply(|| Ok(()));
+        assert!(res.is_err());
+        assert_eq!(fs::read(unrelated.join("asset")).unwrap(), b"original");
     }
 }

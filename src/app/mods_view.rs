@@ -227,6 +227,7 @@ impl JunimoApp {
         let pane_h = (viewport.height() * 0.59).clamp(80.0, 410.0);
 
         egui::Area::new(egui::Id::new("unified_mod_settings_modal"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -2352,6 +2353,9 @@ impl JunimoApp {
     }
 
     pub(super) fn launch_bisect_test(&mut self, active_mods: Vec<String>, label: &str) {
+        if self.block_game_start_during_cloud_pull() {
+            return;
+        }
         if self.smapi_proc.is_some() {
             self.set_status("游戏已在运行中，请先停止当前游戏后再启动本轮测试", true);
             return;

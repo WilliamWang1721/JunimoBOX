@@ -23,6 +23,9 @@ DMG_RW="$DIST_DIR/${APP_NAME}-${ARCH}-rw.dmg"
 DMG_PATH="$DIST_DIR/${APP_NAME}-${ARCH}.dmg"
 
 cargo build --release --locked
+if [ -n "$RELEASE_COMPANION_DLL" ]; then
+  python3 scripts/check_embedded_companion.py "target/release/$BIN_NAME" "$JUNIMO_COMPANION_ARTIFACT_DIR"
+fi
 
 rm -rf "$APP_BUNDLE" "$DMG_STAGING" "$DMG_RW" "$DMG_PATH"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/Helpers"
@@ -88,6 +91,7 @@ if [ -z "$DOTNET_BIN" ] && [ -x "/opt/homebrew/bin/dotnet" ]; then DOTNET_BIN="/
 if [ -z "$DOTNET_BIN" ] && [ -x "/usr/local/share/dotnet/dotnet" ]; then DOTNET_BIN="/usr/local/share/dotnet/dotnet"; fi
 
 COMPANION_DLL_SRC="$RELEASE_COMPANION_DLL"
+COMPANION_MANIFEST_SRC="companion_mod/manifest.json"
 GAME_PATH_ARG="" # Also used by DebugMode below, including strict release mode.
 if [ -z "$COMPANION_DLL_SRC" ] && [ -n "$DOTNET_BIN" ] && [ -f "companion_mod/JunimoBox.Companion.csproj" ]; then
   for candidate_game in     "${STARDEW_GAME_PATH:-}"     "$HOME/Library/Application Support/Steam/steamapps/common/Stardew Valley/Contents/MacOS"     "/Applications/Stardew Valley.app/Contents/MacOS" \
@@ -108,11 +112,14 @@ if [ -z "$COMPANION_DLL_SRC" ] && [ -n "$DOTNET_BIN" ] && [ -f "companion_mod/Ju
 fi
 if [ -z "$COMPANION_DLL_SRC" ]; then
   candidate=companion_mod/prebuilt/JunimoBox.Companion.dll
-  if [ -f "$candidate" ] && python3 scripts/check_companion_dll.py "$candidate"; then COMPANION_DLL_SRC="$candidate"; fi
+  if [ -f "$candidate" ] && [ -f "companion_mod/prebuilt/manifest.json" ] && python3 scripts/check_companion_dll.py "$candidate"; then
+    COMPANION_DLL_SRC="$candidate"
+    COMPANION_MANIFEST_SRC="companion_mod/prebuilt/manifest.json"
+  fi
 fi
 mkdir -p "$APP_BUNDLE/Contents/Resources/Companion/src"
 cp companion_mod/JunimoBox.Companion.csproj companion_mod/ModEntry.cs companion_mod/IGenericModConfigMenuApi.cs companion_mod/manifest.json companion_mod/THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/Companion/src/" 2>/dev/null || true
-cp companion_mod/manifest.json "$APP_BUNDLE/Contents/Resources/Companion/"
+cp "$COMPANION_MANIFEST_SRC" "$APP_BUNDLE/Contents/Resources/Companion/manifest.json"
 cp companion_mod/THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/Companion/"
 if [ -n "$COMPANION_DLL_SRC" ]; then
   cp "$COMPANION_DLL_SRC" "$APP_BUNDLE/Contents/Resources/Companion/JunimoBox.Companion.dll"

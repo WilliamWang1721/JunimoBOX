@@ -115,7 +115,7 @@ impl JunimoApp {
                     "输入词条搜索（如：铱锭、潘妮、姜岛、社区中心…）按回车多源检索",
                     search_w,
                 );
-                if search_resp.lost_focus()
+                if search_resp.enabled() && search_resp.lost_focus()
                     && ui.input(|i| i.key_pressed(Key::Enter))
                     && !self.wiki.query.trim().is_empty()
                 {

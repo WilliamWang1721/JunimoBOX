@@ -562,98 +562,55 @@ rm -f {script_self}
             return Err("请选择新版 JunimoBox 的 .exe 可执行文件或 .zip 便携更新包".into());
         }
 
-        // Pure-Rust in-place update: stage inside `app_dir` first, then swap atomically on the
-        // same NTFS volume. Avoids .bat / PowerShell scripts that trigger AV heuristics and
-        // ensures `current_exe` is never moved until the new binary is flushed & verified.
-        let pid = std::process::id();
-        let stage_dir = std::env::temp_dir().join(format!("junimobox_update_stage_{pid}"));
-        let new_exe_src: PathBuf = if ext == "exe" {
+        // Stage resources and the EXE on the installation volume. Backups live in a private
+        // directory so startup cleanup in the new process cannot discard the old EXE early.
+        let mut txn = UpdateTransaction::new(app_dir)?;
+        let extract_root = txn.dir.path().join("archive");
+        let new_exe_src = if ext == "exe" {
             source_path.to_path_buf()
         } else {
-            let _ = fs::remove_dir_all(&stage_dir);
-            fs::create_dir_all(&stage_dir).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
-            if let Err(e) = extract_zip_safely(source_path, &stage_dir) {
-                let _ = fs::remove_dir_all(&stage_dir);
-                return Err(e);
+            fs::create_dir(&extract_root).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
+            extract_zip_safely(source_path, &extract_root)?;
+            let found = find_file_case_insensitive(&extract_root, "junimobox.exe")
+                .ok_or_else(|| "更新压缩包中未找到 JunimoBox.exe".to_string())?;
+            let package = found.parent().ok_or("无效的更新压缩包布局")?;
+            let companion = package.join("Companion");
+            validate_update_companion_dir(&companion)?;
+            txn.stage(&companion, &app_dir.join("Companion"))?;
+            for name in ["LICENSE", "THIRD_PARTY_NOTICES.md"] {
+                let src = package.join(name);
+                if update_path_exists(&src)? {
+                    txn.stage(&src, &app_dir.join(name))?;
+                }
             }
-            let found = find_file_case_insensitive(&stage_dir, "junimobox.exe")
-                .or_else(|| find_any_exe(&stage_dir))
-                .ok_or_else(|| {
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    "更新压缩包中未找到 JunimoBox.exe".to_string()
-                })?;
-            if let Err(e) = copy_companion_entries(found.parent().unwrap_or(&stage_dir), app_dir, &found) {
-                let _ = fs::remove_dir_all(&stage_dir);
-                return Err(e);
+            let bundled_theme = package.join("themes").join("minimal-shadcn");
+            if update_path_exists(&bundled_theme)? {
+                let target_parent = app_dir.join("themes");
+                ensure_update_directory(&target_parent)?;
+                txn.stage(&bundled_theme, &target_parent.join("minimal-shadcn"))?;
             }
             found
         };
 
         let expected_len = fs::metadata(&new_exe_src)
-            .map(|m| m.len())
-            .map_err(|e| {
-                let _ = fs::remove_dir_all(&stage_dir);
-                format!("读取新版程序文件信息失败: {e}")
-            })?;
+            .map_err(|e| format!("读取新版程序文件信息失败: {e}"))?
+            .len();
         if expected_len == 0 {
-            let _ = fs::remove_dir_all(&stage_dir);
             return Err("新版 JunimoBox.exe 文件大小为 0，更新包可能已损坏".into());
         }
-
-        let (staged_new, old_exe) = windows_update_stage_paths(&current_exe, pid);
-        let _ = fs::remove_file(&staged_new);
-        let _ = fs::remove_file(&old_exe);
-
-        // Stage the new binary inside `app_dir` BEFORE touching `current_exe`.
-        // This validates directory writability and guarantees the subsequent rename is same-volume.
-        if let Err(e) = copy_and_sync_file(&new_exe_src, &staged_new) {
-            let _ = fs::remove_file(&staged_new);
-            let _ = fs::remove_dir_all(&stage_dir);
-            return Err(format!(
-                "暂存新版程序到安装目录失败（请确认目录可写或未被安全软件拦截）: {e}"
-            ));
+        let staged_new = txn.stage(&new_exe_src, &current_exe)?;
+        if fs::metadata(&staged_new).map(|m| m.len()).ok() != Some(expected_len) {
+            return Err("暂存的新版程序大小不匹配，未更改已安装文件".into());
         }
-
-        // Clear NTFS Mark-of-the-Web alternate data stream on the staged file before swap.
         let staged_motw = PathBuf::from(format!("{}:Zone.Identifier", staged_new.display()));
         let _ = fs::remove_file(&staged_motw);
-        let _ = fs::remove_dir_all(&stage_dir);
 
-        let staged_len = fs::metadata(&staged_new).map(|m| m.len()).unwrap_or(0);
-        if staged_len != expected_len {
-            let _ = fs::remove_file(&staged_new);
-            return Err(format!(
-                "新版程序校验失败（预期 {expected_len} 字节，实际 {staged_len} 字节），可能被安全软件拦截，请将安装目录加入白名单后重试"
-            ));
+        let move_file = |from: &Path, to: &Path| rename_with_retry(from, to, 10, Duration::from_millis(150));
+        if let Err(e) = txn.activate(&move_file) {
+            return Err(txn.abort(format!("无法完成桌面程序与配套文件的更新: {e}"), &move_file));
         }
-
-        // Step 1: Move running exe to PID-unique backup name (with retries for transient AV/OneDrive locks).
-        if let Err(e) = rename_with_retry(&current_exe, &old_exe, 10, Duration::from_millis(150)) {
-            let _ = fs::remove_file(&staged_new);
-            return Err(format!(
-                "暂存当前程序失败（请确认目录可写且未被同步盘/安全软件占用）: {e}"
-            ));
-        }
-
-        // Step 2: Atomically rename staged new binary into `current_exe`.
-        if let Err(e) = rename_with_retry(&staged_new, &current_exe, 10, Duration::from_millis(150)) {
-            let _ = rename_with_retry(&old_exe, &current_exe, 10, Duration::from_millis(150));
-            let _ = fs::remove_file(&staged_new);
-            return Err(format!("替换新版 JunimoBox.exe 失败（已回滚旧版本）: {e}"));
-        }
-
-        let current_motw = PathBuf::from(format!("{}:Zone.Identifier", current_exe.display()));
-        let _ = fs::remove_file(&current_motw);
-
-        // Verify the swapped executable is actually present & intact before launching.
-        let swapped_len = fs::metadata(&current_exe).map(|m| m.len()).unwrap_or(0);
-        if !current_exe.is_file() || swapped_len != expected_len {
-            let _ = fs::remove_file(&current_exe);
-            let _ = rename_with_retry(&old_exe, &current_exe, 10, Duration::from_millis(150));
-            return Err(
-                "新版 JunimoBox.exe 在写入后消失或被截断（通常由 Windows Defender / 杀毒软件误报隔离引起），已自动回滚旧版本。请将程序目录加入安全软件白名单后重试。"
-                    .into(),
-            );
+        if fs::metadata(&current_exe).map(|m| m.len()).ok() != Some(expected_len) {
+            return Err(txn.abort("新版程序在写入后消失或被截断".into(), &move_file));
         }
 
         // Step 3: Spawn detached new process with retry (Defender real-time scan may hold a brief lock).
@@ -682,27 +639,21 @@ rm -f {script_self}
             let err_msg = last_err
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "未知错误".to_string());
-            let _ = fs::remove_file(&current_exe);
-            let _ = rename_with_retry(&old_exe, &current_exe, 10, Duration::from_millis(150));
-            return Err(format!(
-                "启动新版 JunimoBox 失败（已自动回滚旧版本）: {err_msg}"
-            ));
+            return Err(txn.abort(format!("启动新版 JunimoBox 失败: {err_msg}"), &move_file));
         };
 
-        // Brief liveness & file-existence check before exiting so we can still roll back if
-        // AV immediately kills or quarantines the newly spawned binary.
         thread::sleep(Duration::from_millis(250));
         let vanished = !current_exe.is_file();
         let immediate_crash = matches!(child.try_wait(), Ok(Some(status)) if !status.success());
         if vanished || immediate_crash {
-            let _ = fs::remove_file(&current_exe);
-            let _ = rename_with_retry(&old_exe, &current_exe, 10, Duration::from_millis(150));
-            return Err(
-                "新版 JunimoBox 启动后立即退出或文件被移除（可能被安全软件拦截），已自动回滚旧版本。请将安装目录加入白名单或手动解压更新。"
-                    .into(),
-            );
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(txn.abort("新版程序启动后立即退出或文件被移除".into(), &move_file));
         }
 
+        // This process may still hold the previous EXE open. Mark only successful transactions
+        // for deletion on a later startup; never delete backups left by incomplete rollback.
+        txn.commit();
         std::process::exit(0);
     }
 
@@ -719,10 +670,11 @@ rm -f {script_self}
             return Err("请选择新版 JunimoBOX 的 .AppImage 或 .tar.gz 更新包".into());
         }
 
-        let target_exe = std::env::var_os("APPIMAGE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or(
+        let appimage = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty());
+        if appimage.is_some() && is_targz_src {
+            return Err("当前为 AppImage 安装，必须使用 AppImage 更新包".into());
+        }
+        let target_exe = appimage.map(PathBuf::from).unwrap_or(
                 std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?,
             );
         let pid = std::process::id();
@@ -746,31 +698,7 @@ rm -f {script_self}
                 script_self = shell_quote(&script_path),
             )
         } else {
-            let stage_dir = std::env::temp_dir().join(format!("junimobox_update_stage_{pid}"));
-            format!(
-                r#"#!/bin/sh
-sleep 1
-while kill -0 {pid} 2>/dev/null; do sleep 0.2; done
-TARGET={target}
-SRC={src}
-STAGE={stage}
-rm -rf "$STAGE" && mkdir -p "$STAGE"
-if tar -xzf "$SRC" -C "$STAGE"; then
-  NEW_BIN=$(find "$STAGE" -maxdepth 3 -type f \( -name "JunimoBOX" -o -name "junimobox" \) | head -n 1)
-  if [ -n "$NEW_BIN" ]; then
-    cp -f "$NEW_BIN" "$TARGET.updating" && chmod +x "$TARGET.updating" && mv -f "$TARGET.updating" "$TARGET"
-  fi
-fi
-rm -rf "$STAGE"
-nohup "$TARGET" >/dev/null 2>&1 &
-rm -f {script_self}
-"#,
-                pid = pid,
-                target = shell_quote(&target_exe),
-                src = shell_quote(source_path),
-                stage = shell_quote(&stage_dir),
-                script_self = shell_quote(&script_path),
-            )
+            linux_tar_update_script(pid, &target_exe, source_path, &script_path)
         };
 
         fs::write(&script_path, script).map_err(|e| format!("写入 Linux 更新脚本失败: {e}"))?;
@@ -797,6 +725,89 @@ fn shell_quote(p: &Path) -> String {
 }
 
 
+#[cfg(target_os = "linux")]
+fn linux_tar_update_script(pid: u32, target: &Path, source: &Path, script: &Path) -> String {
+    format!(
+        r#"#!/bin/sh
+sleep 1
+while kill -0 {pid} 2>/dev/null; do sleep 0.2; done
+TARGET={target}
+SRC={source}
+SCRIPT={script}
+APP_DIR=${{TARGET%/*}}
+TXN=
+PREPARED=0
+RECOVERY_FAILED=0
+
+finish() {{
+  if [ -x "$TARGET" ]; then nohup "$TARGET" >/dev/null 2>&1 & fi
+  rm -f -- "$SCRIPT"
+}}
+fail() {{
+  trap - HUP INT TERM
+  if [ -n "$TXN" ]; then
+    if [ "$PREPARED" = 1 ]; then
+      # The paths themselves record rename completion even when a signal
+      # interrupts the shell immediately after a filesystem operation.
+      if [ ! -f "$TXN/next-bin" ] && [ -e "$TARGET" ] && ! mv -T -- "$TARGET" "$TXN/rejected-bin"; then
+        RECOVERY_FAILED=1
+      fi
+      if [ -f "$TXN/previous-bin" ] && ! mv -T -- "$TXN/previous-bin" "$TARGET"; then
+        RECOVERY_FAILED=1
+      fi
+      if [ ! -d "$TXN/next-companion" ] && [ -e "$APP_DIR/Companion" ] && ! mv -T -- "$APP_DIR/Companion" "$TXN/rejected-companion"; then
+        RECOVERY_FAILED=1
+      fi
+      if [ -d "$TXN/previous-companion" ] && ! mv -T -- "$TXN/previous-companion" "$APP_DIR/Companion"; then
+        RECOVERY_FAILED=1
+      fi
+    fi
+    if [ "$RECOVERY_FAILED" = 0 ]; then
+      rm -rf -- "$TXN"
+    else
+      printf 'JunimoBOX rollback incomplete; recovery files in %s\n' "$TXN" >&2
+    fi
+  fi
+  # Never relaunch a mixed version if a backup could not be restored.
+  if [ "$RECOVERY_FAILED" = 0 ]; then finish; else rm -f -- "$SCRIPT"; fi
+  exit 1
+}}
+trap fail HUP INT TERM
+TXN=$(mktemp -d "$APP_DIR/.junimobox-update.XXXXXX") || fail
+mkdir -- "$TXN/archive" || fail
+tar --no-same-owner --no-same-permissions -xzf "$SRC" -C "$TXN/archive" || fail
+BAD_PATHS=$(find "$TXN/archive" ! -type f ! -type d -print) || fail
+[ -z "$BAD_PATHS" ] || fail
+BIN_PATH=$(find "$TXN/archive" -maxdepth 3 -type f \( -name "JunimoBOX" -o -name "junimobox" \) -print) || fail
+[ -n "$BIN_PATH" ] && [ -f "$BIN_PATH" ] && [ -s "$BIN_PATH" ] || fail
+COMPANION="${{BIN_PATH%/*}}/Companion"
+[ -s "$COMPANION/JunimoBox.Companion.dll" ] && [ -s "$COMPANION/manifest.json" ] || fail
+cp -R -- "$COMPANION" "$TXN/next-companion" || fail
+cp -- "$BIN_PATH" "$TXN/next-bin" && chmod +x "$TXN/next-bin" || fail
+[ -f "$TARGET" ] && [ ! -L "$TARGET" ] || fail
+if [ -e "$APP_DIR/Companion" ] || [ -L "$APP_DIR/Companion" ]; then
+  [ -d "$APP_DIR/Companion" ] && [ ! -L "$APP_DIR/Companion" ] || fail
+fi
+PREPARED=1
+if [ -d "$APP_DIR/Companion" ]; then
+  mv -T -- "$APP_DIR/Companion" "$TXN/previous-companion" || fail
+fi
+mv -T -- "$TXN/next-companion" "$APP_DIR/Companion" || fail
+mv -T -- "$TARGET" "$TXN/previous-bin" || fail
+mv -T -- "$TXN/next-bin" "$TARGET" || fail
+[ -x "$TARGET" ] && [ -s "$APP_DIR/Companion/JunimoBox.Companion.dll" ] || fail
+trap - HUP INT TERM
+rm -rf -- "$TXN"
+finish
+"#,
+        pid = pid,
+        target = shell_quote(target),
+        source = shell_quote(source),
+        script = shell_quote(script),
+    )
+}
+
+
 /// Removes previous `.exe.old`, `.old.<pid>.exe`, and `.new.<pid>.exe` leftovers from
 /// in-place Windows self-updates.
 pub fn cleanup_old_exe_backup() {
@@ -817,6 +828,15 @@ pub fn cleanup_old_exe_backup() {
                 if let Ok(rd) = fs::read_dir(dir) {
                     for ent in rd.flatten() {
                         let path = ent.path();
+                        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                            if name.starts_with(UPDATE_TXN_PREFIX)
+                                && fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !crate::util::is_symlink_or_reparse_point(&m))
+                                && fs::read(path.join("committed")).is_ok_and(|value| value == b"JunimoBOX update committed")
+                            {
+                                let _ = fs::remove_dir_all(&path);
+                                continue;
+                            }
+                        }
                         if !path.is_file() || path == cur {
                             continue;
                         }
@@ -850,7 +870,7 @@ fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(test)]
 fn windows_update_stage_paths(current_exe: &Path, pid: u32) -> (PathBuf, PathBuf) {
     let parent = current_exe.parent().unwrap_or_else(|| Path::new("."));
     let stem = current_exe
@@ -864,10 +884,10 @@ fn windows_update_stage_paths(current_exe: &Path, pid: u32) -> (PathBuf, PathBuf
     )
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn copy_and_sync_file(src: &Path, dst: &Path) -> Result<(), String> {
     let mut reader = fs::File::open(src).map_err(|e| format!("打开源文件失败: {e}"))?;
-    let mut writer = fs::File::create(dst).map_err(|e| format!("创建目标文件失败: {e}"))?;
+    let mut writer = fs::OpenOptions::new().write(true).create_new(true).open(dst).map_err(|e| format!("创建目标文件失败: {e}"))?;
     std::io::copy(&mut reader, &mut writer).map_err(|e| format!("复制文件失败: {e}"))?;
     writer.sync_all().map_err(|e| format!("刷新磁盘缓存失败: {e}"))?;
     Ok(())
@@ -898,42 +918,25 @@ fn rename_with_retry(
 }
 
 #[cfg(target_os = "windows")]
-fn find_any_exe(dir: &Path) -> Option<PathBuf> {
-    let rd = fs::read_dir(dir).ok()?;
-    for ent in rd.flatten() {
-        let path = ent.path();
-        if path.is_dir() {
-            if let Some(found) = find_any_exe(&path) {
-                return Some(found);
-            }
-        } else if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-        {
-            return Some(path);
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "windows")]
 fn extract_zip_safely(zip_path: &Path, dst_dir: &Path) -> Result<(), String> {
     let file = fs::File::open(zip_path).map_err(|e| format!("打开更新压缩包失败: {e}"))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("解析更新压缩包失败: {e}"))?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| format!("读取压缩条目失败: {e}"))?;
         let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-            continue;
+            return Err("更新压缩包包含不安全的路径".into());
         };
+        if entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
+            return Err("更新压缩包不允许包含符号链接".into());
+        }
         let out_path = dst_dir.join(rel);
         if entry.is_dir() {
-            let _ = fs::create_dir_all(&out_path);
+            fs::create_dir_all(&out_path).map_err(|e| format!("创建更新目录失败: {e}"))?;
         } else {
             if let Some(parent) = out_path.parent() {
-                let _ = fs::create_dir_all(parent);
+                fs::create_dir_all(parent).map_err(|e| format!("创建更新目录失败: {e}"))?;
             }
-            let mut out_file = fs::File::create(&out_path)
+            let mut out_file = fs::OpenOptions::new().write(true).create_new(true).open(&out_path)
                 .map_err(|e| format!("写出更新文件失败: {e}"))?;
             std::io::copy(&mut entry, &mut out_file)
                 .map_err(|e| format!("解压更新文件失败: {e}"))?;
@@ -962,23 +965,165 @@ fn find_file_case_insensitive(dir: &Path, target_lower: &str) -> Option<PathBuf>
     None
 }
 
-#[cfg(target_os = "windows")]
-fn copy_companion_entries(src_root: &Path, dst_root: &Path, skip_exe: &Path) -> Result<(), String> {
-    let rd = fs::read_dir(src_root).map_err(|e| format!("读取解压目录失败: {e}"))?;
-    for ent in rd.flatten() {
-        let path = ent.path();
-        if path == skip_exe {
-            continue;
+#[cfg(any(target_os = "windows", test))]
+const UPDATE_TXN_PREFIX: &str = ".junimobox-update-";
+
+#[cfg(any(target_os = "windows", test))]
+struct UpdateSwap {
+    staged: PathBuf,
+    target: PathBuf,
+    backup: PathBuf,
+    rejected: PathBuf,
+    original_saved: bool,
+    installed: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+struct UpdateTransaction {
+    dir: crate::util::TempPathGuard,
+    entries: Vec<UpdateSwap>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl UpdateTransaction {
+    fn new(parent: &Path) -> Result<Self, String> {
+        let name = format!("{UPDATE_TXN_PREFIX}{}-{}-{}", std::process::id(), crate::util::now_unix_secs(), crate::util::next_unique_seq());
+        let dir = parent.join(name);
+        fs::create_dir(&dir).map_err(|e| format!("创建更新事务目录失败: {e}"))?;
+        Ok(Self { dir: crate::util::TempPathGuard::new(dir), entries: Vec::new() })
+    }
+
+    fn stage(&mut self, source: &Path, target: &Path) -> Result<PathBuf, String> {
+        if self.entries.iter().any(|e| e.target == target) {
+            return Err(format!("重复的更新目标: {}", target.display()));
         }
-        let dst = dst_root.join(ent.file_name());
-        if path.is_dir() {
-            let _ = fs::create_dir_all(&dst);
-            copy_companion_entries(&path, &dst, skip_exe)?;
-        } else if path.is_file() {
-            let _ = fs::copy(&path, &dst);
+        let n = self.entries.len();
+        let staged = self.dir.path().join(format!("next-{n}"));
+        copy_update_entry(source, &staged)?;
+        self.entries.push(UpdateSwap {
+            staged: staged.clone(),
+            target: target.to_path_buf(),
+            backup: self.dir.path().join(format!("previous-{n}")),
+            rejected: self.dir.path().join(format!("rejected-{n}")),
+            original_saved: false,
+            installed: false,
+        });
+        Ok(staged)
+    }
+
+    fn activate(&mut self, mv: &impl Fn(&Path, &Path) -> Result<(), String>) -> Result<(), String> {
+        for e in &mut self.entries {
+            match fs::symlink_metadata(&e.target) {
+                Ok(meta) => {
+                    let staged = fs::symlink_metadata(&e.staged).map_err(|e| e.to_string())?;
+                    if crate::util::is_symlink_or_reparse_point(&meta)
+                        || (!meta.is_file() && !meta.is_dir())
+                        || meta.is_dir() != staged.is_dir()
+                    {
+                        return Err(format!("更新目标的类型不安全: {}", e.target.display()));
+                    }
+                    mv(&e.target, &e.backup)?;
+                    e.original_saved = true;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            mv(&e.staged, &e.target)?;
+            e.installed = true;
+        }
+        Ok(())
+    }
+
+    fn abort(&mut self, cause: String, mv: &impl Fn(&Path, &Path) -> Result<(), String>) -> String {
+        let mut errors = Vec::new();
+        for e in self.entries.iter_mut().rev() {
+            if e.installed {
+                let result = update_path_exists(&e.target)
+                    .and_then(|present| if present { mv(&e.target, &e.rejected) } else { Ok(()) });
+                if let Err(err) = result {
+                    errors.push(format!("{}: {err}", e.target.display()));
+                    continue;
+                }
+                e.installed = false;
+            }
+            if e.original_saved {
+                if let Err(err) = mv(&e.backup, &e.target) {
+                    errors.push(format!("{}: {err}", e.target.display()));
+                    continue;
+                }
+                e.original_saved = false;
+            }
+        }
+        if errors.is_empty() {
+            format!("{cause}；旧版本文件已保留或恢复。")
+        } else {
+            let recovery = self.dir.path().display().to_string();
+            self.dir.disarm();
+            format!("{cause}；回滚未完成，恢复文件保留在 {recovery}：{}", errors.join("；"))
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn commit(&mut self) {
+        self.dir.disarm();
+        let _ = fs::write(self.dir.path().join("committed"), b"JunimoBOX update committed");
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn update_path_exists(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("无法检查 {}: {e}", path.display())),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_update_directory(path: &Path) -> Result<(), String> {
+    if !update_path_exists(path)? {
+        fs::create_dir(path).map_err(|e| format!("创建更新目录失败: {e}"))?;
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_dir() || crate::util::is_symlink_or_reparse_point(&meta) {
+        return Err(format!("更新目录的类型不安全: {}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn validate_update_companion_dir(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "更新包缺少伴生模组目录".to_string())?;
+    if !meta.is_dir() || crate::util::is_symlink_or_reparse_point(&meta) {
+        return Err("更新包中的伴生模组目录无效".into());
+    }
+    for file in ["JunimoBox.Companion.dll", "manifest.json"] {
+        let meta = fs::symlink_metadata(path.join(file)).map_err(|_| format!("更新包缺少伴生模组文件 {file}"))?;
+        if !meta.is_file() || meta.len() == 0 || crate::util::is_symlink_or_reparse_point(&meta) {
+            return Err(format!("更新包中的伴生模组文件无效: {file}"));
         }
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn copy_update_entry(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    if crate::util::is_symlink_or_reparse_point(&meta) {
+        return Err(format!("不允许更新中的符号链接：{}", src.display()));
+    }
+    if meta.is_dir() {
+        fs::create_dir(dst).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            copy_update_entry(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        copy_and_sync_file(src, dst)
+    } else {
+        Err(format!("无效的更新资源类型：{}", src.display()))
+    }
 }
 
 #[cfg(test)]
@@ -1017,5 +1162,132 @@ mod tests {
             windows_update_stage_paths(Path::new("/apps/JunimoBox.exe"), 4242);
         assert_eq!(staged_new, PathBuf::from("/apps/JunimoBox.new.4242.exe"));
         assert_eq!(old_backup, PathBuf::from("/apps/JunimoBox.old.4242.exe"));
+    }
+    fn make_update_fixture() -> (crate::util::TempPathGuard, PathBuf, PathBuf) {
+        let path = crate::util::unique_temp_path("junimo-updater-test", "");
+        fs::create_dir(&path).unwrap();
+        let original = path.join("original");
+        let package = path.join("package");
+        for (root, marker) in [(&original, "old"), (&package, "new")] {
+            fs::create_dir_all(root.join("Companion")).unwrap();
+            fs::write(root.join("JunimoBox.exe"), format!("{marker}-exe")).unwrap();
+            fs::write(root.join("Companion/JunimoBox.Companion.dll"), format!("{marker}-dll")).unwrap();
+            fs::write(root.join("Companion/manifest.json"), format!("{marker}-manifest")).unwrap();
+        }
+        fs::write(original.join("custom-user-file"), "keep").unwrap();
+        (crate::util::TempPathGuard::new(path), original, package)
+    }
+
+    fn assert_update_pair(root: &Path, marker: &str) {
+        assert_eq!(fs::read_to_string(root.join("JunimoBox.exe")).unwrap(), format!("{marker}-exe"));
+        assert_eq!(fs::read_to_string(root.join("Companion/JunimoBox.Companion.dll")).unwrap(), format!("{marker}-dll"));
+        assert_eq!(fs::read_to_string(root.join("Companion/manifest.json")).unwrap(), format!("{marker}-manifest"));
+        assert_eq!(fs::read_to_string(root.join("custom-user-file")).unwrap(), "keep");
+    }
+
+    #[test]
+    fn windows_update_stages_pair_and_rolls_back_both_variants_of_failure() {
+        for fail_in_move in 1..=4 {
+            let (_root, installed, source) = make_update_fixture();
+            let mut txn = UpdateTransaction::new(&installed).unwrap();
+            txn.stage(&source.join("Companion"), &installed.join("Companion")).unwrap();
+            txn.stage(&source.join("JunimoBox.exe"), &installed.join("JunimoBox.exe")).unwrap();
+            assert_update_pair(&installed, "old");
+            let moves = std::cell::Cell::new(0);
+            let mv = |from: &Path, to: &Path| {
+                let n = moves.get() + 1;
+                moves.set(n);
+                if n == fail_in_move {
+                    Err("injected update rename failure".into())
+                } else {
+                    fs::rename(from, to).map_err(|e| e.to_string())
+                }
+            };
+            let failure = txn.activate(&mv).unwrap_err();
+            let status = txn.abort(failure, &mv);
+            assert!(status.contains("旧版本文件已保留或恢复"), "{status}");
+            assert_update_pair(&installed, "old");
+        }
+        let (_root, installed, source) = make_update_fixture();
+        let mut txn = UpdateTransaction::new(&installed).unwrap();
+        txn.stage(&source.join("Companion"), &installed.join("Companion")).unwrap();
+        txn.stage(&source.join("JunimoBox.exe"), &installed.join("JunimoBox.exe")).unwrap();
+        let mv = |from: &Path, to: &Path| fs::rename(from, to).map_err(|e| e.to_string());
+        txn.activate(&mv).unwrap();
+        assert_update_pair(&installed, "new");
+        // Exercise the same recovery path as a failed child start or quarantine.
+        fs::remove_file(installed.join("JunimoBox.exe")).unwrap();
+        let status = txn.abort("injected process start failure".into(), &mv);
+        assert!(status.contains("旧版本文件已保留或恢复"), "{status}");
+        assert_update_pair(&installed, "old");
+    }
+
+    #[test]
+    fn windows_update_keeps_backups_if_rollback_cannot_restore() {
+        let (_root, installed, source) = make_update_fixture();
+        let mut txn = UpdateTransaction::new(&installed).unwrap();
+        txn.stage(&source.join("Companion"), &installed.join("Companion")).unwrap();
+        txn.stage(&source.join("JunimoBox.exe"), &installed.join("JunimoBox.exe")).unwrap();
+        let mv = |from: &Path, to: &Path| fs::rename(from, to).map_err(|e| e.to_string());
+        txn.activate(&mv).unwrap();
+        let mv_with_failure = |from: &Path, to: &Path| {
+            if from.file_name().unwrap() == "previous-1" {
+                Err("injected restoration failure".into())
+            } else {
+                mv(from, to)
+            }
+        };
+        let status = txn.abort("injected crash".into(), &mv_with_failure);
+        assert!(status.contains("回滚未完成"), "{status}");
+        let saved = txn.dir.path().join("previous-1");
+        drop(txn);
+        assert_eq!(fs::read_to_string(saved).unwrap(), "old-exe");
+        assert_eq!(fs::read_to_string(installed.join("Companion/JunimoBox.Companion.dll")).unwrap(), "old-dll");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn actual_linux_tar_script_switches_companion_or_restores_old_pair() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for injected in ["none", "move", "signal"] {
+            let (root, installed, source) = make_update_fixture();
+            let new_bin = source.join("JunimoBOX");
+            let old_bin = installed.join("JunimoBOX");
+            for (target, marker) in [(&old_bin, "old"), (&new_bin, "new")] {
+                fs::write(target, format!("#!/bin/sh\n# {marker}-bin\nexit 0\n")).unwrap();
+                fs::set_permissions(target, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let archive = root.path().join("update.tar.gz");
+            assert!(Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&source).arg(".").status().unwrap().success());
+            let script = root.path().join("apply.sh");
+            fs::write(&script, linux_tar_update_script(u32::MAX, &old_bin, &archive, &script)).unwrap();
+            let mut executor = Command::new("sh");
+            executor.arg(&script);
+            if injected != "none" {
+                let fake_tools = root.path().join("fake tools");
+                fs::create_dir(&fake_tools).unwrap();
+                let fake_move = fake_tools.join("mv");
+                let original_path = std::env::var_os("PATH").unwrap();
+                let original_mv = std::env::split_paths(&original_path)
+                    .map(|p| p.join("mv")).find(|p| p.is_file()).unwrap();
+                let move_command = shell_quote(&original_mv);
+                let fault = if injected == "signal" {
+                    format!("case \"$3\" in */next-bin) {move_command} \"$@\" || exit $?; kill -TERM \"$PPID\"; exit 0;; esac")
+                } else {
+                    "case \"$3\" in */next-bin) exit 9;; esac".into()
+                };
+                fs::write(&fake_move, format!("#!/bin/sh\n{fault}\nexec {move_command} \"$@\"\n")).unwrap();
+                fs::set_permissions(&fake_move, fs::Permissions::from_mode(0o755)).unwrap();
+                executor.env("PATH", std::env::join_paths(std::iter::once(fake_tools).chain(std::env::split_paths(&original_path))).unwrap());
+            }
+            assert_eq!(executor.status().unwrap().success(), injected == "none");
+            let expected = if injected == "none" { "new" } else { "old" };
+            assert!(fs::read_to_string(&old_bin).unwrap().contains(&format!("{expected}-bin")));
+            assert_eq!(fs::read_to_string(installed.join("Companion/JunimoBox.Companion.dll")).unwrap(), format!("{expected}-dll"));
+            assert_eq!(fs::read_to_string(installed.join("Companion/manifest.json")).unwrap(), format!("{expected}-manifest"));
+            assert_eq!(fs::read_to_string(installed.join("custom-user-file")).unwrap(), "keep");
+            assert!(!fs::read_dir(&installed).unwrap().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(".junimobox-update.")));
+        }
     }
 }

@@ -1872,7 +1872,7 @@ impl JunimoApp {
         if resp.has_focus() {
             edit_has_focus = true;
         }
-        let enter = resp.lost_focus() && child.input(|i| i.key_pressed(Key::Enter));
+        let enter = resp.enabled() && resp.lost_focus() && child.input(|i| i.key_pressed(Key::Enter));
 
         if has_q {
             let clr_rect = Rect::from_min_size(

@@ -246,7 +246,7 @@ impl JunimoApp {
                     }
                 }
             }
-            let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            let submit = (resp.enabled() && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 || pixel_chip_button(ui, "发送", PixelBtnStyle::Green).clicked();
             if submit {
                 let cmd = self.cmd_input.trim().to_string();

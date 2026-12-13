@@ -10,6 +10,7 @@ impl JunimoApp {
             let mut do_confirm = false;
             let total = targets.len();
             egui::Area::new(egui::Id::new("batch_del_confirm_modal"))
+                .sense(modal_pointer_sense())
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
@@ -107,6 +108,7 @@ impl JunimoApp {
             let mut do_cancel = stardew_modal_backdrop(ctx, "rollback_dim", 185);
             let mut do_confirm = false;
             egui::Area::new(egui::Id::new("rollback_confirm_modal"))
+                .sense(modal_pointer_sense())
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
@@ -219,6 +221,7 @@ impl JunimoApp {
         let mut dismiss_now = false;
 
         egui::Area::new(egui::Id::new("alert_diag_modal"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -335,6 +338,7 @@ impl JunimoApp {
         let mut enable_dir: Option<String> = None;
 
         egui::Area::new(egui::Id::new("dep_board_modal"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -479,6 +483,7 @@ impl JunimoApp {
         let mut clear_done = false;
 
         egui::Area::new(egui::Id::new("bg_tasks_modal"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -731,7 +736,7 @@ impl JunimoApp {
             .movable(false)
             .constrain(false)
             .show(&ctx, |ui| {
-                let resp = ui.allocate_rect(screen, egui::Sense::click());
+                let resp = ui.allocate_rect(screen, modal_pointer_sense());
                 let over_hole = resp.hover_pos().is_some_and(|p| hole.contains(p));
                 if over_hole {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -891,6 +896,7 @@ impl JunimoApp {
         }
 
         egui::Area::new(egui::Id::new("lang_modal_card"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -987,6 +993,7 @@ impl JunimoApp {
         }
 
         egui::Area::new(egui::Id::new("auto_upd_modal_card"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -1075,6 +1082,7 @@ impl JunimoApp {
         }
 
         egui::Area::new(egui::Id::new("changelog_modal_card"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -1149,6 +1157,7 @@ impl JunimoApp {
         }
 
         egui::Area::new(egui::Id::new("save_dir_modal_card"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -1196,6 +1205,7 @@ impl JunimoApp {
             }
 
             egui::Area::new(egui::Id::new("tag_mgr_modal"))
+                .sense(modal_pointer_sense())
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
@@ -1312,6 +1322,7 @@ impl JunimoApp {
             }
 
             egui::Area::new(egui::Id::new("mod_org_modal"))
+                .sense(modal_pointer_sense())
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
@@ -1436,6 +1447,7 @@ impl JunimoApp {
         }
 
         egui::Area::new(egui::Id::new("mod_ver_modal"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -1562,6 +1574,7 @@ impl JunimoApp {
         }
 
         egui::Area::new(egui::Id::new("licenses_modal_card"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -1722,6 +1735,7 @@ impl JunimoApp {
         }
 
         egui::Area::new(egui::Id::new("essentials_modal_card"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -1903,6 +1917,7 @@ impl JunimoApp {
         let mut send_bushreset_cmd = false;
 
         egui::Area::new(egui::Id::new("terrain_reset_modal"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -2029,6 +2044,7 @@ impl JunimoApp {
 
         let mut pending_act: Option<BugFixAction> = None;
         egui::Area::new(egui::Id::new("bug_solutions_catalog_modal"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -2088,6 +2104,7 @@ impl JunimoApp {
         let mut trigger_paths: Option<Vec<PathBuf>> = None;
 
         egui::Area::new(egui::Id::new("cc_switch_external_import_modal"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -2217,6 +2234,7 @@ impl JunimoApp {
         let mut next_idx: Option<usize> = None;
 
         egui::Area::new(egui::Id::new("visual_conflict_gallery_modal"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -2309,11 +2327,12 @@ impl JunimoApp {
         };
         let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
         egui::Area::new(egui::Id::new("skin_preview_backdrop"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .fixed_pos(egui::Pos2::ZERO)
             .show(ctx, |ui| {
                 let screen = ctx.screen_rect();
-                let resp = ui.allocate_rect(screen, egui::Sense::click());
+                let resp = ui.allocate_rect(screen, modal_pointer_sense());
                 ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(150));
                 if resp.clicked() {
                     close = true;

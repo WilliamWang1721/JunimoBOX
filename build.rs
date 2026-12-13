@@ -60,7 +60,59 @@ END
     rc_path
 }
 
+/// Formal packages must get their Companion from the source-built artifact
+/// of this run, never a prebuilt DLL from the checkout or an installed sidecar.
+fn configure_embedded_companion(out_dir: &Path) {
+    for var in [
+        "JUNIMO_REQUIRE_FRESH_COMPANION",
+        "JUNIMO_COMPANION_ARTIFACT_DIR",
+        "JUNIMO_COMPANION_EXPECTED_COMMIT",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    println!("cargo:rerun-if-changed=scripts/release_companion.py");
+    println!("cargo:rerun-if-changed=scripts/check_companion_dll.py");
+    println!("cargo:rerun-if-changed=companion_mod/manifest.json");
+    println!("cargo:rerun-if-changed=companion_mod/ModEntry.cs");
+    let output = out_dir.join("JunimoBox.Companion.dll");
+    if env::var("JUNIMO_REQUIRE_FRESH_COMPANION").as_deref() != Ok("1") {
+        fs::write(&output, []).expect("failed to stage the development Companion placeholder");
+        return;
+    }
+    let artifact = PathBuf::from(
+        env::var_os("JUNIMO_COMPANION_ARTIFACT_DIR").expect("missing source-built Companion artifact"),
+    );
+    let commit = env::var("JUNIMO_COMPANION_EXPECTED_COMMIT").expect("missing Companion source commit");
+    let dll = artifact.join("JunimoBox.Companion.dll");
+    println!("cargo:rerun-if-changed={}", dll.display());
+    println!("cargo:rerun-if-changed={}", artifact.join("build.json").display());
+    let checkout = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("git is required to verify the release checkout");
+    assert!(
+        checkout.status.success() && String::from_utf8_lossy(&checkout.stdout).trim() == commit,
+        "release checkout does not match the Companion source commit"
+    );
+    let interpreters = if cfg!(windows) { ["python", "python3"] } else { ["python3", "python"] };
+    let status = interpreters
+        .into_iter()
+        .find_map(|program| {
+            Command::new(program)
+                .args(["scripts/release_companion.py", "verify"])
+                .arg(&artifact)
+                .arg(&commit)
+                .status()
+                .ok()
+        })
+        .expect("Python is required to verify the fresh Companion artifact");
+    assert!(status.success(), "source-built Companion artifact verification failed");
+    fs::copy(&dll, output).expect("failed to stage the verified Companion DLL for embedding");
+}
+
 fn main() {
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    configure_embedded_companion(&out_dir);
     println!("cargo:rerun-if-changed=assets/app.rc");
     println!("cargo:rerun-if-changed=assets/app.manifest");
     println!("cargo:rerun-if-changed=assets/AppIcon.ico");
@@ -80,7 +132,6 @@ fn main() {
         }
     }
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let res_path = out_dir.join("junimobox_app.res");
     let rc_input = generate_windows_rc(&out_dir);
 

@@ -313,13 +313,14 @@ impl JunimoApp {
         let phase = ctx.animate_value_with_time(Id::new("ob_sky_phase"), OB_PHASE[step], 1.1);
 
         egui::Area::new(Id::new("ob_fullscreen"))
+            .sense(modal_pointer_sense())
             .order(Order::Foreground)
             .fixed_pos(screen.min)
             .movable(false)
             .constrain(false)
             .show(ctx, |ui| {
                 // Swallow every click meant for the app underneath.
-                ui.allocate_rect(screen, Sense::click());
+                ui.allocate_rect(screen, modal_pointer_sense());
                 paint_farm_scene(ui.painter(), screen, phase, time, season, step == OB_LAST);
 
                 // Hero sprite drops in with a bounce, then floats. On short windows an expanded
@@ -1493,12 +1494,13 @@ impl JunimoApp {
         let right_side = hole.right() + 60.0 + 300.0 < screen.right() - 8.0;
 
         egui::Area::new(Id::new("tour_dim"))
+            .sense(modal_pointer_sense())
             .order(Order::Foreground)
             .fixed_pos(screen.min)
             .movable(false)
             .constrain(false)
             .show(ctx, |ui| {
-                let resp = ui.allocate_rect(screen, Sense::click());
+                let resp = ui.allocate_rect(screen, modal_pointer_sense());
                 let over_hole = resp.hover_pos().is_some_and(|p| hole.contains(p));
                 if over_hole {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1522,6 +1524,7 @@ impl JunimoApp {
         let bubble_w = 300.0;
 
         egui::Area::new(Id::new("tour_bubble"))
+            .sense(modal_pointer_sense())
             .order(Order::Tooltip)
             .fixed_pos(pos)
             .pivot(pivot)

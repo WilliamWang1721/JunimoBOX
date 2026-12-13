@@ -24,7 +24,37 @@ permissions:
   contents: read
 
 jobs:
+  preflight-release:
+    if: github.event_name == 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate immutable release tag and Companion version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            REQUESTED_TAG="${GITHUB_REF#refs/tags/}"
+            git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$DEFAULT_BRANCH" || {
+              echo "::error::Release tag must point to a reviewed commit on the default branch."
+              exit 1
+            }
+          fi
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/junimo-releases.json"
+          python3 scripts/check_release_versions.py --commit "$GITHUB_SHA" \
+            --tag "$REQUESTED_TAG" --releases-json "$RUNNER_TEMP/junimo-releases.json"
+
   build-companion:
+    needs: preflight-release
     # This runner has a licensed local Stardew Valley + SMAPI install. Never
     # route pull requests or user input through this runner.
     if: github.event_name == 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -117,6 +147,8 @@ jobs:
           trap 'hdiutil detach "$mounted"' EXIT
           cmp "$JUNIMO_COMPANION_ARTIFACT_DIR/JunimoBox.Companion.dll" \
             "$mounted/JunimoBOX.app/Contents/Resources/Companion/JunimoBox.Companion.dll"
+          cmp companion_mod/manifest.json "$mounted/JunimoBOX.app/Contents/Resources/Companion/manifest.json"
+          python3 scripts/check_embedded_companion.py "$mounted/JunimoBOX.app/Contents/MacOS/junimobox" "$JUNIMO_COMPANION_ARTIFACT_DIR"
       - name: Attest build provenance (macOS DMG)
         uses: actions/attest-build-provenance@v3
         with:
@@ -175,6 +207,11 @@ jobs:
           if ((Get-FileHash -LiteralPath $built).Hash -ne (Get-FileHash -LiteralPath $packaged).Hash) {
             throw "Packaged Companion DLL does not match the source build."
           }
+          if ((Get-FileHash -LiteralPath companion_mod/manifest.json).Hash -ne (Get-FileHash -LiteralPath (Join-Path $unpacked "Companion/manifest.json")).Hash) {
+            throw "Packaged Companion manifest does not match the source build."
+          }
+          python scripts/check_embedded_companion.py (Join-Path $unpacked "JunimoBox.exe") $env:JUNIMO_COMPANION_ARTIFACT_DIR
+          if ($LASTEXITCODE -ne 0) { throw "Packaged executable lacks the source-built Companion." }
       - name: Attest build provenance (Windows zip)
         uses: actions/attest-build-provenance@v3
         with:
@@ -255,8 +292,13 @@ jobs:
           image="$PWD/dist/JunimoBOX-x86_64.AppImage"
           scratch="$(mktemp -d "$RUNNER_TEMP/junimobox-appimage.XXXXXX")"
           trap 'rm -rf -- "$scratch"' EXIT
-          (cd "$scratch" && "$image" --appimage-extract 'usr/bin/Companion/JunimoBox.Companion.dll' >/dev/null)
+          tar -xOzf dist/JunimoBOX-Linux-x86_64.tar.gz JunimoBOX-Linux-x86_64/Companion/manifest.json | cmp companion_mod/manifest.json -
+          tar -xOzf dist/JunimoBOX-Linux-x86_64.tar.gz JunimoBOX-Linux-x86_64/JunimoBOX > "$scratch/tar-executable"
+          python3 scripts/check_embedded_companion.py "$scratch/tar-executable" "$JUNIMO_COMPANION_ARTIFACT_DIR"
+          (cd "$scratch" && "$image" --appimage-extract >/dev/null)
           cmp "$built" "$scratch/squashfs-root/usr/bin/Companion/JunimoBox.Companion.dll"
+          cmp companion_mod/manifest.json "$scratch/squashfs-root/usr/bin/Companion/manifest.json"
+          python3 scripts/check_embedded_companion.py "$scratch/squashfs-root/usr/bin/JunimoBOX" "$JUNIMO_COMPANION_ARTIFACT_DIR"
           ls -lh dist/*.tar.gz dist/*.AppImage
       - name: Attest build provenance (Linux tar.gz & AppImage)
         uses: actions/attest-build-provenance@v3

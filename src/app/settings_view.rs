@@ -1782,6 +1782,7 @@ impl JunimoApp {
             self.show_live_photo_settings_modal = false;
         }
         egui::Area::new(egui::Id::new("lp_settings_modal_card"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -1872,6 +1873,7 @@ impl JunimoApp {
             self.show_notify_settings_modal = false;
         }
         egui::Area::new(egui::Id::new("notify_settings_modal_card"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
@@ -2146,9 +2148,10 @@ impl JunimoApp {
                 if busy {
                     junimo_spinner(ui, 20.0);
                 }
-                if clicked && !busy {
+                if clicked && self.cloud_sync_rx.is_none() {
                     self.config.save();
                     self.cloud_sync_pulls_config = false;
+                    self.cloud_sync_is_pulling = false;
                     self.cloud_sync_rx = Some(spawn_cloud_sync(
                         self.config.cloud_sync.clone(),
                         SyncDirection::Upload,
@@ -2157,13 +2160,16 @@ impl JunimoApp {
                         AppConfig::data_root_dir(),
                     ));
                 }
-                if pixel_chip_button(ui, "⬇ 从云端拉取", PixelBtnStyle::Gold).clicked() && !busy {
-                    if self.is_game_running_any() {
+                if pixel_chip_button(ui, "⬇ 从云端拉取", PixelBtnStyle::Gold).clicked()
+                    && self.cloud_sync_rx.is_none()
+                {
+                    if self.is_game_running_any() || self.pending_second_launch_at.is_some() {
                         self.set_status("Close the game before pulling cloud data.", true);
                         return;
                     }
                     self.config.save();
                     self.cloud_sync_pulls_config = self.config.cloud_sync.sync_config;
+                    self.cloud_sync_is_pulling = true;
                     self.cloud_sync_rx = Some(spawn_cloud_sync(
                         self.config.cloud_sync.clone(),
                         SyncDirection::Download,

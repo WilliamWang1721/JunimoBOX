@@ -27,8 +27,9 @@ fi
 TMP_BUILD="$(mktemp -d)"
 trap 'rm -rf "$TMP_BUILD"' EXIT
 
+VERSION="$(python3 -c 'import json; print(json.load(open("companion_mod/manifest.json"))["Version"])')"
 dotnet build companion_mod/JunimoBox.Companion.csproj -c Release --nologo --no-incremental \
-  -p:ContinuousIntegrationBuild=true \
+  "-p:Version=$VERSION" -p:ContinuousIntegrationBuild=true \
   -p:EnableModDeploy=false -p:EnableModZip=false \
   "-p:GamePath=$GAME_DIR" -o "$TMP_BUILD"
 # Never copy referenced game assemblies, symbols or other files into the artifact.

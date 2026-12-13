@@ -37,6 +37,9 @@ if [ ! -f "target/release/$BIN_NAME" ]; then
   echo "error: target/release/$BIN_NAME not found" >&2
   exit 1
 fi
+if [ -n "$RELEASE_COMPANION_DLL" ]; then
+  python3 scripts/check_embedded_companion.py "target/release/$BIN_NAME" "$JUNIMO_COMPANION_ARTIFACT_DIR"
+fi
 
 rm -rf "$STAGE_DIR" "$TARBALL" "$APPDIR" "$APPIMAGE"
 mkdir -p "$STAGE_DIR"
@@ -56,7 +59,8 @@ fi
 COMPANION_STAGE="$STAGE_DIR/Companion"
 mkdir -p "$COMPANION_STAGE/src"
 cp companion_mod/{JunimoBox.Companion.csproj,ModEntry.cs,IGenericModConfigMenuApi.cs,manifest.json,THIRD_PARTY_NOTICES.md} "$COMPANION_STAGE/src/"
-cp companion_mod/{manifest.json,THIRD_PARTY_NOTICES.md} "$COMPANION_STAGE/"
+cp companion_mod/THIRD_PARTY_NOTICES.md "$COMPANION_STAGE/"
+COMPANION_MANIFEST_SRC="companion_mod/manifest.json"
 COMPANION_DLL_SRC="$RELEASE_COMPANION_DLL"
 COMPANION_BUILD_ARGS=()
 if [ -n "${STARDEW_GAME_PATH:-}" ]; then
@@ -68,8 +72,12 @@ if [ -z "$COMPANION_DLL_SRC" ] && command -v dotnet >/dev/null 2>&1 && dotnet bu
 fi
 if [ -z "$COMPANION_DLL_SRC" ]; then
   candidate=companion_mod/prebuilt/JunimoBox.Companion.dll
-  if [ -f "$candidate" ] && python3 scripts/check_companion_dll.py "$candidate"; then COMPANION_DLL_SRC="$candidate"; fi
+  if [ -f "$candidate" ] && [ -f "companion_mod/prebuilt/manifest.json" ] && python3 scripts/check_companion_dll.py "$candidate"; then
+    COMPANION_DLL_SRC="$candidate"
+    COMPANION_MANIFEST_SRC="companion_mod/prebuilt/manifest.json"
+  fi
 fi
+cp "$COMPANION_MANIFEST_SRC" "$COMPANION_STAGE/manifest.json"
 if [ -n "$COMPANION_DLL_SRC" ]; then
   cp "$COMPANION_DLL_SRC" "$COMPANION_STAGE/JunimoBox.Companion.dll"
 elif [ "${REQUIRE_COMPANION:-0}" = "1" ]; then

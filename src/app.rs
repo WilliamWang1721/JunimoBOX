@@ -17,7 +17,7 @@ use crate::diagnostics::{all_preset_bug_solutions, export_full_error_report, mat
 use crate::macos_menu::{drain_menu_actions, install_native_macos_menu, switch_to_english_ime, MenuAction};
 use crate::companion::{
     companion_cache_dir, diagnose_companion, ensure_companion_in_profile, inspect_companion_status, silent_sync_companion_if_outdated, COMPANION_VERSION,
-    locate_companion_source_dir, CompanionDiagnosis, CompanionFacts, COMPANION_MOD_FOLDER,
+    companion_payload_available, CompanionDiagnosis, CompanionFacts, COMPANION_MOD_FOLDER,
     install_companion_to_game_dir, load_all_cached_states, save_cached_state,
     uninstall_companion_from_game_dir, STANDALONE_CONFIG_MENU_ID, STANDALONE_CONFIG_MENU_NEXUS_ID, CacheFreshness, CachedCompanionRecord, CompanionEvent,
     builtin_stardew_items, CompanionGatewayClient, CompanionInstallStatus, GameItemEntry,
@@ -633,6 +633,7 @@ pub struct JunimoApp {
     // Multi-protocol Cloud Sync
     cloud_sync_rx: Option<Receiver<Result<String, String>>>,
     cloud_sync_pulls_config: bool,
+    cloud_sync_is_pulling: bool,
     cloud_sync_status: String,
     // Freeze Mode (0% CPU) & Timed AFK Mode
     game_frozen: bool,
@@ -681,23 +682,161 @@ pub struct JunimoApp {
     show_notify_settings_modal: bool,
 }
 
+/// Backdrops and window surfaces need mouse clicks, but must never take a Tab stop.
+fn modal_pointer_sense() -> egui::Sense {
+    egui::Sense::click() - egui::Sense::focusable_noninteractive()
+}
+
+#[derive(Clone, Default)]
+struct DeskModalFocus {
+    active: bool,
+    restore: Option<egui::Id>,
+}
+
+/// Isolate the Classic desk on the very first visible modal frame, not just
+/// once egui has a modal layer from the previous frame.
+fn sync_desk_modal_focus(ctx: &egui::Context, modal: bool) {
+    let key = egui::Id::new("classic-desk-modal-focus");
+    let mut state = ctx.data_mut(|d| d.get_temp::<DeskModalFocus>(key)).unwrap_or_default();
+    let focused = ctx.memory(|m| m.focused());
+    let desk_focus = focused.filter(|id| {
+        ctx.read_response(*id)
+            .is_some_and(|r| r.layer_id.order == egui::Order::Background)
+    });
+    if modal {
+        if !state.active && desk_focus.is_some() {
+            state.restore = desk_focus;
+        }
+        if let Some(id) = desk_focus {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+    } else if state.restore.is_some() {
+        if ctx.memory(|m| m.top_modal_layer().is_none()) {
+            if let Some(id) = state.restore.take() {
+                // A widget from another view may have disappeared while the
+                // overlay was open. In that case leave focus unset.
+                if desk_focus.is_none() && ctx.read_response(id).is_some() {
+                    ctx.memory_mut(|m| m.request_focus(id));
+                }
+            }
+        } else {
+            ctx.request_repaint();
+        }
+    }
+    state.active = modal;
+    ctx.data_mut(|d| d.insert_temp(key, state));
+}
+
+fn disable_modal_background(ui: &mut egui::Ui, modal: bool) {
+    if modal {
+        ui.disable();
+    }
+}
+
 /// Unified modal backdrop helper: paints a dimmed overlay that closes on Esc or outside click.
 fn stardew_modal_backdrop(ctx: &egui::Context, backdrop_id: &str, alpha: u8) -> bool {
     let screen = ctx.screen_rect();
     let mut dismiss = ctx.input(|i| i.key_pressed(Key::Escape));
-    egui::Area::new(egui::Id::new(backdrop_id))
+    let backdrop = egui::Area::new(egui::Id::new(backdrop_id))
         .order(egui::Order::Middle)
         .fixed_pos(screen.min)
         .movable(false)
-        .show(ctx, |ui| {
-            let resp = ui.allocate_rect(screen, egui::Sense::click());
-            ui.painter()
-                .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, alpha));
-            if resp.clicked() {
-                dismiss = true;
-            }
-        });
+        .sense(egui::Sense::hover());
+    ctx.memory_mut(|m| m.set_modal_layer(backdrop.layer()));
+    backdrop.show(ctx, |ui| {
+        let resp = ui.allocate_rect(screen, modal_pointer_sense());
+        ui.painter()
+            .rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(30, 12, 6, alpha));
+        if resp.clicked() {
+            dismiss = true;
+        }
+    });
     dismiss
+}
+
+#[cfg(test)]
+mod classic_modal_focus_tests {
+    use super::*;
+
+    fn key(key: egui::Key, shift: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers { shift, ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn classic_dialog_owns_tab_enter_escape_and_restores_desk_focus() {
+        let ctx = egui::Context::default();
+        let mut open = false;
+        let mut desk_id = None;
+        let mut buttons = [None, None];
+        let mut desk_clicks = 0;
+        let mut modal_clicks = 0;
+
+        let mut frame = |open: &mut bool, event: Option<egui::Event>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(840.0, 640.0))),
+                    events: event.into_iter().collect(),
+                    ..Default::default()
+                },
+                |ctx| {
+                    sync_desk_modal_focus(ctx, *open);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        disable_modal_background(ui, *open);
+                        let desk = ui.button("Underlying desk action");
+                        desk_id = Some(desk.id);
+                        desk_clicks += usize::from(desk.clicked());
+                    });
+                    if *open {
+                        if stardew_modal_backdrop(ctx, "test_modal_backdrop", 170) {
+                            *open = false;
+                        }
+                        egui::Area::new(egui::Id::new("test_modal_card"))
+                            .sense(modal_pointer_sense())
+                            .order(egui::Order::Foreground)
+                            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                            .show(ctx, |ui| {
+                                for (i, label) in ["Apply", "Cancel"].into_iter().enumerate() {
+                                    let button = ui.button(label);
+                                    buttons[i] = Some(button.id);
+                                    modal_clicks += usize::from(button.clicked());
+                                }
+                            });
+                    }
+                },
+            );
+            (desk_id.unwrap(), buttons, desk_clicks, modal_clicks, ctx.memory(|m| m.focused()))
+        };
+
+        let (desk, _, _, _, _) = frame(&mut open, None);
+        ctx.memory_mut(|m| m.request_focus(desk));
+        open = true;
+        let (_, _, desk_clicks, modal_clicks, focus) = frame(&mut open, Some(key(egui::Key::Enter, false)));
+        assert_eq!((desk_clicks, modal_clicks, focus), (0, 0, None));
+
+        // Let egui finish the first layout-only sizing frame.
+        let (_, ids, _, _, _) = frame(&mut open, None);
+        let (_, _, _, _, focus) = frame(&mut open, Some(key(egui::Key::Tab, false)));
+        assert_eq!(focus, ids[0]);
+        let (_, _, _, _, focus) = frame(&mut open, Some(key(egui::Key::Tab, false)));
+        assert_eq!(focus, ids[1]);
+        frame(&mut open, Some(key(egui::Key::Tab, true)));
+        let (_, _, _, _, focus) = frame(&mut open, None);
+        assert_eq!(focus, ids[0]);
+
+        let (_, _, desk_clicks, modal_clicks, _) = frame(&mut open, Some(key(egui::Key::Enter, false)));
+        assert_eq!((desk_clicks, modal_clicks), (0, 1));
+        frame(&mut open, Some(key(egui::Key::Escape, false)));
+        assert!(!open);
+        frame(&mut open, None);
+        let (_, _, desk_clicks, modal_clicks, focus) = frame(&mut open, None);
+        assert_eq!((desk_clicks, modal_clicks, focus), (0, 1, Some(desk)));
+    }
 }
 
 impl JunimoApp {
@@ -1081,6 +1220,7 @@ impl JunimoApp {
             custom_wiki_probe_rx: None,
             cloud_sync_rx: None,
             cloud_sync_pulls_config: false,
+            cloud_sync_is_pulling: false,
             cloud_sync_status: String::new(),
             game_frozen: false,
             restore_pause_on_resume: false,
@@ -1123,7 +1263,9 @@ impl JunimoApp {
             if let Some(gd) = app.paths.game_dir.clone() {
                 let mode = app.config.config_bridge_mode;
                 std::thread::spawn(move || {
-                    let _ = silent_sync_companion_if_outdated(&gd, true, mode);
+                    if let Err(err) = silent_sync_companion_if_outdated(&gd, true, mode) {
+                        app_log::log_error("COMPANION", format!("Startup sync failed: {err}"));
+                    }
                 });
             }
         }
@@ -1361,7 +1503,18 @@ impl JunimoApp {
         self.install_rx = Some(spawn_smapi_installer(game_dir));
     }
 
+    fn block_game_start_during_cloud_pull(&mut self) -> bool {
+        let pulling = self.cloud_sync_is_pulling && self.cloud_sync_rx.is_some();
+        if pulling {
+            self.set_status("Cloud sync is pulling data. Wait for it to finish before starting the game.", true);
+        }
+        pulling
+    }
+
     fn start_embedded_smapi(&mut self) {
+        if self.block_game_start_during_cloud_pull() {
+            return;
+        }
         if self.is_game_running_any() || self.pending_second_launch_at.is_some() {
             self.view = ActiveView::Home;
             return;
@@ -1475,6 +1628,9 @@ impl JunimoApp {
     }
 
     fn start_dual_embedded_smapi(&mut self) {
+        if self.block_game_start_during_cloud_pull() {
+            return;
+        }
         if self.smapi_proc.is_none() {
             self.start_embedded_smapi();
         }
@@ -1705,9 +1861,7 @@ impl JunimoApp {
             .as_ref()
             .map(|g| g.join("Mods").join(COMPANION_MOD_FOLDER).join("JunimoBox.Companion.dll").is_file())
             .unwrap_or(false);
-        let dll_bundled = locate_companion_source_dir()
-            .map(|d| d.join("JunimoBox.Companion.dll").is_file())
-            .unwrap_or(false);
+        let dll_bundled = companion_payload_available();
         let companion_errors: Vec<&str> = self
             .console_logs
             .iter()
@@ -2311,6 +2465,9 @@ impl eframe::App for JunimoApp {
             }
         }
 
+        let modal = self.is_fullscreen_or_modal_active();
+        sync_desk_modal_focus(ctx, modal);
+
         // Clean Left Stardew Wooden Sidebar (SMAPI moved out to Home Bento!)
         egui::SidePanel::left("stardew_sidebar")
             .resizable(false)
@@ -2322,6 +2479,7 @@ impl eframe::App for JunimoApp {
                     .stroke(Stroke::new(3.0_f32, WOOD_BORDER)),
             )
             .show(ctx, |ui| {
+                disable_modal_background(ui, modal);
                 paint_sidebar_wood_grain(ui);
 
                 // Launch controls stay docked at the bottom; everything above scrolls on short
@@ -2597,6 +2755,7 @@ impl eframe::App for JunimoApp {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(DESK_BG).inner_margin(Margin::same(16)))
             .show(ctx, |ui| {
+                disable_modal_background(ui, modal);
                 paint_desk_pattern(ui);
                 let elapsed = self.view_switched_at.elapsed().as_secs_f32();
                 if elapsed < 0.20 {
@@ -2645,6 +2804,7 @@ impl eframe::App for JunimoApp {
             }
 
             egui::Area::new(egui::Id::new("add_mod_unified_modal"))
+                .sense(modal_pointer_sense())
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
@@ -2749,6 +2909,7 @@ impl eframe::App for JunimoApp {
             }
 
             egui::Area::new(egui::Id::new("vortex_guide_modal"))
+                .sense(modal_pointer_sense())
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
@@ -2799,6 +2960,7 @@ impl eframe::App for JunimoApp {
             }
 
             egui::Area::new(egui::Id::new("important_notice_modal"))
+                .sense(modal_pointer_sense())
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
@@ -2875,6 +3037,7 @@ impl eframe::App for JunimoApp {
             }
 
             egui::Area::new(egui::Id::new("custom_stardew_save_picker"))
+                .sense(modal_pointer_sense())
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {

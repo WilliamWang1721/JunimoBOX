@@ -36,7 +36,7 @@ namespace JunimoBox.Companion
     public sealed class ModEntry : Mod
     {
         private const int GatewayPort = 24649;
-        private const string ModVersion = "3.9.0";
+        private const string ModVersion = "4.3.2";
         private const int GatewayProtocolVersion = 2;
         private static readonly string[] SupportedCapabilities =
         {

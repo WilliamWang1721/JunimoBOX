@@ -237,10 +237,12 @@ impl JunimoApp {
                     }
                     self.cloud_sync_rx = None;
                     self.cloud_sync_pulls_config = false;
+                    self.cloud_sync_is_pulling = false;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.cloud_sync_rx = None;
                     self.cloud_sync_pulls_config = false;
+                    self.cloud_sync_is_pulling = false;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -471,12 +473,14 @@ impl JunimoApp {
         if let Some((when, game_dir, mods_dir)) = self.pending_second_launch_at.clone() {
             if Instant::now() >= when {
                 self.pending_second_launch_at = None;
-                match SmapiProcess::spawn(&game_dir, Some(&mods_dir)) {
-                    Ok(proc2) => {
-                        self.smapi_proc_second = Some(proc2);
-                        self.push_console_line("[JunimoBox] 副窗口 (#2) 已启动，输入 127.0.0.1 加入");
+                if !self.block_game_start_during_cloud_pull() {
+                    match SmapiProcess::spawn(&game_dir, Some(&mods_dir)) {
+                        Ok(proc2) => {
+                            self.smapi_proc_second = Some(proc2);
+                            self.push_console_line("[JunimoBox] 副窗口 (#2) 已启动，输入 127.0.0.1 加入");
+                        }
+                        Err(err) => self.set_status(format!("启动副窗口失败: {err}"), true),
                     }
-                    Err(err) => self.set_status(format!("启动副窗口失败: {err}"), true),
                 }
             } else {
                 ctx.request_repaint_after(Duration::from_millis(100));
@@ -1000,17 +1004,9 @@ impl JunimoApp {
                             format!("缺少能力: {}", hs.missing_capabilities.join(", "))
                         };
                         self.push_console_line(&format!(
-                            "[JunimoBox] 伴生 Mod 握手自检发现版本不匹配：游戏端 v{}（预期 v{}，{}），正在后台静默更新…",
+                            "[JunimoBox] 伴生 Mod 握手自检发现版本不匹配：游戏端 v{}（预期 v{}，{}）。关闭游戏后从 JunimoBOX 启动即可同步。",
                             hs.mod_version, COMPANION_VERSION, missing
                         ));
-                        if self.config.enable_companion_mod {
-                            if let Some(gd) = self.paths.game_dir.clone() {
-                                let mode = self.config.config_bridge_mode;
-                                std::thread::spawn(move || {
-                                    let _ = silent_sync_companion_if_outdated(&gd, true, mode);
-                                });
-                            }
-                        }
                     }
                 }
                 CompanionEvent::GodEditDone(res) => match res {

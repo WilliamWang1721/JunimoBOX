@@ -376,7 +376,7 @@ impl JunimoApp {
                         .as_ref(),
                     ),
                 );
-                let enter_hit = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let enter_hit = resp.enabled() && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if (pixel_chip_button(ui, "解析导入", PixelBtnStyle::Green).clicked() || enter_hit)
                     && !self.collection_url_input.trim().is_empty()
                     && !self.collection_importing

@@ -484,19 +484,7 @@ impl JunimoApp {
         }
 
         let screen = ctx.screen_rect();
-        // Interactive backdrop: clicking outside closes the palette
-        let mut close_req = ctx.input(|i| i.key_pressed(Key::Escape));
-        egui::Area::new(egui::Id::new("cmd_palette_backdrop"))
-            .order(egui::Order::Middle)
-            .fixed_pos(screen.min)
-            .movable(false)
-            .show(ctx, |ui| {
-                let resp = ui.allocate_rect(screen, Sense::click());
-                ui.painter().rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(24, 12, 6, 175));
-                if resp.clicked() {
-                    close_req = true;
-                }
-            });
+        let mut close_req = stardew_modal_backdrop(ctx, "cmd_palette_backdrop", 175);
 
         let filter = self.command_palette.filter.unwrap_or(PaletteKind::All);
         let entries = self.build_palette_entries(&self.command_palette.query, filter);
@@ -505,11 +493,12 @@ impl JunimoApp {
         }
 
         // Keyboard navigation (Up / Down / Enter)
-        let (move_up, move_down, confirm) = ctx.input(|i| {
+        let (move_up, move_down, confirm, pointer_moved) = ctx.input_mut(|i| {
             (
-                i.key_pressed(Key::ArrowUp),
-                i.key_pressed(Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
                 i.key_pressed(Key::Enter),
+                i.pointer.delta() != Vec2::ZERO,
             )
         });
         if move_up && !entries.is_empty() {
@@ -524,7 +513,8 @@ impl JunimoApp {
         }
 
         let mut chosen: Option<PaletteAction> = None;
-        if confirm {
+        let search_id = egui::Id::new("cmd_palette_search");
+        if confirm && ctx.memory(|m| m.focused().is_none_or(|id| id == search_id)) {
             if let Some(e) = entries.get(self.command_palette.selected) {
                 chosen = Some(e.action.clone());
             }
@@ -534,6 +524,7 @@ impl JunimoApp {
         let top_y = (screen.top() + screen.height() * 0.11).max(36.0);
 
         egui::Area::new(egui::Id::new("cmd_palette_modal"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .fixed_pos(egui::Pos2::new(screen.center().x - modal_w * 0.5, top_y))
             .movable(false)
@@ -547,6 +538,7 @@ impl JunimoApp {
                         let edit = ui.add_sized(
                             Vec2::new(input_w, 32.0),
                             egui::TextEdit::singleline(&mut self.command_palette.query)
+                                .id(search_id)
                                 .hint_text(i18n::localize_str("搜索 Mod、村民、物品、Wiki 词条或功能入口…").as_ref()),
                         );
                         if self.command_palette.focus_input {
@@ -645,8 +637,11 @@ impl JunimoApp {
                                     .response
                                     .interact(Sense::click())
                                     .on_hover_cursor(CursorIcon::PointingHand);
-                                if resp.hovered() {
+                                // A stationary pointer must not undo a keyboard selection
+                                // during repaint or when the selected row scrolls into view.
+                                if pointer_moved && !move_up && !move_down && resp.hovered() {
                                     self.command_palette.selected = idx;
+                                    ctx.request_repaint();
                                 }
                                 if resp.clicked() {
                                     chosen = Some(entry.action.clone());
@@ -670,11 +665,11 @@ impl JunimoApp {
                 });
             });
 
-        if let Some(act) = chosen {
+        if close_req {
+            self.command_palette.close();
+        } else if let Some(act) = chosen {
             self.command_palette.close();
             self.execute_palette_action(act);
-        } else if close_req {
-            self.command_palette.close();
         }
     }
 }

@@ -88,23 +88,65 @@ fn create_stage(parent: &Path) -> Result<crate::util::TempPathGuard, String> {
     Ok(crate::util::TempPathGuard::new(path))
 }
 
-fn replace_directory(staged: &Path, previous: &Path, destination: &Path) -> Result<(), String> {
-    let hold = staged.with_extension("previous");
-    let has_previous = fs::symlink_metadata(previous).is_ok();
-    if has_previous {
-        fs::rename(previous, &hold).map_err(|e| format!("保留原目录失败: {e}"))?;
+/// A published directory whose previous contents are still available.
+struct DirectorySwap {
+    destination: PathBuf,
+    staged: PathBuf,
+    previous: PathBuf,
+    hold: Option<PathBuf>,
+}
+
+impl DirectorySwap {
+    fn commit(self) {
+        if let Some(hold) = self.hold {
+            let _ = fs::remove_dir_all(hold);
+        }
     }
-    if let Err(e) = fs::rename(staged, destination) {
-        if has_previous {
-            fs::rename(&hold, previous)
+
+    fn rollback(self) -> Result<(), String> {
+        fs::rename(&self.destination, &self.staged).map_err(|e| {
+            let original = self.hold.as_deref().unwrap_or(&self.previous);
+            format!("无法回退新目录 {}；原目录保留在 {}: {e}", self.destination.display(), original.display())
+        })?;
+        if let Some(hold) = self.hold {
+            fs::rename(&hold, &self.previous).map_err(|e| {
+                format!("无法恢复原目录，数据保留在 {}: {e}", hold.display())
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn begin_replace(
+    staged: &Path,
+    previous: &Path,
+    destination: &Path,
+    rename: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<DirectorySwap, String> {
+    let hold = match fs::symlink_metadata(previous) {
+        Ok(_) => {
+            let hold = staged.with_extension("previous");
+            rename(previous, &hold).map_err(|e| format!("保留原目录失败: {e}"))?;
+            Some(hold)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("读取原目录失败: {e}")),
+    };
+    if let Err(e) = rename(staged, destination) {
+        if let Some(hold) = &hold {
+            // A rollback can fail independently (e.g. a locked directory on Windows).
+            // A plain PathBuf, not a TempPathGuard, must own this recovery location.
+            fs::rename(hold, previous)
                 .map_err(|restore| format!("替换失败: {e}; 原目录保留在 {}: {restore}", hold.display()))?;
         }
         return Err(format!("提交版本目录失败: {e}"));
     }
-    if has_previous {
-        let _ = fs::remove_dir_all(hold);
-    }
-    Ok(())
+    Ok(DirectorySwap {
+        destination: destination.to_path_buf(),
+        staged: staged.to_path_buf(),
+        previous: previous.to_path_buf(),
+        hold,
+    })
 }
 
 /// Archives an installed Mod folder into the local version vault without deleting the active copy.
@@ -122,6 +164,18 @@ fn archive_at(
     version: &str,
     active_mod_dir: &Path,
 ) -> Result<StoredModVersion, String> {
+    let (stage, meta) = stage_archive(root, mod_key, version, active_mod_dir)?;
+    begin_replace(stage.path(), &meta.vault_dir, &meta.vault_dir, &mut |from, to| fs::rename(from, to))?
+        .commit();
+    Ok(meta)
+}
+
+fn stage_archive(
+    root: &Path,
+    mod_key: &str,
+    version: &str,
+    active_mod_dir: &Path,
+) -> Result<(crate::util::TempPathGuard, StoredModVersion), String> {
     if !active_mod_dir.is_dir() {
         return Err("当前 Mod 目录不存在".into());
     }
@@ -144,8 +198,7 @@ fn archive_at(
     let json = serde_json::to_vec_pretty(&meta).map_err(|e| format!("序列化版本信息失败: {e}"))?;
     crate::config::atomic_write(&stage.path().join("version_meta.json"), json)
         .map_err(|e| format!("写入版本信息失败: {e}"))?;
-    replace_directory(stage.path(), &slot, &slot)?;
-    Ok(meta)
+    Ok((stage, meta))
 }
 
 pub fn list_stored_versions(mod_key: &str) -> Vec<StoredModVersion> {
@@ -156,7 +209,9 @@ pub fn list_stored_versions(mod_key: &str) -> Vec<StoredModVersion> {
     let mut list = Vec::new();
     for entry in rd.flatten() {
         let slot = entry.path();
-        if !slot.is_dir() || !slot.join("payload").is_dir() {
+        // The vault must not offer unpublished snapshots or crash-recovery directories.
+        if entry.file_name().to_string_lossy().starts_with(".junimobox-version-stage-")
+            || !slot.is_dir() || !slot.join("payload").is_dir() {
             continue;
         }
         let meta_path = slot.join("version_meta.json");
@@ -206,6 +261,21 @@ fn switch_at(
     target: &StoredModVersion,
     library_dir: &Path,
 ) -> Result<String, String> {
+    switch_at_with(
+        root, mod_key, current_version, current_active_dir, target, library_dir,
+        &mut |from, to| fs::rename(from, to),
+    )
+}
+
+fn switch_at_with(
+    root: &Path,
+    mod_key: &str,
+    current_version: &str,
+    current_active_dir: &Path,
+    target: &StoredModVersion,
+    library_dir: &Path,
+    rename: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<String, String> {
     let payload = target.vault_dir.join("payload");
     if !payload.is_dir() {
         return Err("目标版本快照文件缺失".into());
@@ -226,15 +296,30 @@ fn switch_at(
     if dst_dir != current_active_dir && fs::symlink_metadata(&dst_dir).is_ok() {
         return Err("Target Mod directory already exists and was left unchanged.".into());
     }
-    // Copy the selected payload before archiving the current version: when
-    // their version labels match, the archive is the very same vault slot.
+    // Stage both copies before touching either namespace. In particular, a
+    // same-label (or sanitized-alias) slot can be the selected snapshot itself.
     let stage = create_stage(library_dir)?;
     copy_dir_recursive(&payload, stage.path())?;
-    if current_active_dir.is_dir() {
-        archive_at(root, mod_key, current_version, current_active_dir)
-            .map_err(|e| format!("归档当前版本失败，已中止切换以防丢失: {e}"))?;
+    let archive = if current_active_dir.is_dir() {
+        Some(stage_archive(root, mod_key, current_version, current_active_dir)
+            .map_err(|e| format!("归档当前版本失败，已中止切换以防丢失: {e}"))?)
+    } else {
+        None
+    };
+
+    // Do not touch the vault until activation has succeeded. Keep the exact
+    // original active directory until the vault commit also succeeds.
+    let activation = begin_replace(stage.path(), current_active_dir, &dst_dir, rename)?;
+    if let Some((archive_stage, meta)) = archive {
+        match begin_replace(archive_stage.path(), &meta.vault_dir, &meta.vault_dir, rename) {
+            Ok(snapshot) => snapshot.commit(),
+            Err(e) => {
+                activation.rollback().map_err(|r| format!("归档当前版本失败: {e}; {r}"))?;
+                return Err(format!("归档当前版本失败，已恢复原目录: {e}"));
+            }
+        }
     }
-    replace_directory(stage.path(), current_active_dir, &dst_dir)?;
+    activation.commit();
     Ok(dst_name)
 }
 
@@ -264,5 +349,60 @@ mod review_tests {
         switch_at(&archive, "example", "1.0", &active, &stored, &lib).unwrap();
         assert_eq!(fs::read_to_string(active.join("config.json")).unwrap(), "old config");
         assert_eq!(fs::read_to_string(stored.vault_dir.join("payload/config.json")).unwrap(), "current config");
+    }
+
+    fn failed_swap(current_version: &str, archived_version: &str, fail_at_archive: bool) {
+        let base = crate::util::unique_temp_path("junimobox-version-swap-failure", "");
+        let _guard = crate::util::TempPathGuard::new(base.clone());
+        let archive = base.join("archive");
+        let lib = base.join("library");
+        let active = lib.join("Example");
+        fs::create_dir_all(&active).unwrap();
+        fs::write(active.join("config.json"), "selected payload").unwrap();
+        let stored = archive_at(&archive, "example", archived_version, &active).unwrap();
+        assert_eq!(sanitize_segment(current_version), sanitize_segment(archived_version));
+        let original_metadata = fs::read(stored.vault_dir.join("version_meta.json")).unwrap();
+        fs::write(active.join("config.json"), "current payload").unwrap();
+
+        let fail_destination = if fail_at_archive { &stored.vault_dir } else { &active };
+        let mut fault_observed = false;
+        let mut rename = |source: &Path, destination: &Path| {
+            if destination == fail_destination {
+                // Let the transaction move the original aside first, then fail
+                // the promotion. This is deterministic even as root on Linux.
+                assert!(!destination.exists());
+                fault_observed = true;
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            fs::rename(source, destination)
+        };
+        let result = switch_at_with(
+            &archive, "example", current_version, &active, &stored, &lib, &mut rename,
+        );
+        assert!(result.is_err());
+        assert!(fault_observed);
+        assert_eq!(fs::read_to_string(active.join("config.json")).unwrap(), "current payload");
+        assert_eq!(
+            fs::read_to_string(stored.vault_dir.join("payload/config.json")).unwrap(),
+            "selected payload"
+        );
+        assert_eq!(fs::read(stored.vault_dir.join("version_meta.json")).unwrap(), original_metadata);
+        assert_eq!(fs::read_dir(&lib).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&archive).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn same_version_activation_failure_leaves_vault_and_active_unchanged() {
+        failed_swap("1.0", "1.0", false);
+    }
+
+    #[test]
+    fn sanitized_version_alias_failure_preserves_both_payloads() {
+        failed_swap("1.0+two", "1.0_two", false);
+    }
+
+    #[test]
+    fn alias_archive_promotion_failure_rolls_back_activation() {
+        failed_swap("1.0+two", "1.0_two", true);
     }
 }

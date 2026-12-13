@@ -19,6 +19,10 @@ if (!(Test-Path $DistRoot)) { New-Item -ItemType Directory -Path $DistRoot | Out
 
 $SingleExe = Join-Path $DistRoot "JunimoBox.exe"
 Copy-Item (Join-Path $PSScriptRoot "..\target\release\junimobox.exe") $SingleExe -Force
+if ($ReleaseCompanionDll) {
+    & python (Join-Path $PSScriptRoot "check_embedded_companion.py") $SingleExe $env:JUNIMO_COMPANION_ARTIFACT_DIR
+    if ($LASTEXITCODE -ne 0) { throw "The executable lacks the source-built Companion." }
+}
 
 # Ship buildable sources, but do not install a known-incompatible prebuilt DLL.
 $CompSource = Join-Path $PSScriptRoot "..\companion_mod"
@@ -29,7 +33,9 @@ New-Item -ItemType Directory -Path $CompStageSrc -Force | Out-Null
 foreach ($File in @("JunimoBox.Companion.csproj", "ModEntry.cs", "IGenericModConfigMenuApi.cs", "manifest.json", "THIRD_PARTY_NOTICES.md")) {
     Copy-Item (Join-Path $CompSource $File) $CompStageSrc -Force
 }
-Copy-Item (Join-Path $CompSource "manifest.json") $CompStage -Force
+$CompManifest = Join-Path $CompSource "manifest.json"
+$Prebuilt = Join-Path $CompSource "prebuilt\JunimoBox.Companion.dll"
+$PrebuiltManifest = Join-Path $CompSource "prebuilt\manifest.json"
 Copy-Item (Join-Path $CompSource "THIRD_PARTY_NOTICES.md") $CompStage -Force
 $CompCandidates = @()
 if ($ReleaseCompanionDll) {
@@ -42,7 +48,7 @@ if ($ReleaseCompanionDll) {
         $CompCandidates += (Join-Path $CompSource "bin\Release\net6.0\JunimoBox.Companion.dll")
     }
 }
-if (!$ReleaseCompanionDll) { $CompCandidates += (Join-Path $CompSource "prebuilt\JunimoBox.Companion.dll") }
+if (!$ReleaseCompanionDll -and (Test-Path $PrebuiltManifest -PathType Leaf)) { $CompCandidates += $Prebuilt }
 $CompBundled = $false
 if (Get-Command python -ErrorAction SilentlyContinue) {
     foreach ($Candidate in $CompCandidates) {
@@ -50,6 +56,7 @@ if (Get-Command python -ErrorAction SilentlyContinue) {
         & python (Join-Path $PSScriptRoot "check_companion_dll.py") $Candidate
         if ($LASTEXITCODE -eq 0) {
             Copy-Item $Candidate (Join-Path $CompStage "JunimoBox.Companion.dll") -Force
+            if ($Candidate -eq $Prebuilt) { $CompManifest = $PrebuiltManifest }
             $CompBundled = $true
             break
         }
@@ -59,6 +66,8 @@ if (!$CompBundled) {
     if ($ReleaseCompanionDll -or $env:REQUIRE_COMPANION -eq "1") { throw "Required compatible Companion DLL not found." }
     Write-Warning "Companion source included, but no compatible DLL (bundled file was rejected or unavailable)."
 }
+
+Copy-Item $CompManifest (Join-Path $CompStage "manifest.json") -Force
 
 $ZipPath = Join-Path $DistRoot "JunimoBox-Windows-x64.zip"
 if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }

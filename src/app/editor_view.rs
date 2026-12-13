@@ -548,6 +548,7 @@ impl JunimoApp {
         }
 
         egui::Area::new(egui::Id::new("god_mode_cheat_warning_modal"))
+            .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
