@@ -66,7 +66,6 @@ final class Frame: NSView {
 let rect = NSRect(x: 60, y: 60, width: 160, height: 60)
 let window = NSWindow(contentRect: rect, styleMask: [.titled], backing: .buffered, defer: false)
 window.title = "JunimoBOX update test"
-window.contentView = Frame(frame: rect)
 @MainActor func showWhenReady() {
     if mode == "slow" {
         guard files.fileExists(atPath: root.appendingPathComponent("warned").path) else {
@@ -74,9 +73,13 @@ window.contentView = Frame(frame: rect)
             return
         }
         guard files.fileExists(atPath: stage.appendingPathComponent("previous/\(bundle.lastPathComponent)").path),
+              !files.fileExists(atPath: stage.appendingPathComponent("ready").path),
               !files.fileExists(atPath: root.appendingPathComponent("reopened").path) else { exit(82) }
         mark("alive-at-timeout")
     }
+    // AppKit may draw an assigned content view before orderFrontRegardless().
+    // Only install the real drawing/ACK view after the slow-start checkpoint.
+    window.contentView = Frame(frame: rect)
     window.orderFrontRegardless()
     window.display()
 }
@@ -154,7 +157,10 @@ class NativeUpdateSmoke(unittest.TestCase):
         self.assertEqual((root / "drew").exists(), mode != "exit")
         self.assertEqual((root / "reopened").exists(), mode == "exit")
         if mode == "slow":
-            self.assertTrue((root / "alive-at-timeout").is_file())
+            self.assertTrue((root / "warned").is_file())
+            launched = (root / "launched").read_text()
+            for marker in ("alive-at-timeout", "drew", "unlocked"):
+                self.assertEqual((root / marker).read_text(), launched, marker)
         if mode == "exit":
             backup, = root.glob("*.startup-data.*/JunimoBoxData/config.json")
             self.assertEqual(backup.read_text(), "new-data")
