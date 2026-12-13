@@ -1002,7 +1002,12 @@ impl JunimoApp {
                             {
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    if pixel_button(
+                                    let ready = self.ready_update_for_install.as_ref().is_some_and(|(_, staged)| staged == &rel);
+                                    if ready {
+                                        if pixel_button(ui, "安装已下载的更新", PixelBtnStyle::Green).clicked() {
+                                            self.request_guarded_exit(ui.ctx(), ExitIntent::InstallUpdate);
+                                        }
+                                    } else if pixel_button(
                                         ui,
                                         &format!("一键下载并更新至 v{}", rel.version),
                                         PixelBtnStyle::Green,
@@ -1033,9 +1038,7 @@ impl JunimoApp {
                                             .add_filter(crate::i18n::localize_str("Windows 可执行文件").as_ref(), &["exe"])
                                             .pick_file()
                                         {
-                                            if let Err(e) = apply_overwrite_update(&exe) {
-                                                self.show_important_notice("覆盖更新失败", e, true);
-                                            }
+                                            self.request_guarded_exit(ui.ctx(), ExitIntent::InstallLocalUpdate(exe));
                                         }
                                     }
                                     if pixel_button(ui, "导入 .zip 便携包覆盖更新", PixelBtnStyle::Gold).clicked() {
@@ -1044,9 +1047,7 @@ impl JunimoApp {
                                             .add_filter(crate::i18n::localize_str("ZIP 压缩包").as_ref(), &["zip"])
                                             .pick_file()
                                         {
-                                            if let Err(e) = apply_overwrite_update(&zip_pkg) {
-                                                self.show_important_notice("覆盖更新失败", e, true);
-                                            }
+                                            self.request_guarded_exit(ui.ctx(), ExitIntent::InstallLocalUpdate(zip_pkg));
                                         }
                                     }
                                 }
@@ -1058,9 +1059,7 @@ impl JunimoApp {
                                             .add_filter(crate::i18n::localize_str("macOS 磁盘镜像").as_ref(), &["dmg"])
                                             .pick_file()
                                         {
-                                            if let Err(e) = apply_overwrite_update(&dmg) {
-                                                self.show_important_notice("覆盖更新失败", e, true);
-                                            }
+                                            self.request_guarded_exit(ui.ctx(), ExitIntent::InstallLocalUpdate(dmg));
                                         }
                                     }
                                     if pixel_button(ui, "导入 .app 应用包覆盖更新", PixelBtnStyle::Gold).clicked() {
@@ -1068,9 +1067,7 @@ impl JunimoApp {
                                             .set_title(crate::i18n::localize_str("选择新版 JunimoBOX.app").as_ref())
                                             .pick_folder()
                                         {
-                                            if let Err(e) = apply_overwrite_update(&app_pkg) {
-                                                self.show_important_notice("覆盖更新失败", e, true);
-                                            }
+                                            self.request_guarded_exit(ui.ctx(), ExitIntent::InstallLocalUpdate(app_pkg));
                                         }
                                     }
                                 }
@@ -1082,9 +1079,7 @@ impl JunimoApp {
                                             .add_filter("Linux AppImage", &["AppImage", "appimage"])
                                             .pick_file()
                                         {
-                                            if let Err(e) = apply_overwrite_update(&img) {
-                                                self.show_important_notice("覆盖更新失败", e, true);
-                                            }
+                                            self.request_guarded_exit(ui.ctx(), ExitIntent::InstallLocalUpdate(img));
                                         }
                                     }
                                     if pixel_button(ui, "导入 .tar.gz 压缩包覆盖更新", PixelBtnStyle::Gold).clicked() {
@@ -1093,9 +1088,7 @@ impl JunimoApp {
                                             .add_filter(crate::i18n::localize_str("Linux 压缩包").as_ref(), &["gz", "tgz"])
                                             .pick_file()
                                         {
-                                            if let Err(e) = apply_overwrite_update(&tgz) {
-                                                self.show_important_notice("覆盖更新失败", e, true);
-                                            }
+                                            self.request_guarded_exit(ui.ctx(), ExitIntent::InstallLocalUpdate(tgz));
                                         }
                                     }
                                 }

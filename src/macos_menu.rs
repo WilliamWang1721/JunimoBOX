@@ -36,6 +36,40 @@ pub fn drain_menu_actions() -> Vec<MenuAction> {
     q.drain(..).collect()
 }
 
+#[cfg(target_os = "macos")]
+mod quit_bridge {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
+
+    pub static CONTEXT: OnceLock<egui::Context> = OnceLock::new();
+    pub static MANAGED_GAME: AtomicBool = AtomicBool::new(false);
+    pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+    pub fn request_quit() {
+        QUIT_REQUESTED.store(true, Ordering::Release);
+        if let Some(ctx) = CONTEXT.get() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+pub fn bind_quit_ui(_ctx: &egui::Context) {
+    #[cfg(target_os = "macos")]
+    let _ = quit_bridge::CONTEXT.set(_ctx.clone());
+}
+
+pub fn set_managed_game_running(_running: bool) {
+    #[cfg(target_os = "macos")]
+    quit_bridge::MANAGED_GAME.store(_running, std::sync::atomic::Ordering::Release);
+}
+
+pub fn take_native_quit() -> bool {
+    #[cfg(target_os = "macos")]
+    return quit_bridge::QUIT_REQUESTED.swap(false, std::sync::atomic::Ordering::AcqRel);
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn install_native_macos_menu() {}
 
@@ -44,7 +78,6 @@ pub fn install_native_macos_menu() {}
 /// with zero external crate dependencies.
 #[cfg(target_os = "macos")]
 pub fn install_native_macos_menu() {
-    use std::ffi::{c_char, c_void, CString};
     use std::sync::Once;
 
     static INIT: Once = Once::new();
@@ -53,7 +86,7 @@ pub fn install_native_macos_menu() {
     });
 
     mod macos_impl {
-        use super::{queue, MenuAction};
+        use super::{queue, quit_bridge, MenuAction};
         use std::ffi::{c_char, c_void, CString};
 
         type Id = *mut c_void;
@@ -63,6 +96,8 @@ pub fn install_native_macos_menu() {
         #[link(name = "objc")]
         extern "C" {
             fn objc_getClass(name: *const c_char) -> Class;
+            fn object_getClass(obj: Id) -> Class;
+            fn class_getInstanceMethod(cls: Class, name: Sel) -> *mut c_void;
             fn sel_registerName(name: *const c_char) -> Sel;
             fn objc_allocateClassPair(superclass: Class, name: *const c_char, extra_bytes: usize) -> Class;
             fn objc_registerClassPair(cls: Class);
@@ -173,6 +208,10 @@ pub fn install_native_macos_menu() {
 
         extern "C" fn on_menu_item(_this: Id, _cmd: Sel, sender: Id) {
             let tag = unsafe { msg0_isize(sender, sel("tag")) };
+            if tag == 24 {
+                quit_bridge::request_quit();
+                return;
+            }
             let action = match tag {
                 1 => Some(MenuAction::ImportArchive),
                 2 => Some(MenuAction::ImportFolder),
@@ -291,17 +330,76 @@ pub fn install_native_macos_menu() {
             sub
         }
 
+        // AppKit's terminate: (including Dock Quit and Apple events) is not a
+        // Winit CloseRequested event. Ask the Rust guard first if we own a game.
+        // NSApplicationTerminateReply is NSUInteger (64-bit on supported Macs).
+        extern "C" fn should_terminate(_this: Id, _cmd: Sel, _app: Id) -> usize {
+            use std::sync::atomic::Ordering;
+            if quit_bridge::MANAGED_GAME.load(Ordering::Acquire) && quit_bridge::CONTEXT.get().is_some() {
+                quit_bridge::request_quit();
+                0 // NSTerminateCancel: app closes itself only after a confirmed exit.
+            } else {
+                1 // NSTerminateNow: normal AppKit behavior.
+            }
+        }
+
+        unsafe fn install_termination_check(ns_app: Id) {
+            let delegate = msg0(ns_app, sel("delegate"));
+            if delegate.is_null() {
+                return;
+            }
+            let class = object_getClass(delegate);
+            let selector = sel("applicationShouldTerminate:");
+            if !class.is_null() && class_getInstanceMethod(class, selector).is_null() {
+                // Extend the existing Winit delegate without replacing it or
+                // changing any of its existing methods.
+                let added = class_addMethod(class, selector, should_terminate as *const c_void, c"Q@:@".as_ptr());
+                if added != 0 {
+                    // AppKit can cache which optional methods the delegate
+                    // implements when it is assigned. Re-register that same
+                    // object after adding the method, retaining it across nil.
+                    let retained = msg0(delegate, sel("retain"));
+                    msg1_void(ns_app, sel("setDelegate:"), std::ptr::null_mut());
+                    msg1_void(ns_app, sel("setDelegate:"), retained);
+                    let release: extern "C" fn(Id, Sel) =
+                        std::mem::transmute(objc_msgSend as *const ());
+                    release(retained, sel("release"));
+                }
+            }
+        }
+
+        unsafe fn route_application_quit_menu(main_menu: Id, target: Id) {
+            if target.is_null() || msg0_isize(main_menu, sel("numberOfItems")) == 0 {
+                return;
+            }
+            let item_at: extern "C" fn(Id, Sel, isize) -> Id =
+                std::mem::transmute(objc_msgSend as *const ());
+            let heading = item_at(main_menu, sel("itemAtIndex:"), 0);
+            let app_menu = msg0(heading, sel("submenu"));
+            for i in 0..msg0_isize(app_menu, sel("numberOfItems")) {
+                let item = item_at(app_menu, sel("itemAtIndex:"), i);
+                if msg0(item, sel("action")) == sel("terminate:") {
+                    msg1_isize(item, sel("setTag:"), 24);
+                    msg1_void(item, sel("setTarget:"), target);
+                    msg1_void(item, sel("setAction:"), sel("onMenuAction:"));
+                    break;
+                }
+            }
+        }
+
         pub unsafe fn setup_menu() {
             let ns_app = msg0(cls("NSApplication"), sel("sharedApplication"));
             set_dock_icon(ns_app);
             if ns_app.is_null() {
                 return;
             }
+            install_termination_check(ns_app);
             let main_menu = msg0(ns_app, sel("mainMenu"));
             if main_menu.is_null() {
                 return;
             }
             let target = make_target();
+            route_application_quit_menu(main_menu, target);
 
             let file_menu = add_submenu(main_menu, "文件");
             add_item(file_menu, target, "添加 Mod 压缩包…", "i", 1);

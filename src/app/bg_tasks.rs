@@ -50,6 +50,7 @@ fn matches_active_download(
 impl JunimoApp {
     fn clear_update_offer(&mut self) {
         self.self_update_available = None;
+        self.ready_update_for_install = None;
         self.pending_auto_update_modal = None;
         self.show_auto_update_modal = false;
         self.self_update_progress = None;
@@ -637,11 +638,9 @@ impl JunimoApp {
                         self.self_update_downloading = false;
                         self.self_update_progress = None;
                         if !approved { continue; }
-                        self.config.save();
-                        self.self_update_status = format!("已下载 v{}，正在保留数据并替换重启…", release.version);
-                        if let Err(e) = apply_overwrite_update(&path) {
-                            self.show_important_notice("自动替换更新失败", e, true);
-                        }
+                        self.ready_update_for_install = Some((path, release));
+                        self.self_update_status = i18n::localize_str("更新已下载，等待安装").into_owned();
+                        self.request_guarded_exit(ctx, ExitIntent::InstallUpdate);
                     }
                     UpdateCheckEvent::DownloadFailed(err) => {
                         done = true;

@@ -35,7 +35,7 @@ use crate::timelapse::{
 };
 use crate::perf::{spawn_perf_sample, PerfHistory, PerfSample};
 use crate::sfx::{play_sfx, set_sfx_enabled, Sfx};
-use crate::self_update::{apply_overwrite_update, spawn_check_github_release, spawn_download_release_asset, ReleaseInfo, UpdateCheckEvent};
+use crate::self_update::{spawn_check_github_release, spawn_download_release_asset, ReleaseInfo, UpdateCheckEvent};
 use crate::translate::TranslateManager;
 use crate::editor::{
     load_mod_config_json, load_save_god_fields, save_god_fields, SaveConfigEditor,
@@ -137,6 +137,8 @@ mod predictor_panel;
 mod sections;
 mod backup_view;
 mod bg_tasks;
+mod exit_guard;
+use exit_guard::{ExitGate, ExitIntent};
 mod editor_view;
 mod modals;
 mod mods_view;
@@ -338,6 +340,8 @@ pub struct JunimoApp {
     smapi_session_paths: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
     smapi_proc_second: Option<SmapiProcess>,
     pending_second_launch_at: Option<(Instant, PathBuf, PathBuf)>,
+    exit_gate: ExitGate,
+    ready_update_for_install: Option<(PathBuf, ReleaseInfo)>,
     runtime_status: RuntimeModStatus,
     console_logs: Vec<LogLine>,
     smart_alerts: Vec<SmartAlert>,
@@ -845,6 +849,7 @@ mod classic_modal_focus_tests {
 impl JunimoApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::theme::apply_stardew_theme(&cc.egui_ctx);
+        crate::macos_menu::bind_quit_ui(&cc.egui_ctx);
         install_native_macos_menu();
 
         let mut config = AppConfig::load();
@@ -975,6 +980,8 @@ impl JunimoApp {
             smapi_session_paths: None,
             smapi_proc_second: None,
             pending_second_launch_at: None,
+            exit_gate: ExitGate::default(),
+            ready_update_for_install: None,
             runtime_status: RuntimeModStatus::default(),
             console_logs: Vec::new(),
             smart_alerts: Vec::new(),
@@ -1619,6 +1626,7 @@ impl JunimoApp {
                     switch_to_english_ime();
                 }
                 self.smapi_proc = Some(proc);
+                self.sync_native_game_exit_guard();
                 self.profiler_data.debug_mode_injected = debug_injected;
                 self.game_launched_at = Some(Instant::now());
                 if let Some(err) = self.companion_link_error.clone() {
@@ -1652,6 +1660,7 @@ impl JunimoApp {
             game_dir,
             isolated_mods_dir,
         ));
+        self.sync_native_game_exit_guard();
         self.push_console_line("[JunimoBox] 正在拉起第 2 窗口：副窗口输入 127.0.0.1 加入主窗口");
         self.set_status("已启动双开：副窗口加入 127.0.0.1 即可同机联机", false);
     }
@@ -1668,6 +1677,7 @@ impl JunimoApp {
             proc2.stop();
             stopped += 1;
         }
+        self.sync_native_game_exit_guard();
         if stopped > 0 {
             self.finish_smapi_session_if_idle();
             self.push_console_line(&format!("[JunimoBox] 已停止 {stopped} 个游戏进程"));
@@ -2392,8 +2402,16 @@ impl eframe::App for JunimoApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_exit_requests(ctx);
+        if self.exit_gate.closing {
+            return;
+        }
         self.tour_anchors.clear();
         self.poll_background_tasks(ctx);
+        self.sync_native_game_exit_guard();
+        if self.exit_gate.closing {
+            return;
+        }
         self.poll_timelapse_job();
         self.wiki.poll(ctx);
         if let Some(rx) = &self.custom_wiki_probe_rx {
@@ -2422,8 +2440,10 @@ impl eframe::App for JunimoApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        self.poll_theme_bridge(ctx);
-        self.handle_shortcuts(ctx);
+        if self.exit_gate.pending.is_none() {
+            self.poll_theme_bridge(ctx);
+            self.handle_shortcuts(ctx);
+        }
 
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -2432,7 +2452,7 @@ impl eframe::App for JunimoApp {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
-        if !dropped.is_empty() {
+        if self.exit_gate.pending.is_none() && !dropped.is_empty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             if dropped.len() == 1
                 && dropped[0]
@@ -2779,10 +2799,19 @@ impl eframe::App for JunimoApp {
                 }
             });
 
+        if self.exit_gate.pending.is_some() {
+            self.render_exit_confirmation(ctx);
+            return;
+        }
         if !self.show_onboarding && self.update_channel_confirmation.is_none() {
             self.render_auto_update_modal(ctx);
         }
         self.render_lang_modal(ctx);
+        if self.exit_gate.pending.is_some() || self.exit_gate.closing {
+            // The language/update dialog can request an exit during this frame.
+            ctx.request_repaint();
+            return;
+        }
         self.render_alert_detail_modal(ctx);
         self.render_dep_board_modal(ctx);
         self.render_bg_tasks_modal(ctx);
@@ -3460,37 +3489,6 @@ impl JunimoApp {
 
 
 
-    fn restart_application(&mut self, ctx: &egui::Context) {
-        fn spawn_replacement() -> std::io::Result<()> {
-            let exe = std::env::current_exe()?;
-            #[cfg(target_os = "macos")]
-            if let Some(bundle) = exe
-                .ancestors()
-                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
-            {
-                let status = Command::new("/usr/bin/open").arg("-n").arg(bundle).status()?;
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other(status.to_string()))
-                };
-            }
-            #[cfg(target_os = "linux")]
-            if let Some(image) = std::env::var_os("APPIMAGE").filter(|p| !p.is_empty()) {
-                // Relaunch the package, not the binary in its temporary mount.
-                let image = std::path::PathBuf::from(image);
-                if image.is_absolute() {
-                    return Command::new(image).spawn().map(|_| ());
-                }
-            }
-            Command::new(exe).spawn().map(|_| ())
-        }
-
-        match spawn_replacement() {
-            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Err(err) => self.set_status(format!("{}: {err}", crate::i18n::localize_str("无法自动重启 JunimoBOX，请手动重启")), true),
-        }
-    }
 
     fn request_open_changelog_modal(&mut self) {
         let mut texts: Vec<String> = Vec::new();
@@ -3739,6 +3737,7 @@ impl JunimoApp {
             || self.show_tag_manager_modal
             || self.version_mgr_mod.is_some()
             || self.show_auto_update_modal
+            || self.exit_gate.pending.is_some()
             || self.update_channel_confirmation.is_some()
             || self.mod_settings_dir.is_some()
             || self.show_licenses_modal

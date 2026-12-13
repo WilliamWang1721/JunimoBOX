@@ -37,6 +37,19 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Validate Nightly version and Companion source without publishing
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [[ "$VERSION" == *-nightly.* ]]; then
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/junimo-releases.json"
+            python3 scripts/check_release_versions.py --commit "$GITHUB_SHA" \
+              --tag "v$VERSION" --releases-json "$RUNNER_TEMP/junimo-releases.json" --allow-nightly --candidate
+          fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:

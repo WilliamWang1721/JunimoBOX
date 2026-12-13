@@ -12,7 +12,14 @@ on:
         type: boolean
         required: false
         default: false
+      nightly:
+        description: "Explicitly publish a numbered Nightly (requires exact tag_name)"
+        type: boolean
+        required: false
+        default: false
   push:
+    branches:
+      - "release/nightly/v4.3.5-nightly.20261213"
     tags:
       - "v*"
 
@@ -24,11 +31,23 @@ env:
 permissions:
   contents: read
 
+# Keep preflight, package verification and publication for different release
+# entry points serialized; a published tag must never be overwritten.
+concurrency:
+  group: junimobox-release
+  cancel-in-progress: false
+
 jobs:
   preflight-release:
     if: github.event_name == 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      channel: ${{ steps.version.outputs.channel }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -36,9 +55,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Validate immutable release tag and Companion version
+        id: version
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_TAG: ${{ inputs.tag_name }}
+          REQUESTED_NIGHTLY: ${{ inputs.nightly }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         shell: bash
         run: |
@@ -49,10 +70,39 @@ jobs:
               echo "::error::Release tag must point to a reviewed commit on the default branch."
               exit 1
             }
+          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            # The connector can create a branch, but cannot dispatch a workflow
+            # or create a tag. Allow exactly this one reviewed release request.
+            if [[ "$GITHUB_REF" != refs/heads/release/nightly/v4.3.5-nightly.20261213 ]] \
+              || ! jq -e '.created == true and .deleted == false and .forced == false' "$GITHUB_EVENT_PATH" >/dev/null; then
+              echo "::error::Only the initial creation of the explicitly named Nightly release branch is allowed."
+              exit 1
+            fi
+            REQUESTED_TAG=v4.3.5-nightly.20261213
+            REQUESTED_NIGHTLY=true
+          fi
+          args=()
+          if [[ "$REQUESTED_NIGHTLY" == true ]]; then
+            test "$GITHUB_SHA" = "$(git rev-parse "refs/remotes/origin/$DEFAULT_BRANCH")" || {
+              echo "::error::Nightly must be built from the current default-branch tip."
+              exit 1
+            }
+            args+=(--allow-nightly)
+            gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+              -f "branch=$DEFAULT_BRANCH" -f event=push -f "head_sha=$GITHUB_SHA" > "$RUNNER_TEMP/junimo-nightly-ci.json"
+            jq -e --arg sha "$GITHUB_SHA" --arg branch "$DEFAULT_BRANCH" '
+              [.workflow_runs[] | select(.head_sha == $sha and .head_branch == $branch
+                 and .event == "push")] | sort_by(.id) | last
+                 | .status == "completed" and .conclusion == "success"
+            ' "$RUNNER_TEMP/junimo-nightly-ci.json" >/dev/null || {
+              echo "::error::The exact default-branch commit must have passed its own CI before publishing Nightly."
+              exit 1
+            }
           fi
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/junimo-releases.json"
-          python3 scripts/check_release_versions.py --commit "$GITHUB_SHA" \
-            --tag "$REQUESTED_TAG" --releases-json "$RUNNER_TEMP/junimo-releases.json"
+          policy="$(python3 scripts/check_release_versions.py --commit "$GITHUB_SHA" \
+            --tag "$REQUESTED_TAG" --releases-json "$RUNNER_TEMP/junimo-releases.json" "${args[@]}")"
+          printf 'tag=%s\nchannel=%s\n' "$(jq -er .tag <<< "$policy")" "$(jq -er .channel <<< "$policy")" >> "$GITHUB_OUTPUT"
 
   build-companion:
     needs: preflight-release
@@ -324,7 +374,7 @@ jobs:
             dist/*.AppImage
 
   publish-release:
-    needs: [build-macos, build-windows, build-linux]
+    needs: [preflight-release, build-macos, build-windows, build-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -338,38 +388,25 @@ jobs:
           path: release-artifacts
           pattern: JunimoBOX-*
           merge-multiple: true
-      - name: Resolve release tag
+      - name: Recheck version and release availability after builds
         id: meta
         env:
-          REQUESTED_TAG: ${{ inputs.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight-release.outputs.tag }}
+          CHANNEL: ${{ needs.preflight-release.outputs.channel }}
           REQUESTED_PRERELEASE: ${{ inputs.prerelease }}
+        shell: bash
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-          elif [[ -n "$REQUESTED_TAG" ]]; then
-            TAG="$REQUESTED_TAG"
-          else
-            VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-            TAG="v${VER}"
-          fi
-          CARGO_VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          if [[ "${TAG#v}" != "${CARGO_VER}" ]]; then
-            echo "::error::Tag ${TAG} does not match Cargo.toml version ${CARGO_VER}. The in-app updater compares against the built version, so a mismatch makes users get the same update offered again and again. Bump Cargo.toml first."
-            exit 1
-          fi
-          if git show-ref --verify --quiet "refs/tags/$TAG"; then
-            if [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" != "$GITHUB_SHA" ]]; then
-              echo "::error::An existing release tag must point to the same commit that produced these packages."
-              exit 1
-            fi
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          IS_PRE="false"
-          if [[ "$REQUESTED_PRERELEASE" == "true" ]] || [[ "$TAG" == *-preview* ]] || [[ "$TAG" == *-beta* ]] || [[ "$TAG" == *-rc* ]] || [[ "$TAG" == *-alpha* ]]; then
-            IS_PRE="true"
-          fi
-          echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          args=()
+          if [[ "$CHANNEL" == nightly ]]; then args+=(--allow-nightly); fi
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/junimo-releases.json"
+          policy="$(python3 scripts/check_release_versions.py --commit "$GITHUB_SHA" \
+            --tag "$TAG" --releases-json "$RUNNER_TEMP/junimo-releases.json" "${args[@]}")"
+          test "$(jq -er .channel <<< "$policy")" = "$CHANNEL"
+          IS_PRE=false
+          if [[ "$CHANNEL" != stable || "$REQUESTED_PRERELEASE" == true ]]; then IS_PRE=true; fi
+          printf 'prerelease=%s\n' "$IS_PRE" >> "$GITHUB_OUTPUT"
       - name: Verify every artifact against its build provenance attestation
         env:
           GH_TOKEN: ${{ github.token }}
@@ -386,7 +423,8 @@ jobs:
           done
       - name: Generate SHA256SUMS.txt, verification notes & Nexus description header
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.preflight-release.outputs.tag }}
+          CHANNEL: ${{ needs.preflight-release.outputs.channel }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -397,6 +435,9 @@ jobs:
           REPO="${GITHUB_REPOSITORY}"
           VERIFY="gh attestation verify <file> --repo ${REPO}"
           {
+            if [[ "$CHANNEL" == nightly ]]; then
+              printf '> **Nightly test build.** May be unstable. Back up your saves before use. Older Preview clients may also offer this prerelease.\n\n'
+            fi
             cat RELEASE_NOTES.md
             printf '\n\n---\n\n## Verify this download\n\n'
             printf 'Every file is built by GitHub Actions from this repository and carries a GitHub-signed build provenance attestation.\n\n'
@@ -414,12 +455,26 @@ jobs:
             printf '[/code]\n[b]Verify / 验证[/b]\n[code]\n%s\n[/code]\n' "$VERIFY"
             printf 'Release: https://github.com/%s/releases/tag/%s\n' "$REPO" "$TAG"
           } > NEXUS_DESCRIPTION.txt
+      - name: Publish tri-platform Nightly prerelease
+        if: needs.preflight-release.outputs.channel == 'nightly'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight-release.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          gh release create "$TAG" JunimoBOX-arm64.dmg JunimoBox-Windows-x64.zip \
+            JunimoBOX-Linux-x86_64.tar.gz JunimoBOX-x86_64.AppImage SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "JunimoBOX $TAG (Nightly)" --notes-file RELEASE_BODY.md
       - name: Publish tri-platform GitHub Release
+        if: needs.preflight-release.outputs.channel != 'nightly'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.preflight-release.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: JunimoBOX ${{ steps.meta.outputs.tag }}
+          name: JunimoBOX ${{ needs.preflight-release.outputs.tag }}
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           body_path: release-artifacts/RELEASE_BODY.md
           files: |

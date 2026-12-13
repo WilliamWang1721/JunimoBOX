@@ -28,18 +28,18 @@ def version_key(value):
     return (int(major), int(minor), int(patch), suffix is None, tuple(ids))
 
 
-def formal_channel(version):
+def release_channel(version):
     version_key(version)
     suffix = SEMVER.fullmatch(version).group(4)
     if suffix is None:
         return "stable"
     track, *build_numbers = suffix.split(".")
-    if track in {"preview", "alpha", "beta", "rc"} and all(n.isdigit() for n in build_numbers):
-        return "preview"
-    raise ValueError(
-        f"{version} is not a Stable or Preview release version. "
-        "Nightly builds must not enter the public Release workflow."
-    )
+    if all(n.isascii() and n.isdigit() for n in build_numbers):
+        if track in {"preview", "alpha", "beta", "rc"}:
+            return "preview"
+        if track == "nightly" and build_numbers:
+            return "nightly"
+    raise ValueError(f"{version} is not a supported Stable, Preview, or numbered Nightly release version.")
 
 
 def git(*args):
@@ -81,15 +81,18 @@ def is_ancestor(ref, target):
 
 def previous_release(releases, target, app_version):
     current = version_key(app_version)
+    publishing_nightly = release_channel(app_version) == "nightly"
     options = []
     for release in releases:
         tag = release.get("tag_name", "")
         if release.get("draft") or not tag.startswith("v"):
             continue
         try:
-            formal_channel(tag[1:])
+            channel = release_channel(tag[1:])
             k = version_key(tag[1:])
         except ValueError:
+            continue
+        if channel == "nightly" and (not publishing_nightly or not release.get("prerelease")):
             continue
         if k >= current or (current[3] and (release.get("prerelease") or not k[3])):
             continue
@@ -100,21 +103,28 @@ def previous_release(releases, target, app_version):
     return max(options, default=None)
 
 
-def validate_versions(target, tag, releases):
+def validate_versions(target, tag, releases, *, allow_nightly=False, candidate=False):
     app = re.search(rb'^version\s*=\s*"([^"]+)"', read_at(target, "Cargo.toml"), re.MULTILINE)
     if not app:
         raise ValueError("Cannot identify the desktop version in Cargo.toml")
     app_version = app.group(1).decode()
-    formal_channel(app_version)
+    channel = release_channel(app_version)
+    if channel == "nightly" and (not allow_nightly or not tag):
+        raise ValueError("Nightly builds require an explicit Nightly release request and exact versioned tag")
+    if channel != "nightly" and allow_nightly:
+        raise ValueError("A Nightly release request can only publish a numbered Nightly version")
     tag = tag or f"v{app_version}"
     if tag != f"v{app_version}":
         raise ValueError(f"Release tag {tag} must be v{app_version} to match Cargo.toml")
-    existing = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"], capture_output=True)
     head = git("rev-parse", f"{target}^{{commit}}").decode().strip()
-    if existing.returncode == 0 and existing.stdout.decode().strip() != head:
-        raise ValueError(f"{tag} already points to a different commit; use a new desktop version")
-    if any(rel.get("tag_name") == tag and not rel.get("draft") for rel in releases):
-        raise ValueError(f"{tag} is already published; release assets must not be overwritten")
+    if not candidate:
+        existing = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"], capture_output=True)
+        if existing.returncode == 0 and existing.stdout.decode().strip() != head:
+            raise ValueError(f"{tag} already points to a different commit; use a new desktop version")
+        if any(rel.get("tag_name") == tag and not rel.get("draft") for rel in releases):
+            raise ValueError(f"{tag} is already published; release assets must not be overwritten")
+        if channel == "nightly" and any(rel.get("tag_name") == tag for rel in releases):
+            raise ValueError(f"{tag} already has a release draft; do not overwrite it")
 
     current = manifest_version(head)
     constant = re.search(rb'\bconst\s+string\s+ModVersion\s*=\s*"([^"]+)"', read_at(head, "companion_mod/ModEntry.cs"))
@@ -131,7 +141,7 @@ def validate_versions(target, tag, releases):
     if current != expected:
         reason = "Companion source changed" if changed else f"Companion source unchanged since {previous_tag}"
         raise ValueError(f"{reason}: set both Companion versions to {expected}; found {current}")
-    return {"tag": tag, "companion": current, "companion_changed": changed, "previous_release": previous_tag}
+    return {"tag": tag, "channel": channel, "companion": current, "companion_changed": changed, "previous_release": previous_tag}
 
 
 def main():
@@ -139,6 +149,9 @@ def main():
     parser.add_argument("--commit", required=True)
     parser.add_argument("--tag", default="")
     parser.add_argument("--releases-json", type=Path, required=True)
+    parser.add_argument("--allow-nightly", action="store_true")
+    parser.add_argument("--candidate", action="store_true",
+                        help="Validate an unpublished test build, even if its version is already released")
     args = parser.parse_args()
     try:
         releases = json.loads(args.releases_json.read_text(encoding="utf-8"))
@@ -147,7 +160,8 @@ def main():
         flat = [row for page in releases for row in (page if isinstance(page, list) else [page])]
         if any(not isinstance(row, dict) or "tag_name" not in row for row in flat):
             raise ValueError("Malformed GitHub releases response")
-        print(json.dumps(validate_versions(args.commit, args.tag, flat)))
+        print(json.dumps(validate_versions(args.commit, args.tag, flat,
+                                          allow_nightly=args.allow_nightly, candidate=args.candidate)))
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as e:
         print(f"Release preflight: {e}", file=sys.stderr)
         return 1

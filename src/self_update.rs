@@ -445,7 +445,8 @@ pub fn current_app_bundle_path() -> Option<PathBuf> {
 /// Applies an overwrite self-update while preserving all user data (including macOS Portable `JunimoBoxData`):
 /// - macOS: `.dmg` disk image or `.app` bundle
 /// - Windows: `.exe` executable or `.zip` portable package (pure-Rust in-place rename + restart, zero batch/PowerShell)
-pub fn apply_overwrite_update(source_path: &Path) -> Result<String, String> {
+/// Returns once the replacement has been prepared; the app owns the guarded exit.
+pub fn apply_overwrite_update(source_path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let target_app = current_app_bundle_path()
@@ -546,7 +547,7 @@ rm -f {script_self}
             .spawn()
             .map_err(|e| format!("启动更新守护脚本失败: {e}"))?;
 
-        std::process::exit(0);
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
@@ -669,7 +670,7 @@ rm -f {script_self}
         // This process may still hold the previous EXE open. Mark only successful transactions
         // for deletion on a later startup; never delete backups left by incomplete rollback.
         txn.commit();
-        std::process::exit(0);
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -723,7 +724,7 @@ rm -f {script_self}
             .spawn()
             .map_err(|e| format!("启动更新守护脚本失败: {e}"))?;
 
-        std::process::exit(0);
+        Ok(())
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]

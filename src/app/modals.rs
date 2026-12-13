@@ -1019,21 +1019,10 @@ impl JunimoApp {
                                     )
                                     .on_hover_cursor(CursorIcon::PointingHand);
                                 if resp.clicked() {
-                                    let changed = i18n::active_lang() != lang;
-                                    i18n::set_active_lang(lang);
-                                    self.translator.set_target_lang(lang);
-                                    self.config.ui_lang = lang.code().to_string();
-                                    if lang.is_chinese() {
-                                        self.wiki.lang = WikiLang::Zh;
-                                        self.config.wiki_lang = "zh".to_string();
+                                    if i18n::active_lang() != lang && !self.show_onboarding {
+                                        self.request_guarded_exit(ctx, ExitIntent::ChangeLanguage(lang));
                                     } else {
-                                        self.wiki.lang = WikiLang::En;
-                                        self.config.wiki_lang = "en".to_string();
-                                    }
-                                    self.config.save();
-                                    self.show_lang_modal = false;
-                                    if changed && !self.show_onboarding && !self.is_game_running_any() {
-                                        self.restart_application(ctx);
+                                        self.apply_ui_language(lang);
                                     }
                                 }
                             }
@@ -1114,7 +1103,12 @@ impl JunimoApp {
                         if self.self_update_downloading {
                             ui.label(RichText::new(i18n::localize_str("正在后台下载，完成后将自动替换并重启…").as_ref()).size(12.5).color(JUNIMO_GREEN));
                         } else {
-                            if !rel.asset_url.is_empty() {
+                            let ready = self.ready_update_for_install.as_ref().is_some_and(|(_, staged)| staged == &rel);
+                            if ready {
+                                if pixel_button(ui, "安装已下载的更新", PixelBtnStyle::Green).clicked() {
+                                    self.request_guarded_exit(ctx, ExitIntent::InstallUpdate);
+                                }
+                            } else if !rel.asset_url.is_empty() {
                                 let mb = rel.asset_size as f64 / 1_048_576.0;
                                 if pixel_button(
                                     ui,

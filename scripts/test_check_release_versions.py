@@ -86,14 +86,47 @@ class ReleaseVersionPolicy(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "match Cargo.toml"):
                 validate_versions(conflict, "v4.3.3", releases)
 
-    def test_nightly_cannot_be_published_by_the_formal_workflow(self):
+    def test_nightly_only_with_explicit_exact_request_and_fresh_companion(self):
         with test_repo():
             commit("4.3.2", "4.3.2")
             releases = [publish("v4.3.2")]
-            nightly = commit("4.4.0-nightly.20261213", "4.3.2")
-            for tag in ("", "v4.4.0-nightly.20261213"):
+            nightly = commit("4.3.5-nightly.20261213", "4.3.5-nightly.20261213", behavior="changed")
+            tag = "v4.3.5-nightly.20261213"
+            for requested in ("", tag):
                 with self.assertRaisesRegex(ValueError, "Nightly builds"):
-                    validate_versions(nightly, tag, releases)
+                    validate_versions(nightly, requested, releases)
+            with self.assertRaisesRegex(ValueError, "exact versioned tag"):
+                validate_versions(nightly, "", releases, allow_nightly=True)
+            with self.assertRaisesRegex(ValueError, "match Cargo.toml"):
+                validate_versions(nightly, "v4.3.5", releases, allow_nightly=True)
+            self.assertEqual(validate_versions(nightly, tag, releases, allow_nightly=True)["channel"], "nightly")
+            with self.assertRaisesRegex(ValueError, "release draft"):
+                validate_versions(nightly, tag, releases + [{"tag_name":tag,"draft":True}], allow_nightly=True)
+            released = releases + [publish(tag, prerelease=True)]
+            with self.assertRaisesRegex(ValueError, "already published"):
+                validate_versions(nightly, tag, released, allow_nightly=True)
+            self.assertEqual(validate_versions(nightly, tag, released, allow_nightly=True,
+                                               candidate=True)["channel"], "nightly")
+            stale = commit("4.3.5-nightly.20261214", "4.3.2", behavior="changed again")
+            with self.assertRaisesRegex(ValueError, "source changed"):
+                validate_versions(stale, "v4.3.5-nightly.20261214", releases, allow_nightly=True)
+
+    def test_nightly_flag_cannot_publish_stable_or_preview_and_next_nightly_preserves_companion(self):
+        with test_repo():
+            stable = commit("4.3.2", "4.3.2")
+            releases = [publish("v4.3.2")]
+            with self.assertRaisesRegex(ValueError, "only publish a numbered Nightly"):
+                validate_versions(stable, "v4.3.2", releases, allow_nightly=True)
+            commit("4.3.5-nightly.1", "4.3.5-nightly.1", behavior="new")
+            releases.append(publish("v4.3.5-nightly.1", prerelease=True))
+            next_build = commit("4.3.5-nightly.2", "4.3.5-nightly.1", behavior="new")
+            result = validate_versions(next_build, "v4.3.5-nightly.2", releases, allow_nightly=True)
+            self.assertFalse(result["companion_changed"])
+            self.assertEqual(result["previous_release"], "v4.3.5-nightly.1")
+            preview = commit("4.3.5-rc.1", "4.3.5-rc.1", behavior="new")
+            with self.assertRaisesRegex(ValueError, "only publish a numbered Nightly"):
+                validate_versions(preview, "v4.3.5-rc.1", releases, allow_nightly=True)
+            self.assertEqual(validate_versions(preview, "", releases)["previous_release"], "v4.3.2")
 
     def test_nightly_history_cannot_become_companion_release_baseline(self):
         with test_repo():

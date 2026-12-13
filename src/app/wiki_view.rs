@@ -2,6 +2,119 @@
 
 use super::*;
 
+const WIKI_HEADER_TITLE: &str = "百科";
+const WIKI_HEADER_DESCRIPTION: &str = "查阅物品、村民和地点。";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WikiHeaderAction {
+    Back,
+    Forward,
+    SwitchLanguage,
+    Refresh,
+    OpenBrowser,
+    Settings,
+}
+
+type WikiActionSpec = (WikiHeaderAction, &'static str, PixelBtnStyle);
+
+fn wiki_header_actions(lang: WikiLang, back: bool, forward: bool, has_page: bool) -> Vec<WikiActionSpec> {
+    use WikiHeaderAction::*;
+    let mut actions = Vec::with_capacity(6);
+    if back {
+        actions.push((Back, "← 返回", PixelBtnStyle::Wood));
+    }
+    if forward {
+        actions.push((Forward, "前进 →", PixelBtnStyle::Wood));
+    }
+    actions.push((SwitchLanguage, match lang {
+        WikiLang::Zh => "切至 English",
+        WikiLang::En => "切至 中文",
+    }, PixelBtnStyle::Gold));
+    actions.push((Refresh, "刷新", PixelBtnStyle::Parchment));
+    if has_page {
+        actions.push((OpenBrowser, "浏览器打开", PixelBtnStyle::Parchment));
+    }
+    actions.push((Settings, "百科设置 ⚙", PixelBtnStyle::Parchment));
+    actions
+}
+
+fn render_wiki_header(
+    ui: &mut egui::Ui,
+    actions: &[WikiActionSpec],
+    mut observe: impl FnMut(WikiHeaderAction, egui::Rect),
+) -> Option<WikiHeaderAction> {
+    let mut clicked = None;
+    stardew_panel(ui, |ui| {
+        const GAP: f32 = 8.0;
+        const ICON: f32 = 26.0;
+        const TITLE_SIZE: f32 = 19.0;
+        const DESC_SIZE: f32 = 12.5;
+        let width = ui.available_width().max(1.0);
+        ui.set_min_width(width);
+        ui.spacing_mut().item_spacing.x = GAP;
+        let measure = |key: &str, size| {
+            ui.painter().layout_no_wrap(
+                i18n::localize_str(key).into_owned(),
+                egui::FontId::proportional(size),
+                INK_PRIMARY,
+            ).size().x.ceil()
+        };
+        let title_width = measure(WIKI_HEADER_TITLE, TITLE_SIZE)
+            .max(measure(WIKI_HEADER_DESCRIPTION, DESC_SIZE)) + ICON + GAP + 4.0;
+        let action_widths: Vec<f32> = actions.iter().map(|(_, text, _)| {
+            (measure(text, 14.0) + 18.0).min(width)
+        }).collect();
+        let toolbar_width = action_widths.iter().sum::<f32>()
+            + GAP * actions.len().saturating_sub(1) as f32;
+        // Measure the translated labels, not the English widths. When the
+        // two groups no longer fit together, wrap only the action row.
+        let inline = title_width + GAP * 2.0 + toolbar_width <= width;
+        let render_title = |ui: &mut egui::Ui| {
+            ui.horizontal(|ui| {
+                if width >= ICON * 2.0 {
+                    draw_pixel_icon(ui, PixelIcon::Scroll, ICON / 10.0);
+                }
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(egui::Label::new(RichText::new(i18n::localize_str(WIKI_HEADER_TITLE).as_ref())
+                        .size(TITLE_SIZE).color(INK_PRIMARY)).truncate());
+                    ui.add(egui::Label::new(RichText::new(i18n::localize_str(WIKI_HEADER_DESCRIPTION).as_ref())
+                        .size(DESC_SIZE).color(INK_MUTED)).truncate());
+                });
+            });
+        };
+        let mut render_button = |ui: &mut egui::Ui, index: usize| {
+            let (action, text, style) = actions[index];
+            let button = pixel_button_sized(ui, text, style, Vec2::new(action_widths[index], 28.0))
+                .on_hover_text(i18n::localize_str(text).as_ref());
+            observe(action, button.rect);
+            if button.clicked() {
+                clicked = Some(action);
+            }
+        };
+        if inline {
+            ui.horizontal(|ui| {
+                render_title(ui);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for index in (0..actions.len()).rev() {
+                        render_button(ui, index);
+                    }
+                });
+            });
+        } else {
+            render_title(ui);
+            ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                for index in 0..actions.len() {
+                    render_button(ui, index);
+                }
+            });
+        }
+    });
+    ui.add_space(6.0);
+    clicked
+}
+
 impl JunimoApp {
     /// Built-in lightweight Stardew Valley Wiki reader powered purely by MediaWiki API + local cache.
     pub(super) fn render_wiki_view(&mut self, ui: &mut egui::Ui) {
@@ -20,77 +133,36 @@ impl JunimoApp {
             self.wiki.open_page(lang, initial_title, false, true);
         }
 
-        let mode_label = match self.config.wiki_display_mode {
-            WikiDisplayMode::Aggregate => format!("聚合模式 · {} 个维基源", self.wiki.active_sources().len()),
-            WikiDisplayMode::Selected => self.wiki.current_source().name,
-        };
-        let opp_label = match self.wiki.lang {
-            WikiLang::Zh => "切至 English",
-            WikiLang::En => "切至 中文",
-        };
-        let mut do_switch_lang = false;
-        let mut do_back = false;
-        let mut do_forward = false;
-        let mut do_refresh = false;
-        let mut open_wiki_settings = false;
-        let mut open_ext_url: Option<String> = None;
-
-        page_header_banner(
-            ui,
-            PixelIcon::Scroll,
-            &format!("星露谷百科 · {mode_label}"),
-            "多维基源聚合检索 · 直连/代理切换 · 原生 WebView 防 403 闭环 · 本地离线缓存",
-            |ui| {
-                if pixel_chip_button(ui, "百科设置 ⚙", PixelBtnStyle::Parchment).clicked() {
-                    open_wiki_settings = true;
-                }
-                if let Some(page) = &self.wiki.current_page {
-                    if pixel_chip_button(ui, "浏览器打开", PixelBtnStyle::Parchment).clicked() {
-                        open_ext_url = Some(page.source_url.clone());
-                    }
-                }
-                if pixel_chip_button(ui, "刷新", PixelBtnStyle::Parchment).clicked() {
-                    do_refresh = true;
-                }
-                if pixel_chip_button(ui, opp_label, PixelBtnStyle::Gold).clicked() {
-                    do_switch_lang = true;
-                }
-                if self.wiki.can_go_forward()
-                    && pixel_chip_button(ui, "前进 →", PixelBtnStyle::Wood).clicked()
-                {
-                    do_forward = true;
-                }
-                if self.wiki.can_go_back()
-                    && pixel_chip_button(ui, "← 返回", PixelBtnStyle::Wood).clicked()
-                {
-                    do_back = true;
-                }
-            },
+        let actions = wiki_header_actions(
+            self.wiki.lang,
+            self.wiki.can_go_back(),
+            self.wiki.can_go_forward(),
+            self.wiki.current_page.is_some(),
         );
-
-        if open_wiki_settings {
-            self.view = ActiveView::Guide;
-            self.settings_category = 4;
-            self.view_switched_at = Instant::now();
-        }
-        if let Some(u) = open_ext_url {
-            open_url_in_browser(&u);
-        }
-        if do_switch_lang {
-            self.wiki.switch_language();
-            self.config.wiki_lang = self.wiki.lang.code().to_string();
-            self.config.save();
-        }
-        if do_back {
-            self.wiki.go_back();
-        }
-        if do_forward {
-            self.wiki.go_forward();
-        }
-        if do_refresh {
-            if let Some(p) = self.wiki.current_page.clone() {
-                self.wiki.open_page_in_source(&p.source_id, p.title, true, false, None);
+        match render_wiki_header(ui, &actions, |_, _| {}) {
+            Some(WikiHeaderAction::Settings) => {
+                self.view = ActiveView::Guide;
+                self.settings_category = 4;
+                self.view_switched_at = Instant::now();
             }
+            Some(WikiHeaderAction::OpenBrowser) => {
+                if let Some(page) = &self.wiki.current_page {
+                    open_url_in_browser(&page.source_url);
+                }
+            }
+            Some(WikiHeaderAction::SwitchLanguage) => {
+                self.wiki.switch_language();
+                self.config.wiki_lang = self.wiki.lang.code().to_string();
+                self.config.save();
+            }
+            Some(WikiHeaderAction::Back) => self.wiki.go_back(),
+            Some(WikiHeaderAction::Forward) => self.wiki.go_forward(),
+            Some(WikiHeaderAction::Refresh) => {
+                if let Some(page) = self.wiki.current_page.clone() {
+                    self.wiki.open_page_in_source(&page.source_id, page.title, true, false, None);
+                }
+            }
+            None => {}
         }
 
         self.render_view_first_time_guide(ui, "wiki", self.wiki.current_page.is_some());
@@ -112,7 +184,7 @@ impl JunimoApp {
                 let search_resp = pixel_search_box(
                     ui,
                     &mut self.wiki.query,
-                    "输入词条搜索（如：铱锭、潘妮、姜岛、社区中心…）按回车多源检索",
+                    "搜索百科词条",
                     search_w,
                 );
                 if search_resp.enabled() && search_resp.lost_focus()
@@ -158,7 +230,7 @@ impl JunimoApp {
                 let agg_active = self.config.wiki_display_mode == WikiDisplayMode::Aggregate;
                 if pixel_chip_button(
                     ui,
-                    if agg_active { "✓ 聚合模式" } else { "聚合模式" },
+                    "全部来源",
                     if agg_active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
                 )
                 .clicked()
@@ -1139,6 +1211,76 @@ pub(super) fn render_markdown_rich_text(
             _ => {
                 num_idx = 0;
                 ui.label(build_inline_rich_job(&display, 12.5, INK_PRIMARY));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod wiki_header_tests {
+    use super::*;
+
+    fn painted_text(rects: &mut Vec<egui::Rect>, shape: &egui::Shape, text: &str) {
+        match shape {
+            egui::Shape::Text(shape) if shape.galley.text() == text => {
+                rects.push(shape.galley.rect.translate(shape.pos.to_vec2()));
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    painted_text(rects, shape, text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn wiki_header_separates_description_from_every_action_and_keeps_controls_clickable() {
+        for locale in i18n::AppLang::all() {
+            i18n::set_active_lang(locale);
+            for (width, language) in [(250.0, WikiLang::En), (560.0, WikiLang::Zh), (780.0, WikiLang::Zh), (1070.0, WikiLang::En)] {
+                let ctx = egui::Context::default();
+                crate::theme::apply_stardew_theme(&ctx);
+                let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 320.0));
+                let actions = wiki_header_actions(language, true, true, true);
+                let frame = |events| {
+                    let mut controls = Vec::new();
+                    let mut clicked = None;
+                    let output = ctx.run(egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            clicked = render_wiki_header(ui, &actions, |action, rect| controls.push((action, rect)));
+                        });
+                    });
+                    (controls, clicked, output)
+                };
+                let (controls, clicked, out) = frame(Vec::new());
+                assert!(clicked.is_none());
+                assert_eq!(controls.len(), actions.len());
+                let mut title = Vec::new();
+                let mut description = Vec::new();
+                for shape in out.shapes {
+                    painted_text(&mut title, &shape.shape, i18n::localize_str(WIKI_HEADER_TITLE).as_ref());
+                    painted_text(&mut description, &shape.shape, i18n::localize_str(WIKI_HEADER_DESCRIPTION).as_ref());
+                }
+                assert_eq!(title.len(), 1, "locale {locale:?}, width {width}");
+                assert_eq!(description.len(), 1, "locale {locale:?}, width {width}");
+                for (index, (action, rect)) in controls.iter().enumerate() {
+                    assert!(bounds.contains_rect(*rect), "{action:?}: {rect:?}, locale {locale:?}, width {width}");
+                    assert!(!description[0].intersects(*rect), "{action:?} overlapped subtitle at {locale:?}, width {width}");
+                    assert!(!title[0].intersects(*rect), "{action:?} overlapped title at {locale:?}, width {width}");
+                    for (_, other) in &controls[index + 1..] {
+                        assert!(!rect.intersects(*other), "{action:?} overlapped another action at {locale:?}, width {width}");
+                    }
+                }
+
+                for action in [WikiHeaderAction::Back, WikiHeaderAction::SwitchLanguage, WikiHeaderAction::Settings] {
+                    let pos = controls.iter().find(|(candidate, _)| *candidate == action).unwrap().1.center();
+                    let button = |pressed| egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    };
+                    let (_, clicked, _) = frame(vec![egui::Event::PointerMoved(pos), button(true), button(false)]);
+                    assert_eq!(clicked, Some(action), "locale {locale:?}, width {width}");
+                }
             }
         }
     }
