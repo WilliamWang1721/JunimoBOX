@@ -19,7 +19,7 @@ jobs:
           set -euo pipefail
           test "${{ runner.environment }}" = github-hosted
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb xauth imagemagick libgl1-mesa-dri libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxdo-dev pkg-config
+          sudo apt-get install -y -qq xvfb xauth imagemagick libgl1-mesa-dri libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-0 libxkbcommon-x11-dev libxcb-xkb1 fonts-noto-cjk libxdo-dev pkg-config
           python3 scripts/trailer_fixture.py build
           cargo build --locked --bin junimobox
       - name: Actual JunimoBOX UI with fictional data, isolated offline X display
