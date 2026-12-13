@@ -8,6 +8,7 @@ on:
 
 env:
   REQUIRE_COMPANION: "1"
+  JUNIMO_REQUIRE_BUNDLED_FFMPEG: "1"
 
 permissions:
   contents: read
@@ -63,6 +64,7 @@ jobs:
           go build -mod=readonly -trimpath -o "$RUNNER_TEMP/junimobox-tsnet" .
       - name: Generate changelog
         run: python3 scripts/generate_changelog.py
+      - uses: ./.github/actions/build-live-photo-ffmpeg
       - name: Build and check Windows ZIP
         if: runner.os == 'Windows'
         shell: pwsh
@@ -71,6 +73,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Windows packaging failed: $LASTEXITCODE" }
           $unpacked = Join-Path $env:RUNNER_TEMP 'JunimoBOX-unpacked'
           Expand-Archive -LiteralPath dist/JunimoBox-Windows-x64.zip -DestinationPath $unpacked
+          python scripts/check_live_photo_ffmpeg.py (Join-Path $unpacked 'FFmpeg')
+          if ($LASTEXITCODE -ne 0) { throw "Missing or invalid FFmpeg in Windows ZIP" }
           $exe = Join-Path $unpacked 'JunimoBox.exe'
           foreach ($file in @($exe, (Join-Path $unpacked 'Companion/src/ModEntry.cs'), (Join-Path $unpacked 'themes/minimal-shadcn/dist/index.html'), (Join-Path $unpacked 'LICENSE'), (Join-Path $unpacked 'THIRD_PARTY_NOTICES.md'))) {
             if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing package file: $file" }
@@ -92,6 +96,7 @@ jobs:
           app="$mounted/JunimoBOX.app"
           plutil -lint "$app/Contents/Info.plist"
           test "$(lipo -archs "$app/Contents/MacOS/junimobox")" = arm64
+          python3 scripts/check_live_photo_ffmpeg.py "$app/Contents/Resources/FFmpeg"
           test -f "$app/Contents/Resources/LICENSE"
           test -f "$app/Contents/Resources/themes/minimal-shadcn/dist/index.html"
           python3 scripts/check_companion_dll.py "$app/Contents/Resources/Companion/JunimoBox.Companion.dll"
@@ -112,12 +117,14 @@ jobs:
           test -x "$image"
           scratch=$(mktemp -d)
           (cd "$scratch" && "$image" --appimage-extract >/dev/null)
+          python3 scripts/check_live_photo_ffmpeg.py "$scratch/squashfs-root/usr/bin/FFmpeg"
           test -x "$scratch/squashfs-root/usr/bin/JunimoBOX"
           test -f "$scratch/squashfs-root/usr/bin/themes/minimal-shadcn/dist/index.html"
           python3 scripts/check_companion_dll.py "$scratch/squashfs-root/usr/bin/Companion/JunimoBox.Companion.dll"
           unpacked=$(mktemp -d)
           tar -xzf dist/JunimoBOX-Linux-x86_64.tar.gz -C "$unpacked"
           package="$unpacked/JunimoBOX-Linux-x86_64"
+          python3 scripts/check_live_photo_ffmpeg.py "$package/FFmpeg"
           test -x "$package/JunimoBOX"
           test -x "$package/install.sh"
           test -f "$package/LICENSE"

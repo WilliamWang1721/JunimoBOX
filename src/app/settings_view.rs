@@ -1857,8 +1857,26 @@ impl JunimoApp {
                         });
                     });
 
-                    if dirty {
+                    ui.add_space(6.0);
+                    let mut desktop_dirty = false;
+                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            pixel_bold_label(ui, "导出后立即定位文件", 13.0, INK_PRIMARY);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if toggle_switch(ui, self.config.live_photo_reveal_after_export).clicked() {
+                                    self.config.live_photo_reveal_after_export =
+                                        !self.config.live_photo_reveal_after_export;
+                                    desktop_dirty = true;
+                                }
+                            });
+                        });
+                        ui.label(RichText::new(i18n::localize_str("关闭时静默保存，可在 Live Photo 页面手动查看。")).size(11.5).color(INK_MUTED));
+                    });
+
+                    if dirty || desktop_dirty {
                         self.config.save();
+                    }
+                    if dirty {
                         self.sync_live_photo_config_to_companion();
                     }
                 });

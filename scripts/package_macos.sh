@@ -33,6 +33,11 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUN
 cp "target/release/$BIN_NAME" "$APP_BUNDLE/Contents/MacOS/$BIN_NAME"
 cp "assets/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 cp LICENSE THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/"
+if [ "${JUNIMO_REQUIRE_BUNDLED_FFMPEG:-0}" = "1" ] || [ -d target/ffmpeg-bundle ]; then
+  python3 scripts/check_live_photo_ffmpeg.py target/ffmpeg-bundle
+  cp -R target/ffmpeg-bundle "$APP_BUNDLE/Contents/Resources/FFmpeg"
+fi
+
 APP_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
 # macOS bundle versions must be plain dotted numbers, so drop a -preview.N style suffix here
 PLIST_VERSION="${APP_VERSION%%-*}"
@@ -167,6 +172,9 @@ if [ -d "themes/minimal-shadcn/dist" ]; then
   cp themes/minimal-shadcn/theme.json "$APP_BUNDLE/Contents/Resources/themes/minimal-shadcn/"
 fi
 
+if [ -x "$APP_BUNDLE/Contents/Resources/FFmpeg/ffmpeg" ]; then
+  codesign --force --sign - "$APP_BUNDLE/Contents/Resources/FFmpeg/ffmpeg"
+fi
 touch "$APP_BUNDLE"
 codesign --force --deep --sign - "$APP_BUNDLE"
 

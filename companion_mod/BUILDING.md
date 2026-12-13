@@ -57,3 +57,13 @@ workflow, which requires a freshly built DLL and never ships the fallback.
 Upstream contracts: [GMCM standard controls](https://github.com/spacechase0/StardewValleyMods/blob/develop/framework/GenericModConfigMenu/Framework/ModOption/SimpleModOption.cs),
 [GMCM config](https://github.com/spacechase0/StardewValleyMods/blob/develop/framework/GenericModConfigMenu/Framework/ModConfig.cs),
 [Tractor registration](https://github.com/Pathoschild/StardewMods/blob/develop/TractorMod/Framework/GenericModConfigMenuIntegrationForTractor.cs).
+
+### Live Photo capture verification
+
+In an isolated SMAPI profile, record one clip with the game HUD hidden and one
+with it shown. Use an asymmetric view (for example, a character with visible
+text at the left) so a vertical flip and a 180° rotation cannot be confused.
+Check both the exported still and the first video frames, before and after
+adding a border, and repeat on the platforms targeted by the release. On
+DesktopGL, a bound offscreen colour texture and the window backbuffer use
+different readback paths; a blanket OS-based image flip is not a valid fix.

@@ -72,6 +72,16 @@ Copy-Item $CompManifest (Join-Path $CompStage "manifest.json") -Force
 $ZipPath = Join-Path $DistRoot "JunimoBox-Windows-x64.zip"
 if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
 $ZipItems = @($SingleExe, $CompStage, (Join-Path $PSScriptRoot "..\LICENSE"), (Join-Path $PSScriptRoot "..\THIRD_PARTY_NOTICES.md"))
+$FFmpegBuild = Join-Path $PSScriptRoot "..\target\ffmpeg-bundle"
+$FFmpegStage = Join-Path $DistRoot "FFmpeg"
+if (Test-Path $FFmpegStage) { Remove-Item $FFmpegStage -Recurse -Force }
+if ($env:JUNIMO_REQUIRE_BUNDLED_FFMPEG -eq "1" -or (Test-Path -LiteralPath $FFmpegBuild)) {
+    & python (Join-Path $PSScriptRoot "check_live_photo_ffmpeg.py") $FFmpegBuild
+    if ($LASTEXITCODE -ne 0) { throw "Missing or invalid bundled FFmpeg." }
+    Copy-Item -LiteralPath $FFmpegBuild -Destination $FFmpegStage -Recurse
+    $ZipItems += $FFmpegStage
+}
+
 $ThemeDist = Join-Path $PSScriptRoot "..\themes\minimal-shadcn\dist"
 if (Test-Path $ThemeDist) {
     $ThemeStage = Join-Path $DistRoot "themes\minimal-shadcn"

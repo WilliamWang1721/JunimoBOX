@@ -123,6 +123,8 @@ pub struct LivePhotoCompanionConfig {
 #[serde(rename_all = "camelCase")]
 pub struct LivePhotoReadyJob {
     pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_token: Option<String>,
     pub temp_dir: String,
     pub width: u32,
     pub height: u32,
@@ -787,7 +789,7 @@ fn glyph_5x7(c: char) -> Option<[&'static str; 7]> {
     })
 }
 
-fn resolve_output_dir(custom_out_dir: Option<&Path>) -> PathBuf {
+pub(crate) fn resolve_output_dir(custom_out_dir: Option<&Path>) -> PathBuf {
     let dir = if let Some(cd) = custom_out_dir {
         cd.to_path_buf()
     } else {
@@ -844,14 +846,75 @@ struct FfmpegEncodeParams<'a> {
     width: u32,
     height: u32,
     fps: u8,
-    overlay_path: Option<&'a Path>,
+    overlay_path: Option<(&'a Path, u32, u32)>,
     overlay_uses_pad: bool,
     extra_args: &'a [&'a str],
     out_path: &'a Path,
 }
 
+const FFMPEG_BASENAME: &str = if cfg!(target_os = "windows") {
+    "ffmpeg.exe"
+} else {
+    "ffmpeg"
+};
+const MISSING_BUNDLED_FFMPEG: &str =
+    "未找到随程序提供的 FFmpeg。已保存高清关键帧；请重新安装完整的 JunimoBOX 软件包以导出实况视频。";
+
+fn executable_file(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
+}
+
+fn select_ffmpeg(
+    app_exe: Option<&Path>,
+    macos_bundle: bool,
+    system_dirs: impl IntoIterator<Item = PathBuf>,
+    usable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let package_dirs = app_exe
+        .and_then(Path::parent)
+        .filter(|dir| dir.is_absolute())
+        .into_iter()
+        .flat_map(|dir| {
+            let resources = if macos_bundle && dir.ends_with("Contents/MacOS") {
+                dir.parent().map(|contents| contents.join("Resources"))
+            } else {
+                None
+            };
+            resources
+                .into_iter()
+                .chain(std::iter::once(dir.to_path_buf()))
+        })
+        .map(|dir| dir.join("FFmpeg"));
+    package_dirs
+        .chain(system_dirs.into_iter().filter(|dir| dir.is_absolute()))
+        .map(|dir| dir.join(FFMPEG_BASENAME))
+        .find(|candidate| usable(candidate))
+}
+
+pub(crate) fn ffmpeg_executable() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    select_ffmpeg(
+        exe.as_deref(),
+        cfg!(target_os = "macos"),
+        std::env::split_paths(&path),
+        executable_file,
+    )
+}
+
 fn run_ffmpeg_encode(p: &FfmpegEncodeParams<'_>) -> Result<(), String> {
-    let mut cmd = Command::new("ffmpeg");
+    let ffmpeg = ffmpeg_executable().ok_or_else(|| "NO_FFMPEG".to_string())?;
+    let mut cmd = Command::new(ffmpeg);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -860,6 +923,7 @@ fn run_ffmpeg_encode(p: &FfmpegEncodeParams<'_>) -> Result<(), String> {
     let size = format!("{}x{}", p.width, p.height);
     let fps_s = p.fps.max(1).to_string();
     cmd.args([
+        "-nostdin",
         "-y",
         "-f",
         "rawvideo",
@@ -873,7 +937,7 @@ fn run_ffmpeg_encode(p: &FfmpegEncodeParams<'_>) -> Result<(), String> {
     ])
     .arg(p.raw_path);
 
-    if let Some(ov) = p.overlay_path {
+    if let Some((ov, ow, oh)) = p.overlay_path {
         let filter = if p.overlay_uses_pad {
             let (_, border, _, out_w, out_h) = live_frame_metrics(p.width, p.height);
             format!(
@@ -882,7 +946,12 @@ fn run_ffmpeg_encode(p: &FfmpegEncodeParams<'_>) -> Result<(), String> {
         } else {
             "[0:v][1:v]overlay=0:0,scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string()
         };
-        cmd.arg("-i").arg(ov).args(["-filter_complex", &filter]);
+        // Rust already decoded the optional PNG to RGBA; pass one raw frame
+        // rather than encoding/decoding another PNG in the helper.
+        let overlay_size = format!("{ow}x{oh}");
+        cmd.args(["-f", "rawvideo", "-pix_fmt", "rgba", "-s", &overlay_size, "-i"])
+            .arg(ov)
+            .args(["-filter_complex", &filter]);
     } else {
         cmd.args(["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]);
     }
@@ -893,7 +962,7 @@ fn run_ffmpeg_encode(p: &FfmpegEncodeParams<'_>) -> Result<(), String> {
     }
     cmd.arg(p.out_path);
 
-    let res = cmd.output().map_err(|_| "NO_FFMPEG".to_string())?;
+    let res = cmd.output().map_err(|e| format!("无法启动 FFmpeg: {e}"))?;
     if !res.status.success() {
         return Err(format!(
             "ffmpeg 编码失败: {}",
@@ -931,20 +1000,19 @@ pub fn export_live_photo_job(
     // 1. Extract keyframe & prepare optional frame overlay (user-imported PNG or built-in default)
     let key_raw = extract_keyframe_rgb(job)?;
     let (key_final, overlay_path, overlay_uses_pad) = if targets.add_frame {
-        let ov_path = Path::new(&job.temp_dir).join("frame_overlay.png");
+        let ov_path = Path::new(&job.temp_dir).join("frame_overlay.rgba");
         if let Some(custom_p) = targets.custom_frame_path.as_deref().filter(|p| p.is_file()) {
             let custom_ov = load_custom_frame_overlay(custom_p, job.width, job.height)?;
-            custom_ov
-                .save(&ov_path)
+            fs::write(&ov_path, custom_ov.as_raw())
                 .map_err(|e| format!("保存自定义边框遮罩失败: {e}"))?;
             let framed = composite_custom_overlay_on_rgb(&key_raw, &custom_ov);
-            (framed, Some(ov_path), false)
+            (framed, Some((ov_path, custom_ov.width(), custom_ov.height())), false)
         } else {
             let ov = generate_transparent_frame_overlay(job.width, job.height, &caption);
-            ov.save(&ov_path)
+            fs::write(&ov_path, ov.as_raw())
                 .map_err(|e| format!("生成视频边框遮罩失败: {e}"))?;
             let framed = composite_live_frame_with_overlay(&key_raw, &ov);
-            (framed, Some(ov_path), true)
+            (framed, Some((ov_path, ov.width(), ov.height())), true)
         }
     } else {
         (key_raw, None, false)
@@ -975,7 +1043,9 @@ pub fn export_live_photo_job(
             width: job.width,
             height: job.height,
             fps: job.fps,
-            overlay_path: overlay_path.as_deref(),
+            overlay_path: overlay_path
+                .as_ref()
+                .map(|(path, w, h)| (path.as_path(), *w, *h)),
             overlay_uses_pad,
             extra_args: &[
                 "-movflags",
@@ -1003,7 +1073,7 @@ pub fn export_live_photo_job(
                 });
             }
             Err(e) if e == "NO_FFMPEG" => {
-                warning = Some("本机未检测到 ffmpeg：已保存高清关键帧静态图，安装 ffmpeg 后即可导出完整实况视频".into());
+                warning = Some(MISSING_BUNDLED_FFMPEG.into());
             }
             Err(e) => return Err(e),
         }
@@ -1028,7 +1098,9 @@ pub fn export_live_photo_job(
             width: job.width,
             height: job.height,
             fps: job.fps,
-            overlay_path: overlay_path.as_deref(),
+            overlay_path: overlay_path
+                .as_ref()
+                .map(|(path, w, h)| (path.as_path(), *w, *h)),
             overlay_uses_pad,
             extra_args: &["-movflags", "+faststart"],
             out_path: &mp4_path,
@@ -1058,7 +1130,7 @@ pub fn export_live_photo_job(
                 }
             }
             Err(e) if e == "NO_FFMPEG" => {
-                warning = Some("本机未检测到 ffmpeg：已保存高清关键帧静态图，安装 ffmpeg 后即可导出完整实况视频".into());
+                warning = Some(MISSING_BUNDLED_FFMPEG.into());
             }
             Err(e) => return Err(e),
         }
@@ -1138,6 +1210,7 @@ mod tests {
 
         let job = LivePhotoReadyJob {
             job_id: "test_20261210".into(),
+            completion_token: None,
             temp_dir: raw_dir.to_string_lossy().into_owned(),
             width: w,
             height: h,
@@ -1155,6 +1228,7 @@ mod tests {
         );
         let res = export_live_photo_job(&job, &targets, Some(&out_dir)).unwrap();
         assert!(res.preview_path.is_file());
+        assert_eq!(res.warning.is_none(), ffmpeg_executable().is_some());
         if res.warning.is_none() {
             assert_eq!(res.outputs.len(), 4); // iOS jpg + mov, PC mp4, Android motion jpg
             for o in &res.outputs {
@@ -1165,4 +1239,36 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+}
+
+#[cfg(test)]
+mod ffmpeg_selection_tests {
+    use super::*;
+
+    #[test]
+    fn bundled_encoder_wins_over_path_and_macos_supports_resources() {
+        let root = std::env::temp_dir();
+        let bin = root.join("JunimoBOX.app/Contents/MacOS/junimobox");
+        let resources = root.join("JunimoBOX.app/Contents/Resources/FFmpeg").join(FFMPEG_BASENAME);
+        let adjacent = root.join("JunimoBOX.app/Contents/MacOS/FFmpeg").join(FFMPEG_BASENAME);
+        let system = root.join("system");
+        assert_eq!(select_ffmpeg(Some(&bin), true, [system.clone()], |_| true), Some(resources));
+        assert_eq!(select_ffmpeg(Some(&bin), false, [system], |_| true), Some(adjacent));
+    }
+
+    #[test]
+    fn ffmpeg_ignores_current_directory_and_unusable_bundles() {
+        let root = std::env::temp_dir();
+        let app = root.join("JunimoBOX");
+        let system = root.join("system");
+        let expected = system.join(FFMPEG_BASENAME);
+        assert_eq!(
+            select_ffmpeg(
+                Some(&app), false, [PathBuf::new(), PathBuf::from("."), system],
+                |path| path == expected || !path.is_absolute(),
+            ),
+            Some(expected)
+        );
+        assert_eq!(select_ffmpeg(None, false, [PathBuf::from(".")], |_| true), None);
+    }
 }

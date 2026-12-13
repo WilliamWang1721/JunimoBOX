@@ -1,6 +1,8 @@
 use crate::config::AppConfig;
 use image::{Rgb, RgbImage};
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -23,12 +25,96 @@ pub struct FarmSnapshotData {
     pub animals: Vec<(i32, i32)>,
 }
 
-pub fn timelapse_dir_for_save(save_folder: &str) -> PathBuf {
-    let dir = AppConfig::data_root_dir()
+fn legacy_timelapse_dir(save_folder: &str) -> PathBuf {
+    AppConfig::data_root_dir()
         .join("timelapse")
-        .join(crate::companion::sanitize_cache_filename(save_folder));
-    let _ = fs::create_dir_all(&dir);
-    dir
+        .join(crate::companion::sanitize_cache_filename(save_folder))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelapseLibrary {
+    pub output_dir: PathBuf,
+    legacy_dir: Option<PathBuf>,
+    save_tag: String,
+}
+
+impl TimelapseLibrary {
+    pub fn new(saves_root: &Path, save_folder: &str, output_dir: PathBuf, include_legacy: bool) -> Self {
+        let save_path = saves_root.join(save_folder);
+        let identity = save_path.canonicalize().unwrap_or(save_path);
+        let digest = ring::digest::digest(&ring::digest::SHA256, identity.as_os_str().as_encoded_bytes());
+        let slug: String = crate::companion::sanitize_cache_filename(save_folder)
+            .chars()
+            .take(60)
+            .collect();
+        let hash: String = digest.as_ref()[..12]
+            .iter().map(|byte| format!("{byte:02x}")).collect();
+        Self {
+            output_dir,
+            legacy_dir: include_legacy.then(|| legacy_timelapse_dir(save_folder)),
+            save_tag: format!("{slug}-{hash}"),
+        }
+    }
+
+    pub fn legacy_dir(&self) -> Option<&Path> {
+        self.legacy_dir.as_deref().filter(|dir| dir.is_dir())
+    }
+
+    fn frame_prefix(&self) -> String {
+        format!("JunimoBox-Farm-{}-", self.save_tag)
+    }
+
+    pub fn capture(&self, saves_root: &Path, save_folder: &str) -> Result<PathBuf, String> {
+        let snap = parse_farm_layout_from_xml(saves_root, save_folder)?;
+        let season = match snap.season.as_str() {
+            "spring" => "spring",
+            "summer" => "summer",
+            "fall" => "fall",
+            "winter" => "winter",
+            _ => return Err("无法识别存档中的农场季节，未保存快照".into()),
+        };
+        let out = self.output_dir.join(format!(
+            "{}y{:02}_{season}_d{:02}.png", self.frame_prefix(), snap.year, snap.day,
+        ));
+        render_farm_snapshot_png(&snap, &out)
+    }
+
+    fn frames(&self) -> Vec<PathBuf> {
+        let mut frames = BTreeMap::new();
+        let prefix = self.frame_prefix();
+        for (folder, prefix) in self.legacy_dir().into_iter().map(|dir| (dir, ""))
+            .chain(std::iter::once((self.output_dir.as_path(), prefix.as_str())))
+        {
+            let Ok(entries) = fs::read_dir(folder) else { continue };
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().into_string().ok() else { continue };
+                let Some(date) = name.strip_prefix(prefix).and_then(frame_date) else { continue };
+                if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                    // Prefer a configured-folder shot from the same day. Never modify legacy files.
+                    frames.insert(date, entry.path());
+                }
+            }
+        }
+        frames.into_values().collect()
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.frames().len()
+    }
+}
+
+fn frame_date(name: &str) -> Option<(i32, u8, i32)> {
+    let suffix = name.strip_prefix('y')?.strip_suffix(".png")?;
+    let (year, rest) = suffix.split_once('_')?;
+    let (season, day) = rest.split_once("_d")?;
+    let season = match season {
+        "spring" => 0,
+        "summer" => 1,
+        "fall" => 2,
+        "winter" => 3,
+        _ => return None,
+    };
+    Some((year.parse().ok()?, season, day.parse().ok()?))
 }
 
 fn read_xml_val<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
@@ -243,7 +329,7 @@ fn glyph_3x5(c: char) -> Option<[&'static str; 5]> {
 }
 
 /// Renders a top-down pixel-art Farm Panorama PNG with a branded JunimoBox wooden frame!
-pub fn render_farm_snapshot_png(data: &FarmSnapshotData, out_path: &Path) -> Result<PathBuf, String> {
+fn render_farm_snapshot_png(data: &FarmSnapshotData, out_path: &Path) -> Result<PathBuf, String> {
     let tile = 8i32;
     let map_w = 80 * tile;
     let map_h = 65 * tile;
@@ -291,11 +377,11 @@ pub fn render_farm_snapshot_png(data: &FarmSnapshotData, out_path: &Path) -> Res
 
     let caption = format!("Y{} {} D{}", data.year, data.season, data.day);
     let framed = apply_junimobox_frame_to_image(&canvas, &caption);
-    if let Some(parent) = out_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let mut png = std::io::Cursor::new(Vec::new());
     framed
-        .save(out_path)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .map_err(|e| format!("编码农场全景图失败: {e}"))?;
+    crate::config::atomic_write(out_path, png.into_inner())
         .map_err(|e| format!("保存农场全景图失败: {e}"))?;
     Ok(out_path.to_path_buf())
 }
@@ -327,67 +413,63 @@ pub fn frame_existing_screenshot_to(
     Ok(out)
 }
 
-pub fn list_timelapse_frames(save_folder: &str) -> Vec<PathBuf> {
-    let dir = timelapse_dir_for_save(save_folder);
-    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
-    let mut frames: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("png"))
-        .collect();
-    frames.sort();
-    frames
+/// Stage readable names next to the output. The concat reader sees only paths
+/// generated by us, even if saves/downloads paths contain newlines or quotes.
+fn stage_timelapse_frames(
+    frames: &[PathBuf],
+    out_dir: &Path,
+) -> Result<crate::util::TempPathGuard, std::io::Error> {
+    let name = crate::util::unique_temp_path(".junimobox_timelapse", "");
+    let path = out_dir.join(name.file_name().expect("generated staging basename"));
+    fs::create_dir_all(out_dir)?;
+    fs::create_dir(&path)?;
+    let stage = crate::util::TempPathGuard::new(path);
+    let mut list = fs::File::create(stage.path().join("frames.ffconcat"))?;
+    for (i, frame) in frames.iter().enumerate() {
+        let basename = format!("frame_{i:06}.png");
+        let dest = stage.path().join(&basename);
+        if fs::hard_link(frame, &dest).is_err() {
+            fs::copy(frame, &dest)?;
+        }
+        writeln!(list, "file '{basename}'\nduration 0.5")?;
+    }
+    if let Some(last) = frames.len().checked_sub(1) {
+        writeln!(list, "file 'frame_{last:06}.png'")?;
+    }
+    Ok(stage)
 }
 
-
-pub fn export_timelapse_media_to(save_folder: &str, format_ext: &str, custom_out_dir: Option<&Path>) -> Result<PathBuf, String> {
-    let frames = list_timelapse_frames(save_folder);
+pub fn export_timelapse_media_to(library: &TimelapseLibrary, ext: &'static str) -> Result<PathBuf, String> {
+    let frames = library.frames();
     if frames.is_empty() {
-        return Err("尚无农场快照，请先点击「立即拍摄当前农场」或等待每周/换季自动记录".into());
+        return Err("尚无农场快照，请先点击「立即解析并拍摄当前农场」".into());
     }
-    let dir = timelapse_dir_for_save(save_folder);
-    let list_file = dir.join("frames_list.txt");
-    let esc_concat = |p: &Path| {
-        p.to_string_lossy()
-            .replace('\\', "/")
-            .replace('\'', "'\\''")
-    };
-    let mut list_txt = String::new();
-    for f in &frames {
-        list_txt.push_str(&format!("file '{}'\nduration 0.5\n", esc_concat(f)));
+    if !matches!(ext, "mp4" | "mov" | "gif") {
+        return Err("不支持的延迟摄影导出格式".into());
     }
-    if let Some(last) = frames.last() {
-        list_txt.push_str(&format!("file '{}'\n", esc_concat(last)));
-    }
-    fs::write(&list_file, list_txt).map_err(|e| format!("写入帧列表失败: {e}"))?;
-
-    let ext = match format_ext.to_lowercase().as_str() {
-        "mp4" => "mp4",
-        "mov" => "mov",
-        _ => "gif",
-    };
-    let out_dir = if let Some(cd) = custom_out_dir {
-        let _ = fs::create_dir_all(cd);
-        cd.to_path_buf()
-    } else {
-        crate::config::user_home_dir()
-            .map(|h| h.join("Desktop"))
-            .filter(|d| d.is_dir())
-            .unwrap_or(dir)
-    };
+    let ffmpeg = crate::live_photo::ffmpeg_executable().ok_or_else(|| {
+        "未找到可用的 FFmpeg，农场快照仍已保存".to_string()
+    })?;
+    let out_dir = &library.output_dir;
+    let stage = stage_timelapse_frames(&frames, out_dir)
+        .map_err(|e| format!("准备延迟摄影帧失败: {e}"))?;
     let out_file = out_dir.join(format!(
-        "JunimoBox-Timelapse-{}.{}",
-        crate::companion::sanitize_cache_filename(save_folder),
-        ext
+        "JunimoBox-Timelapse-{}-{}-{}-{}.{ext}",
+        library.save_tag,
+        crate::util::now_unix_secs(),
+        std::process::id(),
+        crate::util::next_unique_seq(),
     ));
+    let staged_out = stage.path().join(format!("out.{ext}"));
 
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(ffmpeg);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.args(["-y", "-f", "concat", "-safe", "0", "-i", &list_file.to_string_lossy()]);
+    cmd.args(["-nostdin", "-y", "-f", "concat", "-safe", "1", "-i"])
+        .arg(stage.path().join("frames.ffconcat"));
     match ext {
         "mp4" => {
             cmd.args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
@@ -399,13 +481,12 @@ pub fn export_timelapse_media_to(save_folder: &str, format_ext: &str, custom_out
             cmd.args(["-vf", "fps=4,scale=640:-1:flags=neighbor"]);
         }
     }
-    cmd.arg(&out_file);
-    let res = cmd.output().map_err(|_| {
-        format!("本机未检测到 ffmpeg：已保存 {} 张带 JunimoBox 边框的高清 PNG 快照，安装 ffmpeg 后即可一键合成 .{ext}", frames.len())
-    })?;
+    cmd.arg(&staged_out);
+    let res = cmd.output().map_err(|e| format!("无法启动 FFmpeg: {e}"))?;
     if !res.status.success() {
         return Err(format!("ffmpeg 合成失败: {}", String::from_utf8_lossy(&res.stderr).trim()));
     }
+    fs::rename(&staged_out, &out_file).map_err(|e| format!("保存延迟摄影失败: {e}"))?;
     Ok(out_file)
 }
 
@@ -437,4 +518,78 @@ mod tests {
         assert!(fs::metadata(&png).unwrap().len() > 1000);
         let _ = fs::remove_dir_all(&base);
     }
+    fn make_farm(root: &Path, folder: &str, season: &str, day: u8) {
+        let path = root.join(folder);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join(folder),
+            format!("<SaveGame><year>2</year><currentSeason>{season}</currentSeason><dayOfMonth>{day}</dayOfMonth><GameLocation><name>Farm</name></GameLocation></SaveGame>"),
+        ).unwrap();
+    }
+
+    #[test]
+    fn configured_folder_preserves_legacy_and_separates_same_named_saves() {
+        let path = crate::util::unique_temp_path("junimo_timelapse_settings_test", "");
+        fs::create_dir(&path).unwrap();
+        let temp = crate::util::TempPathGuard::new(path);
+        let root = temp.path().join("first root");
+        let other_root = temp.path().join("other root");
+        let custom = temp.path().join("downloads 'with quotes' 中文");
+        let old = temp.path().join("legacy");
+        fs::create_dir(&old).unwrap();
+        let folder = "岚_1721";
+        make_farm(&root, folder, "fall", 8);
+        make_farm(&other_root, folder, "summer", 5);
+
+        let resolved = crate::live_photo::resolve_output_dir(Some(&custom));
+        assert_eq!(resolved, custom);
+        let mut library = TimelapseLibrary::new(&root, folder, resolved.clone(), false);
+        library.legacy_dir = Some(old.clone());
+        let old_summer = old.join("y02_summer_d01.png");
+        let old_spring = old.join("y02_spring_d28.png");
+        let legacy_duplicate = old.join("y02_fall_d08.png");
+        for path in [&old_summer, &old_spring, &legacy_duplicate] {
+            fs::write(path, b"legacy file must remain unchanged").unwrap();
+        }
+
+        let captured = library.capture(&root, folder).unwrap();
+        assert_eq!(captured.parent(), Some(custom.as_path()));
+        assert!(image::open(&captured).is_ok());
+
+        let second = TimelapseLibrary::new(&other_root, folder, resolved, false);
+        let other_path = second.capture(&other_root, folder).unwrap();
+        let unrelated = custom.join("LivePhoto.png");
+        fs::write(&unrelated, b"not a timelapse frame").unwrap();
+        assert_ne!(other_path, captured);
+        assert_eq!(second.frames(), vec![other_path]);
+        assert_eq!(library.frames(), vec![old_spring, old_summer, captured]);
+        assert_eq!(fs::read(&legacy_duplicate).unwrap(), b"legacy file must remain unchanged");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"not a timelapse frame");
+    }
+
+    #[test]
+    #[ignore = "requires a packaged or full FFmpeg executable"]
+    fn exports_gif_mov_mp4_to_the_configured_folder() {
+        let path = crate::util::unique_temp_path("junimo_timelapse_export_test", "");
+        fs::create_dir(&path).unwrap();
+        let temp = crate::util::TempPathGuard::new(path);
+        let root = temp.path().join("Saves");
+        let folder = "farm_1";
+        let custom = temp.path().join("downloads 'with quotes' 中文");
+        make_farm(&root, folder, "summer", 7);
+        let library = TimelapseLibrary::new(&root, folder, custom.clone(), false);
+        library.capture(&root, folder).unwrap();
+        make_farm(&root, folder, "summer", 14);
+        library.capture(&root, folder).unwrap();
+        for (ext, marker) in [("gif", b"GIF".as_slice()), ("mov", b"ftyp"), ("mp4", b"ftyp")] {
+            let output = export_timelapse_media_to(&library, ext).unwrap();
+            assert_eq!(output.parent(), Some(custom.as_path()));
+            assert_eq!(output.extension().unwrap(), ext);
+            let bytes = fs::read(output).unwrap();
+            assert!(bytes.len() > 100);
+            assert!(bytes[..16].windows(marker.len()).any(|w| w == marker));
+        }
+        assert_eq!(fs::read_dir(&custom).unwrap().count(), 5);
+    }
+
 }

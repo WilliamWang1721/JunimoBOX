@@ -272,7 +272,7 @@ pub struct AppConfig {
     /// Opt-in: the Companion Mod (local 127.0.0.1 gateway inside the game) is only installed after the user enables it.
     #[serde(default)]
     pub enable_companion_mod: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub companion_ingame_hud: bool,
     #[serde(default)]
     pub god_mode_enabled: bool,
@@ -348,6 +348,9 @@ pub struct AppConfig {
     pub live_photo_default_format: crate::live_photo::LivePhotoDefaultFormat,
     #[serde(default = "default_true")]
     pub live_photo_add_frame: bool,
+    /// Revealing an export may focus the file manager, so never do it without opting in.
+    #[serde(default)]
+    pub live_photo_reveal_after_export: bool,
     #[serde(default)]
     pub live_photo_custom_frame_path: Option<PathBuf>,
     #[serde(default = "default_true")]
@@ -914,6 +917,16 @@ mod atomic_write_tests {
 #[cfg(test)]
 mod opt_in_defaults_tests {
     use super::*;
+
+    #[test]
+    fn live_photo_reveal_is_opt_in_and_round_trips() {
+        let old: AppConfig = serde_json::from_str(r#"{"enable_companion_live_photo":true}"#).unwrap();
+        assert!(!old.live_photo_reveal_after_export);
+
+        let opted_in = AppConfig { live_photo_reveal_after_export: true, ..old };
+        let restored: AppConfig = serde_json::from_str(&serde_json::to_string(&opted_in).unwrap()).unwrap();
+        assert!(restored.live_photo_reveal_after_export);
+    }
 
     /// SECURITY.md promises that networked / injected components are off until the user enables them.
     #[test]

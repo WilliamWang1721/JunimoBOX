@@ -577,6 +577,11 @@ rm -f {script_self}
             let companion = package.join("Companion");
             validate_update_companion_dir(&companion)?;
             txn.stage(&companion, &app_dir.join("Companion"))?;
+            let ffmpeg = package.join("FFmpeg");
+            if update_path_exists(&ffmpeg)? {
+                validate_update_ffmpeg_dir(&ffmpeg)?;
+                txn.stage(&ffmpeg, &app_dir.join("FFmpeg"))?;
+            }
             for name in ["LICENSE", "THIRD_PARTY_NOTICES.md"] {
                 let src = package.join(name);
                 if update_path_exists(&src)? {
@@ -737,6 +742,7 @@ SCRIPT={script}
 APP_DIR=${{TARGET%/*}}
 TXN=
 PREPARED=0
+HAS_FFMPEG=0
 RECOVERY_FAILED=0
 
 finish() {{
@@ -761,6 +767,14 @@ fail() {{
       if [ -d "$TXN/previous-companion" ] && ! mv -T -- "$TXN/previous-companion" "$APP_DIR/Companion"; then
         RECOVERY_FAILED=1
       fi
+      if [ "$HAS_FFMPEG" = 1 ]; then
+        if [ ! -d "$TXN/next-ffmpeg" ] && [ -e "$APP_DIR/FFmpeg" ] && ! mv -T -- "$APP_DIR/FFmpeg" "$TXN/rejected-ffmpeg"; then
+          RECOVERY_FAILED=1
+        fi
+        if [ -d "$TXN/previous-ffmpeg" ] && ! mv -T -- "$TXN/previous-ffmpeg" "$APP_DIR/FFmpeg"; then
+          RECOVERY_FAILED=1
+        fi
+      fi
     fi
     if [ "$RECOVERY_FAILED" = 0 ]; then
       rm -rf -- "$TXN"
@@ -783,6 +797,15 @@ BIN_PATH=$(find "$TXN/archive" -maxdepth 3 -type f \( -name "JunimoBOX" -o -name
 COMPANION="${{BIN_PATH%/*}}/Companion"
 [ -s "$COMPANION/JunimoBox.Companion.dll" ] && [ -s "$COMPANION/manifest.json" ] || fail
 cp -R -- "$COMPANION" "$TXN/next-companion" || fail
+FFMPEG="${{BIN_PATH%/*}}/FFmpeg"
+if [ -e "$FFMPEG" ]; then
+  [ -d "$FFMPEG" ] && [ -x "$FFMPEG/ffmpeg" ] && [ -s "$FFMPEG/ffmpeg" ] && [ -s "$FFMPEG/NOTICE.txt" ] || fail
+  if [ -e "$APP_DIR/FFmpeg" ] || [ -L "$APP_DIR/FFmpeg" ]; then
+    [ -d "$APP_DIR/FFmpeg" ] && [ ! -L "$APP_DIR/FFmpeg" ] || fail
+  fi
+  cp -R -- "$FFMPEG" "$TXN/next-ffmpeg" || fail
+  HAS_FFMPEG=1
+fi
 cp -- "$BIN_PATH" "$TXN/next-bin" && chmod +x "$TXN/next-bin" || fail
 [ -f "$TARGET" ] && [ ! -L "$TARGET" ] || fail
 if [ -e "$APP_DIR/Companion" ] || [ -L "$APP_DIR/Companion" ]; then
@@ -793,6 +816,12 @@ if [ -d "$APP_DIR/Companion" ]; then
   mv -T -- "$APP_DIR/Companion" "$TXN/previous-companion" || fail
 fi
 mv -T -- "$TXN/next-companion" "$APP_DIR/Companion" || fail
+if [ "$HAS_FFMPEG" = 1 ]; then
+  if [ -d "$APP_DIR/FFmpeg" ]; then
+    mv -T -- "$APP_DIR/FFmpeg" "$TXN/previous-ffmpeg" || fail
+  fi
+  mv -T -- "$TXN/next-ffmpeg" "$APP_DIR/FFmpeg" || fail
+fi
 mv -T -- "$TARGET" "$TXN/previous-bin" || fail
 mv -T -- "$TXN/next-bin" "$TARGET" || fail
 [ -x "$TARGET" ] && [ -s "$APP_DIR/Companion/JunimoBox.Companion.dll" ] || fail
@@ -1106,6 +1135,21 @@ fn validate_update_companion_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn validate_update_ffmpeg_dir(path: &Path) -> Result<(), String> {
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir()) {
+        return Err("更新包的 FFmpeg 目录无效".into());
+    }
+    for name in ["ffmpeg.exe", "NOTICE.txt"] {
+        if !fs::symlink_metadata(path.join(name))
+            .is_ok_and(|meta| meta.file_type().is_file() && meta.len() != 0)
+        {
+            return Err(format!("更新包缺少 FFmpeg 文件：{name}"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn copy_update_entry(src: &Path, dst: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
@@ -1257,6 +1301,12 @@ mod tests {
             for (target, marker) in [(&old_bin, "old"), (&new_bin, "new")] {
                 fs::write(target, format!("#!/bin/sh\n# {marker}-bin\nexit 0\n")).unwrap();
                 fs::set_permissions(target, fs::Permissions::from_mode(0o755)).unwrap();
+                let ffmpeg_dir = target.parent().unwrap().join("FFmpeg");
+                fs::create_dir(&ffmpeg_dir).unwrap();
+                let ffmpeg_bin = ffmpeg_dir.join("ffmpeg");
+                fs::write(&ffmpeg_bin, format!("{marker}-ffmpeg")).unwrap();
+                fs::set_permissions(ffmpeg_bin, fs::Permissions::from_mode(0o755)).unwrap();
+                fs::write(ffmpeg_dir.join("NOTICE.txt"), "fixture").unwrap();
             }
             let archive = root.path().join("update.tar.gz");
             assert!(Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&source).arg(".").status().unwrap().success());
@@ -1286,6 +1336,7 @@ mod tests {
             assert!(fs::read_to_string(&old_bin).unwrap().contains(&format!("{expected}-bin")));
             assert_eq!(fs::read_to_string(installed.join("Companion/JunimoBox.Companion.dll")).unwrap(), format!("{expected}-dll"));
             assert_eq!(fs::read_to_string(installed.join("Companion/manifest.json")).unwrap(), format!("{expected}-manifest"));
+            assert_eq!(fs::read_to_string(installed.join("FFmpeg/ffmpeg")).unwrap(), format!("{expected}-ffmpeg"));
             assert_eq!(fs::read_to_string(installed.join("custom-user-file")).unwrap(), "keep");
             assert!(!fs::read_dir(&installed).unwrap().flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(".junimobox-update.")));
         }

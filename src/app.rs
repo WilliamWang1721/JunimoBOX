@@ -30,8 +30,8 @@ use crate::keybinds::{scan_all_keybinds, KeybindEntry, KeybindOwnerKind};
 use crate::process_ctrl::{format_duration_hms, freeze_game_process, resume_game_process, set_game_window_visible};
 use crate::save_slimmer::slim_stardew_save;
 use crate::timelapse::{
-    export_timelapse_media_to, frame_existing_screenshot_to, list_timelapse_frames,
-    parse_farm_layout_from_xml, render_farm_snapshot_png, timelapse_dir_for_save,
+    export_timelapse_media_to, frame_existing_screenshot_to, parse_farm_layout_from_xml,
+    TimelapseLibrary,
 };
 use crate::perf::{spawn_perf_sample, PerfHistory, PerfSample};
 use crate::sfx::{play_sfx, set_sfx_enabled, Sfx};
@@ -263,6 +263,15 @@ struct ExternalImportDialog {
     nxm_url: Option<String>,
     paths: Vec<PathBuf>,
     started: bool,
+}
+
+struct TimelapseViewCache {
+    root: PathBuf,
+    folder: String,
+    configured_dir: Option<PathBuf>,
+    count: usize,
+    library: TimelapseLibrary,
+    updated: Instant,
 }
 
 pub struct JunimoApp {
@@ -662,7 +671,8 @@ pub struct JunimoApp {
     // Timelapse & Branded Screenshot Studio
     timelapse_selected_save: Option<(PathBuf, String)>,
     timelapse_auto_frame_border: bool,
-    last_timelapse_msg: String,
+    timelapse_job_rx: Option<Receiver<Result<String, String>>>,
+    timelapse_frame_count: Option<TimelapseViewCache>,
     // Live Photo Studio (Synchronized Companion Mod capture & multi-platform export)
     live_photo_status: crate::live_photo::LivePhotoStatus,
     live_photo_last_poll: Instant,
@@ -1241,7 +1251,8 @@ impl JunimoApp {
             selected_keybind_cap: None,
             timelapse_selected_save: None,
             timelapse_auto_frame_border: true,
-            last_timelapse_msg: String::new(),
+            timelapse_job_rx: None,
+            timelapse_frame_count: None,
             live_photo_status: crate::live_photo::LivePhotoStatus::default(),
             live_photo_last_poll: Instant::now() - Duration::from_secs(10),
             live_photo_config_synced: false,
@@ -2400,6 +2411,7 @@ impl eframe::App for JunimoApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tour_anchors.clear();
         self.poll_background_tasks(ctx);
+        self.poll_timelapse_job();
         self.wiki.poll(ctx);
         if let Some(rx) = &self.custom_wiki_probe_rx {
             match rx.try_recv() {

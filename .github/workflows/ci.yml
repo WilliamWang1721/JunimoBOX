@@ -96,8 +96,10 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
-      - name: GMCM regression without game binaries
-        run: python3 scripts/test_gmcm_bridge.py
+      - name: Companion GMCM, Live Photo and HUD regressions without game binaries
+        run: |
+          python3 scripts/test_gmcm_bridge.py
+          python3 scripts/test_livephoto_game_hud.py
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

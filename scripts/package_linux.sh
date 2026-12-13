@@ -49,6 +49,11 @@ chmod +x "$STAGE_DIR/$APP_NAME"
 [ -f "assets/AppIcon.png" ] && cp "assets/AppIcon.png" "$STAGE_DIR/AppIcon.png"
 [ -f "CHANGELOG.md" ] && cp "CHANGELOG.md" "$STAGE_DIR/CHANGELOG.md"
 cp LICENSE THIRD_PARTY_NOTICES.md "$STAGE_DIR/"
+if [ "${JUNIMO_REQUIRE_BUNDLED_FFMPEG:-0}" = "1" ] || [ -d target/ffmpeg-bundle ]; then
+  python3 scripts/check_live_photo_ffmpeg.py target/ffmpeg-bundle
+  cp -R target/ffmpeg-bundle "$STAGE_DIR/FFmpeg"
+fi
+
 
 if [ "${INCLUDE_EXPERIMENTAL_TSNET:-0}" = "1" ] && [[ "$(go env GOVERSION 2>/dev/null || true)" == go1.* ]]; then
   if ! (cd tsnet_helper && CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags="-s -w" -o "$STAGE_DIR/junimobox-tsnet" .); then
@@ -122,6 +127,10 @@ install -m 755 "$DIR/JunimoBOX" "$BIN_DIR/JunimoBOX"
 mkdir -p "$DATA_HOME/junimobox"
 install -m 644 "$DIR/LICENSE" "$DIR/THIRD_PARTY_NOTICES.md" "$DATA_HOME/junimobox/"
 [ -f "$DIR/junimobox-tsnet" ] && install -m 755 "$DIR/junimobox-tsnet" "$BIN_DIR/junimobox-tsnet"
+if [ -d "$DIR/FFmpeg" ]; then
+  mkdir -p "$BIN_DIR/FFmpeg"
+  cp -R "$DIR/FFmpeg/." "$BIN_DIR/FFmpeg/"
+fi
 if [ -d "$DIR/Companion" ]; then
   mkdir -p "$BIN_DIR/Companion" "$DATA_HOME/junimobox/Companion"
   cp -R "$DIR/Companion/." "$BIN_DIR/Companion/"
@@ -152,6 +161,7 @@ if command -v appimagetool >/dev/null 2>&1; then
   chmod +x "$APPDIR/usr/bin/$APP_NAME"
   [ -f "$STAGE_DIR/junimobox-tsnet" ] && cp "$STAGE_DIR/junimobox-tsnet" "$APPDIR/usr/bin/junimobox-tsnet"
   [ -f "$STAGE_DIR/CHANGELOG.md" ] && cp "$STAGE_DIR/CHANGELOG.md" "$APPDIR/usr/bin/CHANGELOG.md"
+  [ -d "$STAGE_DIR/FFmpeg" ] && cp -R "$STAGE_DIR/FFmpeg" "$APPDIR/usr/bin/FFmpeg"
   [ -d "$STAGE_DIR/Companion" ] && cp -R "$STAGE_DIR/Companion" "$APPDIR/usr/bin/Companion"
   [ -d "$STAGE_DIR/themes" ] && cp -R "$STAGE_DIR/themes" "$APPDIR/usr/bin/themes"
 

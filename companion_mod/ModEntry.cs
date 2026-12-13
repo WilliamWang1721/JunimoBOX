@@ -77,7 +77,7 @@ namespace JunimoBox.Companion
 
         private volatile bool _running;
         private volatile bool _snapshotDirty = true;
-        private volatile bool _hudEnabled = true;
+        private volatile bool _hudEnabled; // F7 is opt-in for each game process.
         private volatile bool _timeFrozen;
         private bool? _savedPauseWhenUnfocused;
         private bool _pendingSleepAfterWarp;
@@ -134,6 +134,10 @@ namespace JunimoBox.Companion
         private int _lpCapW;
         private int _lpCapH;
         private LivePhotoReadyJobDto? _lpReadyJob;
+        private readonly LivePhotoSavedTokens _lpSavedTokens = new();
+        // Main-thread drawing and notification consumption only.
+        private DateTime _lpSavedUntilUtc;
+        private bool _lpSavedKeyFrameOnly;
         private string? _lpLastError;
 
         private static readonly JsonSerializerOptions JsonOpts = new()
@@ -146,7 +150,7 @@ namespace JunimoBox.Companion
         {
             helper.Events.GameLoop.UpdateTicked += OnUpdateTicked;
             helper.Events.GameLoop.OneSecondUpdateTicked += OnOneSecondUpdateTicked;
-            helper.Events.GameLoop.SaveLoaded += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _sleepStarted = false; _exitCountdownTicks = 0; ResetGodModeAudit(); MarkDirty(immediate: true); };
+            helper.Events.GameLoop.SaveLoaded += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _sleepStarted = false; _exitCountdownTicks = 0; ResetGodModeAudit(); ResetLivePhotoSavedNotice(); MarkDirty(immediate: true); };
             helper.Events.GameLoop.DayStarted += (_, _) => MarkDirty(immediate: true);
             helper.Events.GameLoop.TimeChanged += (_, _) => MarkDirty(immediate: true);
             helper.Events.GameLoop.Saved += (_, _) =>
@@ -162,7 +166,7 @@ namespace JunimoBox.Companion
                     Monitor.Log("JunimoBox: Save completed, exiting Stardew Valley cleanly.", LogLevel.Info);
                 }
             };
-            helper.Events.GameLoop.ReturnedToTitle += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _sleepStarted = false; _exitCountdownTicks = 0; ResetGodModeAudit(); lock (_lpLock) { CancelLivePhotoLocked(); } MarkDirty(immediate: true); };
+            helper.Events.GameLoop.ReturnedToTitle += (_, _) => { _timeFrozen = false; _pendingSleepAfterWarp = false; _exitAfterSave = false; _sleepStarted = false; _exitCountdownTicks = 0; ResetGodModeAudit(); ResetLivePhotoSavedNotice(); lock (_lpLock) { CancelLivePhotoLocked(); } MarkDirty(immediate: true); };
             helper.Events.Player.InventoryChanged += (_, _) => MarkDirty(immediate: false);
             helper.Events.Input.ButtonPressed += OnButtonPressed;
             helper.Events.Display.RenderedWorld += OnRenderedWorld;
@@ -546,24 +550,36 @@ namespace JunimoBox.Companion
             }
 
             DrawLivePhotoOverlay(e.SpriteBatch);
+            var statusBounds = DrawStatusHud(e.SpriteBatch);
+            DrawLivePhotoSavedNotice(e.SpriteBatch, statusBounds);
+        }
 
+        private Rectangle? DrawStatusHud(SpriteBatch sb)
+        {
             if (!_hudEnabled || !Context.IsWorldReady || Game1.eventUp || Game1.activeClickableMenu is not null)
-                return;
+                return null;
 
             var line1 = _hudLine1;
             var line2 = _hudLine2;
-            if (string.IsNullOrEmpty(line1)) return;
+            if (string.IsNullOrEmpty(line1)) return null;
 
-            var sb = e.SpriteBatch;
             var font = Game1.smallFont;
             var s1 = font.MeasureString(line1);
             var s2 = string.IsNullOrEmpty(line2) ? Vector2.Zero : font.MeasureString(line2);
-            int padX = 12;
-            int padY = 8;
-            int w = (int)Math.Ceiling(Math.Max(s1.X, s2.X)) + padX * 2;
-            int h = (int)Math.Ceiling(s1.Y + (s2.Y > 0 ? s2.Y + 4 : 0)) + padY * 2;
-            int x = 14;
-            int y = 14;
+            const int padX = 12;
+            const int padY = 8;
+            const int x = 14;
+            const int y = 14;
+            float textWidth = Math.Max(s1.X, s2.X);
+            float textHeight = s1.Y + (s2.Y > 0 ? s2.Y + 4 : 0);
+            var viewport = Game1.uiViewport;
+            float availableWidth = viewport.Width - 2f * (x + padX);
+            float availableHeight = viewport.Height - 2f * (y + padY);
+            if (textWidth <= 0 || textHeight <= 0 || availableWidth <= 0 || availableHeight <= 0)
+                return null;
+            float scale = Math.Min(1f, Math.Min(availableWidth / textWidth, availableHeight / textHeight));
+            int w = (int)Math.Ceiling(textWidth * scale) + 2 * padX;
+            int h = (int)Math.Ceiling(textHeight * scale) + 2 * padY;
 
             var bgRect = new Rectangle(x, y, w, h);
             sb.Draw(Game1.staminaRect, bgRect, new Color(36, 18, 10, 205));
@@ -574,9 +590,12 @@ namespace JunimoBox.Companion
             sb.Draw(Game1.staminaRect, new Rectangle(x, y, 2, h), borderColor);
             sb.Draw(Game1.staminaRect, new Rectangle(x + w - 2, y, 2, h), borderColor);
 
-            sb.DrawString(font, line1, new Vector2(x + padX, y + padY), new Color(255, 246, 222));
+            sb.DrawString(font, line1, new Vector2(x + padX, y + padY), new Color(255, 246, 222),
+                0f, Vector2.Zero, scale, SpriteEffects.None, 1f);
             if (!string.IsNullOrEmpty(line2))
-                sb.DrawString(font, line2, new Vector2(x + padX, y + padY + s1.Y + 4), new Color(250, 214, 118));
+                sb.DrawString(font, line2, new Vector2(x + padX, y + padY + (s1.Y + 4) * scale),
+                    new Color(250, 214, 118), 0f, Vector2.Zero, scale, SpriteEffects.None, 1f);
+            return bgRect;
         }
 
         private void StartLivePhotoCapture(float countdownSec, float durationSec, int fps, string mode, bool hideHud)
@@ -679,37 +698,8 @@ namespace JunimoBox.Companion
             {
                 var gd = Game1.graphics?.GraphicsDevice;
                 if (gd is null) return;
-                var pp = gd.PresentationParameters;
-                int w = pp.BackBufferWidth;
-                int h = pp.BackBufferHeight;
-                if (w <= 0 || h <= 0) return;
-
-                int pixelCount = w * h;
-                if (_lpColorBuf is null || _lpColorBuf.Length != pixelCount)
-                    _lpColorBuf = new Color[pixelCount];
-
-                gd.GetBackBufferData(_lpColorBuf);
-
-                // Downscale on-the-fly if wider than 1280px (keep even dimensions for H.264)
-                int step = w > 1280 ? 2 : 1;
-                int outW = (w / step) & ~1;
-                int outH = (h / step) & ~1;
-                if (outW <= 0 || outH <= 0) return;
-
-                var bytes = new byte[outW * outH * 4];
-                int dst = 0;
-                for (int y = 0; y < outH; y++)
-                {
-                    int rowOffset = (y * step) * w;
-                    for (int x = 0; x < outW; x++)
-                    {
-                        var c = _lpColorBuf[rowOffset + (x * step)];
-                        bytes[dst++] = c.R;
-                        bytes[dst++] = c.G;
-                        bytes[dst++] = c.B;
-                        bytes[dst++] = 255;
-                    }
-                }
+                if (!LivePhotoCapture.TryRead(gd, ref _lpColorBuf, out var bytes, out int outW, out int outH))
+                    return;
 
                 lock (_lpLock)
                 {
@@ -739,6 +729,7 @@ namespace JunimoBox.Companion
             List<byte[]> frames;
             int w, h, fps;
             string mode;
+            long saveGeneration;
             string gameDate = $"Y{Game1.year}_{Game1.currentSeason ?? "spring"}_D{Game1.dayOfMonth:D2}";
             lock (_lpLock)
             {
@@ -754,6 +745,7 @@ namespace JunimoBox.Companion
                 h = _lpCapH;
                 fps = _lpFps;
                 mode = _lpMode;
+                saveGeneration = _lpSavedTokens.Generation;
                 _lpPhase = "saving";
             }
 
@@ -797,6 +789,9 @@ namespace JunimoBox.Companion
                     };
                     lock (_lpLock)
                     {
+                        // Don't publish a completed asynchronous capture into another save.
+                        job.CompletionToken = _lpSavedTokens.Issue(saveGeneration);
+                        if (job.CompletionToken is null) return;
                         _lpReadyJob = job;
                         _lpPhase = "ready";
                     }
@@ -805,11 +800,47 @@ namespace JunimoBox.Companion
                 {
                     lock (_lpLock)
                     {
+                        if (_lpSavedTokens.Generation != saveGeneration) return;
                         _lpPhase = "error";
                         _lpLastError = $"实况帧落盘失败: {ex.Message}";
                     }
                 }
             });
+        }
+
+        private void ResetLivePhotoSavedNotice()
+        {
+            lock (_lpLock)
+            {
+                _lpSavedTokens.Reset();
+                _lpReadyJob = null;
+            }
+            _lpSavedUntilUtc = DateTime.MinValue;
+        }
+
+        private void DrawLivePhotoSavedNotice(SpriteBatch batch, Rectangle? statusBounds)
+        {
+            if (!Context.IsWorldReady || DateTime.UtcNow >= _lpSavedUntilUtc)
+                return;
+            var viewport = Game1.uiViewport;
+            if (viewport.Width <= 44 || viewport.Height < 32) return;
+            string text = GameHudText.Saved(LocalizedContentManager.CurrentLanguageCode.ToString(), _lpSavedKeyFrameOnly);
+            var size = Game1.smallFont.MeasureString(text);
+            if (size.X <= 0) return;
+            const int pad = 14;
+            float scale = Math.Min(1f, (viewport.Width - 2f * pad - 16f) / size.X);
+            int width = (int)Math.Ceiling(size.X * scale) + 2 * pad;
+            int height = (int)Math.Ceiling(size.Y * scale) + 16;
+            int x = (viewport.Width - width) / 2;
+            int y = 12;
+            if (statusBounds is Rectangle status && status.Intersects(new Rectangle(x, y, width, height)))
+                y = status.Bottom + 6;
+            if (y + height > viewport.Height) return;
+
+            batch.Draw(Game1.staminaRect, new Rectangle(x, y, width, height), new Color(232, 172, 95, 255));
+            batch.Draw(Game1.staminaRect, new Rectangle(x + 2, y + 2, width - 4, height - 4), new Color(44, 27, 14, 244));
+            batch.DrawString(Game1.smallFont, text, new Vector2(x + pad, y + 8), new Color(255, 243, 204),
+                0f, Vector2.Zero, scale, SpriteEffects.None, 1f);
         }
 
         private void DrawLivePhotoOverlay(SpriteBatch sb)
@@ -1065,11 +1096,13 @@ namespace JunimoBox.Companion
                 CollectFarmhands(state);
                 state.GodModeAudit = SnapshotGodModeAudit();
 
-                // Update compact zero-alloc HUD text
+                // Cache compact localized HUD text outside the render callback.
                 var luckPct = (int)Math.Round(state.DailyLuck * 100.0);
-                var sign = luckPct >= 0 ? "+" : "";
-                _hudLine1 = $"Y{state.Year} {state.Season} D{state.DayOfMonth} {FormatTime(state.TimeOfDay)} | Luck {sign}{luckPct}% | Next: {state.WeatherTomorrow}";
-                _hudLine2 = $"{state.Money:N0}G (+{state.ShippingBinValue:N0}G) | Crops:{state.FarmCropsReady + state.GreenhouseCropsReady} Mach:{state.MachinesReady} Pet:{state.AnimalsUnpetted}";
+                (_hudLine1, _hudLine2) = GameHudText.Status(
+                    LocalizedContentManager.CurrentLanguageCode.ToString(), state.Year, state.Season,
+                    state.DayOfMonth, FormatTime(state.TimeOfDay), luckPct, state.WeatherTomorrow,
+                    state.Money, state.ShippingBinValue, state.FarmCropsReady + state.GreenhouseCropsReady,
+                    state.MachinesReady, state.AnimalsUnpetted);
 
                 PublishSnapshot(state);
             }
@@ -1880,7 +1913,7 @@ namespace JunimoBox.Companion
                             _mainThreadQueue.Enqueue(CaptureRawSnapshot);
                             break;
                         case "set_hud":
-                            _hudEnabled = req.BoolValue ?? true;
+                            _hudEnabled = req.BoolValue ?? false;
                             _mainThreadQueue.Enqueue(CaptureRawSnapshot);
                             break;
                         case "set_freeze_time":
@@ -1902,6 +1935,21 @@ namespace JunimoBox.Companion
                             break;
                         case "quick_sleep_exit":
                             _mainThreadQueue.Enqueue(StartQuickSleepAndExit);
+                            break;
+                        case "livephoto_saved":
+                            // Closed payload: the desktop supplies only a one-use token,
+                            // and text is picked from the running game's locale here.
+                            var completionToken = req.StringValue;
+                            _mainThreadQueue.Enqueue(() =>
+                            {
+                                if (!Context.IsWorldReady) return;
+                                lock (_lpLock)
+                                {
+                                    if (!_lpSavedTokens.Consume(completionToken)) return;
+                                }
+                                _lpSavedKeyFrameOnly = req.BoolValue == true;
+                                _lpSavedUntilUtc = DateTime.UtcNow.AddSeconds(3.2);
+                            });
                             break;
                         case "hud_notify":
                             _mainThreadQueue.Enqueue(() =>
@@ -3089,6 +3137,63 @@ namespace JunimoBox.Companion
         }
     }
 
+    internal static class LivePhotoCapture
+    {
+        internal static bool TryRead(GraphicsDevice device, ref Color[]? reusable,
+                                     out byte[] rgba, out int outWidth, out int outHeight)
+        {
+            rgba = Array.Empty<byte>();
+            outWidth = outHeight = 0;
+
+            var bindings = device.GetRenderTargets();
+            var target = bindings.Length == 1 ? bindings[0].RenderTarget as RenderTarget2D : null;
+            if (bindings.Length != 0 && target is null)
+                throw new InvalidOperationException("Live Photo requires one readable 2D colour target.");
+            if (target is not null && (target.IsDisposed || target.MultiSampleCount > 1 || target.Format != SurfaceFormat.Color))
+                throw new InvalidOperationException("Live Photo cannot read this bound render target before it is resolved.");
+
+            // SMAPI's draw events can run while Stardew is still rendering into
+            // an offscreen texture. On OpenGL, the backbuffer reader reverses
+            // the rows for a screen framebuffer, which is wrong for that texture.
+            // Ask the actual surface for pixels rather than flipping by OS.
+            int width = target?.Width ?? device.PresentationParameters.BackBufferWidth;
+            int height = target?.Height ?? device.PresentationParameters.BackBufferHeight;
+            if (width <= 0 || height <= 0)
+                return false;
+            int step = width > 1280 ? 2 : 1;
+            int outputWidth = (width / step) & ~1;
+            int outputHeight = (height / step) & ~1;
+            if (outputWidth <= 0 || outputHeight <= 0)
+                return false;
+
+            int pixelCount = checked(width * height);
+            if (reusable is null || reusable.Length != pixelCount)
+                reusable = new Color[pixelCount];
+            if (target is not null)
+                target.GetData(reusable);
+            else
+                device.GetBackBufferData(reusable);
+
+            rgba = new byte[checked(outputWidth * outputHeight * 4)];
+            int dst = 0;
+            for (int y = 0; y < outputHeight; y++)
+            {
+                int rowOffset = y * step * width;
+                for (int x = 0; x < outputWidth; x++)
+                {
+                    var pixel = reusable[rowOffset + x * step];
+                    rgba[dst++] = pixel.R;
+                    rgba[dst++] = pixel.G;
+                    rgba[dst++] = pixel.B;
+                    rgba[dst++] = 255;
+                }
+            }
+            outWidth = outputWidth;
+            outHeight = outputHeight;
+            return true;
+        }
+    }
+
     internal sealed class LivePhotoStartDto
     {
         public float? CountdownSec { get; set; }
@@ -3109,6 +3214,112 @@ namespace JunimoBox.Companion
         public bool? HideHud { get; set; }
     }
 
+    // Access is serialized by ModEntry's Live Photo lock.
+    internal sealed class LivePhotoSavedTokens
+    {
+        private readonly List<string> _pending = new();
+
+        public long Generation { get; private set; }
+
+        public void Reset()
+        {
+            Generation++;
+            _pending.Clear();
+        }
+
+        public string? Issue(long generation)
+        {
+            if (generation != Generation) return null;
+            if (_pending.Count == 64) _pending.RemoveAt(0);
+            string token = Guid.NewGuid().ToString("N");
+            _pending.Add(token);
+            return token;
+        }
+
+        public bool Consume(string? token) =>
+            token is not null && token.Length == 32 && _pending.Remove(token);
+    }
+
+    internal static class GameHudText
+    {
+        private sealed class HudLocale
+        {
+            public readonly string Saved, SavedKeyFrame, Date, Luck, Tomorrow, Crops, Machines, Animals;
+            public readonly string[] Seasons, Weather;
+
+            public HudLocale(string saved, string savedKeyFrame, string date, string labels, string seasons, string weather)
+            {
+                Saved = saved;
+                SavedKeyFrame = savedKeyFrame;
+                Date = date;
+                var fields = labels.Split('|');
+                (Luck, Tomorrow, Crops, Machines, Animals) = (fields[0], fields[1], fields[2], fields[3], fields[4]);
+                Seasons = seasons.Split('|');
+                Weather = weather.Split('|');
+            }
+        }
+
+        private static readonly Dictionary<string, HudLocale> Locales = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["en"] = new("Live Photo saved", "Key frame saved", "Y{0} {1} D{2}", "Luck|Tomorrow|Crops|Machines|Pet",
+                "Spring|Summer|Fall|Winter", "Sun|Rain|Storm|Wind|Snow|Festival|Green rain|Wedding|Unknown"),
+            ["zh"] = new("实况照片已保存", "关键帧已保存", "第{0}年{1}{2}日", "运气|明日|作物|机器|待抚摸",
+                "春季|夏季|秋季|冬季", "晴|雨|雷雨|大风|雪|节日|绿雨|婚礼|未知"),
+            ["ja"] = new("ライブフォトを保存しました", "キーフレームを保存しました", "{0}年目 {1}{2}日", "運|明日|作物|機械|なで待ち",
+                "春|夏|秋|冬", "晴れ|雨|雷雨|風|雪|祭り|緑の雨|結婚式|不明"),
+            ["ko"] = new("라이브 포토를 저장했습니다", "키 프레임을 저장했습니다", "{0}년차 {1} {2}일", "행운|내일|작물|기계|쓰다듬기",
+                "봄|여름|가을|겨울", "맑음|비|폭풍|바람|눈|축제|초록비|결혼식|알 수 없음"),
+            ["de"] = new("Live-Foto gespeichert", "Einzelbild gespeichert", "Jahr {0}, {2}. {1}", "Glück|Morgen|Pflanzen|Maschinen|Streicheln",
+                "Frühling|Sommer|Herbst|Winter", "Sonne|Regen|Gewitter|Wind|Schnee|Fest|Grüner Regen|Hochzeit|Unbekannt"),
+            ["es"] = new("Foto animada guardada", "Fotograma clave guardado", "Año {0}, {1} {2}", "Suerte|Mañana|Cultivos|Máquinas|Por acariciar",
+                "Primavera|Verano|Otoño|Invierno", "Sol|Lluvia|Tormenta|Viento|Nieve|Festival|Lluvia verde|Boda|Desconocido"),
+            ["fr"] = new("Photo animée enregistrée", "Image clé enregistrée", "An {0}, {2} {1}", "Chance|Demain|Cultures|Machines|À caresser",
+                "Printemps|Été|Automne|Hiver", "Soleil|Pluie|Orage|Vent|Neige|Festival|Pluie verte|Mariage|Inconnu"),
+            ["hu"] = new("Élő fotó mentve", "Kulcskép mentve", "{0}. év, {1} {2}.", "Szerencse|Holnap|Növények|Gépek|Simogatásra vár",
+                "Tavasz|Nyár|Ősz|Tél", "Napos|Eső|Vihar|Szél|Hó|Fesztivál|Zöld eső|Esküvő|Ismeretlen"),
+            ["it"] = new("Foto animata salvata", "Fotogramma chiave salvato", "Anno {0}, {2} {1}", "Fortuna|Domani|Raccolti|Macchine|Da accarezzare",
+                "Primavera|Estate|Autunno|Inverno", "Sole|Pioggia|Temporale|Vento|Neve|Festival|Pioggia verde|Matrimonio|Sconosciuto"),
+            ["pt"] = new("Foto animada salva", "Quadro-chave salvo", "Ano {0}, {1} {2}", "Sorte|Amanhã|Cultivos|Máquinas|Sem carinho",
+                "Primavera|Verão|Outono|Inverno", "Sol|Chuva|Tempestade|Vento|Neve|Festival|Chuva verde|Casamento|Desconhecido"),
+            ["ru"] = new("Живое фото сохранено", "Ключевой кадр сохранён", "Год {0}, {1}, день {2}", "Удача|Завтра|Урожай|Машины|Погладить",
+                "Весна|Лето|Осень|Зима", "Ясно|Дождь|Гроза|Ветер|Снег|Праздник|Зелёный дождь|Свадьба|Неизвестно"),
+            ["th"] = new("บันทึกภาพเคลื่อนไหวแล้ว", "บันทึกเฟรมหลักแล้ว", "ปี {0} {1} วันที่ {2}", "โชค|พรุ่งนี้|พืชผล|เครื่องจักร|รอลูบ",
+                "ฤดูใบไม้ผลิ|ฤดูร้อน|ฤดูใบไม้ร่วง|ฤดูหนาว", "แดดออก|ฝน|พายุ|ลม|หิมะ|เทศกาล|ฝนสีเขียว|งานแต่งงาน|ไม่ทราบ"),
+            ["tr"] = new("Canlı fotoğraf kaydedildi", "Ana kare kaydedildi", "Yıl {0}, {1} {2}", "Şans|Yarın|Ekinler|Makineler|Sevilecek",
+                "İlkbahar|Yaz|Sonbahar|Kış", "Güneşli|Yağmur|Fırtına|Rüzgâr|Kar|Festival|Yeşil yağmur|Düğün|Bilinmiyor"),
+        };
+
+        private static HudLocale For(string language) =>
+            Locales.TryGetValue(language, out var locale) ? locale : Locales["en"];
+
+        public static string Saved(string language, bool keyFrameOnly)
+        {
+            var locale = For(language);
+            return keyFrameOnly ? locale.SavedKeyFrame : locale.Saved;
+        }
+
+        public static (string, string) Status(string language, int year, string season, int day, string time,
+            int luck, string weather, int money, long shippingValue, int crops, int machines, int animals)
+        {
+            var locale = For(language);
+            int seasonIndex = season.ToLowerInvariant() switch
+            {
+                "spring" => 0, "summer" => 1, "fall" or "autumn" => 2, "winter" => 3, _ => -1,
+            };
+            int weatherIndex = weather.ToLowerInvariant() switch
+            {
+                "sun" or "sunny" => 0, "rain" => 1, "storm" => 2, "wind" or "debris" => 3,
+                "snow" => 4, "festival" => 5, "greenrain" => 6, "wedding" => 7, _ => 8,
+            };
+            var date = string.Format(locale.Date, year, seasonIndex < 0 ? season : locale.Seasons[seasonIndex], day);
+            string sign = luck >= 0 ? "+" : "";
+            return (
+                $"{date} {time} | {locale.Luck} {sign}{luck}% | {locale.Tomorrow}: {locale.Weather[weatherIndex]}",
+                $"{money:N0}G (+{shippingValue:N0}G) | {locale.Crops}:{crops} {locale.Machines}:{machines} {locale.Animals}:{animals}"
+            );
+        }
+    }
+
     internal sealed class LivePhotoAckDto
     {
         public string? JobId { get; set; }
@@ -3117,6 +3328,7 @@ namespace JunimoBox.Companion
     internal sealed class LivePhotoReadyJobDto
     {
         public string JobId { get; set; } = "";
+        public string? CompletionToken { get; set; }
         public string TempDir { get; set; } = "";
         public int Width { get; set; }
         public int Height { get; set; }

@@ -6,7 +6,7 @@ use super::*;
 use crate::live_photo::{LivePhotoExportTargets, LivePhotoTriggerMode};
 use crate::pixel_icons::{paint_pixel_icon_at, PixelIcon};
 use crate::theme::{
-    pixel_box, slot_frame, PixelShapes, GOLD_COIN, GOLD_HI, PARCHMENT_CARD, WOOD_OUTLINE,
+    pixel_box, pixel_timing_slider, slot_frame, PixelShapes, GOLD_COIN, GOLD_HI, PARCHMENT_CARD, WOOD_OUTLINE,
 };
 use egui::{Align2, FontFamily, FontId, Pos2, Rect, Sense, Stroke};
 
@@ -50,11 +50,17 @@ impl JunimoApp {
                     pixel_badge(ui, "游戏未运行 · 等待伴生网关", PARCHMENT_DIM, INK_MUTED);
                 }
                 if pixel_chip_button(ui, "打开导出目录", PixelBtnStyle::Parchment).clicked() {
+                    // Prefer the actual export location: the fallback is not always
+                    // Desktop (for example, on a localized or headless system).
                     let dir = self
-                        .config
-                        .default_save_dir
-                        .clone()
-                        .or_else(|| crate::config::user_home_dir().map(|h| h.join("Desktop")))
+                        .live_photo_last_result
+                        .as_ref()
+                        .and_then(|result| result.outputs.first())
+                        .and_then(|file| file.path.parent())
+                        .filter(|dir| dir.is_dir())
+                        .map(Path::to_path_buf)
+                        .or_else(|| self.config.default_save_dir.clone())
+                        .or_else(|| crate::config::user_home_dir().map(|h| h.join("Desktop")).filter(|dir| dir.is_dir()))
                         .unwrap_or_else(|| AppConfig::data_root_dir().join("live_photos"));
                     let _ = std::fs::create_dir_all(&dir);
                     Self::open_in_finder(&dir);
@@ -520,18 +526,19 @@ impl JunimoApp {
                 }
             });
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(i18n::localize_str("精细调节：").as_ref()).size(11.5).color(INK_MUTED));
-                let resp = ui.add_enabled(
-                    !is_busy,
-                    egui::Slider::new(&mut self.config.live_photo_countdown_sec, 0.0..=15.0)
-                        .step_by(1.0)
-                        .suffix(i18n::localize_str(" 秒").as_ref()),
-                );
-                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                    config_changed = true;
-                }
-            });
+            let timing = pixel_timing_slider(
+                ui,
+                i18n::localize_str("精细调节：").as_ref(),
+                i18n::localize_str("倒计时秒数：").as_ref(),
+                &mut self.config.live_photo_countdown_sec,
+                0.0..=15.0,
+                1.0,
+                i18n::localize_str(" 秒").as_ref(),
+                !is_busy,
+            );
+            if timing.drag_stopped_by(egui::PointerButton::Primary) || (timing.changed() && !timing.dragged()) {
+                config_changed = true;
+            }
 
             ui.add_space(8.0);
 
@@ -554,18 +561,19 @@ impl JunimoApp {
                 }
             });
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(i18n::localize_str("精细调节：").as_ref()).size(11.5).color(INK_MUTED));
-                let resp = ui.add_enabled(
-                    !is_busy,
-                    egui::Slider::new(&mut self.config.live_photo_duration_sec, 1.0..=15.0)
-                        .step_by(0.5)
-                        .suffix(i18n::localize_str(" 秒").as_ref()),
-                );
-                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
-                    config_changed = true;
-                }
-            });
+            let timing = pixel_timing_slider(
+                ui,
+                i18n::localize_str("精细调节：").as_ref(),
+                i18n::localize_str("录制时长：").as_ref(),
+                &mut self.config.live_photo_duration_sec,
+                1.0..=15.0,
+                0.5,
+                i18n::localize_str(" 秒").as_ref(),
+                !is_busy,
+            );
+            if timing.drag_stopped_by(egui::PointerButton::Primary) || (timing.changed() && !timing.dragged()) {
+                config_changed = true;
+            }
 
             ui.add_space(8.0);
 

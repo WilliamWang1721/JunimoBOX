@@ -1,0 +1,29 @@
+name: Build the bundled Live Photo encoder
+description: Compile and smoke-test the pinned FFmpeg and x264 sources on the packaging runner
+runs:
+  using: composite
+  steps:
+    - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+      if: runner.os == 'Windows'
+      with:
+        msystem: UCRT64
+        release: true
+        install: >-
+          curl diffutils gzip make tar xz
+          mingw-w64-ucrt-x86_64-gcc
+          mingw-w64-ucrt-x86_64-nasm
+          mingw-w64-ucrt-x86_64-pkgconf
+    - name: Compile and smoke-test FFmpeg (Windows)
+      if: runner.os == 'Windows'
+      shell: msys2 {0}
+      run: bash scripts/build_live_photo_ffmpeg.sh
+    - name: Install Linux assembler
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends nasm pkg-config
+    - name: Compile and smoke-test FFmpeg (Linux and macOS)
+      if: runner.os != 'Windows'
+      shell: bash
+      run: bash scripts/build_live_photo_ffmpeg.sh

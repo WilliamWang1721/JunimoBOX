@@ -7,12 +7,53 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using JunimoBox.Companion;
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
 using StardewModdingAPI;
 using StardewModdingAPI.Utilities;
 
 namespace HarmonyLib { }
-namespace Microsoft.Xna.Framework { public struct Rectangle { } public struct Vector2 { } }
-namespace Microsoft.Xna.Framework.Graphics { public class Texture2D { } public class SpriteBatch { } }
+namespace Microsoft.Xna.Framework
+{
+    public struct Rectangle { }
+    public struct Vector2 { }
+    public readonly record struct Color(byte R, byte G, byte B);
+}
+namespace Microsoft.Xna.Framework.Graphics
+{
+    public class Texture2D { }
+    public class SpriteBatch { }
+    public enum SurfaceFormat { Color }
+    public record Parameters(int BackBufferWidth, int BackBufferHeight);
+    public class RenderTarget2D : Texture2D
+    {
+        private readonly Color[] pixels;
+        public RenderTarget2D(int width, int height, Color[] pixels, int samples = 0)
+            => (Width, Height, this.pixels, MultiSampleCount) = (width, height, pixels, samples);
+        public int Width { get; }
+        public int Height { get; }
+        public int MultiSampleCount { get; }
+        public bool IsDisposed => false;
+        public SurfaceFormat Format => SurfaceFormat.Color;
+        public void GetData(Color[] buffer) => pixels.CopyTo(buffer, 0);
+    }
+    public readonly record struct RenderTargetBinding(Texture2D RenderTarget);
+    public class GraphicsDevice
+    {
+        private readonly Color[] screen;
+        private readonly RenderTargetBinding[] bindings;
+        public GraphicsDevice(Parameters pp, Color[] screen, params RenderTargetBinding[] bindings)
+            => (PresentationParameters, this.screen, this.bindings) = (pp, screen, bindings);
+        public Parameters PresentationParameters { get; }
+        public RenderTargetBinding[] GetRenderTargets() => bindings;
+        public void GetBackBufferData(Color[] buffer)
+        {
+            if (bindings.Length > 0)
+                throw new InvalidOperationException("Readback used the screen API while a texture was bound.");
+            screen.CopyTo(buffer, 0);
+        }
+    }
+}
 namespace StardewValley { public static class Game1 { public const int pixelZoom = 4; } }
 namespace StardewValley.Menus { public class ClickableComponent { } }
 namespace StardewValley.Buildings { }
@@ -105,6 +146,22 @@ internal static class Program
     {
         if (!ok) throw new InvalidOperationException(message);
         _count++;
+    }
+
+    private static void CheckLivePhotoCapture()
+    {
+        Color[] rows = {new(255, 0, 0), new(0, 255, 0), new(0, 0, 255), new(255, 255, 0)};
+        byte[] expected = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255};
+        Color[]? buffer = null;
+        var screen = new GraphicsDevice(new(2, 2), rows);
+        var offscreen = new GraphicsDevice(new(8, 6), Array.Empty<Color>(), new RenderTargetBinding(new RenderTarget2D(2, 2, rows)));
+        Check(LivePhotoCapture.TryRead(screen, ref buffer, out var a, out int w, out int h) &&
+            w == 2 && h == 2 && a.SequenceEqual(expected), "screen capture reversed or mirrored the corner markers");
+        Check(LivePhotoCapture.TryRead(offscreen, ref buffer, out var b, out w, out h) &&
+            w == 2 && h == 2 && b.SequenceEqual(expected), "capture used wrong API, dimensions or orientation for the bound texture");
+        var unresolved = new GraphicsDevice(new(8, 6), Array.Empty<Color>(), new RenderTargetBinding(new RenderTarget2D(2, 2, rows, 4)));
+        try { LivePhotoCapture.TryRead(unresolved, ref buffer, out _, out _, out _); throw new Exception("unresolved texture read as a valid frame"); }
+        catch (InvalidOperationException) { Check(true, "unresolved target rejected"); }
     }
 
     private static void Main()
@@ -249,5 +306,8 @@ internal static class Program
         try { api.OnGameThread(() => ran = true, 1); throw new Exception("stalled game tick was acknowledged"); }
         catch (TimeoutException) { api.DrainMainThreadActions(); Check(!ran, "timed-out request applied later"); }
         Console.WriteLine($"GMCM contract: {_count} checks passed.");
+        int gmcmChecks = _count;
+        CheckLivePhotoCapture();
+        Console.WriteLine($"Live Photo readback: {_count - gmcmChecks} checks passed.");
     }
 }

@@ -2429,7 +2429,8 @@ impl CompanionGatewayClient {
                         let _ = evt_tx.send(CompanionEvent::GodEditDone(res));
                     }
                     GatewayRequest::SendCommand(payload) => {
-                        let is_hud_notify = payload.command == "hud_notify";
+                        let is_quiet_notice =
+                            matches!(payload.command.as_str(), "hud_notify" | "livephoto_saved");
                         let mut body = serde_json::json!({ "command": payload.command });
                         if let Some(bv) = payload.bool_value {
                             body["boolValue"] = serde_json::json!(bv);
@@ -2454,12 +2455,12 @@ impl CompanionGatewayClient {
                                         });
                                     }
                                 }
-                                if !is_hud_notify {
+                                if !is_quiet_notice {
                                     let _ = evt_tx.send(CompanionEvent::CommandDone(Ok("指令已执行".to_string())));
                                 }
                             }
                             Err(ureq::Error::Status(400, resp)) => {
-                                if !is_hud_notify {
+                                if !is_quiet_notice {
                                     let srv_err = resp
                                         .into_json::<Value>()
                                         .ok()
@@ -2472,7 +2473,7 @@ impl CompanionGatewayClient {
                                 }
                             }
                             Err(e) => {
-                                if !is_hud_notify {
+                                if !is_quiet_notice {
                                     let _ = evt_tx.send(CompanionEvent::CommandDone(Err(format!("指令下发失败: {e}"))));
                                 }
                             }
@@ -2725,6 +2726,18 @@ impl CompanionGatewayClient {
             bool_value: None,
             int_value: Some(if urgent { 3 } else { 2 }),
             string_value: Some(message.into()),
+        }));
+    }
+
+    pub fn send_live_photo_saved(&self, completion_token: &str, key_frame_only: bool) {
+        if !self.connected || completion_token.is_empty() {
+            return;
+        }
+        let _ = self.req_tx.send(GatewayRequest::SendCommand(UnifiedCommandPayload {
+            command: "livephoto_saved".to_string(),
+            bool_value: Some(key_frame_only),
+            int_value: None,
+            string_value: Some(completion_token.to_owned()),
         }));
     }
 

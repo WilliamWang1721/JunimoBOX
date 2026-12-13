@@ -1042,6 +1042,140 @@ pub fn paint_desk_pattern(ui: &Ui) {
     ui.painter().add(sh.into_shape());
 }
 
+/// Draw a Classic-theme timing ruler: a dark recessed track, measured gold
+/// progress, a high-contrast notched thumb, and a separate current value plaque.
+pub fn pixel_timing_slider(
+    ui: &mut Ui,
+    label: &str,
+    accessible_label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    suffix: &str,
+    enabled: bool,
+) -> Response {
+    let (lo, hi) = (*range.start(), *range.end());
+    debug_assert!(lo.is_finite() && hi.is_finite() && lo < hi && step.is_finite() && step > 0.0);
+    let snap = |v: f32| (lo + ((v.clamp(lo, hi) - lo) / step).round() * step).clamp(lo, hi);
+    let mut shown = if value.is_finite() { snap(*value) } else { lo };
+    let formatted = |v: f32| {
+        if step.fract() == 0.0 { format!("{v:.0}{suffix}") } else { format!("{v:.1}{suffix}") }
+    };
+    let width = ui.available_width().max(1.0);
+    let number_font = FontId::new(13.0, FontFamily::Proportional);
+    let number_color = PARCHMENT_HI;
+    let badge_w = [lo, hi, shown].into_iter()
+        .map(|v| ui.painter().layout_no_wrap(formatted(v), number_font.clone(), number_color).size().x)
+        .fold(0.0, f32::max);
+    let badge_w = (badge_w + 18.0).max(55.0).min(width);
+    let stacked = width - badge_w < 92.0;
+    let label_width = if stacked { width } else { (width - badge_w - 8.0).max(1.0) };
+    let label_galley = ui.painter().layout(label.to_owned(), FontId::proportional(12.5), INK_PRIMARY, label_width);
+    let label_h = label_galley.size().y;
+    let header_h = if stacked { label_h + 27.0 } else { label_h.max(24.0) };
+    let (header, _) = ui.allocate_exact_size(Vec2::new(width, header_h), Sense::hover());
+
+    // Keep the 30-point hit target independent of the drawn track. No
+    // keyboard Tab stop or press reaction is registered while recording.
+    let (hit, mut response) = ui.allocate_exact_size(
+        Vec2::new(width, 30.0),
+        if enabled { Sense::click_and_drag() } else { Sense::hover() },
+    );
+    let enabled = enabled && ui.is_enabled();
+    let pad = (hit.width() / 2.0).min(13.0);
+    let left = hit.left() + pad;
+    let right = hit.right() - pad;
+    let active_primary = response.dragged_by(egui::PointerButton::Primary)
+        || response.drag_stopped_by(egui::PointerButton::Primary)
+        || response.clicked_by(egui::PointerButton::Primary);
+
+    let mut interacted = false;
+    if enabled && active_primary {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let fraction = ((pos.x - left) / (right - left).max(1.0)).clamp(0.0, 1.0);
+            shown = snap(lo + (hi - lo) * fraction);
+            interacted = true;
+            if !response.has_focus() {
+                response.request_focus();
+            }
+        }
+    }
+    if enabled && response.has_focus() {
+        ui.memory_mut(|m| m.set_focus_lock_filter(response.id, egui::EventFilter {
+            horizontal_arrows: true,
+            vertical_arrows: true,
+            ..Default::default()
+        }));
+        let (motion, home, end) = ui.input_mut(|i| {
+            let none = egui::Modifiers::NONE;
+            let plus = i.count_and_consume_key(none, egui::Key::ArrowRight) + i.count_and_consume_key(none, egui::Key::ArrowUp);
+            let minus = i.count_and_consume_key(none, egui::Key::ArrowLeft) + i.count_and_consume_key(none, egui::Key::ArrowDown);
+            (plus as f32 - minus as f32, i.consume_key(none, egui::Key::Home), i.consume_key(none, egui::Key::End))
+        });
+        if home || end || motion != 0.0 {
+            shown = if home { lo } else if end { hi } else { snap(shown + step * motion) };
+            interacted = true;
+        }
+    }
+    if enabled {
+        if response.dragged_by(egui::PointerButton::Primary) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else {
+            response = response.on_hover_cursor(egui::CursorIcon::Grab);
+        }
+        if interacted && *value != shown {
+            *value = shown;
+            response.mark_changed();
+        }
+    }
+    response.widget_info(|| egui::WidgetInfo::slider(enabled, f64::from(shown), accessible_label));
+
+    let p = &ui.painter().with_clip_rect(header.union(hit));
+    let label_top = if stacked { header.top() } else { header.center().y - label_h / 2.0 };
+    p.galley(Pos2::new(header.left(), label_top), label_galley, INK_PRIMARY);
+    let plaque_top = if stacked { header.bottom() - 24.0 } else { header.center().y - 12.0 };
+    let plaque = Rect::from_min_size(Pos2::new(header.right() - badge_w, plaque_top), Vec2::new(badge_w, 24.0));
+    let mut sh = PixelShapes::new();
+    pixel_box(&mut sh, plaque, WOOD_BAR_BG, WOOD_OUTLINE, 2.0, 2.0);
+    sh.xywh(plaque.left() + 3.0, plaque.top() + 3.0, 2.0, 18.0, GOLD_COIN);
+
+    if hit.width() >= 5.0 && ui.is_rect_visible(hit) {
+        let cy = hit.center().y;
+        let rail = Rect::from_min_max(Pos2::new(hit.left() + 2.0, cy - 6.0), Pos2::new(hit.right() - 2.0, cy + 6.0));
+        pixel_box(&mut sh, rail, WOOD_BAR_BG, WOOD_OUTLINE, 2.0, 2.0);
+        let x = egui::lerp(left..=right, ((shown - lo) / (hi - lo)).clamp(0.0, 1.0));
+        let accent = if enabled { GOLD_COIN } else { PARCHMENT_DIM };
+        sh.xywh(rail.left() + 2.0, cy - 3.0, x - rail.left() - 2.0, 6.0, accent);
+        // End stops / quarter ticks remain recognizable on the most narrow ruler.
+        if right - left >= 104.0 {
+            for tick in 0..=4 {
+                let xx = egui::lerp(left..=right, tick as f32 / 4.0);
+                sh.xywh(xx.floor() - 1.0, cy - 2.0, 2.0, 4.0, if xx <= x { WOOD_OUTLINE } else { PARCHMENT_DIM });
+            }
+        }
+        let thumb = Rect::from_center_size(Pos2::new(x, cy), Vec2::new(hit.width().min(22.0), 20.0));
+        let thumb_color = if !enabled { PARCHMENT_DIM }
+            else if response.hovered() || response.dragged() { GOLD_HI }
+            else { PARCHMENT_HI };
+        pixel_box(&mut sh, thumb, thumb_color, WOOD_OUTLINE, 2.0, 3.0);
+        if thumb.width() >= 16.0 {
+            for dx in [-4.0, 0.0, 4.0] {
+                sh.xywh(x.floor() + dx - 1.0, cy - 5.0, 2.0, 10.0, WOOD_BAR_BG);
+            }
+        }
+    }
+    sh.paint(p);
+    let value_clip = p.with_clip_rect(plaque.shrink2(Vec2::new(3.0, 0.0)));
+    value_clip.text(plaque.center() + Vec2::new(2.0, 0.0), Align2::CENTER_CENTER, formatted(shown), number_font, number_color);
+    if enabled && response.has_focus() {
+        // Dark outline is independently visible against the parchment even
+        // when gold/green distinctions are unavailable to the player.
+        p.rect_stroke(hit.shrink(1.0), 2.0, Stroke::new(2.0_f32, WOOD_OUTLINE), StrokeKind::Inside);
+    }
+
+    response
+}
+
 /// Interactive Stardew KPI Stat Card (clickable to filter!).
 pub fn pixel_kpi_card(
     ui: &mut Ui,
@@ -2571,6 +2705,119 @@ mod contrast_tests {
         let (la, lb) = (rel_luminance(a), rel_luminance(b));
         let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
         (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn pixel_timing_slider_uses_high_contrast_legible_palette() {
+        // Text contrast, plus non-text contrast for the rail, focus, thumb and grip.
+        assert!(contrast_ratio(INK_PRIMARY, PARCHMENT_BG) >= 4.5);
+        assert!(contrast_ratio(PARCHMENT_HI, WOOD_BAR_BG) >= 4.5);
+        assert!(contrast_ratio(WOOD_OUTLINE, PARCHMENT_BG) >= 3.0);
+        assert!(contrast_ratio(GOLD_COIN, WOOD_BAR_BG) >= 3.0);
+        assert!(contrast_ratio(WOOD_BAR_BG, PARCHMENT_HI) >= 3.0);
+        assert!(contrast_ratio(WOOD_BAR_BG, GOLD_HI) >= 3.0);
+    }
+
+    fn timing_frame(
+        ctx: &egui::Context,
+        width: f32,
+        value: &mut f32,
+        enabled: bool,
+        events: Vec<egui::Event>,
+    ) -> Response {
+        let mut response = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 240.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    response = Some(pixel_timing_slider(
+                        ui,
+                        "Fine tune the recording duration:",
+                        "Recording duration",
+                        value,
+                        1.0..=15.0,
+                        0.5,
+                        " seconds",
+                        enabled,
+                    ));
+                });
+            },
+        );
+        // Even at a narrow width, the painter (including the numeric badge) is clipped.
+        for clipped in &output.shapes {
+            assert!(clipped.clip_rect.right() <= width);
+        }
+        response.expect("timing slider rendered")
+    }
+
+    fn primary_button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn slider_key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn pixel_timing_slider_handles_click_drag_and_keyboard_in_narrow_layout() {
+        let ctx = egui::Context::default();
+        let mut value = 5.5;
+        let frame = timing_frame(&ctx, 126.0, &mut value, true, vec![]);
+        let hit = frame.rect;
+        assert!(hit.right() <= 126.0);
+        assert_eq!(hit.height(), 30.0);
+        let left = Pos2::new(hit.left() + 5.0, hit.center().y);
+        let right = Pos2::new(hit.right() - 5.0, hit.center().y);
+        assert!(timing_frame(
+            &ctx, 126.0, &mut value, true,
+            vec![egui::Event::PointerMoved(left), primary_button(left, true), primary_button(left, false)],
+        ).changed());
+        assert_eq!(value, 1.0);
+        timing_frame(&ctx, 126.0, &mut value, true, vec![primary_button(left, true)]);
+        let dragging = timing_frame(&ctx, 126.0, &mut value, true, vec![egui::Event::PointerMoved(right)]);
+        assert!(dragging.dragged_by(egui::PointerButton::Primary));
+        assert_eq!(value, 15.0);
+        let stopped = timing_frame(&ctx, 126.0, &mut value, true, vec![primary_button(right, false)]);
+        assert!(stopped.drag_stopped_by(egui::PointerButton::Primary));
+        assert!(stopped.has_focus());
+        timing_frame(&ctx, 126.0, &mut value, true, vec![slider_key(egui::Key::Home)]);
+        assert_eq!(value, 1.0);
+        let keyboard = timing_frame(&ctx, 126.0, &mut value, true, vec![slider_key(egui::Key::ArrowRight)]);
+        assert!(keyboard.changed());
+        assert_eq!(value, 1.5);
+        timing_frame(&ctx, 126.0, &mut value, true, vec![slider_key(egui::Key::End)]);
+        assert_eq!(value, 15.0);
+    }
+
+    #[test]
+    fn pixel_timing_slider_is_inactive_during_recording() {
+        let ctx = egui::Context::default();
+        let mut value = 5.5;
+        let hit = timing_frame(&ctx, 300.0, &mut value, false, vec![]).rect;
+        let right = Pos2::new(hit.right() - 5.0, hit.center().y);
+        let disabled = timing_frame(
+            &ctx, 300.0, &mut value, false,
+            vec![egui::Event::PointerMoved(right), primary_button(right, true),
+                 primary_button(right, false), slider_key(egui::Key::End)],
+        );
+        assert!(!disabled.changed());
+        assert!(!disabled.has_focus());
+        assert_eq!(value, 5.5);
     }
 
     #[test]

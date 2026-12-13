@@ -648,6 +648,38 @@ impl JunimoApp {
     }
 
     /// Farm Growth Timelapse Generator & Branded UI-Free Game Screenshot Studio
+    fn start_timelapse_job(
+        &mut self,
+        ctx: &egui::Context,
+        job: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        match std::thread::Builder::new().name("farm-timelapse".into()).spawn(move || {
+            let result = job();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        }) {
+            Ok(_) => self.timelapse_job_rx = Some(rx),
+            Err(error) => self.set_status(error.to_string(), true),
+        }
+    }
+
+    pub(super) fn poll_timelapse_job(&mut self) {
+        let Some(rx) = self.timelapse_job_rx.as_ref() else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("延时摄影任务未完成".into()),
+        };
+        self.timelapse_job_rx = None;
+        self.timelapse_frame_count = None;
+        match result {
+            Ok(msg) => self.set_status(msg, false),
+            Err(err) => self.set_status(err, true),
+        }
+    }
+
     pub(super) fn render_timelapse_studio_view(&mut self, ui: &mut egui::Ui) {
         if self.save_previews.is_empty() {
             self.save_previews = scan_save_previews(&self.config.all_save_roots());
@@ -695,7 +727,9 @@ impl JunimoApp {
                 ui.horizontal_wrapped(|ui| {
                     pixel_bold_label(ui, "1. 选择农场存档", 15.0, INK_PRIMARY);
                     for card in self.save_previews.clone() {
-                        let sel = self.timelapse_selected_save.as_ref().map(|(_, f)| f == &card.save_folder).unwrap_or(false);
+                        let sel = self.timelapse_selected_save.as_ref().is_some_and(|(root, folder)| {
+                            root == &card.saves_root && folder == &card.save_folder
+                        });
                         if pixel_chip_button(
                             ui,
                             &truncate_ellipsis(&card.farm_name, 12),
@@ -716,54 +750,77 @@ impl JunimoApp {
                 });
 
                 if let Some((root, folder)) = self.timelapse_selected_save.clone() {
-                    let frames = list_timelapse_frames(&folder);
+                    let configured_dir = self.config.default_save_dir.as_deref();
+                    if self.timelapse_frame_count.as_ref().is_none_or(|cached| {
+                        cached.root != root || cached.folder != folder
+                            || cached.configured_dir.as_deref() != configured_dir
+                            || cached.updated.elapsed() > Duration::from_secs(3)
+                    }) {
+                        let legacy_key = crate::companion::sanitize_cache_filename(&folder);
+                        // Old filenames have no save-root identity. If two saves collide,
+                        // don't silently combine older frames with either of them.
+                        let include_legacy = self.save_previews.iter()
+                            .filter(|save| crate::companion::sanitize_cache_filename(&save.save_folder)
+                                .eq_ignore_ascii_case(&legacy_key))
+                            .count() == 1;
+                        let library = TimelapseLibrary::new(
+                            &root,
+                            &folder,
+                            crate::live_photo::resolve_output_dir(configured_dir),
+                            include_legacy,
+                        );
+                        self.timelapse_frame_count = Some(TimelapseViewCache {
+                            root: root.clone(),
+                            folder: folder.clone(),
+                            configured_dir: configured_dir.map(Path::to_path_buf),
+                            count: library.frame_count(),
+                            library,
+                            updated: Instant::now(),
+                        });
+                    }
+                    let Some(cached) = &self.timelapse_frame_count else { return };
+                    let (library, frame_count) = (cached.library.clone(), cached.count);
+                    let busy = self.timelapse_job_rx.is_some();
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
-                        pixel_badge(ui, &format!("已累计 {} 帧带边框农场快照", frames.len()), JUNIMO_SOFT, JUNIMO_LO);
-                        if pixel_button(ui, "📷 立即解析并拍摄当前农场", PixelBtnStyle::Green).clicked() {
-                            match parse_farm_layout_from_xml(&root, &folder) {
-                                Ok(snap) => {
-                                    let out = timelapse_dir_for_save(&folder).join(format!(
-                                        "y{:02}_{}_d{:02}.png",
-                                        snap.year, snap.season, snap.day
-                                    ));
-                                    match render_farm_snapshot_png(&snap, &out) {
-                                        Ok(p) => {
-                                            self.last_timelapse_msg = format!(
-                                                "✓ 已生成带 JunimoBox 边框的农场全景图（{} 栋建筑 · {} 块作物 · {} 只动物）：{}",
-                                                snap.buildings.len(),
-                                                snap.crops.len(),
-                                                snap.animals.len(),
-                                                p.display()
-                                            );
-                                            self.set_status("已拍摄当前农场俯视全景图", false);
-                                        }
-                                        Err(e) => self.set_status(e, true),
-                                    }
-                                }
-                                Err(e) => self.set_status(e, true),
+                        pixel_badge(ui, &format!("{}: {frame_count}", i18n::localize_str("历史快照")), JUNIMO_SOFT, JUNIMO_LO);
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if pixel_button(ui, "📷 立即解析并拍摄当前农场", PixelBtnStyle::Green).clicked() {
+                                let library = library.clone();
+                                self.start_timelapse_job(ui.ctx(), move || {
+                                    library.capture(&root, &folder)?;
+                                    Ok("已拍摄当前农场俯视全景图".to_string())
+                                });
                             }
-                        }
-                        for (lbl, ext) in [("导出 GIF", "gif"), ("导出 MP4", "mp4"), ("导出 MOV", "mov")] {
-                            if pixel_chip_button(ui, lbl, PixelBtnStyle::Gold).clicked() {
-                                match export_timelapse_media_to(&folder, ext, self.config.default_save_dir.as_deref()) {
-                                    Ok(out) => {
-                                        Self::open_in_finder(&out);
-                                        self.last_timelapse_msg = format!("✓ 已合成带 JunimoBox 边框的延迟摄影：{}", out.display());
-                                        self.set_status(format!("延迟摄影 .{ext} 已导出到桌面"), false);
-                                    }
-                                    Err(e) => self.set_status(e, true),
+                        });
+                        ui.add_enabled_ui(!busy && frame_count > 0, |ui| {
+                            for ext in ["gif", "mp4", "mov"] {
+                                let label = format!("{} {}", i18n::localize_str("导出"), ext.to_ascii_uppercase());
+                                if pixel_chip_button(ui, &label, PixelBtnStyle::Gold).clicked() {
+                                    let library = library.clone();
+                                    self.start_timelapse_job(ui.ctx(), move || {
+                                        let out = export_timelapse_media_to(&library, ext)?;
+                                        Ok(format!("✓ 延时摄影已导出至 {}", out.display()))
+                                    });
                                 }
                             }
+                        });
+                        if pixel_chip_button(ui, "打开导出目录", PixelBtnStyle::Parchment).clicked() {
+                            if let Err(err) = fs::create_dir_all(&library.output_dir) {
+                                self.set_status(err.to_string(), true);
+                            } else {
+                                Self::open_in_finder(&library.output_dir);
+                            }
                         }
-                        if pixel_chip_button(ui, "打开快照目录", PixelBtnStyle::Parchment).clicked() {
-                            Self::open_in_finder(&timelapse_dir_for_save(&folder));
+                        if let Some(old_dir) = library.legacy_dir().filter(|dir| *dir != library.output_dir) {
+                            if pixel_chip_button(ui, "打开旧快照目录", PixelBtnStyle::Parchment).clicked() {
+                                Self::open_in_finder(old_dir);
+                            }
+                        }
+                        if busy {
+                            pixel_badge(ui, "正在处理延时摄影…", HONEY_SOFT, WOOD_DARK);
                         }
                     });
-                }
-                if !self.last_timelapse_msg.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(&self.last_timelapse_msg).size(12.0).color(JUNIMO_GREEN));
                 }
             });
 

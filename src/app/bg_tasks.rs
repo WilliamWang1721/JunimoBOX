@@ -2,6 +2,29 @@
 
 use super::*;
 
+fn live_photo_reveal_target(
+    reveal: bool,
+    outputs: &[crate::live_photo::LivePhotoOutputFile],
+) -> Option<&Path> {
+    if reveal {
+        outputs.first().map(|item| item.path.as_path())
+    } else {
+        None
+    }
+}
+
+fn live_photo_saved_notice(
+    reveal: bool,
+    result: &crate::live_photo::LivePhotoExportResult,
+) -> Option<(&str, bool)> {
+    if reveal || result.outputs.is_empty() {
+        return None;
+    }
+    let token = result.job.completion_token.as_deref()?;
+    let key_frame_only = result.outputs.iter().all(|output| output.platform == "PNG");
+    Some((token, key_frame_only))
+}
+
 impl JunimoApp {
     pub(super) fn poll_background_tasks(&mut self, ctx: &egui::Context) {
         // Periodic auto-refresh of Mods directory (every 3s) to sync external manual add/remove
@@ -897,15 +920,26 @@ impl JunimoApp {
                                 ));
                             }
                             let cnt = exported.outputs.len();
-                            let first_path = exported.outputs.first().map(|o| o.path.clone());
+                            // This is a desktop preference, not a game command. Saving an
+                            // export (including a PNG fallback) must not pull focus by default.
+                            let reveal_path = live_photo_reveal_target(
+                                self.config.live_photo_reveal_after_export,
+                                &exported.outputs,
+                            ).map(Path::to_path_buf);
                             self.live_photo_last_msg = format!(
                                 "✓ Live Photo 导出完成，共生成 {cnt} 个文件（{}×{} · {} 帧）",
                                 exported.job.width, exported.job.height, exported.job.frame_count
                             );
                             self.set_status(self.live_photo_last_msg.clone(), false);
+                            if let Some((token, key_frame_only)) = live_photo_saved_notice(
+                                self.config.live_photo_reveal_after_export,
+                                &exported,
+                            ) {
+                                self.companion.send_live_photo_saved(token, key_frame_only);
+                            }
                             self.live_photo_last_result = Some(exported);
-                            if let Some(p) = first_path {
-                                Self::open_in_finder(&p);
+                            if let Some(path) = reveal_path {
+                                Self::open_in_finder(&path);
                             }
                         }
                         Err(e) => {
@@ -1186,5 +1220,47 @@ impl JunimoApp {
 
         self.translator.poll();
         ctx.request_repaint_after(Duration::from_millis(450));
+    }
+}
+
+#[cfg(test)]
+mod live_photo_reveal_tests {
+    use super::*;
+
+    #[test]
+    fn completion_only_reveals_an_output_when_opted_in() {
+        for filename in ["JunimoBox-LivePhoto_KeyFrame.png", "JunimoBox-LivePhoto.mp4"] {
+            let outputs = [crate::live_photo::LivePhotoOutputFile {
+                platform: "PC",
+                label: filename.into(),
+                path: PathBuf::from(filename),
+            }];
+            assert_eq!(live_photo_reveal_target(false, &outputs), None);
+            assert_eq!(live_photo_reveal_target(true, &outputs), Some(Path::new(filename)));
+        }
+        assert_eq!(live_photo_reveal_target(true, &[]), None);
+    }
+
+    #[test]
+    fn completion_notice_is_silent_only_and_labels_png_fallback() {
+        use crate::live_photo::{LivePhotoExportResult, LivePhotoOutputFile, LivePhotoReadyJob};
+        let mut result = LivePhotoExportResult {
+            job: LivePhotoReadyJob::default(),
+            preview_path: PathBuf::new(),
+            outputs: vec![LivePhotoOutputFile {
+                platform: "PNG",
+                label: String::new(),
+                path: PathBuf::from("KeyFrame.png"),
+            }],
+            warning: None,
+        };
+        assert_eq!(live_photo_saved_notice(false, &result), None);
+        result.job.completion_token = Some("token".into());
+        assert_eq!(live_photo_saved_notice(true, &result), None);
+        assert_eq!(live_photo_saved_notice(false, &result), Some(("token", true)));
+        result.outputs[0].platform = "Android";
+        assert_eq!(live_photo_saved_notice(false, &result), Some(("token", false)));
+        result.outputs.clear();
+        assert_eq!(live_photo_saved_notice(false, &result), None);
     }
 }

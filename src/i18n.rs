@@ -959,6 +959,9 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("恢复默认设置", "Reset to Defaults"),
         ("手动归属分类", "Assign Category"),
         ("打开主题目录", "Open Themes Folder"),
+        ("打开旧快照目录", "Open Previous Snapshots Folder"),
+        ("正在处理延时摄影…", "Processing timelapse…"),
+        ("延时摄影任务未完成", "The timelapse task did not complete."),
         ("打开快照目录", "Open Snapshots Folder"),
         ("新建彩色标签", "New Colored Tag"),
         ("更换存放目录", "Change Save Folder"),
@@ -1689,6 +1692,8 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("预览皮肤", "Preview Textures"),
         ("鱼王", "Legendary"),
         ("鹈鹕镇 8 处垃圾桶掉落预测", "Pelican Town 8 Trash Cans Forecast"),
+        ("导出后立即定位文件", "Reveal File Immediately After Export"),
+        ("关闭时静默保存，可在 Live Photo 页面手动查看。", "When off, exports save without switching apps. Open them from the Live Photo page."),
         ("默认叠加 JunimoBOX 边框", "Apply JunimoBOX Frame by Default"),
         ("默认导出格式", "Default Export Format"),
         ("默认开启聚合模式：搜索后同时检索所有启用的维基源，同名词条自动合并并支持在词条内自由切换不同维基版本。", "Aggregated mode queries all enabled wikis simultaneously, merges matching articles, and lets you switch versions inline."),
@@ -2052,6 +2057,8 @@ fn lookup_regional_exact(lang: AppLang, s: &str) -> Option<&'static str> {
 
 fn lookup_fr_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "导出后立即定位文件" => "Afficher le fichier juste après l’exportation",
+        "关闭时静默保存，可在 Live Photo 页面手动查看。" => "Lorsque cette option est désactivée, les exports sont enregistrés sans changer d’application. Ouvrez-les depuis la page Live Photo.",
         "选择 Stardew Valley.app 或游戏目录" => "Choisir Stardew Valley.app ou le dossier du jeu",
         "选择额外的星露谷存档目录（Saves）" => "Choisir un dossier de sauvegardes supplémentaire (Saves)",
         "选择或新建 MOD 文档库目录" => "Choisir ou créer un dossier de bibliothèque de mods",
@@ -2258,6 +2265,9 @@ fn lookup_fr_exact(s: &str) -> Option<&'static str> {
         "无法自动重启 JunimoBOX，请手动重启" => "Le redémarrage automatique de JunimoBOX a échoué. Relancez l’application manuellement.",
         "回滚前将备份整个 Mod 库，再用此快照还原对应文件。" => "JunimoBOX sauvegardera toute la bibliothèque de mods avant de restaurer les fichiers correspondants depuis cet instantané.",
         "预计占用" => "Espace estimé",
+        "打开旧快照目录" => "Ouvrir le dossier des anciennes captures",
+        "正在处理延时摄影…" => "Traitement de l’accéléré…",
+        "延时摄影任务未完成" => "La création de l’accéléré n’a pas abouti.",
         "历史快照" => "Historique des instantanés",
         "开关 · ↑↓ 选择 · Enter 打开 · Esc 关闭" => "Afficher/masquer · ↑↓ Sélectionner · Entrée Ouvrir · Échap Fermer",
         "存档：" => "Sauvegarde :",
@@ -2446,6 +2456,8 @@ fn lookup_fr_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ru_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "导出后立即定位文件" => "Показывать файл сразу после экспорта",
+        "关闭时静默保存，可在 Live Photo 页面手动查看。" => "Если настройка выключена, экспорт сохраняется без переключения приложений. Открыть файлы можно на странице Live Photo.",
         "选择 Stardew Valley.app 或游戏目录" => "Выберите Stardew Valley.app или папку игры",
         "选择额外的星露谷存档目录（Saves）" => "Выберите дополнительную папку сохранений Stardew Valley (Saves)",
         "选择或新建 MOD 文档库目录" => "Выберите или создайте папку библиотеки модов",
@@ -2652,6 +2664,9 @@ fn lookup_ru_exact(s: &str) -> Option<&'static str> {
         "无法自动重启 JunimoBOX，请手动重启" => "Не удалось автоматически перезапустить JunimoBOX. Перезапустите приложение вручную.",
         "回滚前将备份整个 Mod 库，再用此快照还原对应文件。" => "JunimoBOX сначала создаст копию всей библиотеки модов, затем восстановит нужные файлы из этого снимка.",
         "预计占用" => "Оценка занимаемого места",
+        "打开旧快照目录" => "Открыть папку старых снимков",
+        "正在处理延时摄影…" => "Обработка таймлапса…",
+        "延时摄影任务未完成" => "Создание таймлапса не завершилось.",
         "历史快照" => "История снимков",
         "开关 · ↑↓ 选择 · Enter 打开 · Esc 关闭" => "Показать или скрыть · ↑↓ Выбрать · Enter Открыть · Esc Закрыть",
         "存档：" => "Сохранение:",
@@ -2840,6 +2855,8 @@ fn lookup_ru_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_es_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "导出后立即定位文件" => "Mostrar el archivo justo después de exportar",
+        "关闭时静默保存，可在 Live Photo 页面手动查看。" => "Si lo desactivas, la exportación se guarda sin cambiar de aplicación. Puedes abrirla desde la página de Live Photo.",
         "选择 Stardew Valley.app 或游戏目录" => "Selecciona Stardew Valley.app o la carpeta del juego",
         "选择额外的星露谷存档目录（Saves）" => "Selecciona otra carpeta de partidas de Stardew Valley (Saves)",
         "选择或新建 MOD 文档库目录" => "Selecciona o crea una carpeta para la biblioteca de mods",
@@ -3046,6 +3063,9 @@ fn lookup_es_exact(s: &str) -> Option<&'static str> {
         "无法自动重启 JunimoBOX，请手动重启" => "No se pudo reiniciar JunimoBOX automáticamente. Reinicia la aplicación de forma manual.",
         "回滚前将备份整个 Mod 库，再用此快照还原对应文件。" => "JunimoBOX guardará una copia de toda la biblioteca de mods antes de restaurar los archivos correspondientes de esta copia.",
         "预计占用" => "Espacio estimado",
+        "打开旧快照目录" => "Abrir la carpeta de capturas anteriores",
+        "正在处理延时摄影…" => "Procesando el vídeo acelerado…",
+        "延时摄影任务未完成" => "No se completó el vídeo acelerado.",
         "历史快照" => "Historial de instantáneas",
         "开关 · ↑↓ 选择 · Enter 打开 · Esc 关闭" => "Alternar · ↑↓ Seleccionar · Intro Abrir · Esc Cerrar",
         "存档：" => "Partida:",
@@ -3234,6 +3254,8 @@ fn lookup_es_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ja_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "导出后立即定位文件" => "書き出し後すぐにファイルを表示",
+        "关闭时静默保存，可在 Live Photo 页面手动查看。" => "オフにすると画面を切り替えずに保存します。Live Photo ページからファイルを開けます。",
         "选择 Stardew Valley.app 或游戏目录" => "Stardew Valley.app またはゲームフォルダーを選択",
         "选择额外的星露谷存档目录（Saves）" => "Stardew Valley の追加セーブフォルダー（Saves）を選択",
         "选择或新建 MOD 文档库目录" => "Mod ライブラリーフォルダーを選択または作成",
@@ -3440,6 +3462,9 @@ fn lookup_ja_exact(s: &str) -> Option<&'static str> {
         "无法自动重启 JunimoBOX，请手动重启" => "JunimoBOX を自動で再起動できませんでした。手動で再起動してください。",
         "回滚前将备份整个 Mod 库，再用此快照还原对应文件。" => "Mod ライブラリー全体をバックアップしてから、このスナップショットで該当ファイルを復元します。",
         "预计占用" => "使用容量の見積もり",
+        "打开旧快照目录" => "以前のスナップショットフォルダーを開く",
+        "正在处理延时摄影…" => "タイムラプスを処理中…",
+        "延时摄影任务未完成" => "タイムラプスの処理が完了しませんでした。",
         "历史快照" => "スナップショット履歴",
         "开关 · ↑↓ 选择 · Enter 打开 · Esc 关闭" => "表示切替 · ↑↓ 選択 · Enter 開く · Esc 閉じる",
         "存档：" => "セーブ：",
@@ -3605,6 +3630,8 @@ fn lookup_ja_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ko_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "导出后立即定位文件" => "내보내기 직후 파일 표시",
+        "关闭时静默保存，可在 Live Photo 页面手动查看。" => "끄면 앱을 전환하지 않고 저장합니다. Live Photo 페이지에서 파일을 열 수 있습니다.",
         "选择 Stardew Valley.app 或游戏目录" => "Stardew Valley.app 또는 게임 폴더 선택",
         "选择额外的星露谷存档目录（Saves）" => "추가 스타듀 밸리 저장 폴더(Saves) 선택",
         "选择或新建 MOD 文档库目录" => "모드 라이브러리 폴더 선택 또는 만들기",
@@ -3811,6 +3838,9 @@ fn lookup_ko_exact(s: &str) -> Option<&'static str> {
         "无法自动重启 JunimoBOX，请手动重启" => "JunimoBOX를 자동으로 다시 시작할 수 없습니다. 수동으로 다시 시작하세요.",
         "回滚前将备份整个 Mod 库，再用此快照还原对应文件。" => "먼저 전체 모드 라이브러리를 백업한 뒤 이 스냅샷에서 해당 파일을 복원합니다.",
         "预计占用" => "예상 사용 공간",
+        "打开旧快照目录" => "이전 스냅샷 폴더 열기",
+        "正在处理延时摄影…" => "타임랩스 처리 중…",
+        "延时摄影任务未完成" => "타임랩스 작업을 완료하지 못했습니다.",
         "历史快照" => "스냅샷 기록",
         "开关 · ↑↓ 选择 · Enter 打开 · Esc 关闭" => "표시 전환 · ↑↓ 선택 · Enter 열기 · Esc 닫기",
         "存档：" => "저장 파일:",
@@ -3976,6 +4006,8 @@ fn lookup_ko_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_de_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "导出后立即定位文件" => "Datei direkt nach dem Export anzeigen",
+        "关闭时静默保存，可在 Live Photo 页面手动查看。" => "Wenn diese Option deaktiviert ist, wird der Export ohne App-Wechsel gespeichert. Die Dateien lassen sich auf der Live-Photo-Seite öffnen.",
         "选择 Stardew Valley.app 或游戏目录" => "Stardew Valley.app oder Spielordner auswählen",
         "选择额外的星露谷存档目录（Saves）" => "Zusätzlichen Stardew-Valley-Spielstandordner (Saves) auswählen",
         "选择或新建 MOD 文档库目录" => "Mod-Bibliotheksordner auswählen oder erstellen",
@@ -4182,6 +4214,9 @@ fn lookup_de_exact(s: &str) -> Option<&'static str> {
         "无法自动重启 JunimoBOX，请手动重启" => "JunimoBOX konnte nicht automatisch neu gestartet werden. Starte die App manuell neu.",
         "回滚前将备份整个 Mod 库，再用此快照还原对应文件。" => "JunimoBOX sichert zuerst die gesamte Mod-Bibliothek und stellt danach die entsprechenden Dateien aus dieser Sicherung wieder her.",
         "预计占用" => "Geschätzter Speicherbedarf",
+        "打开旧快照目录" => "Ordner früherer Aufnahmen öffnen",
+        "正在处理延时摄影…" => "Zeitraffer wird verarbeitet…",
+        "延时摄影任务未完成" => "Der Zeitraffer-Vorgang wurde nicht abgeschlossen.",
         "历史快照" => "Schnappschussverlauf",
         "开关 · ↑↓ 选择 · Enter 打开 · Esc 关闭" => "Ein-/ausblenden · ↑↓ Auswählen · Eingabe Öffnen · Esc Schließen",
         "存档：" => "Spielstand:",
@@ -4347,6 +4382,8 @@ fn lookup_de_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_pt_br_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "导出后立即定位文件" => "Mostrar o arquivo logo após a exportação",
+        "关闭时静默保存，可在 Live Photo 页面手动查看。" => "Quando desativada, a exportação é salva sem trocar de aplicativo. Abra os arquivos na página Live Photo.",
         "选择 Stardew Valley.app 或游戏目录" => "Selecionar Stardew Valley.app ou a pasta do jogo",
         "选择额外的星露谷存档目录（Saves）" => "Selecionar uma pasta adicional de jogos salvos de Stardew Valley (Saves)",
         "选择或新建 MOD 文档库目录" => "Selecionar ou criar uma pasta para a biblioteca de mods",
@@ -4553,6 +4590,9 @@ fn lookup_pt_br_exact(s: &str) -> Option<&'static str> {
         "无法自动重启 JunimoBOX，请手动重启" => "Não foi possível reiniciar o JunimoBOX automaticamente. Reinicie o aplicativo manualmente.",
         "回滚前将备份整个 Mod 库，再用此快照还原对应文件。" => "O JunimoBOX fará backup da biblioteca de mods inteira antes de restaurar os arquivos correspondentes deste instantâneo.",
         "预计占用" => "Espaço estimado",
+        "打开旧快照目录" => "Abrir a pasta de capturas anteriores",
+        "正在处理延时摄影…" => "Processando o timelapse…",
+        "延时摄影任务未完成" => "O processamento do timelapse não foi concluído.",
         "历史快照" => "Histórico de instantâneos",
         "开关 · ↑↓ 选择 · Enter 打开 · Esc 关闭" => "Alternar · ↑↓ Selecionar · Enter Abrir · Esc Fechar",
         "存档：" => "Jogo salvo:",

@@ -18,6 +18,7 @@ on:
 
 env:
   REQUIRE_COMPANION: "1"
+  JUNIMO_REQUIRE_BUNDLED_FFMPEG: "1"
   JUNIMO_REQUIRE_FRESH_COMPANION: "1"
 
 permissions:
@@ -135,6 +136,7 @@ jobs:
           go test -mod=readonly ./...
       - name: Generate bundled changelog from git commits
         run: python3 scripts/generate_changelog.py
+      - uses: ./.github/actions/build-live-photo-ffmpeg
       - name: Build macOS Apple Silicon DMG
         env:
           JUNIMO_COMPANION_ARTIFACT_DIR: ${{ runner.temp }}/fresh-companion
@@ -148,6 +150,7 @@ jobs:
           cmp "$JUNIMO_COMPANION_ARTIFACT_DIR/JunimoBox.Companion.dll" \
             "$mounted/JunimoBOX.app/Contents/Resources/Companion/JunimoBox.Companion.dll"
           cmp companion_mod/manifest.json "$mounted/JunimoBOX.app/Contents/Resources/Companion/manifest.json"
+          python3 scripts/check_live_photo_ffmpeg.py "$mounted/JunimoBOX.app/Contents/Resources/FFmpeg"
           python3 scripts/check_embedded_companion.py "$mounted/JunimoBOX.app/Contents/MacOS/junimobox" "$JUNIMO_COMPANION_ARTIFACT_DIR"
       - name: Attest build provenance (macOS DMG)
         uses: actions/attest-build-provenance@v3
@@ -192,6 +195,7 @@ jobs:
       - name: Generate bundled changelog from git commits
         shell: pwsh
         run: python scripts/generate_changelog.py
+      - uses: ./.github/actions/build-live-photo-ffmpeg
       - name: Build Windows x64 Max-Performance Release
         env:
           JUNIMO_COMPANION_ARTIFACT_DIR: ${{ runner.temp }}/fresh-companion
@@ -202,6 +206,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Windows packaging failed." }
           $unpacked = Join-Path $env:RUNNER_TEMP "sealed-windows-package"
           Expand-Archive -LiteralPath dist/JunimoBox-Windows-x64.zip -DestinationPath $unpacked
+          python scripts/check_live_photo_ffmpeg.py (Join-Path $unpacked "FFmpeg")
+          if ($LASTEXITCODE -ne 0) { throw "Missing or invalid FFmpeg in Windows ZIP" }
           $built = Join-Path $env:JUNIMO_COMPANION_ARTIFACT_DIR "JunimoBox.Companion.dll"
           $packaged = Join-Path $unpacked "Companion/JunimoBox.Companion.dll"
           if ((Get-FileHash -LiteralPath $built).Hash -ne (Get-FileHash -LiteralPath $packaged).Hash) {
@@ -278,6 +284,7 @@ jobs:
           go test -mod=readonly ./...
       - name: Generate bundled changelog from git commits
         run: python3 scripts/generate_changelog.py
+      - uses: ./.github/actions/build-live-photo-ffmpeg
       - name: Build Linux x86_64 tar.gz & AppImage
         env:
           REQUIRE_APPIMAGE: "1"
@@ -295,7 +302,10 @@ jobs:
           tar -xOzf dist/JunimoBOX-Linux-x86_64.tar.gz JunimoBOX-Linux-x86_64/Companion/manifest.json | cmp companion_mod/manifest.json -
           tar -xOzf dist/JunimoBOX-Linux-x86_64.tar.gz JunimoBOX-Linux-x86_64/JunimoBOX > "$scratch/tar-executable"
           python3 scripts/check_embedded_companion.py "$scratch/tar-executable" "$JUNIMO_COMPANION_ARTIFACT_DIR"
+          tar -xzf dist/JunimoBOX-Linux-x86_64.tar.gz -C "$scratch"
+          python3 scripts/check_live_photo_ffmpeg.py "$scratch/JunimoBOX-Linux-x86_64/FFmpeg"
           (cd "$scratch" && "$image" --appimage-extract >/dev/null)
+          python3 scripts/check_live_photo_ffmpeg.py "$scratch/squashfs-root/usr/bin/FFmpeg"
           cmp "$built" "$scratch/squashfs-root/usr/bin/Companion/JunimoBox.Companion.dll"
           cmp companion_mod/manifest.json "$scratch/squashfs-root/usr/bin/Companion/manifest.json"
           python3 scripts/check_embedded_companion.py "$scratch/squashfs-root/usr/bin/JunimoBOX" "$JUNIMO_COMPANION_ARTIFACT_DIR"
