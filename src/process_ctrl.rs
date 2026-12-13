@@ -349,6 +349,255 @@ impl Drop for SleepInhibitor {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_game {
+    use std::{fs, io::Read, path::Path};
+
+    fn game(name: &str) -> bool {
+        matches!(
+            name,
+            "stardew valley" | "stardewvalley" | "stardewmoddingapi"
+        )
+    }
+
+    fn leaf(arg: &[u8]) -> Option<String> {
+        let arg = std::str::from_utf8(arg).ok()?;
+        if arg.is_empty() || arg.starts_with('-') || arg.chars().any(char::is_control) {
+            return None;
+        }
+        let name = arg.rsplit(['/', '\\']).next()?;
+        (!name.is_empty()).then(|| name.to_ascii_lowercase())
+    }
+
+    // Only a real runtime or an exact executable name may identify a game.
+    // A terminal, launcher or web browser mentioning a game path is not one.
+    fn matches_game(
+        pid: u32,
+        own_pid: u32,
+        exe: Option<&Path>,
+        comm: &str,
+        read_args: impl FnOnce() -> Vec<u8>,
+    ) -> bool {
+        if pid == 0 || pid == own_pid {
+            return false;
+        }
+        let comm = comm.strip_suffix('\n').unwrap_or(comm).to_ascii_lowercase();
+        let name = match exe {
+            Some(path) => {
+                if !path.is_absolute() {
+                    return false;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    return false;
+                };
+                name.strip_suffix(" (deleted)")
+                    .unwrap_or(name)
+                    .to_ascii_lowercase()
+            }
+            None => {
+                // If /proc/pid/exe is inaccessible, require corroboration:
+                // Linux truncates the SMAPI comm label to 15 bytes.
+                if !game(&comm) && comm != "stardewmoddinga" {
+                    return false;
+                }
+                String::new()
+            }
+        };
+        if game(&name) || name.strip_suffix(".exe").is_some_and(game) {
+            return true;
+        }
+        if !matches!(
+            name.as_str(),
+            "" | "dotnet"
+                | "mono"
+                | "mono-sgen"
+                | "wine"
+                | "wine64"
+                | "wine-preloader"
+                | "wine64-preloader"
+        ) {
+            return false;
+        }
+        let bytes = read_args();
+        // Ignore a truncated final argument; never infer a match from an incomplete prefix.
+        let Some(last) = bytes.iter().rposition(|b| *b == 0) else {
+            return false;
+        };
+        let mut args = bytes[..last].split(|b| *b == 0);
+        let Some(first) = args.next().and_then(leaf) else {
+            return false;
+        };
+        let second = args.next().and_then(leaf);
+        let program = |arg: &str| arg.strip_suffix(".exe").is_some_and(game);
+        match name.as_str() {
+            "" => game(&first) && first.starts_with(&comm),
+            "dotnet" if first == "dotnet" => {
+                let target = match second.as_deref() {
+                    Some("exec") => args.next().and_then(leaf),
+                    _ => second,
+                };
+                target
+                    .as_deref()
+                    .and_then(|n| n.strip_suffix(".dll"))
+                    .is_some_and(game)
+            }
+            "mono" | "mono-sgen" if matches!(first.as_str(), "mono" | "mono-sgen") => {
+                second.as_deref().is_some_and(program)
+            }
+            "wine" | "wine64" | "wine-preloader" | "wine64-preloader" => {
+                if program(&first) {
+                    // Wine can replace argv[0] with its Windows executable.
+                    first.get(..15) == Some(comm.as_str())
+                        || comm == first
+                        || first.strip_suffix(".exe") == Some(comm.as_str())
+                } else {
+                    matches!(first.as_str(), "wine" | "wine64")
+                        && second.as_deref().is_some_and(program)
+                }
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn running() -> bool {
+        let own = std::process::id();
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid == own {
+                continue;
+            }
+            let p = entry.path();
+            // Zombies have no exe or argv. An inaccessible exe is never
+            // sufficient on its own, even with a plausible process label.
+            let exe = fs::read_link(p.join("exe")).ok();
+            let comm = if exe.is_none() || exe.as_ref()
+                .and_then(|path| path.file_name())
+                .is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().starts_with("wine"))
+            {
+                fs::read_to_string(p.join("comm")).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if matches_game(pid, own, exe.as_deref(), &comm, || {
+                let mut bytes = Vec::new();
+                if fs::File::open(p.join("cmdline"))
+                    .and_then(|f| f.take(8192).read_to_end(&mut bytes))
+                    .is_err()
+                {
+                    return vec![];
+                }
+                bytes
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn check(exe: &str, comm: &str, args: &str) -> bool {
+            matches_game(2, 1, Some(Path::new(exe)), comm, || {
+                args.as_bytes().to_vec()
+            })
+        }
+        #[test]
+        fn native_and_managed_game_only() {
+            assert!(check("/game/Stardew Valley", "Main Thread", ""));
+            assert!(check("/game/StardewValley", "StardewValley", ""));
+            assert!(check(
+                "/game/StardewModdingAPI (deleted)",
+                "StardewModdingA\n",
+                ""
+            ));
+            assert!(check(
+                "/bin/dotnet",
+                "dotnet",
+                "dotnet\0/g/Stardew Valley.dll\0"
+            ));
+            assert!(check(
+                "/bin/dotnet",
+                "dotnet",
+                "dotnet\0exec\0StardewModdingAPI.dll\0"
+            ));
+            assert!(check(
+                "/bin/mono-sgen",
+                "mono",
+                "mono\0/g/StardewModdingAPI.exe\0"
+            ));
+            assert!(check(
+                "/bin/wine64",
+                "wine64",
+                "wine64\0C:\\game\\Stardew Valley.exe\0"
+            ));
+            assert!(check(
+                "/bin/wine64-preloader",
+                "Stardew Valley.",
+                "C:\\game\\Stardew Valley.exe\0"
+            ));
+            assert!(matches_game(2, 1, None, "StardewModdingA\n", || {
+                b"/game/StardewModdingAPI\0".to_vec()
+            }));
+        }
+        #[test]
+        fn path_mentions_and_similar_names_are_not_games() {
+            for exe in [
+                "/bin/bash",
+                "/bin/nautilus",
+                "/opt/browser",
+                "/app/junimobox",
+                "/tmp/Stardew Valley Editor",
+                "/tmp/StardewModdingAPI-helper",
+            ] {
+                assert!(!matches_game(
+                    2,
+                    1,
+                    Some(Path::new(exe)),
+                    "StardewModdingA",
+                    || panic!("should not read unrelated argv")
+                ));
+            }
+            assert!(!check(
+                "/bin/dotnet",
+                "dotnet",
+                "dotnet\0manager.dll\0/g/Stardew Valley.dll\0"
+            ));
+            assert!(!check(
+                "/bin/wine",
+                "wine",
+                "wine\0explorer.exe\0Stardew Valley.exe\0"
+            ));
+            assert!(!check(
+                "/bin/mono",
+                "mono",
+                "mono\0/g/Stardew Valley/test.exe\0"
+            ));
+            assert!(!check(
+                "/bin/dotnet",
+                "dotnet",
+                "dotnet\0Stardew Valley.dll"
+            ));
+            assert!(!matches_game(
+                1,
+                1,
+                Some(Path::new("/g/StardewValley")),
+                "",
+                || unreachable!()
+            ));
+            assert!(!matches_game(2, 1, None, "StardewModdingA", || {
+                b"StardewModdingAPI-helper\0".to_vec()
+            }));
+            assert!(!matches_game(2, 1, None, "Stardew Valley", Vec::new));
+        }
+    }
+}
+
 /// Returns true if a Stardew Valley or SMAPI process is currently running anywhere on the system.
 pub fn is_stardew_process_running() -> bool {
     #[cfg(target_os = "macos")]
@@ -370,32 +619,7 @@ pub fn is_stardew_process_running() -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        let my_pid = std::process::id();
-        let Ok(rd) = std::fs::read_dir("/proc") else {
-            return false;
-        };
-        for entry in rd.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            if pid == my_pid {
-                continue;
-            }
-            let p = entry.path();
-            if let Ok(comm) = std::fs::read_to_string(p.join("comm")) {
-                let c = comm.to_lowercase();
-                if c.contains("stardewmoddinga") || c.contains("stardew valley") || c.contains("stardewvalley") {
-                    return true;
-                }
-            }
-            if let Ok(cmd) = std::fs::read(p.join("cmdline")) {
-                let s = String::from_utf8_lossy(&cmd).to_lowercase();
-                if s.contains("stardewmoddingapi") || s.contains("stardew valley") || s.contains("stardewvalley") {
-                    return true;
-                }
-            }
-        }
-        false
+        linux_game::running()
     }
     #[cfg(target_os = "windows")]
     {

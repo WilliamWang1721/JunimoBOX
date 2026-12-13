@@ -12,6 +12,7 @@ impl JunimoApp {
             |ui| {
                 self.page_selector(ui);
                 if pixel_button(ui, "立即备份", PixelBtnStyle::Green).clicked() {
+                    if self.block_while_importing_save() { return; }
                     if let Some(entry) = self.page_entry(ActiveView::Backup) {
                         // Backup/restore operates on the complete root, never a partial snapshot.
                         let root = entry.saves_root.clone();
@@ -32,6 +33,9 @@ impl JunimoApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                self.migration_panel(ui);
+                if self.save_migration.writing() { return; }
+                ui.add_space(8.0);
                 let total_w = ui.available_width();
 
                 // One-Click Rollback to Yesterday (`_old` native Stardew snapshot)

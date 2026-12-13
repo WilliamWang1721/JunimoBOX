@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod preflight;
+pub(crate) mod save_transfer;
 const STUN_PRIMARY: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
 
 pub const COOP_PROTO_VERSION: u16 = 2;
@@ -485,6 +486,7 @@ struct HandshakeAdmit {
 }
 
 pub struct P2pTunnelHandle {
+    saves: save_transfer::Client,
     stop_flag: Arc<AtomicBool>,
     pub rx: Receiver<P2pEvent>,
     cmd_tx: mpsc::Sender<P2pCommand>,
@@ -1263,6 +1265,7 @@ pub fn start_coop_session_with_auto_sync_source(
     source: Option<AutoSyncSource>,
 ) -> P2pTunnelHandle {
     let (ev_tx, ev_rx) = mpsc::channel();
+    let (saves, save_worker) = save_transfer::channel(cfg.role == P2pRole::Host);
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop_flag);
@@ -1270,12 +1273,13 @@ pub fn start_coop_session_with_auto_sync_source(
     let lan_codes_shared = Arc::clone(&lan_code_alternatives);
 
     thread::spawn(move || {
-        if let Err(err) = run_coop_worker(cfg, ev_tx.clone(), cmd_rx, stop_clone, lan_codes_shared, source) {
+        if let Err(err) = run_coop_worker(cfg, ev_tx.clone(), cmd_rx, stop_clone, lan_codes_shared, source, save_worker) {
             let _ = ev_tx.send(P2pEvent::Failed(err));
         }
     });
 
     P2pTunnelHandle {
+        saves,
         stop_flag,
         rx: ev_rx,
         cmd_tx,
@@ -1325,6 +1329,7 @@ struct PeerSession {
     hello_sent_at: Instant,
     remote_hello: Option<HandshakeHello>,
     cipher: Option<CoopSessionCipher>,
+    save_epoch: u64,
     crypto_confirmed: bool,
     encrypt_active: bool,
     version_check: HandshakeCheckItem,
@@ -1391,6 +1396,7 @@ impl PeerSession {
             hello_sent_at: now - Duration::from_secs(5),
             remote_hello: None,
             cipher: None,
+            save_epoch: 0,
             crypto_confirmed: false,
             encrypt_active: false,
             version_check: HandshakeCheckItem {
@@ -1492,6 +1498,9 @@ impl PeerSession {
         // present when the host admitted this peer, not to an address.
         self.admission_retry = None;
         self.shopping_retries.clear();
+        let mut epoch = [0; 8];
+        self.save_epoch = crate::coop_crypto::fill_random(&mut epoch)
+            .map(|_| u64::from_be_bytes(epoch)).unwrap_or(0);
         self.cipher = Some(cipher);
     }
 
@@ -2288,6 +2297,7 @@ fn run_coop_worker(
     stop: Arc<AtomicBool>,
     lan_codes_shared: Arc<Mutex<Vec<(Ipv4Addr, String)>>>,
     auto_source: Option<AutoSyncSource>,
+    mut saves: save_transfer::Worker,
 ) -> Result<(), String> {
     let (sock, share_addr, nat_type) = bind_session(&cfg, &tx)?;
 
@@ -2600,6 +2610,9 @@ fn run_coop_worker(
             }
         }
 
+        if stop.load(Ordering::Relaxed) { break; }
+        saves.poll(&mut peers, &sock, Instant::now());
+
         // 3. Periodic punch, handshake hello, mod-manifest chunks, and file transfers per peer
         let mut timed_out = Vec::new();
         for (&addr, p) in peers.iter_mut() {
@@ -2755,11 +2768,15 @@ fn run_coop_worker(
 
                 if let Some(p) = peers.get_mut(&from) {
                     let tag = &buf[..4];
-                    if tag != PKT_HELLO && tag != PKT_HELLO_ACK {
+                    if tag != PKT_HELLO && tag != PKT_HELLO_ACK && tag != save_transfer::TAG {
                         p.last_seen = Instant::now();
                     }
 
-                    if tag == PKT_PUNCH {
+                    if tag == save_transfer::TAG {
+                        if !stop.load(Ordering::Relaxed) {
+                            saves.receive(p, &sock, &buf[4..n], Instant::now());
+                        }
+                    } else if tag == PKT_PUNCH {
                         let _ = sock.send_to(PKT_ACK, from);
                         if !p.transport_up {
                             p.transport_up = true;
