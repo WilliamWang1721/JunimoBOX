@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 
@@ -93,12 +94,32 @@ impl AppLang {
     }
 }
 
+#[cfg(not(test))]
 static ACTIVE_LANG: AtomicU8 = AtomicU8::new(0);
 
+// The process has one UI locale, but libtest runs many unrelated app
+// instances and localization fixtures concurrently in the same process.
+#[cfg(test)]
+thread_local! {
+    static TEST_ACTIVE_LANG: std::cell::Cell<AppLang> = const { std::cell::Cell::new(AppLang::ZhHans) };
+}
+
+#[cfg(test)]
+pub fn set_active_lang(lang: AppLang) {
+    TEST_ACTIVE_LANG.set(lang);
+}
+
+#[cfg(test)]
+pub fn active_lang() -> AppLang {
+    TEST_ACTIVE_LANG.get()
+}
+
+#[cfg(not(test))]
 pub fn set_active_lang(lang: AppLang) {
     ACTIVE_LANG.store(lang as u8, Ordering::Relaxed);
 }
 
+#[cfg(not(test))]
 pub fn active_lang() -> AppLang {
     match ACTIVE_LANG.load(Ordering::Relaxed) {
         1 => AppLang::ZhHant,

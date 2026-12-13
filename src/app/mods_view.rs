@@ -364,6 +364,51 @@ fn mod_toolbar_button_width(ui: &egui::Ui, label: &str) -> f32 {
         .clamp(48.0, 162.0)
 }
 
+/// Keep all actions on one row even when the measured labels are unusually
+/// long. Reserve space for the search box before fitting its neighbours.
+struct ModToolbarLayout {
+    action_widths: [f32; 3],
+    search_width: f32,
+    split_search: bool,
+    compact_more: bool,
+}
+
+fn mod_toolbar_layout(width: f32, natural: [f32; 3]) -> ModToolbarLayout {
+    // Search chrome uses 33pt before the text editing area.
+    const SEARCH_MIN: f32 = 175.0;
+    const ONE_ROW_WIDTH: f32 = 520.0;
+    const MORE_COMPACT: f32 = 39.0;
+    const ROUNDING_ROOM: f32 = 2.0;
+    let total = natural.iter().sum::<f32>();
+    let spare = width - total - MOD_TOOLBAR_GAP * 3.0 - ROUNDING_ROOM;
+    let split_search = width < ONE_ROW_WIDTH && spare < SEARCH_MIN;
+    let budget = width - ROUNDING_ROOM - if split_search {
+        MOD_TOOLBAR_GAP * 2.0
+    } else {
+        SEARCH_MIN + MOD_TOOLBAR_GAP * 3.0
+    };
+    let compact_more = total > budget;
+    let action_widths = if compact_more {
+        let shared = (budget - MORE_COMPACT).max(0.0);
+        let half = shared * 0.5;
+        // If one label is already short, give its surplus to the longer one.
+        let filter = natural[0].min(shared - natural[1].min(half));
+        let select = natural[1].min(shared - filter);
+        // Below the minimum usable width, allow wrapping instead of producing
+        // tiny, unclickable controls. Normal narrow panes still use two rows.
+        [filter.floor().max(28.0), select.floor().max(28.0), MORE_COMPACT]
+    } else {
+        natural
+    };
+    let search_width = if split_search {
+        width
+    } else {
+        (width - action_widths.iter().sum::<f32>() - MOD_TOOLBAR_GAP * 3.0 - ROUNDING_ROOM)
+            .clamp(SEARCH_MIN, 440.0)
+    };
+    ModToolbarLayout { action_widths, search_width, split_search, compact_more }
+}
+
 fn mod_toolbar_group(ui: &mut egui::Ui, title: &str, add_choices: impl FnOnce(&mut egui::Ui)) {
     ui.separator();
     pixel_bold_label(ui, title, 12.5, INK_PRIMARY);
@@ -489,6 +534,27 @@ mod library_toolbar_tests {
             }
             _ => None,
         })
+    }
+
+    #[test]
+    fn toolbar_stays_bounded_with_maximum_width_localized_labels() {
+        // These are the maximum widths accepted by the text measurement,
+        // independent of the active language or platform's font fallback.
+        let natural = [162.0; 3];
+        for (width, split) in [(234.0, true), (544.0, false)] {
+            let layout = mod_toolbar_layout(width, natural);
+            assert_eq!(layout.split_search, split);
+            assert!(layout.compact_more);
+            assert!(layout.action_widths.iter().all(|&width| width >= 28.0));
+            let actions = layout.action_widths.iter().sum::<f32>();
+            let row_width = if split {
+                actions + 2.0 * MOD_TOOLBAR_GAP
+            } else {
+                assert!(layout.search_width - 33.0 >= 140.0);
+                actions + 3.0 * MOD_TOOLBAR_GAP + layout.search_width
+            };
+            assert!(row_width <= width - 1.0, "{row_width} must fit {width}");
+        }
     }
 
     #[test]
@@ -1348,31 +1414,26 @@ impl JunimoApp {
         let filter_style = if active > 0 { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment };
         let select_style = if self.multi_select_mode { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment };
         let width = ui.available_width().max(1.0);
-        let [filter_w, select_w, mut more_w] = [&*filter_label, select_label.as_ref(), &*more_label]
+        let natural = [&*filter_label, select_label.as_ref(), &*more_label]
             .map(|label| mod_toolbar_button_width(ui, label));
-        // At very narrow widths, keep the first two text labels readable and
-        // use a conventional overflow affordance, with its full tooltip.
-        let compact_more = filter_w + select_w + more_w + MOD_TOOLBAR_GAP * 2.0 + 1.0 > width;
-        if compact_more {
-            more_w = 39.0;
-        }
-        let spare = width - filter_w - select_w - more_w - MOD_TOOLBAR_GAP * 3.0;
-        let split = spare < 142.0;
+        let layout = mod_toolbar_layout(width, natural);
+        let [filter_w, select_w, more_w] = layout.action_widths;
         let mut result = ModToolbarResponses::default();
 
         // Prefer a generous search field on one row with actions. On small
         // panes, give search its own full-width row instead of making it tiny.
-        if split {
-            result.search = Some(pixel_search_box(ui, &mut self.search, "搜索 Mod / 作者…", width));
+        if layout.split_search {
+            result.search = Some(pixel_search_box(ui, &mut self.search, "搜索 Mod / 作者…", layout.search_width));
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(MOD_TOOLBAR_GAP, 4.0);
-            if !split {
-                result.search = Some(pixel_search_box(ui, &mut self.search, "搜索 Mod / 作者…", spare.min(440.0)));
+            if !layout.split_search {
+                result.search = Some(pixel_search_box(ui, &mut self.search, "搜索 Mod / 作者…", layout.search_width));
             }
-            result.filters = Some(mod_toolbar_popup(ui, "mod_library_filters", &filter_label, filter_style, Some(filter_w), |ui| {
+            let filter = mod_toolbar_popup(ui, "mod_library_filters", &filter_label, filter_style, Some(filter_w), |ui| {
                 self.render_mod_library_filter_menu(ui, counts);
-            }));
+            });
+            result.filters = Some(if filter_w < natural[0] { filter.on_hover_text(&filter_label) } else { filter });
             let select = pixel_button_sized(ui, select_label.as_ref(), select_style, Vec2::new(select_w, 28.0));
             select.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, select_label.as_ref()));
             mod_toolbar_focus_outline(ui, &select);
@@ -1382,14 +1443,14 @@ impl JunimoApp {
                     self.selected_mod_dirs.clear();
                 }
             }
-            result.select = Some(select);
+            result.select = Some(if select_w < natural[1] { select.on_hover_text(select_label.as_ref()) } else { select });
             let more = mod_toolbar_popup(
-                ui, "mod_library_more", if compact_more { "···" } else { &more_label },
+                ui, "mod_library_more", if layout.compact_more { "···" } else { &more_label },
                 PixelBtnStyle::Parchment, Some(more_w), |ui| {
                     self.render_mod_library_more_menu(ui, counts, running);
                 },
             );
-            result.more = Some(if compact_more {
+            result.more = Some(if layout.compact_more {
                 more.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &more_label));
                 more.on_hover_text(&more_label)
             } else {

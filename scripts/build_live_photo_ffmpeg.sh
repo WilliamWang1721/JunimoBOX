@@ -43,31 +43,34 @@ tar -xf "$zlib_src"
 
 suffix=''
 prefix="$work/prefix"
-ff_opts=()
-x264_opts=()
+static_link=false
+x86_asm=true
 case "$host_os" in
-  Linux) ff_opts+=(--extra-ldflags=-static) ;;
+  Linux) static_link=true ;;
   Darwin) ;;
   MSYS*|MINGW*|UCRT*)
     [[ "${MSYSTEM:-}" == UCRT64 ]] || { echo "Run in MSYS2 UCRT64" >&2; exit 1; }
     suffix=.exe
     prefix="$(cygpath -m "$prefix")"
-    ff_opts+=(--extra-ldflags=-static)
+    static_link=true
     ;;
   *) echo "Unsupported build host: $host_os" >&2; exit 1 ;;
 esac
 case "$(uname -m)" in
   x86_64|i686)
     if ! command -v nasm >/dev/null; then
-      ff_opts+=(--disable-x86asm)
-      x264_opts+=(--disable-asm)
+      x86_asm=false
     fi ;;
 esac
 
 jobs="${JUNIMO_FFMPEG_JOBS:-4}"
 (
   cd "x264-$x264"
-  ./configure --prefix="$prefix" --disable-cli --enable-static --disable-opencl "${x264_opts[@]}"
+  # Use positional parameters for optional args: Bash 3.2 with nounset
+  # treats an empty array expansion as unbound (the macOS system shell).
+  set --
+  if ! "$x86_asm"; then set -- --disable-asm; fi
+  ./configure --prefix="$prefix" --disable-cli --enable-static --disable-opencl "$@"
   make -j "$jobs"
   make install
 )
@@ -98,12 +101,15 @@ ZLIB_PC
 fi
 (
   cd "ffmpeg-$ffmpeg"
+  set --
+  if "$static_link"; then set -- "$@" --extra-ldflags=-static; fi
+  if ! "$x86_asm"; then set -- "$@" --disable-x86asm; fi
   ./configure --disable-autodetect --disable-ffplay --disable-ffprobe --disable-doc --disable-debug \
     --disable-network --disable-everything --enable-ffmpeg --enable-gpl --enable-version3 \
     --enable-libx264 --enable-zlib --pkg-config-flags=--static \
     --enable-protocol=file,pipe --enable-demuxer=rawvideo,concat,image2,png_pipe \
     --enable-decoder=rawvideo,png --enable-encoder=libx264,gif \
-    --enable-muxer=mov,mp4,gif --enable-filter=pad,overlay,scale,format,setsar,null,fps "${ff_opts[@]}"
+    --enable-muxer=mov,mp4,gif --enable-filter=pad,overlay,scale,format,setsar,null,fps "$@"
   make -j "$jobs" "ffmpeg$suffix"
 )
 
