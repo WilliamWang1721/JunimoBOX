@@ -46,6 +46,12 @@ static void post(NSEventType type, CGFloat x, CGFloat y) {
     NSView *view = target.contentView;
     NSPoint p = NSMakePoint(x, view.isFlipped ? y : NSHeight(view.bounds) - y);
     p = [view convertPoint:p toView:nil];
+    NSView *root = view;
+    while (root.superview) root = root.superview;
+    NSView *hit = [root hitTest:p];
+    fprintf(stderr,"SMOKE_INPUT event=%ld x=%.0f y=%.0f window=%.0fx%.0f view=%.0fx%.0f key=%d hit=%s\n",
+            (long)type,x,y,NSWidth(target.frame),NSHeight(target.frame),NSWidth(view.bounds),
+            NSHeight(view.bounds),target.isKeyWindow,hit ? NSStringFromClass(hit.class).UTF8String : "none");
     NSEvent *event = [NSEvent mouseEventWithType:type location:p modifierFlags:0
         timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:target.windowNumber
         context:nil eventNumber:0 clickCount:type == NSEventTypeMouseMoved ? 0 : 1
@@ -57,6 +63,13 @@ static void click(CGFloat x) {
     post(NSEventTypeMouseMoved,x,22);
     after(0.5, ^{ post(NSEventTypeLeftMouseDown,x,22); });
     after(0.7, ^{ post(NSEventTypeLeftMouseUp,x,22); });
+}
+
+static void sendReturn(NSEventType type) {
+    NSEvent *event=[NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:0
+        timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:target.windowNumber
+        context:nil characters:@"\r" charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
+    [NSApp postEvent:event atStart:NO];
 }
 
 static void exercise(void) {
@@ -76,14 +89,24 @@ static void exercise(void) {
             [target deminiaturize:nil];
             after(2, ^{finish(restored && !target.isMiniaturized && target.isVisible,"restore");});
         });
-    } else if ([mode isEqualToString:@"fullscreen"]) {
+    } else if ([mode hasPrefix:@"fullscreen"]) {
         watch(NSWindowDidEnterFullScreenNotification,&entered);
         watch(NSWindowDidExitFullScreenNotification,&left);
         click(72);
         after(4, ^{
             if (!entered || !fullscreen()) finish(NO,"enter");
-            click(72);
-            after(4, ^{finish(left && !fullscreen() && target.isVisible,"exit");});
+            post(NSEventTypeMouseMoved,220,150);
+            if ([mode isEqualToString:@"fullscreen-keyboard"]) {
+                after(1, ^{ sendReturn(NSEventTypeKeyDown); });
+                after(1.2, ^{ sendReturn(NSEventTypeKeyUp); });
+            } else {
+                // Re-enter below the autohiding OS menu, inside the same 22pt control.
+                after(0.6, ^{ post(NSEventTypeMouseMoved,80,30); });
+                after(0.9, ^{ post(NSEventTypeMouseMoved,72,29); });
+                after(1.4, ^{ post(NSEventTypeLeftMouseDown,72,29); });
+                after(1.6, ^{ post(NSEventTypeLeftMouseUp,72,29); });
+            }
+            after(5, ^{finish(left && !fullscreen() && target.isVisible,"exit");});
         });
     } else if ([mode isEqualToString:@"drag"]) {
         watch(NSWindowDidMoveNotification,&moved);
