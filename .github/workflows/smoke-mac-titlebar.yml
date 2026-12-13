@@ -1,4 +1,4 @@
-name: Classic macOS title bar (one-off)
+name: Classic macOS title bar (AppKit interactions)
 on:
   push:
     branches: [smoke/macos-titlebar-e531047]
@@ -25,62 +25,54 @@ jobs:
           test -x /usr/bin/sandbox-exec
           sw_vers
           rustc --version
-          cargo build --locked --features eframe/__screenshot --bin junimobox
-          cargo test --locked --offline --features eframe/__screenshot --bin junimobox --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          # Record which actual egui actions fired; never call an action from the test.
           python3 - <<'PY'
-          import json, os, pathlib
-          tmp = pathlib.Path(os.environ["RUNNER_TEMP"])
-          rows = map(json.loads, (tmp / "build.json").read_text().splitlines())
-          (exe,) = [r["executable"] for r in rows if r.get("executable") and r["target"]["name"] == "junimobox" and r["profile"]["test"]]
-          (tmp / "test-bin").write_text(exe)
+          from pathlib import Path
+          path = Path("src/app/mac_chrome.rs")
+          text = path.read_text()
+          key = "let command = match action {"
+          assert text.count(key) == 1
+          path.write_text(text.replace(key, 'eprintln!("SMOKE_ACTION {action:?}"); ' + key))
           PY
-      - name: Run offline tests and compare two app framebuffers, not desktop screenshots
+          clang -fobjc-arc -fblocks -c scripts/smoke_titlebar.m -o "$RUNNER_TEMP/title.o"
+          cargo rustc --locked --bin junimobox -- -C "link-arg=$RUNNER_TEMP/title.o"
+      - name: Test same-app AppKit events in isolated profiles
         shell: bash
         run: |
           set -euo pipefail
           work=$(mktemp -d "$RUNNER_TEMP/title.XXXXXX")
-          frames="$RUNNER_TEMP/title-frames"
-          mkdir "$frames"
           version=$(awk -F'"' '/^version = / {print $2;exit}' Cargo.toml)
           app="$PWD/target/debug/junimobox"
           cd "$work"
-          # No network, inherited tokens, repository profile or desktop capture.
-          # Do not retry unsandboxed if the runner cannot initialize its GUI.
-          isolated() {
-            local profile=$1
-            shift
-            mkdir -p "$profile/tmp"
-            env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$profile" CFFIXED_USER_HOME="$profile" TMPDIR="$profile/tmp/" LANG=en_US.UTF-8 \
-              /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' "$@"
-          }
-          tests=0
-          isolated "$work/tests" "$(cat "$RUNNER_TEMP/test-bin")" mac_chrome --test-threads=1 || tests=$?
-          for mode in native custom; do
-            custom=false
-            if [[ $mode == custom ]]; then custom=true; fi
-            home="$work/$mode"
-            mkdir -p "$home/.junimobox"
-            cat > "$home/.junimobox/config.json" <<JSON
-          {"onboarding_dismissed":true,"active_theme_id":"stardew-native","mac_classic_titlebar":$custom,"auto_check_updates":false,"check_game_updates_on_start":false,"last_seen_changelog_version":"$version","ui_lang":"zh-CN"}
-          JSON
-            png="$frames/$mode.png"
-            echo "Launching $mode: pinned eframe Glow diagnostic, timeout 45s"
-            isolated "$home" /usr/bin/env EFRAME_SCREENSHOT_TO="$png" /usr/bin/python3 -c 'import subprocess,sys; subprocess.run([sys.argv[1]],timeout=45,check=True)' "$app"
-            test -s "$png"
-            sips -g pixelWidth -g pixelHeight "$png"
-            sips -c 50 180 --cropOffset 0 0 "$png" --out "$frames/$mode-title.png"
-            shasum -a 256 "$frames/$mode-title.png"
-          done
-          if cmp -s "$frames/native-title.png" "$frames/custom-title.png"; then
-            echo "::error::The two top-left crops are identical; inspect the frames."
-            exit 1
-          fi
-          test "$tests" = 0
-          echo 'Framebuffers differ. AppKit hit testing, dragging and native fullscreen need manual verification.'
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: mac-titlebar-frames
-          path: ${{ runner.temp }}/title-frames/*.png
-          if-no-files-found: warn
-          retention-days: 1
+          python3 - "$app" "$version" <<'PY'
+          import json, os, pathlib, subprocess, sys
+          app, version = sys.argv[1:]
+          failed = []
+          for mode, action, count in [('minimize','Minimize',1), ('fullscreen','ToggleFullscreen',2), ('drag','Drag',1)]:
+              home = pathlib.Path.cwd() / mode
+              (home / 'tmp').mkdir(parents=True)
+              (home / '.junimobox').mkdir()
+              (home / '.junimobox/config.json').write_text(json.dumps(dict(
+                  onboarding_dismissed=True, active_theme_id='stardew-native', mac_classic_titlebar=True,
+                  auto_check_updates=False, check_game_updates_on_start=False,
+                  last_seen_changelog_version=version, ui_lang='zh-CN')))
+              env = dict(PATH='/usr/bin:/bin:/usr/sbin:/sbin', HOME=str(home), CFFIXED_USER_HOME=str(home),
+                         TMPDIR=str(home/'tmp')+'/', LANG='en_US.UTF-8', JUNIMO_LOCAL_CASE=mode)
+              command = ['/usr/bin/sandbox-exec','-p','(version 1)(allow default)(deny network*)',app]
+              try:
+                  p = subprocess.run(command, env=env, cwd=home, capture_output=True, timeout=30)
+                  logs, code = p.stderr, p.returncode
+              except subprocess.TimeoutExpired as e:
+                  logs, code = e.stderr or b'', 'timeout'
+              lines = [s for s in logs.decode(errors='replace').splitlines() if s.startswith('SMOKE_')]
+              print(mode, 'exit:',code,*lines,sep='\n',flush=True)
+              ok = (code == 0 and lines.count('SMOKE_ACTION '+action) == count and
+                    any(s.startswith('SMOKE_RESULT '+mode+' PASS ') for s in lines))
+              status = 'PASS' if ok else 'UNVERIFIED'
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as summary:
+                  summary.write(f'- Local NSEvent {mode}: **{status}** (not physical pointer input)\n')
+              if not ok:
+                  failed.append(mode)
+          if failed:
+              sys.exit('Unverified: '+', '.join(failed))
+          PY
