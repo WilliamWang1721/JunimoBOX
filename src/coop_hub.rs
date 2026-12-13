@@ -2,7 +2,7 @@
 //! JunimoBOX panel sharing, god-mode/cheat mod integrity auditing, saved co-op presets,
 //! favorite online peers, and direct invite signaling state.
 
-use crate::config::{atomic_write, AppConfig};
+use crate::config::{atomic_write_private, AppConfig};
 use crate::p2p::{CoopInviteEvent, CoopInvitePacket, CoopInvitePacketKind, P2pRole, PeerHandshakeSnapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -52,6 +52,11 @@ pub enum CoopHubMessage {
     RoomRelay { member_id: String, message: Box<CoopHubMessage> },
     RoomMemberLeft { member_id: String },
     IntegrityHidden,
+    IntegrityWithdrawn { updated_at_ms: u64 },
+    /// Feature availability only. This never carries participant consent.
+    RoomSharedInfo { enabled: bool },
+    RoomSharedPanel(PeerSharedPanel),
+    RoomIntegrityReport(PeerIntegrityReport),
 }
 
 impl CoopHubMessage {
@@ -400,6 +405,19 @@ impl Default for PeerShareSettings {
     }
 }
 
+/// Every room begins with all personal sharing disabled. Not persisted and
+/// intentionally not populated from the host or from legacy saved presets.
+#[derive(Debug, Clone, Default)]
+pub struct RoomShareSelection {
+    pub player_progress: bool,
+    pub special_orders: bool,
+    pub integrity: bool,
+}
+
+impl RoomShareSelection {
+    pub fn any_panel_content(&self) -> bool { self.player_progress || self.special_orders }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PeerSharedPanel {
     pub peer_id: String,
@@ -701,8 +719,13 @@ pub struct SavedCoopPreset {
     pub transport_mode: String,
     /// "one_v_one" | "multiplayer"
     pub session_mode: String,
+    #[serde(default)]
+    pub max_players: Option<u8>,
+    #[serde(default)]
     pub target_address: String,
     pub mod_profile_name: String,
+    #[serde(default)]
+    pub mod_profile_id: Option<String>,
     pub strict_anti_cheat: bool,
     pub auto_share_panel: bool,
     #[serde(default)]
@@ -714,9 +737,11 @@ pub struct SavedCoopPeer {
     pub id: String,
     pub nickname: String,
     pub endpoint: String,
+    #[serde(default, skip_serializing)]
     pub last_seen_ms: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub online: bool,
+    #[serde(default, skip_serializing)]
     pub last_room_name: Option<String>,
     #[serde(default)]
     pub note: String,
@@ -756,18 +781,19 @@ pub struct CoopInviteRequest {
 
 impl CoopInviteRequest {
     pub fn to_packet(&self, from_peer_id: &str, kind: CoopInvitePacketKind) -> CoopInvitePacket {
+        let an_invite = kind == CoopInvitePacketKind::Invite;
         CoopInvitePacket {
             kind,
             request_id: self.request_id.clone(),
             from_peer_id: from_peer_id.to_string(),
             from_peer_name: self.from_peer_name.clone(),
             from_endpoint: self.from_endpoint.clone(),
-            room_name: self.room_name.clone(),
-            save_name: self.save_name.clone(),
+            room_name: if an_invite { self.room_name.clone() } else { String::new() },
+            save_name: if an_invite { self.save_name.clone() } else { String::new() },
             transport_mode: self.transport_mode.clone(),
-            join_token: self.join_token.clone(),
-            mod_pack_hash: self.mod_pack_hash.clone(),
-            message: self.message.clone(),
+            join_token: if an_invite { self.join_token.clone() } else { String::new() },
+            mod_pack_hash: if an_invite { self.mod_pack_hash.clone() } else { String::new() },
+            message: if an_invite { self.message.clone() } else { String::new() },
             sent_at_ms: self.sent_at_ms,
         }
     }
@@ -794,12 +820,34 @@ impl CoopInviteRequest {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct SavedFriendPairing {
+    key: crate::coop_crypto::FriendPairKey,
+    paired_at_ms: u64,
+}
+
+impl SavedFriendPairing {
+    const LIFETIME_MS: u64 = 180 * 24 * 60 * 60 * 1000;
+
+    pub(crate) fn new(key: crate::coop_crypto::FriendPairKey) -> Self {
+        Self { key, paired_at_ms: now_ms() }
+    }
+
+    pub(crate) fn active_key(self) -> Option<crate::coop_crypto::FriendPairKey> {
+        let age = now_ms().checked_sub(self.paired_at_ms)?;
+        (age <= Self::LIFETIME_MS).then_some(self.key)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CoopHubStore {
     #[serde(default)]
     pub presets: Vec<SavedCoopPreset>,
     #[serde(default)]
     pub saved_peers: Vec<SavedCoopPeer>,
+    // Private credentials never participate in portable data or preset export.
+    #[serde(skip)]
+    pub(crate) friend_pair_keys: HashMap<String, SavedFriendPairing>,
     #[serde(default)]
     pub share_settings: PeerShareSettings,
 }
@@ -814,10 +862,17 @@ pub fn load_coop_hub_store_from(path: &Path) -> CoopHubStore {
         Err(_) => return CoopHubStore::default(),
     };
     let mut store: CoopHubStore = serde_json::from_str(&raw).unwrap_or_default();
-    // Online state is ephemeral and should be rediscovered on startup.
+    for preset in &mut store.presets {
+        // An older one-time endpoint never applies to a new room.
+        preset.target_address.clear();
+    }
+    // Do not carry earlier unpaired presence room/save data forward.
     for peer in &mut store.saved_peers {
         peer.online = false;
+        peer.last_seen_ms = 0;
+        peer.last_room_name = None;
     }
+    store.saved_peers.retain(|peer| peer.note != "自动发现的在线 JunimoBOX");
     store
 }
 
@@ -825,17 +880,64 @@ pub fn save_coop_hub_store_to(path: &Path, store: &CoopHubStore) -> Result<(), S
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建联机档案目录失败: {e}"))?;
     }
-    let bytes = serde_json::to_vec_pretty(store)
+    let mut local_store = store.clone();
+    for preset in &mut local_store.presets {
+        preset.target_address.clear();
+    }
+    let bytes = serde_json::to_vec_pretty(&local_store)
         .map_err(|e| format!("序列化联机档案失败: {e}"))?;
-    atomic_write(path, bytes).map_err(|e| format!("保存联机档案失败: {e}"))
+    atomic_write_private(path, bytes).map_err(|e| format!("保存联机档案失败: {e}"))
+}
+
+fn friend_pair_keys_path() -> Option<PathBuf> {
+    // Account-scoped, regardless of the app's native or portable mode.
+    #[cfg(target_os = "windows")]
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("JunimoBox");
+    #[cfg(target_os = "macos")]
+    let base = crate::config::user_home_dir()?.join("Library/Application Support/JunimoBox");
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let base = crate::config::user_home_dir()?.join(".local/share/junimobox");
+    base.is_absolute().then(|| base.join("Private/coop_friend_keys.json"))
+}
+
+pub(crate) fn load_friend_pair_keys_from(path: &Path, store: &mut CoopHubStore) {
+    let Ok(bytes) = fs::read(path) else { return };
+    let Ok(mut keys) = serde_json::from_slice::<HashMap<String, SavedFriendPairing>>(&bytes) else { return };
+    keys.retain(|id, pair| pair.active_key().is_some() && store.saved_peers.iter().any(|peer| &peer.id == id));
+    store.friend_pair_keys = keys;
+}
+
+pub(crate) fn save_friend_pair_keys_to(path: &Path, store: &CoopHubStore) -> Result<(), String> {
+    let mut keys = store.friend_pair_keys.clone();
+    keys.retain(|id, pair| pair.active_key().is_some() && store.saved_peers.iter().any(|peer| &peer.id == id));
+    if keys.is_empty() && !path.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|_| "Could not create local co-op pairing storage".to_owned())?;
+    }
+    let bytes = serde_json::to_vec(&keys).map_err(|_| "Could not serialize local co-op pairings".to_owned())?;
+    atomic_write_private(path, bytes).map_err(|_| "Could not save local co-op pairings".to_owned())
 }
 
 pub fn load_coop_hub_store() -> CoopHubStore {
-    load_coop_hub_store_from(&coop_hub_store_path())
+    let mut store = load_coop_hub_store_from(&coop_hub_store_path());
+    if let Some(path) = friend_pair_keys_path() {
+        load_friend_pair_keys_from(&path, &mut store);
+    }
+    store
 }
 
 pub fn save_coop_hub_store(store: &CoopHubStore) -> Result<(), String> {
-    save_coop_hub_store_to(&coop_hub_store_path(), store)
+    let keys = if let Some(path) = friend_pair_keys_path() {
+        save_friend_pair_keys_to(&path, store)
+    } else if store.friend_pair_keys.is_empty() {
+        Ok(())
+    } else {
+        Err("No account-scoped co-op pairing directory".to_owned())
+    };
+    let contacts = save_coop_hub_store_to(&coop_hub_store_path(), store);
+    keys.and(contacts)
 }
 
 fn is_room_member_id(id: &str) -> bool {
@@ -845,19 +947,21 @@ fn is_room_member_id(id: &str) -> bool {
 
 fn is_room_update(message: &CoopHubMessage) -> bool {
     !matches!(message, CoopHubMessage::RequestFullSync
-        | CoopHubMessage::RoomRelay { .. } | CoopHubMessage::RoomMemberLeft { .. })
+        | CoopHubMessage::RoomRelay { .. } | CoopHubMessage::RoomMemberLeft { .. }
+        | CoopHubMessage::RoomSharedInfo { .. } | CoopHubMessage::PeerPanelUpdate(_)
+        | CoopHubMessage::IntegrityReport(_) | CoopHubMessage::IntegrityHidden)
 }
 
 fn stamp_direct_member(member: &RoomMember, message: &mut CoopHubMessage) {
     match message {
-        CoopHubMessage::PeerPanelUpdate(panel) => {
+        CoopHubMessage::RoomSharedPanel(panel) => {
             panel.peer_id = member.id.clone();
             panel.peer_name = member.name.clone();
             if let Some(data) = &mut panel.panel {
                 data.shopping_checked_keys.clear();
             }
         }
-        CoopHubMessage::IntegrityReport(report) => {
+        CoopHubMessage::RoomIntegrityReport(report) => {
             report.peer_id = member.id.clone();
             report.peer_name = member.name.clone();
         }
@@ -874,6 +978,12 @@ fn stamp_direct_member(member: &RoomMember, message: &mut CoopHubMessage) {
 pub struct CoopHubRuntime {
     pub task_board: FarmTaskBoard,
     pub peer_panels: HashMap<String, PeerSharedPanel>,
+    panel_watermarks: HashMap<String, u64>,
+    audit_watermarks: HashMap<String, u64>,
+    pub local_sharing: RoomShareSelection,
+    pub local_panel_granted_at: Option<std::time::Instant>,
+    pub local_panel_last_revision: Option<u64>,
+    pub local_audit_last_revision: Option<u64>,
     pub integrity_reports: HashMap<String, PeerIntegrityReport>,
     /// LWW map of `item_key -> (checked, updated_by, updated_at_ms)`
     pub shared_shopping_checks: HashMap<String, (bool, String, u64)>,
@@ -882,6 +992,7 @@ pub struct CoopHubRuntime {
     pub store: CoopHubStore,
     room_members: HashMap<SocketAddr, RoomMember>,
     room_host: Option<SocketAddr>,
+    room_shared_info_enabled: bool,
     departed_room_members: HashSet<String>,
 }
 
@@ -902,6 +1013,12 @@ impl Default for CoopHubRuntime {
         Self {
             task_board: FarmTaskBoard::new(),
             peer_panels: HashMap::new(),
+            panel_watermarks: HashMap::new(),
+            audit_watermarks: HashMap::new(),
+            local_sharing: RoomShareSelection::default(),
+            local_panel_granted_at: None,
+            local_panel_last_revision: None,
+            local_audit_last_revision: None,
             integrity_reports: HashMap::new(),
             shared_shopping_checks: HashMap::new(),
             incoming_invites: Vec::new(),
@@ -909,6 +1026,7 @@ impl Default for CoopHubRuntime {
             store: CoopHubStore::default(),
             room_members: HashMap::new(),
             room_host: None,
+            room_shared_info_enabled: false,
             departed_room_members: HashSet::new(),
         }
     }
@@ -931,11 +1049,32 @@ impl CoopHubRuntime {
     pub fn reset_room(&mut self) {
         self.task_board = FarmTaskBoard::new();
         self.peer_panels.clear();
+        self.panel_watermarks.clear();
+        self.audit_watermarks.clear();
+        self.local_sharing = RoomShareSelection::default();
+        self.local_panel_granted_at = None;
+        self.local_panel_last_revision = None;
+        self.local_audit_last_revision = None;
+        self.room_shared_info_enabled = false;
         self.integrity_reports.clear();
         self.shared_shopping_checks.clear();
         self.room_members.clear();
         self.room_host = None;
         self.departed_room_members.clear();
+    }
+
+    pub fn set_host_shared_info(&mut self, enabled: bool) {
+        self.room_shared_info_enabled = enabled;
+        if !enabled {
+            self.local_sharing.player_progress = false;
+            self.local_sharing.special_orders = false;
+            self.local_panel_granted_at = None;
+            self.peer_panels.clear();
+        }
+    }
+
+    pub fn room_shared_info_enabled(&self) -> bool {
+        self.room_shared_info_enabled
     }
 
     pub fn room_ready(&self) -> bool {
@@ -989,6 +1128,8 @@ impl CoopHubRuntime {
         } else {
             self.peer_panels.remove(&member.id);
             self.integrity_reports.remove(&member.id);
+            self.panel_watermarks.remove(&member.id);
+            self.audit_watermarks.remove(&member.id);
             Some(CoopHubMessage::RoomMemberLeft { member_id: member.id })
         }
     }
@@ -1005,13 +1146,14 @@ impl CoopHubRuntime {
             }
         }));
         if include_relayed_members {
+            updates.insert(0, CoopHubMessage::RoomSharedInfo { enabled: self.room_shared_info_enabled });
             updates.extend(self.peer_panels.iter().map(|(member_id, panel)| CoopHubMessage::RoomRelay {
                 member_id: member_id.clone(),
-                message: Box::new(CoopHubMessage::PeerPanelUpdate(panel.clone())),
+                message: Box::new(CoopHubMessage::RoomSharedPanel(panel.clone())),
             }));
             updates.extend(self.integrity_reports.iter().map(|(member_id, report)| CoopHubMessage::RoomRelay {
                 member_id: member_id.clone(),
-                message: Box::new(CoopHubMessage::IntegrityReport(report.clone())),
+                message: Box::new(CoopHubMessage::RoomIntegrityReport(report.clone())),
             }));
         }
         updates
@@ -1030,6 +1172,11 @@ impl CoopHubRuntime {
             CoopHubMessage::RequestFullSync => {
                 actions.to_peer = self.room_snapshot(role == P2pRole::Host);
             }
+            CoopHubMessage::RoomSharedInfo { enabled } => {
+                if role == P2pRole::Guest && self.room_host == Some(peer) {
+                    self.set_host_shared_info(enabled);
+                }
+            }
             CoopHubMessage::RoomRelay { member_id, message } => {
                 if role == P2pRole::Guest && self.room_host == Some(peer)
                     && is_room_member_id(&member_id) && is_room_update(&message)
@@ -1045,9 +1192,18 @@ impl CoopHubRuntime {
                     self.departed_room_members.insert(member_id.clone());
                     self.peer_panels.remove(&member_id);
                     self.integrity_reports.remove(&member_id);
+                    self.panel_watermarks.remove(&member_id);
+                    self.audit_watermarks.remove(&member_id);
                 }
             }
             mut update => {
+                // A peer cannot passively populate the host's disabled feature
+                // nor relay data to other players through it.
+                if !is_room_update(&update)
+                    || (matches!(update, CoopHubMessage::RoomSharedPanel(_)) && !self.room_shared_info_enabled)
+                {
+                    return actions;
+                }
                 stamp_direct_member(&member, &mut update);
                 self.apply_message(&member.id, update.clone());
                 if role == P2pRole::Host {
@@ -1081,24 +1237,32 @@ impl CoopHubRuntime {
             CoopHubMessage::TaskBoardSync(items) => {
                 self.task_board.merge_board(items);
             }
-            CoopHubMessage::PeerPanelUpdate(mut panel) => {
+            CoopHubMessage::RoomSharedPanel(mut panel) => {
+                if !self.room_shared_info_enabled {
+                    return;
+                }
+                // Keep the last revision after revocation so delayed snapshots
+                // cannot repopulate a card after the user has stopped sharing.
+                if self.panel_watermarks.get(from_peer_id).is_some_and(|old| *old >= panel.updated_at_ms) {
+                    return;
+                }
+                self.panel_watermarks.insert(from_peer_id.to_owned(), panel.updated_at_ms);
                 panel.peer_id = from_peer_id.to_string();
                 if let Some(data) = &mut panel.panel {
-                    // Older versions mixed personal checklist obscurities into
-                    // panel snapshots. The room list exclusively uses its own edits.
+                    // The room checklist exclusively uses its own manual edits.
                     data.shopping_checked_keys.clear();
                 }
                 if panel.progress.is_some() || panel.panel.is_some() {
-                    if self.peer_panels.get(from_peer_id)
-                        .is_none_or(|old| old.updated_at_ms <= panel.updated_at_ms)
-                    {
-                        self.peer_panels.insert(from_peer_id.to_string(), panel);
-                    }
+                    self.peer_panels.insert(from_peer_id.to_string(), panel);
                 } else {
                     self.peer_panels.remove(from_peer_id);
                 }
             }
-            CoopHubMessage::IntegrityReport(mut report) => {
+            CoopHubMessage::RoomIntegrityReport(mut report) => {
+                if self.audit_watermarks.get(from_peer_id).is_some_and(|old| *old >= report.reported_at_ms) {
+                    return;
+                }
+                self.audit_watermarks.insert(from_peer_id.to_owned(), report.reported_at_ms);
                 report.peer_id = from_peer_id.to_string();
                 self.integrity_reports.insert(from_peer_id.to_string(), report);
             }
@@ -1110,8 +1274,17 @@ impl CoopHubRuntime {
             } => {
                 self.merge_shopping_check(item_key, checked, by, updated_at_ms);
             }
-            CoopHubMessage::IntegrityHidden => { self.integrity_reports.remove(from_peer_id); }
+            CoopHubMessage::IntegrityWithdrawn { updated_at_ms } => {
+                if self.audit_watermarks.get(from_peer_id).is_none_or(|old| *old < updated_at_ms) {
+                    self.audit_watermarks.insert(from_peer_id.to_owned(), updated_at_ms);
+                    self.integrity_reports.remove(from_peer_id);
+                }
+            }
             CoopHubMessage::RequestFullSync
+            | CoopHubMessage::RoomSharedInfo { .. }
+            | CoopHubMessage::PeerPanelUpdate(_)
+            | CoopHubMessage::IntegrityReport(_)
+            | CoopHubMessage::IntegrityHidden
             | CoopHubMessage::RoomRelay { .. }
             | CoopHubMessage::RoomMemberLeft { .. } => (),
         }
@@ -1142,55 +1315,9 @@ impl CoopHubRuntime {
     /// Integrates a UDP `CoopInviteEvent` into online saved peers and incoming/outgoing invite lists.
     pub fn apply_invite_event(&mut self, ev: CoopInviteEvent) {
         match ev {
-            CoopInviteEvent::PeerOnline { from, info } => {
-                let endpoint_ip = from.ip().to_string();
-                let mut found = false;
-                for peer in &mut self.store.saved_peers {
-                    let peer_ip = peer
-                        .endpoint
-                        .split(':')
-                        .next()
-                        .unwrap_or(peer.endpoint.as_str());
-                    if peer.id == info.peer_id
-                        || peer_ip == endpoint_ip
-                        || peer.endpoint == info.endpoint
-                    {
-                        peer.online = true;
-                        peer.last_seen_ms = info.seen_at_ms;
-                        if !info.room_name.trim().is_empty() {
-                            peer.last_room_name = Some(info.room_name.clone());
-                        } else if !info.save_name.trim().is_empty() {
-                            peer.last_room_name = Some(info.save_name.clone());
-                        }
-                        found = true;
-                    }
-                }
-                if !found {
-                    self.store.saved_peers.push(SavedCoopPeer {
-                        id: info.peer_id,
-                        nickname: if info.peer_name.trim().is_empty() {
-                            endpoint_ip.clone()
-                        } else {
-                            info.peer_name
-                        },
-                        endpoint: if info.endpoint.trim().is_empty() {
-                            from.to_string()
-                        } else {
-                            info.endpoint
-                        },
-                        last_seen_ms: info.seen_at_ms,
-                        online: true,
-                        last_room_name: if !info.room_name.trim().is_empty() {
-                            Some(info.room_name)
-                        } else if !info.save_name.trim().is_empty() {
-                            Some(info.save_name)
-                        } else {
-                            None
-                        },
-                        note: "自动发现的在线 JunimoBOX".into(),
-                    });
-                }
-            }
+            // Broadcast discovery is not proof of a saved friend's identity.
+            // It cannot create durable contacts or mark any friend reachable.
+            CoopInviteEvent::PeerOnline { .. } | CoopInviteEvent::FriendSignal { .. } => {}
             CoopInviteEvent::InviteReceived { from, mut packet } => {
                 // Always trust the real UDP source address rather than sender-claimed endpoint.
                 packet.from_endpoint = from.to_string();
@@ -1200,7 +1327,9 @@ impl CoopHubRuntime {
                     .iter_mut()
                     .find(|r| r.request_id == req.request_id)
                 {
-                    *existing = req;
+                    if existing.status == InviteStatus::Pending && existing.from_endpoint == req.from_endpoint {
+                        *existing = req;
+                    }
                 } else {
                     self.incoming_invites.insert(0, req);
                     if self.incoming_invites.len() > 32 {
@@ -1217,7 +1346,7 @@ impl CoopHubRuntime {
                 if let Some(out) = self
                     .outgoing_invites
                     .iter_mut()
-                    .find(|r| r.request_id == packet.request_id)
+                    .find(|r| r.request_id == packet.request_id && r.status == InviteStatus::Pending)
                 {
                     out.status = new_status;
                 }
@@ -1254,7 +1383,7 @@ mod tests {
             version_check: pass.clone(),
             crypto_check: pass.clone(),
             mods_check: pass,
-            safety_fingerprint: String::new(),
+            safety_fingerprint: String::new(), mod_trust_code: String::new(),
             encrypted,
             admitted,
             rejected_reason: None,
@@ -1276,8 +1405,9 @@ mod tests {
         assert!(room.admit_room_peer(P2pRole::Host, &guest_b));
         assert!(room.room_ready());
 
+        room.set_host_shared_info(true);
         let victim_id = room.room_members[&guest_b.peer_addr].id.clone();
-        let attempt = CoopHubMessage::PeerPanelUpdate(PeerSharedPanel {
+        let attempt = CoopHubMessage::RoomSharedPanel(PeerSharedPanel {
             peer_id: victim_id.clone(),
             peer_name: "Sam".into(),
             panel: Some(SharedJunimoPanelData {
@@ -1305,6 +1435,7 @@ mod tests {
         let mut other_guest = CoopHubRuntime::default();
         assert!(other_guest.admit_room_peer(P2pRole::Guest, &host));
         assert!(!other_guest.admit_room_peer(P2pRole::Guest, &guest_a));
+        other_guest.receive_room_message(P2pRole::Guest, host.peer_addr, CoopHubMessage::RoomSharedInfo { enabled: true });
         let relayed = relay.to_other_peers[0].clone();
         other_guest.receive_room_message(P2pRole::Guest, guest_a.peer_addr, relayed.clone());
         assert!(other_guest.peer_panels.is_empty());
@@ -1314,6 +1445,69 @@ mod tests {
         other_guest.receive_room_message(P2pRole::Guest, host.peer_addr, gone);
         other_guest.receive_room_message(P2pRole::Guest, host.peer_addr, relayed);
         assert!(other_guest.peer_panels.is_empty(), "delayed relay must not resurrect departed member");
+    }
+
+    #[test]
+    fn only_admitted_host_can_enable_info_and_withdrawn_panels_do_not_return() {
+        let host = test_member(44002, "Host", true, true);
+        let guest = test_member(44003, "Guest", true, true);
+        let mut owner_room = CoopHubRuntime::default();
+        assert!(owner_room.admit_room_peer(P2pRole::Host, &guest));
+        let enable = CoopHubMessage::RoomSharedInfo { enabled: true };
+        assert!(owner_room.receive_room_message(P2pRole::Host, guest.peer_addr, enable.clone())
+            .to_other_peers.is_empty());
+        assert!(!owner_room.room_shared_info_enabled());
+        assert!(!owner_room.local_sharing.any_panel_content());
+
+        let member_id = owner_room.room_members[&guest.peer_addr].id.clone();
+        let full_value = PeerSharedPanel {
+            save_name: "PrivateFarm".into(),
+            progress: Some(PeerProgressSnapshot { money: 9_000, ..Default::default() }),
+            panel: Some(SharedJunimoPanelData { active_special_orders: vec!["Secret".into()], ..Default::default() }),
+            updated_at_ms: 1,
+            ..Default::default()
+        };
+        let update = CoopHubMessage::RoomSharedPanel(full_value.clone());
+        assert!(owner_room.receive_room_message(P2pRole::Host, guest.peer_addr, update.clone())
+            .to_other_peers.is_empty());
+        assert!(owner_room.peer_panels.is_empty());
+
+        owner_room.set_host_shared_info(true);
+        assert!(owner_room.room_snapshot(true).contains(&enable));
+        // Legacy clients may still have a stored auto-consent; don't apply or relay it.
+        assert!(owner_room.receive_room_message(P2pRole::Host, guest.peer_addr,
+            CoopHubMessage::PeerPanelUpdate(full_value)).to_other_peers.is_empty());
+        assert!(owner_room.peer_panels.is_empty());
+        let old_relay = owner_room.receive_room_message(P2pRole::Host, guest.peer_addr, update).to_other_peers.pop().unwrap();
+        assert!(owner_room.peer_panels.contains_key(&member_id));
+
+        let mut other = CoopHubRuntime::default();
+        assert!(other.admit_room_peer(P2pRole::Guest, &host));
+        other.receive_room_message(P2pRole::Guest, guest.peer_addr, enable.clone());
+        other.receive_room_message(P2pRole::Guest, host.peer_addr, CoopHubMessage::RoomRelay {
+            member_id: member_id.clone(), message: Box::new(enable.clone()),
+        });
+        assert!(!other.room_shared_info_enabled());
+        other.receive_room_message(P2pRole::Guest, host.peer_addr, enable);
+        assert!(other.room_shared_info_enabled());
+        assert!(!other.local_sharing.any_panel_content());
+        other.receive_room_message(P2pRole::Guest, host.peer_addr, old_relay.clone());
+        assert_eq!(other.peer_panels[&member_id].save_name, "PrivateFarm");
+
+        let revoke = CoopHubMessage::RoomSharedPanel(PeerSharedPanel {
+            updated_at_ms: 2,
+            ..Default::default()
+        });
+        let clear_relay = owner_room.receive_room_message(P2pRole::Host, guest.peer_addr, revoke).to_other_peers.pop().unwrap();
+        assert!(owner_room.peer_panels.is_empty());
+        assert_eq!(owner_room.room_snapshot(true).len(), 1);
+        other.receive_room_message(P2pRole::Guest, host.peer_addr, clear_relay);
+        other.receive_room_message(P2pRole::Guest, host.peer_addr, old_relay);
+        assert!(other.peer_panels.is_empty());
+        other.local_sharing.special_orders = true;
+        other.leave_room_peer(P2pRole::Guest, host.peer_addr);
+        assert!(!other.room_shared_info_enabled());
+        assert!(!other.local_sharing.any_panel_content());
     }
 
     #[test]
@@ -1460,7 +1654,9 @@ mod tests {
                 save_name: "FridayFarm_999".into(),
                 transport_mode: "tailscale".into(),
                 session_mode: "multiplayer".into(),
+                max_players: Some(6),
                 target_address: "100.64.0.12".into(),
+                mod_profile_id: Some("known-profile".into()),
                 mod_profile_name: "SVE联机包".into(),
                 strict_anti_cheat: true,
                 auto_share_panel: true,
@@ -1475,6 +1671,7 @@ mod tests {
                 last_room_name: Some("星露夜话".into()),
                 note: "主力矿工".into(),
             }],
+            friend_pair_keys: HashMap::new(),
             share_settings: PeerShareSettings {
                 share_player_progress: true,
                 share_junimobox_panel: true,
@@ -1487,6 +1684,18 @@ mod tests {
         let loaded = load_coop_hub_store_from(&file);
         assert_eq!(loaded.presets.len(), 1);
         assert_eq!(loaded.presets[0].name, "周五四人星露谷");
+        assert_eq!(loaded.presets[0].max_players, Some(6));
+        assert_eq!(loaded.presets[0].mod_profile_id.as_deref(), Some("known-profile"));
+        assert!(loaded.presets[0].target_address.is_empty());
+        let mut legacy = serde_json::to_value(&store).unwrap();
+        let preset = legacy["presets"][0].as_object_mut().unwrap();
+        preset.remove("max_players");
+        preset.remove("mod_profile_id");
+        fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let legacy_on_disk = load_coop_hub_store_from(&file);
+        assert!(legacy_on_disk.presets[0].target_address.is_empty());
+        assert_eq!(legacy_on_disk.presets[0].max_players, None);
+        assert_eq!(legacy_on_disk.presets[0].mod_profile_id, None);
         assert_eq!(loaded.saved_peers.len(), 1);
         assert_eq!(loaded.saved_peers[0].nickname, "小王");
         assert!(!loaded.saved_peers[0].online); // ephemeral flag reset on load

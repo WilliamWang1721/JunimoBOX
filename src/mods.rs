@@ -1,3 +1,4 @@
+use crate::coop_sync_archive::{fingerprint_mod, ModFingerprint};
 use crate::smapi::detect_installed_smapi_version;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -844,8 +845,11 @@ fn promote_staged_mod(
     replacing: bool,
 ) -> Result<(), String> {
     if !replacing {
-        // The destination was checked immediately before promotion under the
-        // install lock (and never contains data we intend to overwrite).
+        // An install planned as new must not replace even an empty folder.
+        // Recheck after staging/history, in addition to the index under the lock.
+        if ordinary_dir(target)? {
+            return Err(format!("The Mod destination appeared during installation: {}", target.display()));
+        }
         return fs::rename(payload, target).map_err(|e| format!("安装 Mod 失败: {e}"));
     }
     let previous = stage.path().join("previous");
@@ -1129,6 +1133,99 @@ pub fn install_managed_folders(
         mods.push(prepare_managed_mod(root, &mut index, stage, &source, name, policy)?);
     }
     commit_managed_mods(mods, policy.keep_old_version, preserve_version)
+}
+
+/// An exact, authorized offer plus the install planner's observed destination.
+pub(crate) struct VerifiedCoopFolder<'a> {
+    pub source: &'a Path,
+    pub name: &'a str,
+    pub expected_source: &'a ModFingerprint,
+    /// None means the manifest ID was completely absent from the local library.
+    pub expected_previous: Option<(&'a Path, &'a ModFingerprint)>,
+}
+
+fn require_coop_fingerprint(path: &Path, expected: &ModFingerprint, context: &str) -> Result<(), String> {
+    let actual = fingerprint_mod(path).map_err(|err| format!("{context}: {err}"))?;
+    if &actual != expected {
+        return Err(format!("{context}: the Mod identity or files changed."));
+    }
+    Ok(())
+}
+
+/// Commit room packages only after private staging, explicit authorization,
+/// and a current cross-profile ownership check by the caller. Recheck identity,
+/// expected presence/absence and the finished stage under the shared install
+/// lock. Never hand a stale plan to a fresh, unconstrained destination lookup.
+pub(crate) fn install_verified_coop_folders(
+    folders: &[VerifiedCoopFolder<'_>],
+    root: &Path,
+) -> Result<Vec<String>, String> {
+    let _lock = MOD_INSTALL_LOCK.lock().map_err(|_| "Mod installation was interrupted.")?;
+    fs::create_dir_all(root).map_err(|err| format!("Could not create the Mod library: {err}"))?;
+    if !ordinary_dir(root)? {
+        return Err("The Mod library does not exist.".into());
+    }
+    let root = root.canonicalize().map_err(|err| format!("Could not resolve the Mod library: {err}"))?;
+    let mut index = index_installed_mods(&root)?;
+    let mut names = std::collections::HashMap::<_, usize>::new();
+    for entry in fs::read_dir(&root).map_err(|err| format!("Could not read the Mod library: {err}"))? {
+        let entry = entry.map_err(|err| format!("Could not read a Mod library entry: {err}"))?;
+        *names.entry(entry.file_name().to_string_lossy().to_lowercase()).or_default() += 1;
+    }
+    let mut prepared = Vec::with_capacity(folders.len());
+    let mut previous_fingerprints = std::collections::HashMap::new();
+    for request in folders {
+        if crate::coop_sync::canonical_mod_id(request.name).as_deref() != Some(request.name)
+            || request.name != request.expected_source.unique_id
+            || !ordinary_dir(request.source)?
+        {
+            return Err("The room Mod has an invalid source or destination name.".into());
+        }
+        let source = request.source.canonicalize().map_err(|err| format!("Could not resolve the room Mod: {err}"))?;
+        if root.starts_with(&source) || source.starts_with(&root) {
+            return Err("The room staging folder must be private and outside the Mod library.".into());
+        }
+        require_coop_fingerprint(&source, request.expected_source, "Unable to verify the room Mod")?;
+        let previous = match_install_destination(&mut index, &source, InstallPolicy::new(None, true))?;
+        let target = match (previous.as_ref(), request.expected_previous) {
+            (None, None) => {
+                if names.contains_key(request.name) {
+                    return Err("A local folder already uses this Mod's destination name.".into());
+                }
+                root.join(request.name)
+            }
+            (Some(found), Some((expected_path, expected_fingerprint))) => {
+                if expected_fingerprint.unique_id != request.expected_source.unique_id
+                    || !ordinary_dir(expected_path)?
+                    || expected_path.canonicalize().map_err(|err| format!("Could not resolve the existing Mod: {err}"))?
+                        != found.path.canonicalize().map_err(|err| format!("Could not resolve the target Mod: {err}"))?
+                    || !found.path.file_name().is_some_and(|name| names.get(&name.to_string_lossy().to_lowercase()) == Some(&1))
+                {
+                    return Err("The previously approved Mod destination changed.".into());
+                }
+                require_coop_fingerprint(&found.path, expected_fingerprint, "Unable to verify the previously approved Mod")?;
+                previous_fingerprints.insert(found.path.clone(), expected_fingerprint);
+                found.path.clone()
+            }
+            _ => return Err("The Mod library changed during room preparation; nothing was overwritten.".into()),
+        };
+        let stage = create_install_stage(&root)?;
+        let payload = stage.path().join("merged");
+        copy_mod_tree(&source, &payload, 0)?;
+        if previous.is_some() {
+            retain_mod_settings(&target, &payload, 0)?;
+        }
+        require_coop_fingerprint(&payload, request.expected_source, "Unable to verify the final staged Mod")?;
+        prepared.push(PreparedMod { stage, payload, target, previous });
+    }
+
+    commit_managed_mods(prepared, true, |item| {
+        // Preserve the exact label, but reserve a distinct restore point even
+        // when an existing snapshot has that label or equal transferable bytes.
+        let expected = previous_fingerprints.get(&item.path).ok_or("No verified previous Mod found.")?;
+        require_coop_fingerprint(&item.path, expected, "Unable to verify the Mod before taking its recovery snapshot")?;
+        crate::mod_versions::archive_mod_version_unique(&item.mod_key, &item.version, &item.path).map(|_| ())
+    })
 }
 
 pub fn install_folder_with_history(src_dir: &Path, mods_dir: &Path, keep_old: bool) -> Result<String, String> {
@@ -1955,6 +2052,105 @@ mod tests {
             zip.write_all(data.as_bytes()).unwrap();
         }
         zip.finish().unwrap();
+    }
+
+    fn co_op_mod_fixture(dir: &Path, id: &str, content: &str) -> ModFingerprint {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("manifest.json"), format!(r#"{{"UniqueID":"{id}","Version":"1.0"}}"#)).unwrap();
+        fs::write(dir.join("asset.txt"), content).unwrap();
+        fingerprint_mod(dir).unwrap()
+    }
+
+    #[test]
+    fn room_install_wont_replace_a_mod_that_appeared_after_a_missing_plan() {
+        let base = crate::util::unique_temp_path("junimobox-coop-verified", "");
+        let _guard = crate::util::TempPathGuard::new(base.clone());
+        let incoming = base.join("incoming");
+        let library = base.join("library");
+        let existing = library.join("User-Chosen-Folder");
+        let offer = co_op_mod_fixture(&incoming, "Example.Mod", "incoming room Mod");
+        let request = VerifiedCoopFolder {
+            source: &incoming, name: &offer.unique_id, expected_source: &offer, expected_previous: None,
+        };
+        // Another installer downloaded the expected ID under a different
+        // folder name between discovery and activation.
+        co_op_mod_fixture(&existing, "Example.Mod", "keep existing Mod");
+        let error = install_verified_coop_folders(&[request], &library).unwrap_err();
+        assert!(error.contains("changed during room preparation"), "{error}");
+        assert_eq!(fs::read_to_string(existing.join("asset.txt")).unwrap(), "keep existing Mod");
+        assert_eq!(fs::read_dir(&library).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn room_install_wont_replace_a_relocated_or_changed_existing_mod() {
+        let base = crate::util::unique_temp_path("junimobox-coop-stale", "");
+        let _guard = crate::util::TempPathGuard::new(base.clone());
+        let incoming = base.join("incoming");
+        let library = base.join("library");
+        let previous = library.join("Initially-Approved");
+        let moved = library.join("Moved");
+        let offer = co_op_mod_fixture(&incoming, "Example.Mod", "incoming room Mod");
+        let existing = co_op_mod_fixture(&previous, "Example.Mod", "approved local Mod");
+        let package = || VerifiedCoopFolder {
+            source: &incoming, name: &offer.unique_id, expected_source: &offer,
+            expected_previous: Some((&previous, &existing)),
+        };
+        fs::rename(&previous, &moved).unwrap();
+        assert!(install_verified_coop_folders(&[package()], &library).unwrap_err().contains("destination changed"));
+        fs::rename(&moved, &previous).unwrap();
+        fs::write(previous.join("asset.txt"), "new local edits").unwrap();
+        assert!(install_verified_coop_folders(&[package()], &library).unwrap_err().contains("identity or files changed"));
+        assert_eq!(fs::read_to_string(previous.join("asset.txt")).unwrap(), "new local edits");
+    }
+
+    #[test]
+    fn room_install_refuses_when_retaining_local_settings_changes_the_verified_payload() {
+        let base = crate::util::unique_temp_path("junimobox-coop-stage-mismatch", "");
+        let _guard = crate::util::TempPathGuard::new(base.clone());
+        let library = base.join("library");
+        let existing = library.join("My Mod");
+        let incoming = base.join("incoming");
+        let offer = co_op_mod_fixture(&incoming, "Example.Mod", "expected room content");
+        co_op_mod_fixture(&existing, "Example.Mod", "local content");
+        // The shared installer considers *.cfg user settings, but this path
+        // isn't excluded from the room's transferable fingerprint.
+        fs::write(existing.join("local.cfg"), "must be kept").unwrap();
+        let before = fingerprint_mod(&existing).unwrap();
+        let request = VerifiedCoopFolder {
+            source: &incoming, name: &offer.unique_id, expected_source: &offer,
+            expected_previous: Some((&existing, &before)),
+        };
+        let error = install_verified_coop_folders(&[request], &library).unwrap_err();
+        assert!(error.contains("final staged Mod"), "{error}");
+        assert_eq!(fingerprint_mod(&existing).unwrap(), before);
+        assert_eq!(fs::read_to_string(existing.join("local.cfg")).unwrap(), "must be kept");
+        assert_eq!(fs::read_dir(&library).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn room_install_enforces_batch_source_and_staged_fingerprints() {
+        let base = crate::util::unique_temp_path("junimobox-coop-hash", "");
+        let _guard = crate::util::TempPathGuard::new(base.clone());
+        let library = base.join("library");
+        let first = base.join("first");
+        let second = base.join("second");
+        let staged = base.join("staged");
+        let a = co_op_mod_fixture(&first, "Example.First", "first trusted bytes");
+        let b = co_op_mod_fixture(&second, "Example.Second", "second trusted bytes");
+        fn make<'a>(source: &'a Path, fp: &'a ModFingerprint) -> VerifiedCoopFolder<'a> {
+            VerifiedCoopFolder { source, name: &fp.unique_id, expected_source: fp, expected_previous: None }
+        }
+        copy_mod_tree(&second, &staged, 0).unwrap();
+        fs::write(staged.join("asset.txt"), "modified after staging").unwrap();
+        assert!(require_coop_fingerprint(&staged, &b, "Unable to verify the final staged Mod").is_err());
+
+        fs::write(second.join("asset.txt"), "modified before installation").unwrap();
+        let packages = [make(&first, &a), make(&second, &b)];
+        let error = install_verified_coop_folders(&packages, &library).unwrap_err();
+        assert!(error.contains("verify the room Mod"), "{error}");
+        assert_eq!(fs::read_dir(&library).unwrap().count(), 0);
+        assert_eq!(install_verified_coop_folders(&packages[..1], &library).unwrap(), ["example.first"]);
+        assert_eq!(fingerprint_mod(&library.join("example.first")).unwrap(), a);
     }
 
     #[test]

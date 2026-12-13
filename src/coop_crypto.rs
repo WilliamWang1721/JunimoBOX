@@ -670,6 +670,50 @@ impl CoopKeypair {
     }
 }
 
+/// Local pairing credential exported only after encrypted room admission.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FriendPairKey([u8; 32]);
+
+impl std::fmt::Debug for FriendPairKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FriendPairKey([redacted])")
+    }
+}
+
+impl FriendPairKey {
+    pub fn lookup(self) -> [u8; 16] {
+        hmac_sha256(&self.0, b"JunimoBox-friends-lookup-v1")[..16].try_into().expect("fixed length")
+    }
+
+    fn proof_msg(challenge: &[u8; 32]) -> Vec<u8> {
+        let mut bytes = b"JunimoBox-friends-reachability-v1".to_vec();
+        bytes.extend_from_slice(challenge);
+        bytes
+    }
+
+    pub fn proof(self, challenge: &[u8; 32]) -> [u8; 32] {
+        let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.0);
+        ring::hmac::sign(&hmac_key, &Self::proof_msg(challenge)).as_ref().try_into().expect("SHA-256")
+    }
+
+    pub fn verifies(self, challenge: &[u8; 32], proof: &[u8; 32]) -> bool {
+        let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.0);
+        ring::hmac::verify(&hmac_key, &Self::proof_msg(challenge), proof).is_ok()
+    }
+
+    fn invite_key(self) -> [u8; 32] {
+        hmac_sha256(&self.0, b"JunimoBox-friends-invite-key-v1")
+    }
+
+    pub fn seal_invite(self, nonce: &[u8; 12], proof_challenge: &[u8; 32], body: &[u8]) -> Vec<u8> {
+        chacha20_poly1305_seal(&self.invite_key(), nonce, proof_challenge, body)
+    }
+
+    pub fn open_invite(self, nonce: &[u8; 12], proof_challenge: &[u8; 32], body: &[u8]) -> Option<Vec<u8>> {
+        chacha20_poly1305_open(&self.invite_key(), nonce, proof_challenge, body)
+    }
+}
+
 #[derive(Clone)]
 pub struct CoopSessionCipher {
     tx_key: [u8; 32],
@@ -677,7 +721,9 @@ pub struct CoopSessionCipher {
     tx_counter: u64,
     rx_highest: u64,
     rx_window: u64,
+    friend_pair_key: FriendPairKey,
     pub safety_fingerprint: String,
+    pub(crate) mod_trust_code: String,
     pub verify_tag: [u8; 16],
 }
 
@@ -697,6 +743,8 @@ impl CoopSessionCipher {
         salt[32..].copy_from_slice(guest_pub);
 
         let keys = hkdf_sha256_expand_64(&shared, &salt, b"JunimoBox-Coop-v2-Keys");
+        let friend_export = hkdf_sha256_expand_64(&shared, &salt, b"JunimoBox-friends-pair-v1");
+        let friend_pair_key = FriendPairKey(friend_export[..32].try_into().expect("fixed length"));
         let mut h2g = [0u8; 32];
         let mut g2h = [0u8; 32];
         h2g.copy_from_slice(&keys[..32]);
@@ -706,6 +754,13 @@ impl CoopSessionCipher {
         let fp_hex = hex_encode(&fp_hash[..4]).to_uppercase();
         let safety_fingerprint = format!("{}-{}", &fp_hex[0..4], &fp_hex[4..8]);
 
+        // This long out-of-band code is only for trusting a peer before
+        // installing executable Mods. Keep the older short display fingerprint.
+        let install_tag = hmac_sha256(&shared, b"JunimoBox-Coop-AutoMods-v1-Trust");
+        let install_hex = hex_encode(&install_tag[..16]).to_uppercase();
+        let mod_trust_code = install_hex.as_bytes().chunks_exact(8)
+            .map(|group| std::str::from_utf8(group).expect("ASCII hex"))
+            .collect::<Vec<_>>().join("-");
         let tag_full = hmac_sha256(&shared, b"JunimoBox-Coop-v2-Verify");
         let mut verify_tag = [0u8; 16];
         verify_tag.copy_from_slice(&tag_full[..16]);
@@ -717,9 +772,15 @@ impl CoopSessionCipher {
             tx_counter: 1,
             rx_highest: 0,
             rx_window: 0,
+            friend_pair_key,
             safety_fingerprint,
+            mod_trust_code,
             verify_tag,
         })
+    }
+
+    pub fn friend_pair_key(&self) -> FriendPairKey {
+        self.friend_pair_key
     }
 
     pub fn seal_packet(&mut self, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
@@ -885,6 +946,8 @@ mod tests {
         let mut host_c = CoopSessionCipher::derive(&host_kp, &guest_kp.public, true).unwrap();
         let mut guest_c = CoopSessionCipher::derive(&guest_kp, &host_kp.public, false).unwrap();
         assert_eq!(host_c.safety_fingerprint, guest_c.safety_fingerprint);
+        assert_eq!(host_c.mod_trust_code, guest_c.mod_trust_code);
+        assert_eq!(host_c.mod_trust_code.replace('-', "").len(), 32);
         assert_eq!(host_c.verify_tag, guest_c.verify_tag);
 
         let frame = host_c.seal_packet(b"JBDT", b"stardew-udp-payload");

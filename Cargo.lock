@@ -1507,9 +1507,11 @@ dependencies = [
 name = "junimobox"
 version = "4.3.5-nightly.20261213"
 dependencies = [
+ "arboard",
  "base64",
  "eframe",
  "egui",
+ "icu_normalizer",
  "image",
  "json5",
  "libc",

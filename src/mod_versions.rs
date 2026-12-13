@@ -66,6 +66,8 @@ fn copy_dir_recursive_depth(src: &Path, dst: &Path, depth: usize) -> Result<u64,
             total += copy_dir_recursive_depth(&sp, &dp, depth + 1)?;
         } else if ft.is_file() {
             total += fs::copy(&sp, &dp).map_err(|e| format!("复制文件失败: {e}"))?;
+        } else {
+            return Err(format!("Unsupported file in the Mod recovery snapshot: {}", sp.display()));
         }
     }
     Ok(total)
@@ -158,6 +160,56 @@ pub fn archive_mod_version(
     archive_at(&mod_vault_root(mod_key), mod_key, version, active_mod_dir)
 }
 
+/// Co-op alignment can replace different payloads bearing the same version
+/// label. Its recovery snapshots never reuse the ordinary per-version slot.
+pub(crate) fn archive_mod_version_unique(
+    mod_key: &str,
+    version: &str,
+    active_mod_dir: &Path,
+) -> Result<StoredModVersion, String> {
+    archive_unique_at(&mod_vault_root(mod_key), mod_key, version, active_mod_dir)
+}
+
+fn archive_unique_at(
+    root: &Path,
+    mod_key: &str,
+    version: &str,
+    active_mod_dir: &Path,
+) -> Result<StoredModVersion, String> {
+    let (stage, mut meta) = stage_archive(root, mod_key, version, active_mod_dir)?;
+    let mut slot = reserve_coop_snapshot(root)?;
+    meta.vault_dir = slot.path().join("snapshot");
+    fs::rename(stage.path(), &meta.vault_dir)
+        .map_err(|err| format!("Could not publish the Mod recovery snapshot: {err}"))?;
+    slot.disarm();
+    Ok(meta)
+}
+
+fn reserve_coop_snapshot(root: &Path) -> Result<crate::util::TempPathGuard, String> {
+    // Reserve the snapshot directory exclusively rather than perform a
+    // check-then-replace. Keep incomplete snapshots out of the version list:
+    // it only sees a slot after the staged payload and metadata move in.
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    loop {
+        let candidate = root.join(format!(
+            "coop-{secs}-{}-{}", std::process::id(), crate::util::next_unique_seq()
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(crate::util::TempPathGuard::new(candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("Could not reserve a Mod recovery snapshot: {err}")),
+        }
+    }
+}
+
+fn coop_snapshot_parent(snapshot: &Path) -> Option<&Path> {
+    let parent = snapshot.parent()?;
+    (snapshot.file_name()? == "snapshot"
+        && parent.file_name()?.to_string_lossy().starts_with("coop-"))
+        .then_some(parent)
+}
+
 fn archive_at(
     root: &Path,
     mod_key: &str,
@@ -202,13 +254,19 @@ fn stage_archive(
 }
 
 pub fn list_stored_versions(mod_key: &str) -> Vec<StoredModVersion> {
-    let root = mod_vault_root(mod_key);
-    let Ok(rd) = fs::read_dir(&root) else {
+    list_stored_at(&mod_vault_root(mod_key), mod_key)
+}
+
+fn list_stored_at(root: &Path, mod_key: &str) -> Vec<StoredModVersion> {
+    let Ok(rd) = fs::read_dir(root) else {
         return Vec::new();
     };
     let mut list = Vec::new();
     for entry in rd.flatten() {
-        let slot = entry.path();
+        let mut slot = entry.path();
+        if entry.file_name().to_string_lossy().starts_with("coop-") && slot.join("snapshot").is_dir() {
+            slot = slot.join("snapshot");
+        }
         // The vault must not offer unpublished snapshots or crash-recovery directories.
         if entry.file_name().to_string_lossy().starts_with(".junimobox-version-stage-")
             || !slot.is_dir() || !slot.join("payload").is_dir() {
@@ -235,6 +293,8 @@ pub fn list_stored_versions(mod_key: &str) -> Vec<StoredModVersion> {
             std::cmp::Ordering::Less
         } else {
             b.version.cmp(&a.version)
+                .then_with(|| b.archived_at.cmp(&a.archived_at))
+                .then_with(|| b.vault_dir.cmp(&a.vault_dir))
         }
     });
     list
@@ -307,12 +367,23 @@ fn switch_at_with(
         None
     };
 
-    // Do not touch the vault until activation has succeeded. Keep the exact
-    // original active directory until the vault commit also succeeds.
+    // Restoring a snapshot from a room must not overwrite a normal or other
+    // room restore point when archiving the currently active (same-label) Mod.
+    let mut unique_slot = if archive.is_some() && coop_snapshot_parent(&target.vault_dir).is_some() {
+        Some(reserve_coop_snapshot(root)?)
+    } else {
+        None
+    };
+    // Do not publish a vault copy until activation has succeeded. Keep the
+    // exact original active directory until the vault commit also succeeds.
     let activation = begin_replace(stage.path(), current_active_dir, &dst_dir, rename)?;
     if let Some((archive_stage, meta)) = archive {
-        match begin_replace(archive_stage.path(), &meta.vault_dir, &meta.vault_dir, rename) {
-            Ok(snapshot) => snapshot.commit(),
+        let slot = unique_slot.as_ref().map(|guard| guard.path().join("snapshot")).unwrap_or(meta.vault_dir);
+        match begin_replace(archive_stage.path(), &slot, &slot, rename) {
+            Ok(snapshot) => {
+                snapshot.commit();
+                if let Some(slot) = &mut unique_slot { slot.disarm(); }
+            }
             Err(e) => {
                 activation.rollback().map_err(|r| format!("归档当前版本失败: {e}; {r}"))?;
                 return Err(format!("归档当前版本失败，已恢复原目录: {e}"));
@@ -326,6 +397,9 @@ fn switch_at_with(
 pub fn delete_stored_version(target: &StoredModVersion) -> Result<(), String> {
     if target.vault_dir.is_dir() {
         fs::remove_dir_all(&target.vault_dir).map_err(|e| format!("删除存档版本失败: {e}"))?;
+        if let Some(parent) = coop_snapshot_parent(&target.vault_dir) {
+            let _ = fs::remove_dir(parent);
+        }
     }
     Ok(())
 }
@@ -349,6 +423,36 @@ mod review_tests {
         switch_at(&archive, "example", "1.0", &active, &stored, &lib).unwrap();
         assert_eq!(fs::read_to_string(active.join("config.json")).unwrap(), "old config");
         assert_eq!(fs::read_to_string(stored.vault_dir.join("payload/config.json")).unwrap(), "current config");
+    }
+
+    #[test]
+    fn same_version_coop_snapshots_never_replace_an_older_restore_point() {
+        let base = crate::util::unique_temp_path("junimobox-coop-vault", "");
+        let _guard = crate::util::TempPathGuard::new(base.clone());
+        let vault = base.join("vault");
+        let library = base.join("library");
+        let active = library.join("Example");
+        fs::create_dir_all(&active).unwrap();
+        fs::write(active.join("content.json"), "original history").unwrap();
+        let ordinary = archive_at(&vault, "example", "1.0", &active).unwrap();
+        fs::write(active.join("content.json"), "first replaced copy").unwrap();
+        let first = archive_unique_at(&vault, "example", "1.0", &active).unwrap();
+        fs::write(active.join("content.json"), "second replaced copy").unwrap();
+        let second = archive_unique_at(&vault, "example", "1.0", &active).unwrap();
+
+        let stored = list_stored_at(&vault, "example");
+        assert_eq!(stored.len(), 3);
+        assert!(stored.iter().all(|entry| entry.version == "1.0" && entry.dir_name == "Example"));
+        for (entry, payload) in [(&ordinary, "original history"), (&first, "first replaced copy"), (&second, "second replaced copy")] {
+            assert_eq!(fs::read_to_string(entry.vault_dir.join("payload/content.json")).unwrap(), payload);
+            assert!(stored.iter().any(|found| found.vault_dir == entry.vault_dir));
+        }
+        fs::write(active.join("content.json"), "new room copy").unwrap();
+        switch_at(&vault, "example", "1.0", &active, &second, &library).unwrap();
+        assert_eq!(fs::read_to_string(active.join("content.json")).unwrap(), "second replaced copy");
+        assert_eq!(fs::read_to_string(ordinary.vault_dir.join("payload/content.json")).unwrap(), "original history");
+        assert_eq!(fs::read_to_string(second.vault_dir.join("payload/content.json")).unwrap(), "second replaced copy");
+        assert_eq!(list_stored_at(&vault, "example").len(), 4);
     }
 
     fn failed_swap(current_version: &str, archived_version: &str, fail_at_archive: bool) {

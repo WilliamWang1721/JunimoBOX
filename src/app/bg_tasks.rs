@@ -721,24 +721,7 @@ impl JunimoApp {
             }
         }
 
-        if self.view == ActiveView::P2p || self.p2p_handle.is_some() {
-            let peer_name = self.coop_display_name.clone();
-            let room_active = self.p2p_handle.is_some();
-            let room_name = self.coop_room_name.clone();
-            let service = self.coop_invites();
-            service.update_local_status(peer_name, room_active, room_name, String::new());
-            for inv_ev in service.poll() {
-                if let crate::p2p::CoopInviteEvent::InviteReceived { packet: ref pkt, .. } = inv_ev {
-                    self.set_status(
-                        format!("收到来自 {}（{}）的联机请求（{}），请前往「联机」查看", pkt.from_peer_name, pkt.from_endpoint, pkt.room_name),
-                        false,
-                    );
-                }
-                self.coop_hub.apply_invite_event(inv_ev);
-            }
-        } else {
-            self.coop_invite_service = None;
-        }
+        self.poll_saved_coop_invites(ctx);
         if self.p2p_handle.is_some() {
             let events: Vec<P2pEvent> = self
                 .p2p_handle
@@ -751,6 +734,7 @@ impl JunimoApp {
             for ev in events {
                 match ev {
                     P2pEvent::EndpointReady { bind_addr, share_code, nat_type, .. } => {
+                        self.coop_retry_endpoint_ready();
                         if copy_fresh_host_room_code(self.p2p_role, &self.p2p_my_code, &share_code) {
                             ctx.copy_text(share_code.clone());
                             self.set_status(i18n::localize_str("房间码已复制。"), false);
@@ -765,9 +749,13 @@ impl JunimoApp {
                         }.into_owned();
                     }
                     P2pEvent::Status(s) => self.p2p_status = s,
+                    P2pEvent::FriendPaired { peer, display_name, transport, key } => {
+                        self.remember_admitted_coop_friend(peer, &display_name, transport, key);
+                    }
                     P2pEvent::PeerUpdated(snap) => {
                         let snap = *snap;
                         let addr = snap.peer_addr;
+                        self.coop_retry_peer_updated(&snap);
                         if let Some(role) = self.p2p_role {
                             if self.coop_hub.admit_room_peer(role, &snap) {
                                 if role == P2pRole::Host {
@@ -792,7 +780,15 @@ impl JunimoApp {
                             self.coop_selected_peer = Some(addr);
                         }
                     }
-                    P2pEvent::PeerDisconnected { peer, reason } => {
+                    ref ended @ (P2pEvent::PeerDisconnected { peer, ref reason }
+                        | P2pEvent::PeerTimedOut { peer, ref reason }) => {
+                        let silent = if matches!(ended, P2pEvent::PeerTimedOut { .. }) {
+                            self.coop_retry_peer_timeout(peer)
+                        } else {
+                            self.coop_retry_peer_departed(peer);
+                            false
+                        };
+                        self.co_op_auto_peer_gone(peer);
                         if let Some(role) = self.p2p_role {
                             if let Some(msg) = self.coop_hub.leave_room_peer(role, peer) {
                                 hub_sends.extend(self.coop_hub.room_peers().map(|addr| (addr, msg.clone())));
@@ -811,9 +807,12 @@ impl JunimoApp {
                         if self.p2p_incoming_sync_req.as_ref().is_some_and(|(addr, _)| *addr == peer) {
                             self.p2p_incoming_sync_req = None;
                         }
-                        self.p2p_status = format!("成员 {peer} 已断开：{reason}");
+                        if !silent {
+                            self.p2p_status = format!("成员 {peer} 已断开：{reason}");
+                        }
                     }
-                    P2pEvent::Connected { local_join_hint, .. } => {
+                    P2pEvent::Connected { peer, local_join_hint, .. } => {
+                        self.coop_retry_connected(peer);
                         play_sfx(Sfx::CoopConnect);
                         self.p2p_status = i18n::localize_str("联机已连接。").into_owned();
                         self.p2p_connected_hint = Some(local_join_hint);
@@ -828,6 +827,15 @@ impl JunimoApp {
                         if self.coop_selected_peer == Some(peer) {
                             self.peer_mods = Some(mods);
                         }
+                    }
+                    P2pEvent::AutoModOffers { peer, offers } => self.co_op_auto_offers(peer, offers),
+                    P2pEvent::AutoModRequested { peer, offer } => self.co_op_auto_requested(peer, offer),
+                    P2pEvent::AutoModReceived { peer, offer, zip_bytes } => self.co_op_auto_received(peer, offer, zip_bytes),
+                    P2pEvent::AutoModFailed { peer, offer } => self.co_op_auto_failed(peer, &offer),
+                    P2pEvent::AutoModProgress { peer, percent } => self.co_op_auto_progress(peer, percent),
+                    P2pEvent::AutoModDelivered { .. } => {}
+                    P2pEvent::AutoModOfferPreparationFailed(_) => {
+                        self.set_status(i18n::localize_str("此房间无法自动对齐模组，仍可正常加入。"), true);
                     }
                     P2pEvent::SyncRequestedByPeer { peer, unique_ids } => {
                         self.p2p_incoming_sync_req = Some((peer, unique_ids));
@@ -871,15 +879,16 @@ impl JunimoApp {
                         }
                     }
                     P2pEvent::Failed(err) => {
-                        self.p2p_status = format!("✕ {err}");
+                        if !self.coop_retry_worker_failed() {
+                            self.p2p_status = format!("✕ {err}");
+                        }
                         self.p2p_connected_hint = None;
                         failed = true;
+                        break;
                     }
                 }
             }
-            if failed {
-                self.clear_coop_room();
-            } else {
+            if !failed {
                 if let Some(handle) = &self.p2p_handle {
                     for (peer, msg) in hub_sends {
                         if self.coop_hub.has_room_peer(peer) {
@@ -893,33 +902,16 @@ impl JunimoApp {
             }
         }
 
+        self.poll_coop_auto_mods();
+        self.tick_coop_recovery(ctx);
+
         // Unified Single-Channel Companion Gateway: state telemetry, push receiver, GMCM, screenshots & live commands
         self.companion.poll_if_due(self.smapi_proc.is_some());
-        if self.p2p_handle.is_some() && self.coop_hub.room_ready() {
-            let cur_seq = self
-                .companion
-                .live_state
-                .as_ref()
-                .map(|r| r.snapshot_seq)
-                .unwrap_or(1);
-            let due = self.coop_last_panel_broadcast.elapsed() >= Duration::from_secs(5)
-                && (cur_seq != self.coop_last_broadcast_seq || self.coop_last_broadcast_seq == 0);
-            if due {
-                self.coop_last_panel_broadcast = Instant::now();
-                self.coop_last_broadcast_seq = cur_seq;
-                if self.coop_hub.store.share_settings.share_player_progress
-                    || self.coop_hub.store.share_settings.share_junimobox_panel
-                {
-                    let panel = self.build_local_coop_panel();
-                    self.send_coop_update(crate::coop_hub::CoopHubMessage::PeerPanelUpdate(panel));
-                }
-                if self.coop_hub.store.share_settings.share_mod_integrity {
-                    self.refresh_local_coop_integrity();
-                    if let Some(report) = self.local_coop_integrity.clone() {
-                        self.send_coop_update(crate::coop_hub::CoopHubMessage::IntegrityReport(report));
-                    }
-                }
-            }
+        if self.p2p_handle.is_some() && self.coop_hub.room_ready()
+            && self.coop_last_panel_broadcast.elapsed() >= Duration::from_secs(5)
+        {
+            self.coop_last_panel_broadcast = Instant::now();
+            self.publish_local_coop_sharing();
         }
         self.companion_watchdog();
 

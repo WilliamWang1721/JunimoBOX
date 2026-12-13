@@ -5,14 +5,13 @@
 //! - Sub-tab 4: 固定联机档案与在线请求 (saved co-op presets, online peers, direct invite signaling)
 
 use crate::coop_hub::{
-    make_unique_id, now_ms, CoopHubMessage, CoopHubRuntime, CoopInviteRequest, FarmTaskBoard,
-    InviteStatus, ModRiskLevel, PeerIntegrityReport, PeerSharedPanel, SavedCoopPeer,
-    SavedCoopPreset, TaskCategory,
+    now_ms, CoopHubMessage, CoopHubRuntime, CoopInviteRequest, FarmTaskBoard,
+    InviteStatus, ModRiskLevel, PeerIntegrityReport, PeerSharedPanel, TaskCategory,
 };
 use crate::i18n;
 use crate::theme::{
-    format_gold_compact, pixel_badge, pixel_bold_label, pixel_button, pixel_checkbox,
-    pixel_chip_button, pixel_progress_bar, stardew_card, stardew_panel, toggle_switch,
+    format_gold_compact, pixel_badge, pixel_bold_label, pixel_checkbox,
+    pixel_chip_button, pixel_progress_bar, stardew_card, stardew_panel,
     PixelBtnStyle, BERRY_SOFT, BERRY_WARN, GOLD_COIN, HONEY_SOFT, INK_MUTED, INK_PRIMARY,
     JUNIMO_GREEN, JUNIMO_LO, JUNIMO_SOFT, PARCHMENT_CARD, PARCHMENT_DIM, PARCHMENT_INPUT,
     WOOD_MID, WOOD_OUTLINE,
@@ -64,14 +63,8 @@ pub struct CoopHubPanelState {
     // Saved preset editor
     pub show_preset_editor: bool,
     pub preset_name: String,
-    pub preset_room_name: String,
-    pub preset_save_name: String,
-    pub preset_transport: String,
-    pub preset_session_mode: String,
-    pub preset_target_addr: String,
-    pub preset_mod_profile: String,
-    pub preset_strict_anti_cheat: bool,
-    pub preset_auto_share_panel: bool,
+    pub selected_preset_id: Option<String>,
+    pub preset_delete_pending: bool,
 
     // Online peers & direct invite form
     pub new_peer_nickname: String,
@@ -94,14 +87,8 @@ impl Default for CoopHubPanelState {
             shopping_quick_input: String::new(),
             show_preset_editor: false,
             preset_name: String::new(),
-            preset_room_name: String::new(),
-            preset_save_name: String::new(),
-            preset_transport: "tailscale".into(),
-            preset_session_mode: "multiplayer".into(),
-            preset_target_addr: String::new(),
-            preset_mod_profile: String::new(),
-            preset_strict_anti_cheat: false,
-            preset_auto_share_panel: false,
+            selected_preset_id: None,
+            preset_delete_pending: false,
             new_peer_nickname: String::new(),
             new_peer_endpoint: String::new(),
             new_peer_note: String::new(),
@@ -120,6 +107,9 @@ impl CoopHubPanelState {
         self.hide_done_tasks = false;
         self.selected_peer_id = None;
         self.shopping_quick_input.clear();
+        self.show_preset_editor = false;
+        self.preset_name.clear();
+        self.preset_delete_pending = false;
     }
 
     pub fn is_members_tab(&self) -> bool {
@@ -132,7 +122,6 @@ pub struct CoopHubRenderCtx<'a> {
     pub local_peer_id: &'a str,
     pub local_peer_name: &'a str,
     pub current_room_name: &'a str,
-    pub current_save_name: &'a str,
     pub current_transport_mode: &'a str,
     pub current_join_token: &'a str,
     pub local_mod_pack_hash: &'a str,
@@ -146,18 +135,14 @@ pub struct CoopHubRenderCtx<'a> {
 #[derive(Debug, Clone)]
 pub enum CoopHubUiAction {
     BroadcastMessage(CoopHubMessage),
-    SendInvite {
-        target_endpoint: String,
-        request: CoopInviteRequest,
-    },
+    InviteSavedPeer(String),
+    RemoveSavedPeer(String),
     AcceptInvite(CoopInviteRequest),
     DeclineInvite(String),
-    LaunchPreset(SavedCoopPreset),
-    PingLanPeers,
-    PingPeerEndpoint(String),
     SaveStore,
     RefreshLocalAudit,
-    BroadcastLocalPanelNow,
+    PersonalSharingChanged,
+    AuditSharingChanged(bool),
 }
 
 /// Renders the Co-op Hub 2.0 panel and returns any actions for `JunimoApp` to dispatch.
@@ -211,8 +196,8 @@ pub fn render_coop_hub_panel(
     actions
 }
 
-/// Keep optional local presets and invitations on the same page before
-/// connecting, without rendering a second workspace or a dormant task board.
+/// Preserve optional friend invitations on the Guest page. Saved host room
+/// templates live in Co-op Preferences instead.
 pub fn render_coop_setup(
     ui: &mut Ui,
     state: &mut CoopHubPanelState,
@@ -223,10 +208,10 @@ pub fn render_coop_setup(
     if runtime.pending_incoming_count() > 0 {
         render_pending_invites_banner(ui, runtime, &mut actions);
     }
-    egui::CollapsingHeader::new(i18n::localize_str("固定联机档案与在线请求").as_ref())
+    egui::CollapsingHeader::new(i18n::localize_str("好友与联机请求").as_ref())
         .id_salt("coop_optional_setup")
         .show_unindented(ui, |ui| {
-            render_presets_and_invites_tab(ui, state, runtime, ctx, &mut actions);
+            render_invites(ui, state, runtime, ctx, &mut actions);
         });
     actions
 }
@@ -539,42 +524,42 @@ fn render_shared_panel_tab(
     ctx: &CoopHubRenderCtx<'_>,
     actions: &mut Vec<CoopHubUiAction>,
 ) {
-    // Privacy / sharing toggles
-    stardew_panel(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            pixel_bold_label(ui, "面板共享开关（实时经加密隧道同步）", 15.0, INK_PRIMARY);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if pixel_chip_button(ui, "立即广播我的面板", PixelBtnStyle::Green).clicked() {
-                    actions.push(CoopHubUiAction::BroadcastLocalPanelNow);
-                }
-            });
+    if runtime.room_shared_info_enabled() {
+        render_personal_sharing(ui, state, runtime, ctx, actions);
+        ui.add_space(6.0);
+    } else {
+        stardew_panel(ui, |ui| {
+            ui.weak(i18n::localize_str("此房间未启用个人信息分享。").as_ref());
         });
         ui.add_space(6.0);
-        let mut store_changed = false;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.0;
-            store_changed |= labeled_toggle(
-                ui,
-                "共享玩家进度",
-                &mut runtime.store.share_settings.share_player_progress,
-            );
-            store_changed |= labeled_toggle(
-                ui,
-                "共享 JunimoBOX 情报面板",
-                &mut runtime.store.share_settings.share_junimobox_panel,
-            );
-            store_changed |= labeled_toggle(
-                ui,
-                "共享 Mod 防作弊审计",
-                &mut runtime.store.share_settings.share_mod_integrity,
-            );
-        });
-        if store_changed {
-            actions.push(CoopHubUiAction::SaveStore);
-            actions.push(CoopHubUiAction::BroadcastLocalPanelNow);
+    }
+
+    render_room_shopping(ui, state, runtime, ctx, actions);
+}
+
+fn render_personal_sharing(
+    ui: &mut Ui,
+    state: &mut CoopHubPanelState,
+    runtime: &mut CoopHubRuntime,
+    ctx: &CoopHubRenderCtx<'_>,
+    actions: &mut Vec<CoopHubUiAction>,
+) {
+    stardew_panel(ui, |ui| {
+        pixel_bold_label(ui, "我想分享的信息", 15.0, INK_PRIMARY);
+        ui.weak(i18n::localize_str("只分享当前联机游戏，离开房间后重置。").as_ref());
+        let progress = ui.checkbox(
+            &mut runtime.local_sharing.player_progress,
+            i18n::localize_str("农场、游戏日期与玩家进度").as_ref(),
+        );
+        let orders = ui.checkbox(
+            &mut runtime.local_sharing.special_orders,
+            i18n::localize_str("进行中的特别任务").as_ref(),
+        );
+        ui.weak(i18n::localize_str("玩家进度包含角色名、位置、金钱、体力、工具和收集进度。").as_ref());
+        if progress.changed() || orders.changed() {
+            actions.push(CoopHubUiAction::PersonalSharingChanged);
         }
     });
-
     ui.add_space(6.0);
 
     // Collect local + remote panels
@@ -701,19 +686,15 @@ fn render_shared_panel_tab(
                             ui.label(
                                 RichText::new(if crate::i18n::active_lang().is_chinese() {
                                     format!(
-                                        "背包晶球：{} · 进行中任务：{} · 钓鱼：{} · 出货：{}",
+                                        "背包晶球：{} · 钓鱼：{}",
                                         prog.geodes_in_bag,
-                                        prog.active_orders_count,
-                                        prog.fish_caught_count,
-                                        prog.shipped_count
+                                        prog.fish_caught_count
                                     )
                                 } else {
                                     format!(
-                                        "Geodes: {} · Orders: {} · Fish: {} · Shipped: {}",
+                                        "Geodes: {} · Fish: {}",
                                         prog.geodes_in_bag,
-                                        prog.active_orders_count,
-                                        prog.fish_caught_count,
-                                        prog.shipped_count
+                                        prog.fish_caught_count
                                     )
                                 })
                                 .size(12.5)
@@ -722,13 +703,13 @@ fn render_shared_panel_tab(
                             ui.label(
                                 RichText::new(if crate::i18n::active_lang().is_chinese() {
                                     format!(
-                                        "献祭：{}/{} · 完美度：{:.1}%",
-                                        prog.bundles_done, prog.bundles_total, prog.perfection_pct
+                                        "献祭：{}/{}",
+                                        prog.bundles_done, prog.bundles_total
                                     )
                                 } else {
                                     format!(
-                                        "Bundles: {}/{} · Perfection: {:.1}%",
-                                        prog.bundles_done, prog.bundles_total, prog.perfection_pct
+                                        "Bundles: {}/{}",
+                                        prog.bundles_done, prog.bundles_total
                                     )
                                 })
                                 .size(12.5)
@@ -745,13 +726,13 @@ fn render_shared_panel_tab(
                                 ratio,
                                 &if crate::i18n::active_lang().is_chinese() {
                                     format!(
-                                        "社区中心献祭 {}/{} · 完美度 {:.1}%",
-                                        prog.bundles_done, prog.bundles_total, prog.perfection_pct
+                                        "社区中心献祭 {}/{}",
+                                        prog.bundles_done, prog.bundles_total
                                     )
                                 } else {
                                     format!(
-                                        "Community Center {}/{} · Perfection {:.1}%",
-                                        prog.bundles_done, prog.bundles_total, prog.perfection_pct
+                                        "Community Center {}/{}",
+                                        prog.bundles_done, prog.bundles_total
                                     )
                                 },
                                 JUNIMO_GREEN,
@@ -773,7 +754,7 @@ fn render_shared_panel_tab(
         .and_then(|id| all_panels.iter().find(|p| p.peer_id == id))
         .or_else(|| all_panels.first());
 
-    if let Some(selected) = inspected_panel {
+    if let Some((selected, pdata)) = inspected_panel.and_then(|p| p.panel.as_ref().map(|data| (p, data))) {
         stardew_panel(ui, |ui| {
             pixel_bold_label(
                 ui,
@@ -783,43 +764,25 @@ fn render_shared_panel_tab(
             );
             ui.add_space(6.0);
 
-            if let Some(ref pdata) = selected.panel {
-                if let Some(ref geode) = pdata.next_rare_geode_hint {
-                    stardew_card(ui, HONEY_SOFT, GOLD_COIN, |ui| {
-                        ui.label(
-                            RichText::new(if crate::i18n::active_lang().is_chinese() { format!("晶球预测亮点：{geode}") } else { format!("Geode Highlight: {geode}") })
-                                .size(13.5)
-                                .strong()
-                                .color(INK_PRIMARY),
-                        );
-                    });
-                    ui.add_space(4.0);
-                }
-
-                render_info_list_card(ui, "旅行货车 / 猪车亮点", &pdata.upcoming_cart_highlights);
-                render_info_list_card(ui, "即将发生的夜间事件", &pdata.upcoming_night_events);
-                render_info_list_card(ui, "当前时段可钓高价值/献祭鱼", &pdata.fish_right_now_highlights);
-                render_info_list_card(ui, "作物紧急提醒", &pdata.crop_urgent_warnings);
-                render_info_list_card(ui, "进行中的特别任务", &pdata.active_special_orders);
-            } else {
-                ui.label(
-                    RichText::new(crate::i18n::localize_str("该玩家暂未共享 JunimoBOX 情报面板详情。").as_ref())
-                        .size(13.0)
-                        .color(INK_MUTED),
-                );
-            }
+            render_info_list_card(ui, "进行中的特别任务", &pdata.active_special_orders);
         });
-        ui.add_space(6.0);
     }
+}
 
-    // Room-wide synced shopping checklist
+fn render_room_shopping(
+    ui: &mut Ui,
+    state: &mut CoopHubPanelState,
+    runtime: &mut CoopHubRuntime,
+    ctx: &CoopHubRenderCtx<'_>,
+    actions: &mut Vec<CoopHubUiAction>,
+) {
     stardew_panel(ui, |ui| {
         pixel_bold_label(ui, "房间共享采购清单（勾选实时同步）", 15.0, INK_PRIMARY);
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.add(
                 TextEdit::singleline(&mut state.shopping_quick_input)
-                    .desired_width(240.0)
+                    .desired_width(ui.available_width().min(240.0))
                     .hint_text(i18n::localize_str("添加要采购的种子/材料（如：80个蓝莓种子）").as_ref()),
             );
             if pixel_chip_button(ui, "+ 加入共享清单", PixelBtnStyle::Green).clicked()
@@ -902,18 +865,6 @@ fn render_info_list_card(ui: &mut Ui, heading: &str, items: &[String]) {
     ui.add_space(4.0);
 }
 
-fn labeled_toggle(ui: &mut Ui, label: &str, value: &mut bool) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        if toggle_switch(ui, *value).clicked() {
-            *value = !*value;
-            changed = true;
-        }
-        ui.label(RichText::new(label).size(13.0).color(INK_PRIMARY));
-    });
-    changed
-}
-
 // ============================================================================
 // Tab 3: 上帝模式与防作弊审计
 // ============================================================================
@@ -928,6 +879,11 @@ pub fn render_room_member_audit(
     egui::CollapsingHeader::new(i18n::localize_str("进阶审计").as_ref())
         .id_salt("coop_member_audit")
         .show_unindented(ui, |ui| {
+            let mut share = runtime.local_sharing.integrity;
+            if ui.checkbox(&mut share, i18n::localize_str("分享我的模组审计").as_ref()).changed() {
+                actions.push(CoopHubUiAction::AuditSharingChanged(share));
+            }
+            ui.weak(i18n::localize_str("只影响本房间，与个人信息面板无关。").as_ref());
             render_anti_cheat_tab(ui, runtime, local_integrity, local_peer_id, &mut actions);
         });
     actions
@@ -976,7 +932,8 @@ fn render_anti_cheat_tab(
             pixel_badge(ui, &if crate::i18n::active_lang().is_chinese() { format!("辅助 {assist_cnt}") } else { format!("Assist {assist_cnt}") }, HONEY_SOFT, INK_PRIMARY);
             pixel_badge(ui, &if crate::i18n::active_lang().is_chinese() { format!("上帝/作弊 {cheat_cnt}") } else { format!("God/Cheat {cheat_cnt}") }, BERRY_SOFT, BERRY_WARN);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if pixel_chip_button(ui, "重新扫描并广播审计", PixelBtnStyle::Gold).clicked() {
+                let label = if runtime.local_sharing.integrity { "重新扫描并广播审计" } else { "重新扫描本机审计" };
+                if pixel_chip_button(ui, label, PixelBtnStyle::Gold).clicked() {
                     actions.push(CoopHubUiAction::RefreshLocalAudit);
                 }
             });
@@ -994,7 +951,7 @@ fn render_anti_cheat_tab(
     if reports.is_empty() {
         stardew_card(ui, PARCHMENT_CARD, WOOD_OUTLINE, |ui| {
             ui.label(
-                RichText::new(crate::i18n::localize_str("暂无审计报告。点击右上角「重新扫描并广播审计」即可生成本机报告并与联机队友交换。").as_ref())
+                RichText::new(crate::i18n::localize_str("暂无审计报告。你可以先扫描本机，再决定是否分享。").as_ref())
                     .size(13.0)
                     .color(INK_MUTED),
             );
@@ -1108,335 +1065,19 @@ fn render_anti_cheat_tab(
 }
 
 // ============================================================================
-// Tab 4: 固定联机档案与在线请求
+// Optional friend invitations
 // ============================================================================
 
-fn render_presets_and_invites_tab(
+fn render_invites(
     ui: &mut Ui,
     state: &mut CoopHubPanelState,
     runtime: &mut CoopHubRuntime,
     ctx: &CoopHubRenderCtx<'_>,
     actions: &mut Vec<CoopHubUiAction>,
 ) {
-    // Section A: Saved Co-op Presets
+    // Saved teammates and direct re-invites.
     stardew_panel(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            pixel_bold_label(ui, "固定联机档案（一键复现房间/存档/Mod方案/默认分工）", 15.0, INK_PRIMARY);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let btn_text = if state.show_preset_editor {
-                    "收起新建表单"
-                } else {
-                    "+ 新建固定联机档案"
-                };
-                if pixel_chip_button(ui, btn_text, PixelBtnStyle::Gold).clicked() {
-                    state.show_preset_editor = !state.show_preset_editor;
-                    if state.show_preset_editor && state.preset_room_name.is_empty() {
-                        state.preset_room_name = ctx.current_room_name.to_string();
-                        state.preset_save_name = ctx.current_save_name.to_string();
-                        if !ctx.current_transport_mode.is_empty() {
-                            state.preset_transport = ctx.current_transport_mode.to_string();
-                        }
-                    }
-                }
-            });
-        });
-
-        if state.show_preset_editor {
-            ui.add_space(6.0);
-            stardew_card(ui, PARCHMENT_INPUT, WOOD_MID, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        TextEdit::singleline(&mut state.preset_name)
-                            .desired_width(150.0)
-                            .hint_text(i18n::localize_str("档案名称（如：周末四人车）").as_ref()),
-                    );
-                    ui.add(
-                        TextEdit::singleline(&mut state.preset_room_name)
-                            .desired_width(140.0)
-                            .hint_text(i18n::localize_str("房间名").as_ref()),
-                    );
-                    ui.add(
-                        TextEdit::singleline(&mut state.preset_save_name)
-                            .desired_width(140.0)
-                            .hint_text(i18n::localize_str("绑定存档名").as_ref()),
-                    );
-                    ui.add(
-                        TextEdit::singleline(&mut state.preset_mod_profile)
-                            .desired_width(130.0)
-                            .hint_text(i18n::localize_str("Mod 方案名").as_ref()),
-                    );
-                });
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ComboBox::from_id_salt("coop_preset_transport")
-                        .selected_text(transport_label(&state.preset_transport))
-                        .width(120.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut state.preset_transport, "lan".into(), i18n::localize_str("局域网直连").as_ref());
-                            ui.selectable_value(&mut state.preset_transport, "p2p".into(), i18n::localize_str("P2P 打洞").as_ref());
-                            ui.selectable_value(&mut state.preset_transport, "tailscale".into(), i18n::localize_str("Tailscale 组网").as_ref());
-                        });
-                    ComboBox::from_id_salt("coop_preset_session")
-                        .selected_text(session_label(&state.preset_session_mode))
-                        .width(110.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut state.preset_session_mode, "one_v_one".into(), i18n::localize_str("双人 (1v1)").as_ref());
-                            ui.selectable_value(&mut state.preset_session_mode, "multiplayer".into(), i18n::localize_str("多人 (最多8人)").as_ref());
-                        });
-                    ui.add(
-                        TextEdit::singleline(&mut state.preset_target_addr)
-                            .desired_width(160.0)
-                            .hint_text(i18n::localize_str("默认目标地址/好友IP(可选)").as_ref()),
-                    );
-                    pixel_checkbox(ui, &mut state.preset_strict_anti_cheat, "严格防作弊");
-                    pixel_checkbox(ui, &mut state.preset_auto_share_panel, "自动共享面板");
-                });
-                ui.add_space(6.0);
-                if pixel_button(ui, "保存固定联机档案", PixelBtnStyle::Green).clicked()
-                    && !state.preset_name.trim().is_empty()
-                {
-                    let default_tasks: Vec<(String, TaskCategory)> = runtime
-                        .task_board
-                        .active_tasks()
-                        .into_iter()
-                        .take(12)
-                        .map(|t| (t.title.clone(), t.category))
-                        .collect();
-                    runtime.store.presets.push(SavedCoopPreset {
-                        id: make_unique_id("preset"),
-                        name: state.preset_name.trim().to_string(),
-                        room_name: state.preset_room_name.trim().to_string(),
-                        save_name: state.preset_save_name.trim().to_string(),
-                        transport_mode: state.preset_transport.clone(),
-                        session_mode: state.preset_session_mode.clone(),
-                        target_address: state.preset_target_addr.trim().to_string(),
-                        mod_profile_name: state.preset_mod_profile.trim().to_string(),
-                        strict_anti_cheat: state.preset_strict_anti_cheat,
-                        auto_share_panel: state.preset_auto_share_panel,
-                        default_tasks,
-                    });
-                    state.preset_name.clear();
-                    state.show_preset_editor = false;
-                    actions.push(CoopHubUiAction::SaveStore);
-                }
-            });
-        }
-
-        ui.add_space(6.0);
-
-        if runtime.store.presets.is_empty() {
-            ui.label(
-                RichText::new(crate::i18n::localize_str("尚未保存固定联机档案。可将常用房间、存档、传输模式和当前分工清单打包成一个档案，下次一键开房或直连。").as_ref())
-                    .size(12.5)
-                    .color(INK_MUTED),
-            );
-        } else {
-            let mut remove_preset_id: Option<String> = None;
-            for preset in &runtime.store.presets {
-                stardew_card(ui, PARCHMENT_CARD, WOOD_OUTLINE, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        pixel_bold_label(ui, &preset.name, 14.5, INK_PRIMARY);
-                        pixel_badge(ui, transport_label(&preset.transport_mode), HONEY_SOFT, INK_PRIMARY);
-                        pixel_badge(ui, session_label(&preset.session_mode), PARCHMENT_INPUT, INK_MUTED);
-                        if preset.strict_anti_cheat {
-                            pixel_badge(ui, "严格防作弊", BERRY_SOFT, BERRY_WARN);
-                        }
-                        if preset.auto_share_panel {
-                            pixel_badge(ui, "自动共享面板", JUNIMO_SOFT, JUNIMO_LO);
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if pixel_chip_button(ui, "删除", PixelBtnStyle::Red).clicked() {
-                                remove_preset_id = Some(preset.id.clone());
-                            }
-                            if pixel_chip_button(ui, "一键按档案启动", PixelBtnStyle::Green).clicked() {
-                                actions.push(CoopHubUiAction::LaunchPreset(preset.clone()));
-                            }
-                        });
-                    });
-                    ui.label(
-                        RichText::new(if crate::i18n::active_lang().is_chinese() {
-                            format!(
-                                "房间：{} · 存档：{} · Mod 方案：{} · 预设分工 {} 项",
-                                if preset.room_name.is_empty() { "-" } else { &preset.room_name },
-                                if preset.save_name.is_empty() { "-" } else { &preset.save_name },
-                                if preset.mod_profile_name.is_empty() { "-" } else { &preset.mod_profile_name },
-                                preset.default_tasks.len()
-                            )
-                        } else {
-                            format!(
-                                "Room: {} · Save: {} · Mod Preset: {} · {} default task(s)",
-                                if preset.room_name.is_empty() { "-" } else { &preset.room_name },
-                                if preset.save_name.is_empty() { "-" } else { &preset.save_name },
-                                if preset.mod_profile_name.is_empty() { "-" } else { &preset.mod_profile_name },
-                                preset.default_tasks.len()
-                            )
-                        })
-                        .size(12.5)
-                        .color(INK_MUTED),
-                    );
-                });
-                ui.add_space(4.0);
-            }
-            if let Some(rid) = remove_preset_id {
-                runtime.store.presets.retain(|p| p.id != rid);
-                actions.push(CoopHubUiAction::SaveStore);
-            }
-        }
-    });
-
-    ui.add_space(6.0);
-
-    // Section B: Favorite Online Peers & Direct Co-op Invite Requests
-    stardew_panel(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            pixel_bold_label(ui, "在线 JunimoBOX 好友与直连联机请求（UDP 24650）", 15.0, INK_PRIMARY);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if pixel_chip_button(ui, "扫描局域网在线好友", PixelBtnStyle::Gold).clicked() {
-                    actions.push(CoopHubUiAction::PingLanPeers);
-                }
-            });
-        });
-
-        ui.add_space(6.0);
-
-        // Add favorite peer form
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                TextEdit::singleline(&mut state.new_peer_nickname)
-                    .desired_width(120.0)
-                    .hint_text(i18n::localize_str("好友昵称").as_ref()),
-            );
-            ui.add(
-                TextEdit::singleline(&mut state.new_peer_endpoint)
-                    .desired_width(170.0)
-                    .hint_text(i18n::localize_str("局域网 / Tailscale IP").as_ref()),
-            );
-            ui.add(
-                TextEdit::singleline(&mut state.new_peer_note)
-                    .desired_width(130.0)
-                    .hint_text(i18n::localize_str("备注（可选）").as_ref()),
-            );
-            if pixel_chip_button(ui, "+ 收藏好友", PixelBtnStyle::Green).clicked()
-                && !state.new_peer_endpoint.trim().is_empty()
-            {
-                let ep = state.new_peer_endpoint.trim().to_string();
-                let nick = if state.new_peer_nickname.trim().is_empty() {
-                    ep.clone()
-                } else {
-                    state.new_peer_nickname.trim().to_string()
-                };
-                runtime.store.saved_peers.push(SavedCoopPeer {
-                    id: make_unique_id("peer"),
-                    nickname: nick,
-                    endpoint: ep.clone(),
-                    last_seen_ms: 0,
-                    online: false,
-                    last_room_name: None,
-                    note: state.new_peer_note.trim().to_string(),
-                });
-                state.new_peer_nickname.clear();
-                state.new_peer_endpoint.clear();
-                state.new_peer_note.clear();
-                actions.push(CoopHubUiAction::SaveStore);
-                actions.push(CoopHubUiAction::PingPeerEndpoint(ep));
-            }
-        });
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(crate::i18n::localize_str("邀请附言：").as_ref()).size(12.5).color(INK_MUTED));
-            ui.add(
-                TextEdit::singleline(&mut state.invite_message)
-                    .desired_width(280.0)
-                    .hint_text(i18n::localize_str("发送联机请求时的附言").as_ref()),
-            );
-        });
-
-        ui.add_space(6.0);
-
-        if runtime.store.saved_peers.is_empty() {
-            ui.label(
-                RichText::new(crate::i18n::localize_str("暂无收藏好友。可点击「扫描局域网在线好友」或手动填写好友的 Tailscale / 局域网 IP 后直接发送联机邀请。").as_ref())
-                    .size(12.5)
-                    .color(INK_MUTED),
-            );
-        } else {
-            let mut remove_peer_id: Option<String> = None;
-            for peer in &runtime.store.saved_peers {
-                stardew_card(ui, PARCHMENT_CARD, WOOD_OUTLINE, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if peer.online {
-                            pixel_badge(ui, "● 在线", JUNIMO_SOFT, JUNIMO_LO);
-                        } else {
-                            pixel_badge(ui, "○ 离线/未探测", PARCHMENT_DIM, INK_MUTED);
-                        }
-                        pixel_bold_label(ui, &peer.nickname, 14.5, INK_PRIMARY);
-                        ui.label(
-                            RichText::new(&peer.endpoint)
-                                .size(12.5)
-                                .color(INK_MUTED),
-                        );
-                        if let Some(ref room) = peer.last_room_name {
-                            pixel_badge(ui, &if crate::i18n::active_lang().is_chinese() { format!("房间：{room}") } else { format!("Room: {room}") }, HONEY_SOFT, INK_PRIMARY);
-                        }
-                        if !peer.note.is_empty() {
-                            ui.label(
-                                RichText::new(format!("· {}", peer.note))
-                                    .size(12.0)
-                                    .color(INK_MUTED),
-                            );
-                        }
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if pixel_chip_button(ui, "移除", PixelBtnStyle::Red).clicked() {
-                                remove_peer_id = Some(peer.id.clone());
-                            }
-                            if pixel_chip_button(ui, "发送联机请求", PixelBtnStyle::Green).clicked() {
-                                let req = CoopInviteRequest {
-                                    request_id: make_unique_id("inv"),
-                                    from_peer_name: ctx.local_peer_name.to_string(),
-                                    from_endpoint: String::new(),
-                                    room_name: if ctx.current_room_name.is_empty() {
-                                        if crate::i18n::active_lang().is_chinese() { format!("{} 的农场", ctx.local_peer_name) } else { format!("{}'s Farm", ctx.local_peer_name) }
-                                    } else {
-                                        ctx.current_room_name.to_string()
-                                    },
-                                    save_name: String::new(),
-                                    transport_mode: if ctx.current_transport_mode.is_empty() {
-                                        "tailscale".into()
-                                    } else {
-                                        ctx.current_transport_mode.to_string()
-                                    },
-                                    join_token: ctx.current_join_token.to_string(),
-                                    mod_pack_hash: ctx.local_mod_pack_hash.to_string(),
-                                    message: state.invite_message.clone(),
-                                    sent_at_ms: now_ms(),
-                                    status: InviteStatus::Pending,
-                                };
-                                runtime.outgoing_invites.insert(0, req.clone());
-                                if runtime.outgoing_invites.len() > 24 {
-                                    runtime.outgoing_invites.truncate(24);
-                                }
-                                actions.push(CoopHubUiAction::SendInvite {
-                                    target_endpoint: peer.endpoint.clone(),
-                                    request: req,
-                                });
-                            }
-                            if pixel_chip_button(ui, "探测在线", PixelBtnStyle::Parchment).clicked() {
-                                actions.push(CoopHubUiAction::PingPeerEndpoint(
-                                    peer.endpoint.clone(),
-                                ));
-                            }
-                        });
-                    });
-                });
-                ui.add_space(4.0);
-            }
-            if let Some(pid) = remove_peer_id {
-                runtime.store.saved_peers.retain(|p| p.id != pid);
-                actions.push(CoopHubUiAction::SaveStore);
-            }
-        }
+        super::coop_friends::render_saved_coop_friends(ui, &runtime.store.saved_peers, false, actions);
 
         // Outgoing invites status log
         if !runtime.outgoing_invites.is_empty() {
@@ -1474,20 +1115,4 @@ fn render_presets_and_invites_tab(
             }
         }
     });
-}
-
-fn transport_label(mode: &str) -> &'static str {
-    match mode {
-        "lan" => "局域网直连",
-        "p2p" => "P2P 打洞",
-        "tailscale" => "Tailscale 组网",
-        _ => "Tailscale 组网",
-    }
-}
-
-fn session_label(mode: &str) -> &'static str {
-    match mode {
-        "one_v_one" => "双人 (1v1)",
-        _ => "多人 (最多8人)",
-    }
 }

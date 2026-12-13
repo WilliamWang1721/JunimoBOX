@@ -56,7 +56,7 @@ use crate::nexus::{
 use crate::nexus_thumbs::ThumbManager;
 use crate::coop_crypto::compute_mod_content_hash;
 use crate::p2p::{
-    compute_mod_diff, decode_peer_code, start_coop_session, CheckStatus, CoopSessionMode,
+    compute_mod_diff, decode_peer_code, CheckStatus, CoopSessionMode,
     CoopStartConfig, CoopTransportMode, LanRoomScanner, NatType, P2pEvent, P2pRole,
     P2pTunnelHandle, PeerHandshakeSnapshot, PeerModSummary,
 };
@@ -132,7 +132,11 @@ mod live_photo_view;
 mod onboarding;
 mod advisor_panel;
 mod coop_hub_panel;
+mod coop_auto_mod;
+mod coop_friends;
+mod coop_clipboard;
 mod coop_qr;
+mod coop_retry;
 mod bisect_panel;
 mod predictor_panel;
 mod sections;
@@ -394,7 +398,12 @@ pub struct JunimoApp {
     coop_room_name: String,
     coop_show_encryption_status: bool,
     coop_require_admission: bool,
+    coop_host_shared_info: bool,
+    coop_room_bound_save: Option<String>,
+    coop_auto_mod_sync: bool,
+    coop_auto: coop_auto_mod::CoopAutoMods,
     coop_lobby_step: p2p_view::CoopLobbyStep,
+    coop_startup_clipboard: coop_clipboard::StartupRoomClipboard,
     coop_peers: Vec<PeerHandshakeSnapshot>,
     coop_selected_peer: Option<std::net::SocketAddr>,
     coop_lan_scanner: LanRoomScanner,
@@ -402,6 +411,7 @@ pub struct JunimoApp {
     tailscale_opened_url: String,
     p2p_role: Option<P2pRole>,
     p2p_handle: Option<P2pTunnelHandle>,
+    coop_recovery: coop_retry::CoopRecovery,
     p2p_my_code: String,
     p2p_nat_label: String,
     p2p_nat_hard: bool,
@@ -610,7 +620,7 @@ pub struct JunimoApp {
     coop_hub: crate::coop_hub::CoopHubRuntime,
     coop_hub_panel: coop_hub_panel::CoopHubPanelState,
     coop_invite_service: Option<crate::p2p::CoopInviteService>,
-    pending_coop_preset_tasks: Vec<(String, crate::coop_hub::TaskCategory)>,
+    coop_friend_signaling: coop_friends::CoopFriendSignaling,
     local_coop_integrity: Option<crate::coop_hub::PeerIntegrityReport>,
     coop_local_peer_id: String,
     coop_last_panel_broadcast: Instant,
@@ -1027,7 +1037,12 @@ impl JunimoApp {
             coop_room_name: String::new(),
             coop_show_encryption_status: false,
             coop_require_admission: true,
+            coop_host_shared_info: false,
+            coop_room_bound_save: None,
+            coop_auto_mod_sync: false,
+            coop_auto: coop_auto_mod::CoopAutoMods::default(),
             coop_lobby_step: p2p_view::CoopLobbyStep::ChooseRole,
+            coop_startup_clipboard: coop_clipboard::StartupRoomClipboard::new(show_onboarding),
             coop_peers: Vec::new(),
             coop_selected_peer: None,
             coop_lan_scanner: LanRoomScanner::new(),
@@ -1035,6 +1050,7 @@ impl JunimoApp {
             tailscale_opened_url: String::new(),
             p2p_role: None,
             p2p_handle: None,
+            coop_recovery: coop_retry::CoopRecovery::default(),
             p2p_my_code: String::new(),
             p2p_nat_label: String::new(),
             p2p_nat_hard: false,
@@ -1206,7 +1222,7 @@ impl JunimoApp {
             coop_hub: crate::coop_hub::CoopHubRuntime::load(),
             coop_hub_panel: coop_hub_panel::CoopHubPanelState::default(),
             coop_invite_service: None,
-            pending_coop_preset_tasks: Vec::new(),
+            coop_friend_signaling: coop_friends::CoopFriendSignaling::default(),
             local_coop_integrity: None,
             coop_local_peer_id,
             coop_last_panel_broadcast: Instant::now() - Duration::from_secs(10),
@@ -1367,6 +1383,7 @@ impl JunimoApp {
         self.paths.refresh();
         self.library_dir = self.config.active_library_path();
         self.mods = scan_library_mods(&self.library_dir, &self.profiles.active().enabled_mods);
+        self.mark_coop_inventory_changed();
         retain_applicable_updates(&mut self.available_updates, &self.mods);
         for alert in &mut self.smart_alerts {
             alert.resolve_installed_update(&self.mods);
@@ -2491,6 +2508,7 @@ impl eframe::App for JunimoApp {
         }
 
         let modal = self.is_fullscreen_or_modal_active();
+        self.poll_startup_room_clipboard(ctx);
         sync_desk_modal_focus(ctx, modal);
 
         // Clean Left Stardew Wooden Sidebar (SMAPI moved out to Home Bento!)
@@ -2782,6 +2800,10 @@ impl eframe::App for JunimoApp {
             .show(ctx, |ui| {
                 disable_modal_background(ui, modal);
                 paint_desk_pattern(ui);
+                if !modal {
+                    self.render_startup_room_offer(ui);
+                    self.render_incoming_coop_friend_hint(ui);
+                }
                 let elapsed = self.view_switched_at.elapsed().as_secs_f32();
                 if elapsed < 0.20 {
                     let t = (elapsed / 0.20).clamp(0.0, 1.0);
@@ -2828,6 +2850,7 @@ impl eframe::App for JunimoApp {
         self.render_alert_detail_modal(ctx);
         self.render_dep_board_modal(ctx);
         self.render_bg_tasks_modal(ctx);
+        self.render_coop_recovery_modal(ctx);
         self.render_changelog_modal(ctx);
         self.render_live_photo_settings_modal(ctx);
         self.render_notify_settings_modal(ctx);
@@ -3746,6 +3769,7 @@ impl JunimoApp {
             || self.selected_alert_modal.is_some()
             || self.dep_board_mod_dir.is_some()
             || self.show_bg_tasks_modal
+            || (self.view == ActiveView::P2p && self.coop_recovery.notice_open())
             || self.show_save_dir_modal
             || self.show_tag_manager_modal
             || self.version_mgr_mod.is_some()

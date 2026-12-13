@@ -1,5 +1,5 @@
 use crate::coop_crypto::{
-    hex_encode, sha256, CoopKeypair, CoopSessionCipher, CIPHER_SUITE_NAME,
+    hex_encode, sha256, CoopKeypair, CoopSessionCipher, FriendPairKey, CIPHER_SUITE_NAME,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,8 @@ const MAX_HUB_FRAME_PAYLOAD: usize = 60_000;
 const PKT_INVITE_PING: &[u8; 8] = b"JBOXPING";
 const PKT_INVITE_PONG: &[u8; 8] = b"JBOXPONG";
 const PKT_INVITE_MSG: &[u8; 8] = b"JBOXINV1";
+const PKT_FRIEND_SIGNAL: &[u8; 8] = b"JBOXFRD1";
+const MAX_INVITE_DATAGRAMS_PER_POLL: usize = 64;
 
 const MAGIC_COOKIE: u32 = 0x2112_A442;
 const PKT_PUNCH: &[u8; 4] = b"JBPN";
@@ -38,6 +40,18 @@ const PKT_SYNC_REQ: &[u8; 4] = b"JBMR";
 const PKT_SYNC_REJ: &[u8; 4] = b"JBMN";
 const PKT_FILE_CHUNK: &[u8; 4] = b"JBFT";
 const PKT_FILE_ACK: &[u8; 4] = b"JBFA";
+// Stay separate from the legacy manually approved Mod transfer.
+const PKT_AUTO_REQ: &[u8; 4] = b"JBXR";
+const PKT_AUTO_CHUNK: &[u8; 4] = b"JBXC";
+const PKT_AUTO_ACK: &[u8; 4] = b"JBXA";
+const PKT_AUTO_FAIL: &[u8; 4] = b"JBXF";
+const PKT_AUTO_CANCEL: &[u8; 4] = b"JBXQ";
+const PKT_AUTO_PROGRESS: &[u8; 4] = b"JBXP";
+const AUTO_TRANSFER_TTL: Duration = Duration::from_secs(600);
+const AUTO_IDLE_TTL: Duration = Duration::from_secs(120);
+const AUTO_REQUEST_RETRY: Duration = Duration::from_secs(1);
+const AUTO_RECENT_TTL: Duration = Duration::from_secs(45);
+const AUTO_CHUNK_HEADER: usize = 16;
 const PKT_LAN_BEACON: &[u8; 4] = b"JBLN";
 const CHUNK_SIZE: usize = 1024;
 /// Largest Mod ZIP accepted over a direct transfer, in chunks (64 MiB).
@@ -143,6 +157,7 @@ pub struct PeerHandshakeSnapshot {
     pub crypto_check: HandshakeCheckItem,
     pub mods_check: HandshakeCheckItem,
     pub safety_fingerprint: String,
+    pub(crate) mod_trust_code: String,
     pub encrypted: bool,
     pub admitted: bool,
     pub rejected_reason: Option<String>,
@@ -195,8 +210,19 @@ pub enum P2pEvent {
         transport: CoopTransportMode,
     },
     Status(String),
+    FriendPaired {
+        peer: SocketAddr,
+        display_name: String,
+        transport: CoopTransportMode,
+        key: FriendPairKey,
+    },
     PeerUpdated(Box<PeerHandshakeSnapshot>),
     PeerDisconnected {
+        peer: SocketAddr,
+        reason: String,
+    },
+    /// Emitted only by the local peer watchdog, never from a remote BYE.
+    PeerTimedOut {
         peer: SocketAddr,
         reason: String,
     },
@@ -225,6 +251,15 @@ pub enum P2pEvent {
         mod_name: String,
         zip_bytes: Vec<u8>,
     },
+    AutoModOffers { peer: SocketAddr, offers: Vec<AutoModOffer> },
+    AutoModOfferPreparationFailed(String),
+    AutoModRequested { peer: SocketAddr, offer: AutoModOffer },
+    AutoModReceived { peer: SocketAddr, offer: AutoModOffer, zip_bytes: Vec<u8> },
+    /// Transport delivery only; the guest still verifies and installs separately.
+    AutoModDelivered { peer: SocketAddr, offer: AutoModOffer },
+    AutoModFailed { peer: SocketAddr, offer: AutoModOffer },
+    /// Peer self-report for UI only; never authorizes a transfer or admission.
+    AutoModProgress { peer: SocketAddr, percent: u8 },
     HubPayload {
         peer: SocketAddr,
         payload: Vec<u8>,
@@ -239,6 +274,11 @@ pub enum P2pCommand {
     RequestModSync(SocketAddr, Vec<String>),
     ApproveModSync(SocketAddr, Vec<(String, PathBuf)>),
     RejectModSync(SocketAddr),
+    RequestAutoMod(SocketAddr, AutoModOffer),
+    SendAutoMod(SocketAddr, AutoModOffer, Vec<u8>),
+    RejectAutoMod(SocketAddr, AutoModOffer),
+    CancelAutoMod(SocketAddr, AutoModOffer),
+    ReportAutoModProgress(SocketAddr, u8),
     SendHubPayload {
         peer: SocketAddr,
         payload: Vec<u8>,
@@ -253,6 +293,72 @@ pub struct PeerModSummary {
     pub nexus_id: Option<u64>,
     #[serde(default)]
     pub content_hash: String,
+}
+
+/// Exact, transferable fingerprint of one manifest; not the legacy Mod diff
+/// digest or a ZIP file hash. The app verifies the archive separately.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoModOffer {
+    pub unique_id: String,
+    pub version: String,
+    pub sha256: String,
+}
+
+impl AutoModOffer {
+    fn is_valid(&self) -> bool {
+        !self.unique_id.is_empty() && self.unique_id.len() <= 160
+            && self.unique_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            && !self.version.is_empty() && self.version.len() <= 64
+            && self.version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_'))
+            && self.sha256.len() == 64
+            && self.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WireModSummary {
+    #[serde(flatten)]
+    summary: PeerModSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer_version: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    auto_sync: bool,
+}
+
+impl WireModSummary {
+    fn offer(&self) -> Option<AutoModOffer> {
+        let offer = AutoModOffer {
+            unique_id: self.summary.unique_id.to_ascii_lowercase(),
+            version: self.transfer_version.clone().unwrap_or_else(|| self.summary.version.clone()),
+            sha256: self.transfer_hash.clone()?,
+        };
+        offer.is_valid().then_some(offer)
+    }
+}
+
+fn pin_local_auto_offers(
+    mods: &[PeerModSummary],
+    offers: Vec<AutoModOffer>,
+) -> Vec<AutoModOffer> {
+    use std::collections::HashSet;
+    let mut seen = HashSet::new();
+    let mut ambiguous = HashSet::new();
+    for offer in &offers {
+        let id = offer.unique_id.to_ascii_lowercase();
+        if !seen.insert(id.clone()) { ambiguous.insert(id); }
+    }
+    let mut mod_counts = HashMap::new();
+    for m in mods { *mod_counts.entry(m.unique_id.to_ascii_lowercase()).or_insert(0usize) += 1; }
+    offers.into_iter().filter_map(|mut offer| {
+        let id = offer.unique_id.to_ascii_lowercase();
+        let valid = offer.is_valid() && !ambiguous.contains(&id) && mod_counts.get(&id) == Some(&1)
+            && mods.iter().any(|m| m.unique_id.eq_ignore_ascii_case(&id)
+                && crate::updates::compare_mod_versions(&m.version, &offer.version) == Some(std::cmp::Ordering::Equal));
+        offer.unique_id = id;
+        valid.then_some(offer)
+    }).collect()
 }
 
 #[derive(Debug, Default, Clone)]
@@ -347,7 +453,15 @@ struct HandshakeHello {
     encrypt_traffic: bool,
     mod_count: usize,
     mods_digest: String,
+    // A legacy-compatible hint; it never authorizes a transfer. The exact
+    // offers and all requests still pass over the encrypted channel.
+    #[serde(default, skip_serializing_if = "is_false")]
+    auto_mod_sync: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    auto_sync_capable: bool,
 }
+
+fn is_false(value: &bool) -> bool { !*value }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HandshakeAck {
@@ -400,6 +514,35 @@ impl P2pTunnelHandle {
 
     pub fn reject_mod_sync(&self, peer: SocketAddr) {
         let _ = self.cmd_tx.send(P2pCommand::RejectModSync(peer));
+    }
+
+    /// Queue one exact archive request; the worker also checks admission,
+    /// encryption, and the immutable manifest before sending it.
+    pub fn request_auto_mod(&self, peer: SocketAddr, offer: AutoModOffer) -> bool {
+        offer.is_valid() && self.cmd_tx.send(P2pCommand::RequestAutoMod(peer, offer)).is_ok()
+    }
+
+    /// Accept bytes already packed against that offer by the trusted host app.
+    pub fn send_auto_mod(&self, peer: SocketAddr, offer: AutoModOffer, zip_bytes: Vec<u8>) -> bool {
+        if !valid_auto_archive_size(zip_bytes.len()) {
+            let _ = self.reject_auto_mod(peer, offer);
+            return false;
+        }
+        self.cmd_tx.send(P2pCommand::SendAutoMod(peer, offer, zip_bytes)).is_ok()
+    }
+
+    pub fn reject_auto_mod(&self, peer: SocketAddr, offer: AutoModOffer) -> bool {
+        self.cmd_tx.send(P2pCommand::RejectAutoMod(peer, offer)).is_ok()
+    }
+
+    /// Cancel only this peer's matching pending request. Accepted commands
+    /// discard the local partial archive before notifying the authenticated host.
+    pub fn cancel_auto_mod(&self, peer: SocketAddr, offer: &AutoModOffer) -> bool {
+        offer.is_valid() && self.cmd_tx.send(P2pCommand::CancelAutoMod(peer, offer.clone())).is_ok()
+    }
+
+    pub fn send_auto_sync_progress(&self, peer: SocketAddr, percent: u8) -> bool {
+        percent <= 100 && self.cmd_tx.send(P2pCommand::ReportAutoModProgress(peer, percent)).is_ok()
     }
 
     pub fn send_hub_payload(&self, peer: SocketAddr, payload: Vec<u8>) {
@@ -726,8 +869,19 @@ pub struct CoopInvitePacket {
     pub sent_at_ms: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FriendSignal {
+    Probe { lookup: [u8; 16], challenge: [u8; 32] },
+    Proof { lookup: [u8; 16], challenge: [u8; 32], proof: [u8; 32] },
+    Invite { lookup: [u8; 16], challenge: [u8; 32], nonce: [u8; 12], ciphertext: String },
+}
+
 #[derive(Debug, Clone)]
 pub enum CoopInviteEvent {
+    FriendSignal {
+        from: SocketAddr,
+        signal: FriendSignal,
+    },
     PeerOnline {
         from: SocketAddr,
         info: CoopPresencePong,
@@ -901,21 +1055,42 @@ impl CoopInviteService {
         Ok(())
     }
 
-    /// Drains all incoming pings, pongs, and invite packets without blocking.
+    /// Unicast to the single saved, explicitly selected friend endpoint.
+    pub fn send_friend_signal(&self, addr: SocketAddr, signal: &FriendSignal) -> std::io::Result<()> {
+        let socket = self.sock.as_ref().ok_or(std::io::ErrorKind::NotConnected)?;
+        let data = serde_json::to_vec(signal)?;
+        if data.len() > 7000 {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut packet = PKT_FRIEND_SIGNAL.to_vec();
+        packet.extend_from_slice(&data);
+        socket.send_to(&packet, addr).map(|_| ())
+    }
+
+    /// Drains a bounded batch of incoming packets without blocking.
     pub fn poll(&mut self) -> Vec<CoopInviteEvent> {
+        self.poll_invites(true)
+    }
+
+    pub fn poll_invites(&mut self, allow_legacy_presence: bool) -> Vec<CoopInviteEvent> {
         let mut events = Vec::new();
         let mut replies_to_send: Vec<SocketAddr> = Vec::new();
         let now_ms = p2p_now_ms();
 
         if let Some(sock) = &self.sock {
             let mut buf = [0u8; 8192];
-            while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            for _ in 0..MAX_INVITE_DATAGRAMS_PER_POLL {
+                let Ok((n, from)) = sock.recv_from(&mut buf) else { break };
                 if n <= 8 {
                     continue;
                 }
                 let magic = &buf[..8];
                 let body = &buf[8..n];
-                if magic == PKT_INVITE_PING {
+                if magic == PKT_FRIEND_SIGNAL {
+                    if let Ok(signal) = serde_json::from_slice::<FriendSignal>(body) {
+                        events.push(CoopInviteEvent::FriendSignal { from, signal });
+                    }
+                } else if allow_legacy_presence && magic == PKT_INVITE_PING {
                     if let Ok(ping) = serde_json::from_slice::<CoopPresencePing>(body) {
                         if ping.peer_id == self.local_peer_id {
                             continue;
@@ -934,7 +1109,7 @@ impl CoopInviteService {
                             .insert(info.peer_id.clone(), (info.clone(), Instant::now()));
                         events.push(CoopInviteEvent::PeerOnline { from, info });
                     }
-                } else if magic == PKT_INVITE_PONG {
+                } else if allow_legacy_presence && magic == PKT_INVITE_PONG {
                     if let Ok(mut pong) = serde_json::from_slice::<CoopPresencePong>(body) {
                         if pong.peer_id == self.local_peer_id {
                             continue;
@@ -947,7 +1122,7 @@ impl CoopInviteService {
                             .insert(pong.peer_id.clone(), (pong.clone(), Instant::now()));
                         events.push(CoopInviteEvent::PeerOnline { from, info: pong });
                     }
-                } else if magic == PKT_INVITE_MSG {
+                } else if allow_legacy_presence && magic == PKT_INVITE_MSG {
                     if let Ok(mut packet) = serde_json::from_slice::<CoopInvitePacket>(body) {
                         if packet.from_peer_id == self.local_peer_id {
                             continue;
@@ -994,6 +1169,25 @@ impl CoopInviteService {
 
 
 pub fn start_coop_session(cfg: CoopStartConfig) -> P2pTunnelHandle {
+    start_coop_session_with_auto_sync_source(cfg, None)
+}
+
+/// `Some` explicitly enables host-authoritative offers for this room only.
+pub fn start_coop_session_with_auto_sync(
+    cfg: CoopStartConfig,
+    host_offers: Option<Vec<AutoModOffer>>,
+) -> P2pTunnelHandle {
+    let source = host_offers.map(|offers| Box::new(move || Ok(offers)) as AutoSyncSource);
+    start_coop_session_with_auto_sync_source(cfg, source)
+}
+
+pub type AutoSyncSource = Box<dyn FnOnce() -> Result<Vec<AutoModOffer>, String> + Send>;
+
+/// Build exact fingerprint offers on the room worker, not the GUI thread.
+pub fn start_coop_session_with_auto_sync_source(
+    cfg: CoopStartConfig,
+    source: Option<AutoSyncSource>,
+) -> P2pTunnelHandle {
     let (ev_tx, ev_rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1002,7 +1196,7 @@ pub fn start_coop_session(cfg: CoopStartConfig) -> P2pTunnelHandle {
     let lan_codes_shared = Arc::clone(&lan_code_alternatives);
 
     thread::spawn(move || {
-        if let Err(err) = run_coop_worker(cfg, ev_tx.clone(), cmd_rx, stop_clone, lan_codes_shared) {
+        if let Err(err) = run_coop_worker(cfg, ev_tx.clone(), cmd_rx, stop_clone, lan_codes_shared, source) {
             let _ = ev_tx.send(P2pEvent::Failed(err));
         }
     });
@@ -1036,6 +1230,7 @@ struct PeerSession {
     mods_check: HandshakeCheckItem,
     admitted: bool,
     rejected_reason: Option<String>,
+    friend_pair_reported: bool,
 
     // Reliable chunked Mod manifest exchange
     mods_sent_chunks: Vec<Vec<u8>>,
@@ -1057,6 +1252,19 @@ struct PeerSession {
     pull_files_left: u32,
     /// When the pull permission lapses; None means no transfer was requested.
     pull_deadline: Option<Instant>,
+
+    auto_offers: Option<(String, Vec<AutoModOffer>)>,
+    auto_offers_emitted: bool,
+    auto_ticket: u64,
+    auto_pull: Option<AutoPull>,
+    auto_send: Option<AutoSend>,
+    auto_receipt: Option<AutoReceipt>,
+    auto_refused: Option<(u64, Instant)>,
+    // Cancels that reached the host before the corresponding request.
+    auto_cancelled: VecDeque<(String, AutoFileRequest)>,
+    auto_progress_out: Option<(String, u8, Instant)>,
+    auto_progress_in: Option<(String, u8)>,
+    auto_progress_report: Option<(String, u8, Instant)>,
 }
 
 impl PeerSession {
@@ -1095,6 +1303,7 @@ impl PeerSession {
             },
             admitted: false,
             rejected_reason: None,
+            friend_pair_reported: false,
             mods_sent_chunks: mods_chunks,
             mods_acked: false,
             last_mods_send: now - Duration::from_secs(5),
@@ -1108,6 +1317,17 @@ impl PeerSession {
             recv_files: HashMap::new(),
             pull_files_left: 0,
             pull_deadline: None,
+            auto_offers: None,
+            auto_offers_emitted: false,
+            auto_ticket: 0,
+            auto_pull: None,
+            auto_send: None,
+            auto_receipt: None,
+            auto_refused: None,
+            auto_cancelled: VecDeque::new(),
+            auto_progress_out: None,
+            auto_progress_in: None,
+            auto_progress_report: None,
         }
     }
 
@@ -1148,6 +1368,7 @@ impl PeerSession {
             crypto_check: self.crypto_check.clone(),
             mods_check: self.mods_check.clone(),
             safety_fingerprint,
+            mod_trust_code: self.cipher.as_ref().map(|cipher| cipher.mod_trust_code.clone()).unwrap_or_default(),
             encrypted: self.encrypt_active && self.crypto_confirmed && self.cipher.is_some(),
             admitted: self.admitted,
             rejected_reason: self.rejected_reason.clone(),
@@ -1181,6 +1402,376 @@ impl PeerSession {
             self.cipher.as_mut()?.open_packet(tag, body)
         } else {
             Some(body.to_vec())
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct AutoFileRequest {
+    ticket: u64,
+    offer: AutoModOffer,
+}
+
+struct AutoPull {
+    request: AutoFileRequest,
+    fingerprint: String,
+    deadline: Instant,
+    idle_deadline: Instant,
+    next_retry: Instant,
+    expected_total: Option<u32>,
+    next_index: u32,
+    bytes: Vec<u8>,
+}
+
+struct AutoSend {
+    request: AutoFileRequest,
+    fingerprint: String,
+    deadline: Instant,
+    idle_deadline: Instant,
+    next_send: Instant,
+    next_index: u32,
+    bytes: Option<Vec<u8>>,
+}
+
+struct AutoReceipt {
+    ticket: u64,
+    total: u32,
+    fingerprint: String,
+    expires: Instant,
+}
+
+fn valid_auto_archive_size(size: usize) -> bool {
+    size > 0 && size <= MAX_RECV_FILE_CHUNKS as usize * CHUNK_SIZE
+}
+
+fn auto_chunk(raw: &[u8]) -> Option<(u64, u32, u32, &[u8])> {
+    let ticket = u64::from_be_bytes(raw.get(..8)?.try_into().ok()?);
+    let idx = u32::from_be_bytes(raw.get(8..12)?.try_into().ok()?);
+    let total = u32::from_be_bytes(raw.get(12..16)?.try_into().ok()?);
+    let body = raw.get(AUTO_CHUNK_HEADER..)?;
+    (ticket > 0 && total > 0 && total <= MAX_RECV_FILE_CHUNKS && idx < total
+        && !body.is_empty() && body.len() <= CHUNK_SIZE
+        && (idx + 1 == total || body.len() == CHUNK_SIZE))
+        .then_some((ticket, idx, total, body))
+}
+
+impl PeerSession {
+    fn auto_fingerprint(&self) -> Option<&str> {
+        if !self.can_share_room() {
+            return None;
+        }
+        self.cipher.as_ref().map(|c| c.safety_fingerprint.as_str())
+    }
+
+    fn request_auto_file(&mut self, offer: &AutoModOffer) -> bool {
+        let Some((bound, offers)) = &self.auto_offers else { return false; };
+        if self.auto_pull.is_some() || self.auto_fingerprint() != Some(bound.as_str())
+            || !offers.contains(offer)
+        {
+            return false;
+        }
+        let now = Instant::now();
+        self.auto_ticket = self.auto_ticket.wrapping_add(1).max(1);
+        self.auto_pull = Some(AutoPull {
+            request: AutoFileRequest { ticket: self.auto_ticket, offer: offer.clone() },
+            fingerprint: bound.clone(),
+            deadline: now + AUTO_TRANSFER_TTL,
+            idle_deadline: now + AUTO_IDLE_TTL,
+            next_retry: now,
+            expected_total: None,
+            next_index: 0,
+            bytes: Vec::new(),
+        });
+        true
+    }
+
+    fn cancel_auto_pull(&mut self, offer: &AutoModOffer, sock: &GameSocket) {
+        if !self.auto_pull.as_ref().is_some_and(|pull| &pull.request.offer == offer) {
+            return;
+        }
+        // Discard state before the best-effort packet. Neither old chunks nor
+        // delayed failures can resurrect this pull, even if the packet is lost.
+        let Some(pull) = self.auto_pull.take() else { return; };
+        if self.auto_fingerprint() == Some(pull.fingerprint.as_str()) {
+            if let Ok(request) = serde_json::to_vec(&pull.request) {
+                self.send_auto_packet(sock, PKT_AUTO_CANCEL, &request);
+            }
+        }
+    }
+
+    fn accept_auto_cancel(&mut self, request: AutoFileRequest, fingerprint: &str) {
+        if self.auto_send.as_ref().is_some_and(|send| {
+            send.fingerprint == fingerprint && send.request == request
+        }) {
+            self.auto_send = None;
+        } else if request.ticket > self.auto_ticket && !self.was_auto_cancelled(&request, fingerprint) {
+            // The cancel can outrun a request on UDP. Keep bounded exact
+            // tombstones so the delayed request cannot start an unwanted send.
+            const MAX_EARLY_CANCELS: usize = 8;
+            if self.auto_cancelled.len() >= MAX_EARLY_CANCELS {
+                self.auto_cancelled.pop_front();
+            }
+            self.auto_cancelled.push_back((fingerprint.to_owned(), request));
+        }
+    }
+
+    fn was_auto_cancelled(&self, request: &AutoFileRequest, fingerprint: &str) -> bool {
+        self.auto_cancelled.iter().any(|(bound, cancelled)| bound == fingerprint && cancelled == request)
+    }
+
+    fn set_auto_file(&mut self, offer: &AutoModOffer, bytes: Vec<u8>) -> bool {
+        let Some(bound) = self.auto_fingerprint().map(str::to_owned) else { return false; };
+        let Some(send) = self.auto_send.as_mut() else { return false; };
+        let now = Instant::now();
+        if send.fingerprint != bound || &send.request.offer != offer || send.bytes.is_some()
+            || now >= send.deadline || now >= send.idle_deadline || !valid_auto_archive_size(bytes.len())
+        {
+            return false;
+        }
+        send.bytes = Some(bytes);
+        send.next_send = now;
+        true
+    }
+
+    fn send_auto_packet(&mut self, sock: &GameSocket, tag: &[u8; 4], payload: &[u8]) {
+        if self.auto_fingerprint().is_none() {
+            return;
+        }
+        // New executable transfer packets never fall back to plaintext.
+        let Some(cipher) = self.cipher.as_mut() else { return; };
+        let body = cipher.seal_packet(tag, payload);
+        let mut packet = Vec::with_capacity(4 + body.len());
+        packet.extend_from_slice(tag);
+        packet.extend_from_slice(&body);
+        let _ = sock.send_to(&packet, self.addr);
+    }
+
+    fn send_auto_ack(&mut self, sock: &GameSocket, ticket: u64, idx: u32) {
+        let mut ack = [0; 12];
+        ack[..8].copy_from_slice(&ticket.to_be_bytes());
+        ack[8..].copy_from_slice(&idx.to_be_bytes());
+        self.send_auto_packet(sock, PKT_AUTO_ACK, &ack);
+    }
+
+    fn refuse_auto_file(
+        &mut self,
+        offer: &AutoModOffer,
+        sock: &GameSocket,
+        tx: &mpsc::Sender<P2pEvent>,
+    ) {
+        if self.auto_send.as_ref().is_some_and(|send| &send.request.offer == offer) {
+            if let Some(send) = self.auto_send.take() {
+                if self.auto_fingerprint() == Some(send.fingerprint.as_str()) {
+                    self.auto_refused = Some((send.request.ticket, Instant::now() + AUTO_RECENT_TTL));
+                    self.send_auto_packet(sock, PKT_AUTO_FAIL, &send.request.ticket.to_be_bytes());
+                }
+                let _ = tx.send(P2pEvent::AutoModFailed { peer: self.addr, offer: send.request.offer });
+            }
+        }
+    }
+
+    fn poll_auto_sync(&mut self, is_host: bool, sock: &GameSocket, tx: &mpsc::Sender<P2pEvent>) {
+        let now = Instant::now();
+        let bound = self.auto_fingerprint().map(str::to_owned);
+        if !is_host && !self.auto_offers_emitted {
+            if let (Some(bound), Some((expected, offers))) = (bound.as_ref(), self.auto_offers.as_ref()) {
+                if bound == expected {
+                    self.auto_offers_emitted = true;
+                    let _ = tx.send(P2pEvent::AutoModOffers { peer: self.addr, offers: offers.clone() });
+                }
+            }
+        }
+
+        let progress_to_send = self.auto_progress_out.as_mut().and_then(|(fp, value, next)| {
+            if Some(fp.as_str()) != bound.as_deref() || now < *next { return None; }
+            *next = now + Duration::from_secs(2);
+            Some(*value)
+        });
+        if let Some(percent) = progress_to_send {
+            self.send_auto_packet(sock, PKT_AUTO_PROGRESS, &[percent]);
+        }
+        if let Some((fp, percent)) = self.auto_progress_in.take() {
+            let prior = self.auto_progress_report.as_ref();
+            if Some(fp.as_str()) == bound.as_deref()
+                && !prior.is_some_and(|(old, prior, when)| old == &fp && prior == &percent && when.elapsed() < Duration::from_secs(4))
+            {
+                if prior.is_some_and(|(old, _, when)| old == &fp && when.elapsed() < Duration::from_millis(250)) {
+                    self.auto_progress_in = Some((fp, percent));
+                } else {
+                    self.auto_progress_report = Some((fp, percent, now));
+                    let _ = tx.send(P2pEvent::AutoModProgress { peer: self.addr, percent });
+                }
+            }
+        }
+
+        if self.auto_pull.as_ref().is_some_and(|pull| {
+            Some(&pull.fingerprint) != bound.as_ref() || now >= pull.deadline || now >= pull.idle_deadline
+        }) {
+            if let Some(pull) = self.auto_pull.take() {
+                let _ = tx.send(P2pEvent::AutoModFailed { peer: self.addr, offer: pull.request.offer });
+            }
+        }
+        if self.auto_send.as_ref().is_some_and(|send| {
+            Some(&send.fingerprint) != bound.as_ref() || now >= send.deadline || now >= send.idle_deadline
+        }) {
+            if let Some(offer) = self.auto_send.as_ref().map(|send| send.request.offer.clone()) {
+                self.refuse_auto_file(&offer, sock, tx);
+            }
+        }
+
+        let request = self.auto_pull.as_mut().and_then(|pull| {
+            if pull.expected_total.is_some() || now < pull.next_retry { return None; }
+            pull.next_retry = now + AUTO_REQUEST_RETRY;
+            serde_json::to_vec(&pull.request).ok()
+        });
+        if let Some(request) = request {
+            self.send_auto_packet(sock, PKT_AUTO_REQ, &request);
+        }
+
+        let chunk = self.auto_send.as_mut().and_then(|send| {
+            if now < send.next_send { return None; }
+            let bytes = send.bytes.as_ref()?;
+            let total = bytes.len().div_ceil(CHUNK_SIZE) as u32;
+            let start = send.next_index as usize * CHUNK_SIZE;
+            let data = bytes.get(start..(start + CHUNK_SIZE).min(bytes.len()))?;
+            let mut payload = Vec::with_capacity(AUTO_CHUNK_HEADER + data.len());
+            payload.extend_from_slice(&send.request.ticket.to_be_bytes());
+            payload.extend_from_slice(&send.next_index.to_be_bytes());
+            payload.extend_from_slice(&total.to_be_bytes());
+            payload.extend_from_slice(data);
+            send.next_send = now + Duration::from_millis(100);
+            Some(payload)
+        });
+        if let Some(chunk) = chunk {
+            self.send_auto_packet(sock, PKT_AUTO_CHUNK, &chunk);
+        }
+    }
+
+    fn receive_auto_sync(
+        &mut self,
+        tag: &[u8],
+        body: &[u8],
+        is_host: bool,
+        host_offers: Option<&[AutoModOffer]>,
+        sock: &GameSocket,
+        tx: &mpsc::Sender<P2pEvent>,
+    ) {
+        let Some(fingerprint) = self.auto_fingerprint().map(str::to_owned) else { return; };
+        let kind = match tag {
+            [b'J', b'B', b'X', b'R'] if is_host => PKT_AUTO_REQ,
+            [b'J', b'B', b'X', b'A'] if is_host => PKT_AUTO_ACK,
+            [b'J', b'B', b'X', b'Q'] if is_host => PKT_AUTO_CANCEL,
+            [b'J', b'B', b'X', b'P'] if is_host && host_offers.is_some() => PKT_AUTO_PROGRESS,
+            [b'J', b'B', b'X', b'C'] if !is_host => PKT_AUTO_CHUNK,
+            [b'J', b'B', b'X', b'F'] if !is_host => PKT_AUTO_FAIL,
+            _ => return,
+        };
+        let Some(raw) = self.cipher.as_mut().and_then(|c| c.open_packet(kind, body)) else { return; };
+        let now = Instant::now();
+
+        match kind {
+            PKT_AUTO_PROGRESS => {
+                if let [percent @ 0..=100] = raw.as_slice() {
+                    self.auto_progress_in = Some((fingerprint, *percent));
+                }
+            }
+            PKT_AUTO_REQ | PKT_AUTO_CANCEL => {
+                let Some(offers) = host_offers else { return; };
+                if raw.len() > 512 { return; }
+                let Ok(request) = serde_json::from_slice::<AutoFileRequest>(&raw) else { return; };
+                if request.ticket == 0 || !request.offer.is_valid() || !offers.contains(&request.offer) {
+                    return;
+                }
+                if kind == PKT_AUTO_CANCEL {
+                    self.accept_auto_cancel(request, &fingerprint);
+                    return;
+                }
+                if self.was_auto_cancelled(&request, &fingerprint) { return; }
+                if self.auto_refused.is_some_and(|(ticket, expires)| ticket == request.ticket && now < expires) {
+                    self.send_auto_packet(sock, PKT_AUTO_FAIL, &request.ticket.to_be_bytes());
+                    return;
+                }
+                // Request retries do not trigger another filesystem/pack job.
+                if self.auto_send.is_some() || request.ticket <= self.auto_ticket { return; }
+                self.auto_ticket = request.ticket;
+                self.auto_cancelled.retain(|(_, cancelled)| cancelled.ticket > self.auto_ticket);
+                let _ = tx.send(P2pEvent::AutoModRequested { peer: self.addr, offer: request.offer.clone() });
+                self.auto_send = Some(AutoSend {
+                    request, fingerprint,
+                    deadline: now + AUTO_TRANSFER_TTL,
+                    idle_deadline: now + AUTO_IDLE_TTL,
+                    next_send: now,
+                    next_index: 0,
+                    bytes: None,
+                });
+            }
+            PKT_AUTO_ACK => {
+                let Ok(ack) = <[u8; 12]>::try_from(raw.as_slice()) else { return; };
+                let ticket = u64::from_be_bytes(ack[..8].try_into().unwrap());
+                let index = u32::from_be_bytes(ack[8..].try_into().unwrap());
+                let Some(send) = self.auto_send.as_mut() else { return; };
+                let Some(bytes) = send.bytes.as_ref() else { return; };
+                if send.fingerprint != fingerprint || send.request.ticket != ticket || send.next_index != index {
+                    return;
+                }
+                send.next_index += 1;
+                send.next_send = now;
+                send.idle_deadline = now + AUTO_IDLE_TTL;
+                if send.next_index as usize >= bytes.len().div_ceil(CHUNK_SIZE) {
+                    if let Some(finished) = self.auto_send.take() {
+                        let _ = tx.send(P2pEvent::AutoModDelivered { peer: self.addr, offer: finished.request.offer });
+                    }
+                }
+            }
+            PKT_AUTO_CHUNK => {
+                let Some((ticket, idx, total, data)) = auto_chunk(&raw) else { return; };
+                if self.auto_receipt.as_ref().is_some_and(|r| {
+                    r.ticket == ticket && r.total == total && r.fingerprint == fingerprint
+                        && r.expires > now && idx + 1 == total
+                }) {
+                    // Repeat the final acknowledgement if it was lost; never
+                    // publish the archive event twice.
+                    self.send_auto_ack(sock, ticket, idx);
+                    return;
+                }
+
+                let Some(pull) = self.auto_pull.as_mut() else { return; };
+                if ticket != pull.request.ticket || pull.fingerprint != fingerprint
+                    || pull.expected_total.is_some_and(|n| n != total)
+                {
+                    return;
+                }
+                if idx < pull.next_index {
+                    self.send_auto_ack(sock, ticket, idx);
+                    return;
+                }
+                if idx != pull.next_index { return; }
+                pull.expected_total = Some(total);
+                pull.bytes.extend_from_slice(data);
+                pull.next_index += 1;
+                pull.idle_deadline = now + AUTO_IDLE_TTL;
+                let finished = pull.next_index == total;
+                self.send_auto_ack(sock, ticket, idx);
+                if finished {
+                    if let Some(pull) = self.auto_pull.take() {
+                        self.auto_receipt = Some(AutoReceipt {
+                            ticket, total, fingerprint, expires: now + AUTO_RECENT_TTL,
+                        });
+                        let _ = tx.send(P2pEvent::AutoModReceived {
+                            peer: self.addr, offer: pull.request.offer, zip_bytes: pull.bytes,
+                        });
+                    }
+                }
+            }
+            PKT_AUTO_FAIL => {
+                let Ok(ticket) = <[u8; 8]>::try_from(raw.as_slice()).map(u64::from_be_bytes) else { return; };
+                if self.auto_pull.as_ref().is_some_and(|p| p.request.ticket == ticket && p.fingerprint == fingerprint) {
+                    if let Some(pull) = self.auto_pull.take() {
+                        let _ = tx.send(P2pEvent::AutoModFailed { peer: self.addr, offer: pull.request.offer });
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1364,6 +1955,7 @@ fn run_coop_worker(
     cmd_rx: Receiver<P2pCommand>,
     stop: Arc<AtomicBool>,
     lan_codes_shared: Arc<Mutex<Vec<(Ipv4Addr, String)>>>,
+    auto_source: Option<AutoSyncSource>,
 ) -> Result<(), String> {
     let (sock, share_addr, nat_type) = bind_session(&cfg, &tx)?;
 
@@ -1384,6 +1976,26 @@ fn run_coop_worker(
         .unwrap_or(24642);
 
     let keypair = CoopKeypair::generate()?;
+    let is_host = cfg.role == P2pRole::Host;
+    let host_offers = auto_source.filter(|_| is_host && cfg.encrypt_traffic)
+        .and_then(|prepare| {
+            let complete = prepare().and_then(|offers| {
+                let advertised = offers.len();
+                let pinned = pin_local_auto_offers(&cfg.local_mods, offers);
+                if pinned.len() != advertised || pinned.len() != cfg.local_mods.len() {
+                    Err("无法核对房主的全部模组，已关闭本房间的自动对齐。".into())
+                } else {
+                    Ok(pinned)
+                }
+            });
+            match complete {
+                Ok(offers) => Some(offers),
+                Err(error) => {
+                    let _ = tx.send(P2pEvent::AutoModOfferPreparationFailed(error));
+                    None
+                }
+            }
+        });
     let local_mods_digest = compute_mods_digest(&cfg.local_mods);
     let local_hello = HandshakeHello {
         proto_version: COOP_PROTO_VERSION,
@@ -1403,10 +2015,23 @@ fn run_coop_worker(
         encrypt_traffic: cfg.encrypt_traffic,
         mod_count: cfg.local_mods.len(),
         mods_digest: local_mods_digest.clone(),
+        auto_mod_sync: host_offers.is_some(),
+        auto_sync_capable: !is_host && cfg.encrypt_traffic,
     };
     let local_hello_bytes = serde_json::to_vec(&local_hello).unwrap_or_default();
 
-    let mods_json = serde_json::to_vec(&cfg.local_mods).unwrap_or_default();
+    let transfer_offers: HashMap<_, _> = host_offers.iter().flatten()
+        .map(|offer| (offer.unique_id.as_str(), offer)).collect();
+    let wire_mods: Vec<_> = cfg.local_mods.iter().enumerate().map(|(index, summary)| {
+        let offer = transfer_offers.get(summary.unique_id.to_ascii_lowercase().as_str());
+        WireModSummary {
+            transfer_hash: offer.map(|o| o.sha256.clone()),
+            transfer_version: offer.map(|o| o.version.clone()),
+            auto_sync: index == 0 && host_offers.is_some(),
+            summary: summary.clone(),
+        }
+    }).collect();
+    let mods_json = serde_json::to_vec(&wire_mods).unwrap_or_default();
     let mods_chunks: Vec<Vec<u8>> = if mods_json.is_empty() {
         vec![b"[]".to_vec()]
     } else {
@@ -1444,7 +2069,6 @@ fn run_coop_worker(
 
     let mut buf = [0u8; 65535];
     let mut local_buf = [0u8; 65535];
-    let is_host = cfg.role == P2pRole::Host;
     let max_guests = cfg.session_mode.max_guests();
 
     while !stop.load(Ordering::Relaxed) {
@@ -1604,6 +2228,41 @@ fn run_coop_worker(
                         }
                     }
                 }
+                P2pCommand::RequestAutoMod(addr, offer) => {
+                    if !is_host && peers.get_mut(&addr).is_some_and(|p| p.request_auto_file(&offer)) {
+                        // Requests are sent by the bounded retry timer below.
+                    } else {
+                        let _ = tx.send(P2pEvent::AutoModFailed { peer: addr, offer });
+                    }
+                }
+                P2pCommand::SendAutoMod(addr, offer, bytes) => {
+                    if !is_host || !peers.get_mut(&addr).is_some_and(|p| p.set_auto_file(&offer, bytes)) {
+                        let _ = tx.send(P2pEvent::AutoModFailed { peer: addr, offer });
+                    }
+                }
+                P2pCommand::RejectAutoMod(addr, offer) => {
+                    if is_host {
+                        if let Some(p) = peers.get_mut(&addr) {
+                            p.refuse_auto_file(&offer, &sock, &tx);
+                        }
+                    }
+                }
+                P2pCommand::CancelAutoMod(addr, offer) => {
+                    if !is_host {
+                        if let Some(p) = peers.get_mut(&addr) {
+                            p.cancel_auto_pull(&offer, &sock);
+                        }
+                    }
+                }
+                P2pCommand::ReportAutoModProgress(addr, percent) => {
+                    if !is_host && percent <= 100 {
+                        if let Some(p) = peers.get_mut(&addr).filter(|p| p.auto_offers_emitted) {
+                            if let Some(fp) = p.auto_fingerprint() {
+                                p.auto_progress_out = Some((fp.to_owned(), percent, Instant::now()));
+                            }
+                        }
+                    }
+                }
                 P2pCommand::SendHubPayload { peer, payload } => {
                     if payload.len() <= MAX_HUB_FRAME_PAYLOAD {
                         if let Some(p) = peers.get_mut(&peer).filter(|p| p.can_share_room()) {
@@ -1621,6 +2280,18 @@ fn run_coop_worker(
         // 3. Periodic punch, handshake hello, mod-manifest chunks, and file transfers per peer
         let mut timed_out = Vec::new();
         for (&addr, p) in peers.iter_mut() {
+            if !p.friend_pair_reported && p.can_share_room() {
+                if let (Some(cipher), Some(hello)) = (&p.cipher, &p.remote_hello) {
+                    p.friend_pair_reported = true;
+                    let _ = tx.send(P2pEvent::FriendPaired {
+                        peer: addr,
+                        display_name: hello.display_name.clone(),
+                        transport: cfg.transport,
+                        key: cipher.friend_pair_key(),
+                    });
+                }
+            }
+            p.poll_auto_sync(is_host, &sock, &tx);
             let interval = if p.transport_up {
                 Duration::from_secs(5)
             } else {
@@ -1706,7 +2377,7 @@ fn run_coop_worker(
         for (addr, stale_session) in timed_out {
             peers.remove(&addr);
             if stale_session {
-                let _ = tx.send(P2pEvent::PeerDisconnected { peer: addr, reason: "对方连接已超时".into() });
+                let _ = tx.send(P2pEvent::PeerTimedOut { peer: addr, reason: "对方连接已超时".into() });
                 continue;
             }
             let msg = match cfg.transport {
@@ -1716,7 +2387,7 @@ fn run_coop_worker(
                 CoopTransportMode::Lan => "局域网连接超时，请确认双方在同一局域网且防火墙放行".to_string(),
                 CoopTransportMode::Tailscale => "Tailscale 连接超时，请确认双方已加入同一个共享网络。".to_string(),
             };
-            let _ = tx.send(P2pEvent::PeerDisconnected { peer: addr, reason: msg });
+            let _ = tx.send(P2pEvent::PeerTimedOut { peer: addr, reason: msg });
         }
 
         // 4. Receive UDP packets from remote peers
@@ -1905,7 +2576,25 @@ fn run_coop_worker(
                                             assembled.extend_from_slice(c);
                                         }
                                     }
-                                    if let Ok(remote_mods) = serde_json::from_slice::<Vec<PeerModSummary>>(&assembled) {
+                                    if let Ok(wire_mods) = serde_json::from_slice::<Vec<WireModSummary>>(&assembled) {
+                                        let remote_mods: Vec<_> = wire_mods.iter().map(|item| item.summary.clone()).collect();
+                                        if !is_host && p.encrypt_active && p.auto_offers.is_none() {
+                                            if let (Some(hello), Some(cipher)) = (&p.remote_hello, &p.cipher) {
+                                                let offered = wire_mods.iter().filter_map(WireModSummary::offer).collect::<Vec<_>>();
+                                                let pinned = pin_local_auto_offers(&remote_mods, offered);
+                                                // Never treat a standalone Hello flag as authority for
+                                                // installing executable files. A nonempty manifest must
+                                                // opt in inside the encrypted wire payload and be complete.
+                                                let consent_signal = wire_mods.is_empty()
+                                                    || wire_mods.first().is_some_and(|item| item.auto_sync);
+                                                if hello.auto_mod_sync && consent_signal
+                                                    && pinned.len() == remote_mods.len()
+                                                    && compute_mods_digest(&remote_mods) == hello.mods_digest
+                                                {
+                                                    p.auto_offers = Some((cipher.safety_fingerprint.clone(), pinned));
+                                                }
+                                            }
+                                        }
                                         let digest_match = p
                                             .remote_hello
                                             .as_ref()
@@ -1918,18 +2607,27 @@ fn run_coop_worker(
                                             mods: remote_mods,
                                         });
 
-                                        // Host auto-admits when version != Fail, crypto == Pass, and mods == Pass
+                                        // A trusted, opted-in encrypted room may admit an incompatible
+                                        // guest so they can explicitly approve aligning their Mods. This
+                                        // does not mark the Mods ready or bypass host approval.
+                                        let may_align = local_hello.auto_mod_sync
+                                            && p.encrypt_active
+                                            && p.remote_hello.as_ref().is_some_and(|hello| hello.auto_sync_capable);
                                         if is_host
                                             && !cfg.require_host_approval
                                             && !p.admitted
                                             && p.version_check.status != CheckStatus::Fail
                                             && p.crypto_check.status == CheckStatus::Pass
-                                            && p.mods_check.status == CheckStatus::Pass
+                                            && (p.mods_check.status == CheckStatus::Pass || may_align)
                                         {
                                             p.admitted = true;
                                             let admit = HandshakeAdmit {
                                                 admitted: true,
-                                                reason: "握手与 Mod 校验全部通过".into(),
+                                                reason: if p.mods_check.status == CheckStatus::Pass {
+                                                    "握手与 Mod 校验全部通过".into()
+                                                } else {
+                                                    "已加入，等待确认并同步房主的模组".into()
+                                                },
                                             };
                                             if let Ok(payload) = serde_json::to_vec(&admit) {
                                                 let pkt = p.seal_or_plain(PKT_ADMIT, &payload);
@@ -1950,7 +2648,9 @@ fn run_coop_worker(
                         if p.open_or_plain(PKT_MODS_ACK, &buf[4..n]).is_some() {
                             p.mods_acked = true;
                         }
-                    } else if tag == PKT_ADMIT && p.crypto_confirmed {
+                    // Only the configured host is authoritative for admission. In
+                    // particular, an unapproved guest cannot admit its own session.
+                    } else if tag == PKT_ADMIT && !is_host && p.crypto_confirmed {
                         if let Some(raw) = p.open_or_plain(PKT_ADMIT, &buf[4..n]) {
                             if let Ok(admit) = serde_json::from_slice::<HandshakeAdmit>(&raw) {
                                 p.admitted = admit.admitted;
@@ -1990,6 +2690,10 @@ fn run_coop_worker(
                             .unwrap_or_else(|| "对方已断开连接".into());
                         peers.remove(&from);
                         let _ = tx.send(P2pEvent::PeerDisconnected { peer: from, reason });
+                    } else if matches!(tag, t if t == PKT_AUTO_REQ || t == PKT_AUTO_CHUNK
+                        || t == PKT_AUTO_ACK || t == PKT_AUTO_FAIL || t == PKT_AUTO_CANCEL || t == PKT_AUTO_PROGRESS)
+                    {
+                        p.receive_auto_sync(tag, &buf[4..n], is_host, host_offers.as_deref(), &sock, &tx);
                     } else if tag == PKT_SYNC_REQ && p.crypto_confirmed {
                         if let Some(raw) = p.open_or_plain(PKT_SYNC_REQ, &buf[4..n]) {
                             if let Ok(ids) = serde_json::from_slice::<Vec<String>>(&raw) {
@@ -2445,9 +3149,17 @@ mod tests {
             message: "来联机！".into(),
             sent_at_ms: 123456,
         };
+        let target: SocketAddr = b_target.parse().unwrap();
+        a.send_friend_signal(target, &FriendSignal::Probe { lookup: [4; 16], challenge: [6; 32] })
+            .expect("saved-friend probe should send");
+
         a.send_invite_packet(&b_target, &invite).expect("invite should send");
         std::thread::sleep(Duration::from_millis(20));
         let b_inv_events = b.poll();
+        assert!(b_inv_events.iter().any(|e| matches!(e,
+            CoopInviteEvent::FriendSignal { from, signal: FriendSignal::Probe { lookup, challenge } }
+                if from.port() == a.bound_port() && *lookup == [4; 16] && *challenge == [6; 32]
+        )));
         assert!(b_inv_events.iter().any(|e| matches!(
             e,
             CoopInviteEvent::InviteReceived { packet, .. } if packet.request_id == "req-1" && packet.room_name == "欢乐农场"
@@ -2515,22 +3227,104 @@ mod room_payload_tests {
 
     #[test]
     fn admitted_companions_exchange_hub_updates_through_the_real_loopback_worker() {
-        exercise_room(false);
+        exercise_room(false, false, false);
     }
 
     #[test]
     fn host_review_blocks_room_access_until_explicit_approval() {
-        exercise_room(true);
+        exercise_room(true, false, false);
     }
 
-    fn exercise_room(require_host_approval: bool) {
+    #[test]
+    fn exact_automatic_mod_transfer_uses_admitted_encrypted_room_and_ticket() {
+        exercise_room(true, true, false);
+    }
+
+    #[test]
+    fn opted_in_encrypted_room_admits_guests_missing_host_mods_when_review_is_disabled() {
+        exercise_room(false, true, false);
+    }
+
+    #[test]
+    fn cancelled_auto_request_can_be_retried_in_the_same_room() {
+        exercise_room(true, true, true);
+    }
+
+    #[test]
+    fn auto_cancel_matches_ticket_offer_and_crypto_fingerprint() {
+        let offer = AutoModOffer { unique_id: "test.Example".into(), version: "1.0.0".into(), sha256: "a".repeat(64) };
+        let other = AutoModOffer { sha256: "b".repeat(64), ..offer.clone() };
+        let request = |ticket, offer: &AutoModOffer| AutoFileRequest { ticket, offer: offer.clone() };
+        let mut host = PeerSession::new("127.0.0.1:3000".parse().unwrap(), true, Vec::new());
+        host.accept_auto_cancel(request(3, &offer), "fp3");
+        assert!(host.was_auto_cancelled(&request(3, &offer), "fp3"));
+        assert!(!host.was_auto_cancelled(&request(3, &offer), "fp2"));
+        assert!(!host.was_auto_cancelled(&request(3, &other), "fp3"));
+        assert!(!host.was_auto_cancelled(&request(2, &offer), "fp3"));
+
+        let now = Instant::now();
+        host.auto_ticket = 4;
+        host.auto_send = Some(AutoSend {
+            request: request(4, &offer), fingerprint: "fp4".into(), deadline: now + AUTO_TRANSFER_TTL,
+            idle_deadline: now + AUTO_IDLE_TTL, next_send: now, next_index: 0, bytes: Some(vec![0x01]),
+        });
+        host.accept_auto_cancel(request(4, &other), "fp4");
+        host.accept_auto_cancel(request(4, &offer), "fp3");
+        host.accept_auto_cancel(request(3, &offer), "fp4");
+        assert!(host.auto_send.is_some());
+        host.accept_auto_cancel(request(4, &offer), "fp4");
+        assert!(host.auto_send.is_none());
+    }
+
+    #[test]
+    fn auto_mod_offer_wire_still_decodes_as_an_old_mod_summary() {
+        let offer = AutoModOffer { unique_id: "test.mod".into(), version: "1.0.0".into(), sha256: "a".repeat(64) };
+        let legacy = PeerModSummary {
+            unique_id: "Test.Mod".into(), name: "Test".into(), version: offer.version.clone(),
+            nexus_id: None, content_hash: "legacy-content-hash".into(),
+        };
+        let encoded = serde_json::to_vec(&WireModSummary {
+            summary: legacy, transfer_hash: Some(offer.sha256.clone()), transfer_version: Some(offer.version.clone()), auto_sync: true,
+        }).unwrap();
+        let old = serde_json::from_slice::<PeerModSummary>(&encoded).unwrap();
+        assert_eq!(old.content_hash, "legacy-content-hash");
+        assert_eq!(old.unique_id, "Test.Mod");
+        assert_eq!(pin_local_auto_offers(&[old], vec![offer.clone()]), vec![offer.clone()]);
+        assert_eq!(serde_json::from_slice::<WireModSummary>(&encoded).unwrap().offer(), Some(offer));
+    }
+
+    #[test]
+    fn auto_chunk_size_and_ticket_are_bounded() {
+        let frame = |ticket: u64, index: u32, total: u32, length: usize| {
+            let mut data = Vec::new();
+            data.extend_from_slice(&ticket.to_be_bytes());
+            data.extend_from_slice(&index.to_be_bytes());
+            data.extend_from_slice(&total.to_be_bytes());
+            data.extend(std::iter::repeat_n(0, length));
+            data
+        };
+        assert!(auto_chunk(&frame(1, 0, 2, CHUNK_SIZE)).is_some());
+        assert!(auto_chunk(&frame(1, 1, 2, 1)).is_some());
+        assert!(auto_chunk(&frame(0, 0, 1, 1)).is_none());
+        assert!(auto_chunk(&frame(1, 0, 2, 1)).is_none());
+        assert!(auto_chunk(&frame(1, 2, 2, CHUNK_SIZE)).is_none());
+        assert!(auto_chunk(&frame(1, 0, MAX_RECV_FILE_CHUNKS + 1, CHUNK_SIZE)).is_none());
+        assert!(auto_chunk(&frame(1, 0, 1, CHUNK_SIZE + 1)).is_none());
+    }
+
+    fn exercise_room(require_host_approval: bool, automatic: bool, cancel_first_request: bool) {
         struct Stop(P2pTunnelHandle);
         impl Drop for Stop {
             fn drop(&mut self) { self.0.stop(); }
         }
 
-        fn connect_worker(role: P2pRole, require_host_approval: bool) -> Stop {
-            Stop(start_coop_session(CoopStartConfig {
+        fn connect_worker(role: P2pRole, require_host_approval: bool, offer: Option<&AutoModOffer>) -> Stop {
+            let local_mods = offer.into_iter().map(|offer| PeerModSummary {
+                unique_id: "Test.Example".into(), name: "Synthetic mod".into(),
+                version: offer.version.clone(), nexus_id: None, content_hash: "example".into(),
+            }).collect();
+            let host_offers = (role == P2pRole::Host).then(|| offer.cloned().map(|offer| vec![offer])).flatten();
+            Stop(start_coop_session_with_auto_sync(CoopStartConfig {
                 role,
                 // This avoids LAN broadcast and public STUN. Use only a
                 // loopback alias, exercising the real socket and cipher worker.
@@ -2544,8 +3338,8 @@ mod room_payload_tests {
                 embedded: None,
                 encrypt_traffic: true,
                 require_host_approval,
-                local_mods: Vec::new(),
-            }))
+                local_mods,
+            }, host_offers))
         }
 
         fn event<T>(handle: &P2pTunnelHandle, find: impl Fn(P2pEvent) -> Option<T>) -> T {
@@ -2558,8 +3352,11 @@ mod room_payload_tests {
             }
         }
 
-        let host = connect_worker(P2pRole::Host, require_host_approval);
-        let guest = connect_worker(P2pRole::Guest, false);
+        let offer = automatic.then(|| AutoModOffer {
+            unique_id: "test.example".into(), version: "1.0.0".into(), sha256: "a".repeat(64),
+        });
+        let host = connect_worker(P2pRole::Host, require_host_approval, offer.as_ref());
+        let guest = connect_worker(P2pRole::Guest, false, None);
         let host_addr = event(&host.0, |e| match e {
             P2pEvent::EndpointReady { bind_addr, .. } => Some(bind_addr),
             _ => None,
@@ -2584,6 +3381,66 @@ mod room_payload_tests {
         for (handle, addr) in [(&host.0, guest_addr), (&guest.0, host_addr)] {
             event(handle, |e| match e {
                 P2pEvent::PeerUpdated(peer) if peer.peer_addr == addr && peer.can_share_room() => Some(()),
+                _ => None,
+            });
+        }
+
+        if let Some(offer) = offer {
+            let manifest = event(&guest.0, |e| match e {
+                P2pEvent::AutoModOffers { peer, offers } if peer == host_addr => Some(offers),
+                _ => None,
+            });
+            assert_eq!(manifest, vec![offer.clone()]);
+            assert!(!guest.0.send_auto_sync_progress(host_addr, 101));
+            assert!(guest.0.send_auto_sync_progress(host_addr, 75));
+            event(&host.0, |e| match e {
+                P2pEvent::AutoModProgress { peer, percent: 75 } if peer == guest_addr => Some(()),
+                _ => None,
+            });
+            let mut unoffered = offer.clone();
+            unoffered.sha256 = "b".repeat(64);
+            assert!(guest.0.request_auto_mod(host_addr, unoffered.clone()));
+            event(&guest.0, |e| match e {
+                P2pEvent::AutoModFailed { peer, offer } if peer == host_addr && offer == unoffered => Some(()),
+                _ => None,
+            });
+            let bytes = vec![0x35; CHUNK_SIZE * 2 + 17];
+            assert!(host.0.send_auto_mod(guest_addr, offer.clone(), bytes.clone()));
+            event(&host.0, |e| match e {
+                P2pEvent::AutoModFailed { peer, offer: rejected } if peer == guest_addr && rejected == offer => Some(()),
+                _ => None,
+            });
+            assert!(guest.0.request_auto_mod(host_addr, offer.clone()));
+            event(&host.0, |e| match e {
+                P2pEvent::AutoModRequested { peer, offer: requested } if peer == guest_addr => {
+                    assert_eq!(requested, offer);
+                    Some(())
+                }
+                _ => None,
+            });
+            if cancel_first_request {
+                assert!(guest.0.cancel_auto_mod(host_addr, &offer));
+                assert!(guest.0.request_auto_mod(host_addr, offer.clone()));
+                event(&host.0, |e| match e {
+                    P2pEvent::AutoModRequested { peer, offer: requested }
+                        if peer == guest_addr && requested == offer => Some(()),
+                    _ => None,
+                });
+                // A stale UI cancel with another fingerprint must not stop
+                // the newly requested archive for the same unique ID.
+                assert!(guest.0.cancel_auto_mod(host_addr, &unoffered));
+            }
+            assert!(host.0.send_auto_mod(guest_addr, offer.clone(), bytes.clone()));
+            event(&guest.0, |e| match e {
+                P2pEvent::AutoModReceived { peer, offer: received, zip_bytes } if peer == host_addr => {
+                    assert_eq!(received, offer);
+                    assert_eq!(zip_bytes, bytes);
+                    Some(())
+                }
+                _ => None,
+            });
+            event(&host.0, |e| match e {
+                P2pEvent::AutoModDelivered { peer, offer: delivered } if peer == guest_addr && delivered == offer => Some(()),
                 _ => None,
             });
         }

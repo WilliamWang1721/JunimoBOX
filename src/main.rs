@@ -38,6 +38,8 @@ mod fomod;
 mod nexus;
 mod nexus_thumbs;
 mod coop_crypto;
+mod coop_sync;
+mod coop_sync_archive;
 mod p2p;
 mod tailscale;
 mod perf;

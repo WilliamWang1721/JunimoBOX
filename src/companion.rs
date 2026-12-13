@@ -2199,6 +2199,7 @@ pub struct CompanionGatewayClient {
     pub push_events_count: u64,
     pub last_poll_at: Instant,
     pub live_state: Option<RawGameState>,
+    last_live_snapshot_at: Option<Instant>,
     pub last_cached_seq: u64,
     pub handshake: CompanionHandshakeState,
 }
@@ -2613,6 +2614,7 @@ impl CompanionGatewayClient {
             push_events_count: 0,
             last_poll_at: Instant::now() - Duration::from_secs(5),
             live_state: None,
+            last_live_snapshot_at: None,
             last_cached_seq: 0,
             handshake: CompanionHandshakeState::default(),
         }
@@ -2799,6 +2801,7 @@ impl CompanionGatewayClient {
                         self.push_events_count += 1;
                     }
                     self.live_state = Some((**state).clone());
+                    self.last_live_snapshot_at = Some(Instant::now());
                 }
                 CompanionEvent::PollUnchanged { latency_ms } => {
                     self.connected = true;
@@ -2806,6 +2809,7 @@ impl CompanionGatewayClient {
                 }
                 CompanionEvent::Disconnected => {
                     self.connected = false;
+                    self.last_live_snapshot_at = None;
                     self.handshake = CompanionHandshakeState::default();
                 }
                 CompanionEvent::HandshakeDone(ref hs) => {
@@ -2816,6 +2820,18 @@ impl CompanionGatewayClient {
             out.push(evt);
         }
         out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fixture_live_snapshot(&mut self, state: RawGameState, at: Instant) {
+        self.connected = true;
+        self.last_live_snapshot_at = Some(at);
+        self.live_state = Some(state);
+    }
+
+    pub fn multiplayer_snapshot_after(&self, granted_at: Instant) -> Option<&RawGameState> {
+        self.last_live_snapshot_at.filter(|at| *at >= granted_at)?;
+        self.live_state.as_ref().filter(|state| self.connected && state.is_loaded && state.is_multiplayer)
     }
 
     pub fn is_live_save_loaded(&self) -> bool {
