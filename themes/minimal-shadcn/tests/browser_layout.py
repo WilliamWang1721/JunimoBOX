@@ -172,6 +172,28 @@ def check_toggle(browser, dist):
     page.close()
 
 
+def check_wiki_language_switch(browser, dist):
+    for visible in (True, False, None):
+        fixture = Fixture(dist)
+        if visible is not None:
+            fixture.state["wiki_language_switch_visible"] = visible
+        page = open_page(browser, fixture)
+        page.get_by_role("navigation", name="主导航").get_by_role("button", name="百科").click()
+        expect(page.get_by_role("table")).to_be_visible()
+        page.set_viewport_size({"width": 320, "height": 480})
+        en = page.get_by_role("button", name="切至 English")
+        zh = page.get_by_role("button", name="切至 中文")
+        if visible:
+            en.click()
+            expect(zh).to_be_visible()
+            zh.click()
+            expect(en).to_be_visible()
+        else:
+            expect(en).to_have_count(0)
+            expect(zh).to_have_count(0)
+        page.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", default=ROOT / "dist", type=Path)
@@ -192,6 +214,7 @@ def main():
         expect(editor).to_have_count(0, timeout=10000)
         expect(nav.get_by_role("button", name="首页")).to_have_attribute("aria-current", "page")
         page.close()
+        check_wiki_language_switch(browser, args.dist)
         count = check_layout(browser, args.dist)
         check_toggle(browser, args.dist)
         print(f"PASS: {count} layout cases, full Wiki table, wheel scroll, and confirmed Mod toggles.")

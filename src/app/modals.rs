@@ -999,16 +999,6 @@ impl JunimoApp {
                             }
                         });
                     });
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(crate::i18n::tr(
-                            "选择语言后将自动重启应用，确保所有界面与翻译缓存完整切换。",
-                            "選擇語言後將自動重啟應用，確保所有介面與翻譯快取完整切換。",
-                            "JunimoBOX will restart automatically to cleanly reload all translations.",
-                        ))
-                        .size(12.0)
-                        .color(INK_MUTED),
-                    );
                     ui.add_space(10.0);
                     let cur_lang = i18n::active_lang();
                     let langs = AppLang::all();
@@ -1043,15 +1033,14 @@ impl JunimoApp {
                                     )
                                     .on_hover_cursor(CursorIcon::PointingHand);
                                 if resp.clicked() {
+                                    self.show_lang_modal = false;
                                     if self.show_onboarding {
-                                        // Reselecting the detected default is also a choice.
+                                        // First run can switch in place, including the detected default.
                                         self.onboarding_language = Some(lang);
-                                        ctx.request_repaint();
-                                    }
-                                    if i18n::active_lang() != lang && !self.show_onboarding {
-                                        self.request_guarded_exit(ctx, ExitIntent::ChangeLanguage(lang));
-                                    } else {
                                         self.apply_ui_language(lang);
+                                        ctx.request_repaint();
+                                    } else if cur_lang != lang {
+                                        self.request_guarded_exit(ctx, ExitIntent::ChangeLanguage(lang));
                                     }
                                 }
                             }

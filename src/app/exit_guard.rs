@@ -21,7 +21,7 @@ impl ExitGate {
         if self.closing || self.pending.is_some() {
             return None;
         }
-        if owns_game {
+        if owns_game || matches!(intent, ExitIntent::ChangeLanguage(_)) {
             self.pending = Some(intent);
             None
         } else {
@@ -92,7 +92,34 @@ impl JunimoApp {
         self.show_lang_modal = false;
     }
 
+    fn language_restart_blocker(&self) -> Option<&'static str> {
+        if self.editor_has_draft() {
+            return Some("请先保存或放弃未保存的配置修改");
+        }
+        // Read-only background checks are safe to abandon; transfers, exports
+        // and library mutations must finish before stopping the manager.
+        (self.install_rx.is_some()
+            || self.nexus_rx.is_some()
+            || self.self_update_downloading
+            || self.collection_import_rx.is_some()
+            || self.collection_worker_rx.is_some()
+            || self.cloud_sync_rx.is_some()
+            || self.terrain_reset_busy
+            || self.p2p_transfer_progress.is_some()
+            || self.timelapse_job_rx.is_some()
+            || self.live_photo_export_rx.is_some()
+            || self.live_photo_status.is_busy())
+            .then_some("请等当前任务完成后再切换语言。")
+    }
+
     fn perform_guarded_exit(&mut self, ctx: &egui::Context, intent: ExitIntent) {
+        if let ExitIntent::ChangeLanguage(lang) = &intent {
+            if *lang == i18n::active_lang() { return; }
+            if let Some(reason) = self.language_restart_blocker() {
+                self.set_status(i18n::localize_str(reason), true);
+                return;
+            }
+        }
         // The pending update may have been invalidated by a newer check or a
         // settings change. Validate the exact approved asset again before
         // touching the game, app files or saved settings.
@@ -167,40 +194,75 @@ impl JunimoApp {
 
     pub(super) fn render_exit_confirmation(&mut self, ctx: &egui::Context) {
         let Some(intent) = self.exit_gate.pending.as_ref() else { return };
-        let title = i18n::localize_str("星露谷正在运行");
-        let description = match intent {
-            ExitIntent::Quit => i18n::localize_str("退出 JunimoBOX 会关闭游戏。未保存的进度可能丢失。"),
-            ExitIntent::ChangeLanguage(_) => i18n::localize_str("切换语言需要重启 JunimoBOX，会关闭游戏。未保存的进度可能丢失。"),
-            ExitIntent::InstallUpdate | ExitIntent::InstallLocalUpdate(_) => i18n::localize_str("安装更新会重启 JunimoBOX 并关闭游戏。未保存的进度可能丢失。"),
+        let blocker = match intent {
+            ExitIntent::ChangeLanguage(_) => self.language_restart_blocker(),
+            _ => None,
         };
-        let mut proceed = false;
-        let mut cancel = false;
-        let dismissed = classic_modal(
-            ctx,
-            egui::Id::new("managed_game_exit_confirmation"),
-            ClassicModalSpec {
-                title: &title, subtitle: None, icon: PixelIcon::Alert,
-                width: 468.0, body_height: 200.0,
-            },
-            |ui| {
-                ui.label(RichText::new(description.as_ref()).size(13.5).color(INK_PRIMARY));
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    cancel = pixel_button(ui, "返回游戏", PixelBtnStyle::Green).clicked();
-                    proceed = match intent {
-                        ExitIntent::Quit => pixel_button(ui, "仍要退出", PixelBtnStyle::Red),
-                        ExitIntent::ChangeLanguage(_) => pixel_button(ui, "切换语言并重启", PixelBtnStyle::Red),
-                        ExitIntent::InstallUpdate | ExitIntent::InstallLocalUpdate(_) => pixel_button(ui, "安装更新并重启", PixelBtnStyle::Red),
-                    }.clicked();
-                });
-            },
-        );
-        if proceed || cancel || dismissed {
-            if let Some(intent) = self.exit_gate.resolve(proceed && !cancel && !dismissed) {
+        if let Some(proceed) = exit_prompt(ctx, intent, self.has_managed_game(), blocker) {
+            if let Some(intent) = self.exit_gate.resolve(proceed) {
                 self.perform_guarded_exit(ctx, intent);
             }
         }
     }
+}
+
+// Separate drawing from dispatch: no process, preference or locale mutation
+// is possible while previewing an intent or dismissing the confirmation.
+fn exit_prompt(
+    ctx: &egui::Context,
+    intent: &ExitIntent,
+    owns_game: bool,
+    blocker: Option<&str>,
+) -> Option<bool> {
+    let language = match intent {
+        ExitIntent::ChangeLanguage(lang) => Some(lang.label()),
+        _ => None,
+    };
+    let title = i18n::localize_str(if language.is_some() {
+        "切换语言并重启"
+    } else {
+        "星露谷正在运行"
+    });
+    let description = match intent {
+        ExitIntent::Quit => "退出 JunimoBOX 会关闭游戏。未保存的进度可能丢失。",
+        ExitIntent::ChangeLanguage(_) => "JunimoBOX 会退出并在片刻后重新打开。",
+        ExitIntent::InstallUpdate | ExitIntent::InstallLocalUpdate(_) =>
+            "安装更新会重启 JunimoBOX 并关闭游戏。未保存的进度可能丢失。",
+    };
+    let mut proceed = false;
+    let mut cancel = false;
+    // A warning that changes while the mouse is down must get a fresh click.
+    let id = egui::Id::new(("managed_game_exit_confirmation", language, owns_game, blocker));
+    let dismissed = classic_modal(
+        ctx, id,
+        ClassicModalSpec {
+            title: &title, subtitle: language, icon: PixelIcon::Alert,
+            width: 468.0, body_height: 200.0,
+        },
+        |ui| {
+            ui.label(RichText::new(i18n::localize_str(blocker.unwrap_or(description)).as_ref())
+                .size(13.5).color(INK_PRIMARY));
+            if language.is_some() && owns_game && blocker.is_none() {
+                ui.label(RichText::new(i18n::localize_str("退出 JunimoBOX 会关闭游戏。未保存的进度可能丢失。").as_ref())
+                    .size(13.5).color(BERRY_WARN));
+            }
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                let back = if language.is_some() { "取消" } else { "返回游戏" };
+                cancel = pixel_button(ui, back, PixelBtnStyle::Green).clicked();
+                if blocker.is_none() {
+                    proceed = match intent {
+                        ExitIntent::Quit => pixel_button(ui, "仍要退出", PixelBtnStyle::Red),
+                        ExitIntent::ChangeLanguage(_) => pixel_button(ui, "确认重启",
+                            if owns_game { PixelBtnStyle::Red } else { PixelBtnStyle::Gold }),
+                        ExitIntent::InstallUpdate | ExitIntent::InstallLocalUpdate(_) =>
+                            pixel_button(ui, "安装更新并重启", PixelBtnStyle::Red),
+                    }.clicked();
+                }
+            });
+        },
+    );
+    (proceed || cancel || dismissed).then_some(proceed && !cancel && !dismissed && blocker.is_none())
 }
 
 fn spawn_replacement() -> std::io::Result<()> {
@@ -227,6 +289,110 @@ fn spawn_replacement() -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    fn position(output: &egui::FullOutput, text: &str) -> Option<egui::Pos2> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => {
+                let bounds = t.visual_bounding_rect().intersect(shape.clip_rect);
+                bounds.is_positive().then(|| bounds.center())
+            }
+            _ => None,
+        })
+    }
+
+    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn display_language_confirmation_is_explicit_and_localized_without_dispatching_exit() {
+        for locale in AppLang::all() {
+            i18n::set_active_lang(locale);
+            for (owns_game, approved, busy) in [
+                (false, false, false), (false, true, false), (true, false, false),
+                (true, true, false), (false, false, true),
+            ] {
+                let target = if locale == AppLang::Fr { AppLang::ZhHans } else { AppLang::Fr };
+                let intent = ExitIntent::ChangeLanguage(target);
+                let mut gate = ExitGate::default();
+                assert!(gate.request(intent.clone(), owns_game).is_none());
+                let ctx = egui::Context::default();
+                crate::theme::apply_stardew_theme(&ctx);
+                let frame = |events| {
+                    let mut decision = None;
+                    let output = ctx.run(egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(560.0, 420.0))),
+                        events, ..Default::default()
+                    }, |ctx| {
+                        decision = exit_prompt(ctx, &intent, owns_game, busy.then_some("请等当前任务完成后再切换语言。"));
+                    });
+                    assert!(!output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Close));
+                    (decision, output)
+                };
+                frame(Vec::new());
+                let (initial, output) = frame(Vec::new());
+                assert_eq!(initial, None);
+                let find = |key: &'static str| position(&output, i18n::localize_str(key).as_ref());
+                assert_eq!(find("确认重启").is_some(), !busy, "{locale:?}");
+                assert_eq!(find("JunimoBOX 会退出并在片刻后重新打开。").is_some(), !busy);
+                assert_eq!(find("退出 JunimoBOX 会关闭游戏。未保存的进度可能丢失。").is_some(), owns_game);
+                let pos = find(if approved { "确认重启" } else { "取消" }).unwrap();
+                let (decision, _) = frame(click(pos));
+                assert_eq!(decision, Some(approved), "{locale:?}");
+                assert_eq!(gate.resolve(decision.unwrap()), approved.then_some(intent));
+                assert_eq!(i18n::active_lang(), locale);
+            }
+        }
+    }
+
+    #[test]
+    fn settings_picker_cancel_leaves_locale_wiki_and_config_untouched() {
+        let ctx = egui::Context::default();
+        let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.show_onboarding = false;
+        app.show_lang_modal = true;
+        i18n::set_active_lang(AppLang::En);
+        app.config.ui_lang = "en".into();
+        app.wiki.lang = WikiLang::Zh;
+        app.config.wiki_lang = "zh".into();
+        let before = serde_json::to_value(&app.config).unwrap();
+        let frame = |app:&mut JunimoApp, events| {
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(860.0, 600.0))),
+                events, ..Default::default()
+            }, |ctx| {
+                if app.exit_gate.pending.is_some() {
+                    app.render_exit_confirmation(ctx);
+                } else {
+                    app.render_lang_modal(ctx);
+                }
+            });
+            assert!(!output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Close));
+            output
+        };
+        for lang in [AppLang::En, AppLang::Fr] {
+            app.show_lang_modal = true;
+            frame(&mut app, vec![]);
+            let picker = frame(&mut app, vec![]);
+            frame(&mut app, click(position(&picker,lang.label()).unwrap()));
+            assert!(!app.show_lang_modal);
+            if lang == AppLang::Fr {
+                assert_eq!(app.exit_gate.pending, Some(ExitIntent::ChangeLanguage(lang)));
+                frame(&mut app, vec![]);
+                let prompt = frame(&mut app, vec![]);
+                frame(&mut app, click(position(&prompt,"Cancel").unwrap()));
+            }
+            assert!(app.exit_gate.pending.is_none() && !app.exit_gate.closing);
+            assert_eq!(serde_json::to_value(&app.config).unwrap(), before);
+            assert_eq!(i18n::active_lang(), AppLang::En);
+            assert_eq!(app.wiki.lang, WikiLang::Zh);
+        }
+        app.self_update_downloading = true;
+        assert!(app.language_restart_blocker().is_some());
+    }
+
     #[test]
     fn only_explicit_confirmation_releases_the_original_intent() {
         for intent in [ExitIntent::Quit, ExitIntent::ChangeLanguage(AppLang::Fr),
@@ -241,7 +407,12 @@ mod tests {
             assert_eq!(gate.request(intent.clone(), true), None);
             assert_eq!(gate.resolve(true), Some(intent.clone()));
             assert_eq!(gate.resolve(true), None, "confirmation was reusable");
-            assert_eq!(gate.request(intent.clone(), false), Some(intent.clone()));
+            if matches!(intent, ExitIntent::ChangeLanguage(_)) {
+                assert_eq!(gate.request(intent.clone(), false), None);
+                assert_eq!(gate.resolve(false), None);
+            } else {
+                assert_eq!(gate.request(intent.clone(), false), Some(intent.clone()));
+            }
             gate.closing = true;
             assert_eq!(gate.request(intent, false), None);
         }

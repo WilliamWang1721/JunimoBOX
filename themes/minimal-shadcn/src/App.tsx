@@ -671,10 +671,12 @@ export default function App() {
                     >
                       <ArrowRight className="h-4 w-4" />
                     </Button>
-                    <Button variant="outline" size="sm" onClick={handleSwitchWikiLang}>
-                      <Languages className="h-4 w-4" />
-                      {wikiLang === "zh" ? "切至 English" : "切至 中文"}
-                    </Button>
+                    {state.wiki_language_switch_visible && (
+                      <Button variant="outline" size="sm" onClick={handleSwitchWikiLang}>
+                        <Languages className="h-4 w-4" />
+                        {wikiLang === "zh" ? "切至 English" : "切至 中文"}
+                      </Button>
+                    )}
                     {wikiPage && (
                       <>
                         <Button

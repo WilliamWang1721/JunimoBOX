@@ -94,6 +94,12 @@ fn main() -> eframe::Result {
         .with_min_inner_size([860.0, 580.0])
         .with_transparent(false)
         .with_drag_and_drop(true);
+    #[cfg(target_os = "macos")]
+    let startup_config = config::AppConfig::load();
+    #[cfg(target_os = "macos")]
+    {
+        viewport = app::mac_chrome::configure(viewport, &startup_config);
+    }
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
@@ -106,7 +112,10 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "JunimoBOX",
         options,
+        #[cfg(not(target_os = "macos"))]
         Box::new(|cc| Ok(Box::new(app::JunimoApp::new(cc)))),
+        #[cfg(target_os = "macos")]
+        Box::new(move |cc| Ok(Box::new(app::JunimoApp::with_config(cc, || startup_config)))),
     )
 }
 

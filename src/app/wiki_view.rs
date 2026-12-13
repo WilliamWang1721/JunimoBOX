@@ -14,6 +14,10 @@ enum WikiHeaderAction {
 
 type WikiActionSpec = (WikiHeaderAction, &'static str, PixelBtnStyle);
 
+pub(super) fn wiki_language_switch_visible() -> bool {
+    i18n::active_lang() == AppLang::ZhHans
+}
+
 fn wiki_header_actions(lang: WikiLang, back: bool, forward: bool, can_switch_language: bool) -> Vec<WikiActionSpec> {
     use WikiHeaderAction::*;
     let mut actions = Vec::with_capacity(3);
@@ -23,7 +27,7 @@ fn wiki_header_actions(lang: WikiLang, back: bool, forward: bool, can_switch_lan
     if forward {
         actions.push((Forward, "前进 →", PixelBtnStyle::Wood));
     }
-    if can_switch_language {
+    if can_switch_language && wiki_language_switch_visible() {
         actions.push((SwitchLanguage, match lang {
             WikiLang::Zh => "切至 English",
             WikiLang::En => "切至 中文",
@@ -1230,7 +1234,10 @@ mod wiki_header_tests {
                 crate::theme::apply_stardew_theme(&ctx);
                 let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 320.0));
                 let actions = wiki_header_actions(language, true, true, true);
-                assert_eq!(actions.len(), 3, "no extra permanent header actions");
+                let simplified = locale == AppLang::ZhHans;
+                assert_eq!(actions.len(), if simplified { 3 } else { 2 });
+                assert!(!wiki_header_actions(language, true, true, false)
+                    .iter().any(|a| a.0 == WikiHeaderAction::SwitchLanguage));
                 let frame = |events| {
                     let mut controls = Vec::new();
                     let mut clicked = None;
@@ -1245,11 +1252,19 @@ mod wiki_header_tests {
                 assert!(clicked.is_none());
                 assert_eq!(controls.len(), actions.len());
                 let mut title = Vec::new();
+                let mut switch = Vec::new();
+                let switch_label = match language {
+                    WikiLang::Zh => "切至 English",
+                    WikiLang::En => "切至 中文",
+                };
                 let mut description = Vec::new();
                 for shape in out.shapes {
+                    painted_text(&mut switch, &shape.shape, i18n::localize_str(switch_label).as_ref());
                     painted_text(&mut title, &shape.shape, i18n::localize_str(WIKI_HEADER_TITLE).as_ref());
                     painted_text(&mut description, &shape.shape, i18n::localize_str("查阅物品、村民和地点。").as_ref());
                 }
+                assert_eq!(switch.is_empty(), !simplified, "locale {locale:?}, width {width}");
+                assert_eq!(controls.iter().any(|(a,_)| *a == WikiHeaderAction::SwitchLanguage), simplified);
                 assert_eq!(title.len(), 1, "locale {locale:?}, width {width}");
                 assert!(description.is_empty(), "subtitle rendered at {locale:?}, width {width}");
                 for (index, (action, rect)) in controls.iter().enumerate() {
@@ -1260,7 +1275,7 @@ mod wiki_header_tests {
                     }
                 }
 
-                for action in [WikiHeaderAction::Back, WikiHeaderAction::SwitchLanguage, WikiHeaderAction::Forward] {
+                for &(action, _, _) in &actions {
                     let pos = controls.iter().find(|(candidate, _)| *candidate == action).unwrap().1.center();
                     let button = |pressed| egui::Event::PointerButton {
                         pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,

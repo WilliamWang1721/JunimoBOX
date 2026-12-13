@@ -128,6 +128,7 @@ use std::time::{Duration, Instant};
 mod primary_defaults;
 mod farm_board;
 mod page_saves;
+mod profile_picker;
 mod game_care;
 mod home;
 mod command_palette;
@@ -149,6 +150,8 @@ mod sections;
 mod backup_view;
 mod bg_tasks;
 mod exit_guard;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod mac_chrome;
 use exit_guard::{ExitGate, ExitIntent};
 mod editor_view;
 mod modals;
@@ -303,6 +306,7 @@ pub struct JunimoApp {
     category_filter: Option<ModCategory>,
     library_layout: mods_view::LibraryLayout,
     show_lib_profile_drawer: bool,
+    profile_picker: Option<profile_picker::Picker>,
     show_add_mod_popup: bool,
     show_vortex_guide_modal: bool,
     important_modal: Option<(String, String, bool)>,
@@ -440,6 +444,8 @@ pub struct JunimoApp {
     // Bundled Changelog, About App Icon, Categorized Settings, Default Save Dir
     changelog_entries: Vec<ChangelogEntry>,
     show_changelog_modal: bool,
+    #[cfg(target_os = "macos")]
+    classic_titlebar_active: bool,
     app_icon_texture: Option<egui::TextureHandle>,
     settings_category: usize,
     show_lang_modal: bool,
@@ -881,11 +887,17 @@ mod classic_modal_focus_tests {
 
 impl JunimoApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::with_config(cc, AppConfig::load)
+    }
+
+    pub(crate) fn with_config(cc: &eframe::CreationContext<'_>, load_config: impl FnOnce() -> AppConfig) -> Self {
         crate::theme::apply_stardew_theme(&cc.egui_ctx);
         crate::macos_menu::bind_quit_ui(&cc.egui_ctx);
         install_native_macos_menu();
 
-        let mut config = AppConfig::load();
+        let mut config = load_config();
+        #[cfg(target_os = "macos")]
+        let classic_titlebar_active = mac_chrome::enabled(&config);
         if config.games.is_empty() {
             for (name, dir, kind) in detect_all_games() {
                 config.upsert_game(name, dir, kind);
@@ -975,6 +987,7 @@ impl JunimoApp {
             category_filter: None,
             library_layout: mods_view::LibraryLayout::Tiles,
             show_lib_profile_drawer: false,
+            profile_picker: None,
             show_add_mod_popup: false,
             show_vortex_guide_modal: false,
             important_modal: None,
@@ -1087,6 +1100,8 @@ impl JunimoApp {
             p2p_connected_hint: None,
             changelog_entries: load_bundled_changelog(),
             show_changelog_modal: false,
+            #[cfg(target_os = "macos")]
+            classic_titlebar_active,
             app_icon_texture: None,
             settings_category: 0,
             show_lang_modal: false,
@@ -2490,6 +2505,20 @@ impl eframe::App for JunimoApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_desk(ctx);
+        // Keep window controls above onboarding, tours and other full-window surfaces.
+        #[cfg(target_os = "macos")]
+        if self.classic_titlebar_active && !self.exit_gate.closing {
+            if let Some(action) = mac_chrome::strip(ctx, self.config.mac_titlebar_reduce_motion) {
+                self.apply_titlebar_action(ctx, action);
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+impl JunimoApp {
+    fn update_desk(&mut self, ctx: &egui::Context) {
         self.poll_exit_requests(ctx);
         if self.exit_gate.closing {
             return;
@@ -2578,7 +2607,6 @@ impl eframe::App for JunimoApp {
         let modal = self.is_fullscreen_or_modal_active();
         self.poll_startup_room_clipboard(ctx);
         sync_desk_modal_focus(ctx, modal);
-
         // Clean Left Stardew Wooden Sidebar (SMAPI moved out to Home Bento!)
         egui::SidePanel::left("stardew_sidebar")
             .resizable(false)
@@ -2592,6 +2620,14 @@ impl eframe::App for JunimoApp {
             .show(ctx, |ui| {
                 disable_modal_background(ui, modal);
                 paint_sidebar_wood_grain(ui);
+                #[cfg(target_os = "macos")]
+                let integrated_title = self.classic_titlebar_active;
+                #[cfg(not(target_os = "macos"))]
+                let integrated_title = false;
+                if integrated_title {
+                    // Keep the existing brand slot outside the scrolling nav.
+                    ui.add_space(32.);
+                }
 
                 // Launch controls stay docked at the bottom; everything above scrolls on short
                 // windows, so the launch button can never cover a nav tab.
@@ -2640,16 +2676,7 @@ impl eframe::App for JunimoApp {
                             }
                         }
                         ui.add_space(6.0);
-                        let active_prof_raw = self.profiles.active().name.clone();
-                        let active_prof = crate::i18n::localize_str(&active_prof_raw);
-                        ui.vertical_centered(|ui| {
-                            pixel_badge(
-                                ui,
-                                &format!("{}: {active_prof}", crate::i18n::localize_str("方案")),
-                                WOOD_SHADOW,
-                                PARCHMENT_HI,
-                            );
-                        });
+                        self.sidebar_profile_button(ui);
                     });
 
                 egui::CentralPanel::default()
@@ -2659,6 +2686,7 @@ impl eframe::App for JunimoApp {
                             .id_salt("sidebar_nav_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                        if !integrated_title {
                         ui.horizontal(|ui| {
                             draw_pixel_junimo(ui, 3.0);
                             ui.vertical(|ui| {
@@ -2779,6 +2807,7 @@ impl eframe::App for JunimoApp {
                             });
                         });
 
+                        }
                         ui.add_space(12.0);
                         let cmd_k_key = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" };
                         let search_resp = sidebar_quick_search_bar(ui, cmd_k_key);
@@ -2924,6 +2953,7 @@ impl eframe::App for JunimoApp {
         self.render_notify_settings_modal(ctx);
         self.render_save_dir_modal(ctx);
         self.render_mod_org_modals(ctx);
+        self.render_profile_picker(ctx);
         self.render_mod_version_manager_modal(ctx);
         self.render_command_palette_modal(ctx);
 
@@ -3572,6 +3602,7 @@ impl JunimoApp {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             active_theme_id: self.config.active_theme_id.clone(),
             god_mode_enabled: self.config.god_mode_enabled,
+            wiki_language_switch_visible: wiki_view::wiki_language_switch_visible(),
             wiki_lang: self.wiki.lang.code().to_string(),
             active_profile_name,
             game_running: self.smapi_proc.is_some(),
@@ -3727,6 +3758,7 @@ impl JunimoApp {
             || self.show_bg_tasks_modal
             || (self.view == ActiveView::P2p && self.coop_recovery.notice_open())
             || self.show_save_dir_modal
+            || self.profile_picker.is_some()
             || self.show_tag_manager_modal
             || self.version_mgr_mod.is_some()
             || self.show_auto_update_modal

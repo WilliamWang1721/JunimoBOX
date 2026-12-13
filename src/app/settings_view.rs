@@ -1456,6 +1456,8 @@ impl JunimoApp {
     }
 
     pub(super) fn render_theme_settings_panel(&mut self, ui: &mut egui::Ui) {
+        #[cfg(target_os = "macos")]
+        self.mac_titlebar_options(ui);
         stardew_panel(ui, |ui| {
             ui.horizontal(|ui| {
                 pixel_bold_label(ui, "外观与主题系统", 16.0, INK_PRIMARY);

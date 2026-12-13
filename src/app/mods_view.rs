@@ -272,6 +272,24 @@ fn compact_mod_grid_row_height(cover: bool, tags: bool) -> f32 {
     112.0 + if cover { 79.0 } else { 0.0 } + if tags { 23.0 } else { 0.0 }
 }
 
+fn resource_title(found: bool) -> &'static str {
+    if found {
+        i18n::tr("简中资源", "繁中資源", "English text")
+    } else {
+        i18n::tr("未找到简中资源", "未找到繁中資源", "No English text found")
+    }
+}
+
+/// A local file is evidence of resources, not proof of completeness or activation.
+fn render_locale_badge(ui: &mut egui::Ui, resources: Option<&[String]>) {
+    if let Some(files) = resources.filter(|files| !files.is_empty()) {
+        pixel_badge(ui, resource_title(true), JUNIMO_SOFT, JUNIMO_LO)
+            .on_hover_ui(|ui| {
+                for file in files { ui.label(file); }
+            });
+    }
+}
+
 fn mod_detail_section<T>(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
@@ -557,6 +575,28 @@ mod library_toolbar_tests {
         [true, false].into_iter().map(|pressed| egui::Event::Key {
             key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE,
         }).collect()
+    }
+
+    #[test]
+    fn language_badges_are_localized_and_never_invent_missing_matches() {
+        for (lang, label) in [
+            (AppLang::ZhHans, "简中资源"), (AppLang::ZhHant, "繁中資源"),
+            (AppLang::En, "English text"), (AppLang::Fr, "Français"),
+            (AppLang::Ja, "日本語"), (AppLang::PtBr, "Português"),
+        ] {
+            i18n::set_active_lang(lang);
+            let ctx = egui::Context::default();
+            let frame = |resources: Option<&[String]>| ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| render_locale_badge(ui, resources));
+                });
+            });
+            let files = [format!("Demo/i18n/{}.json", lang.code())];
+            assert!(visible_text_position(&frame(Some(&files)), label).is_some(), "{lang:?}");
+            assert!(visible_text_position(&frame(Some(&[])), label).is_none());
+            assert!(visible_text_position(&frame(None), label).is_none());
+            assert_ne!(resource_title(false), label);
+        }
     }
 
     #[test]
@@ -973,20 +1013,27 @@ impl JunimoApp {
                                     });
                                 },
                             );
-                            if !mod_entry.translations.is_empty() {
-                                let label = format!("{} {}", crate::i18n::localize_str("已匹配汉化:"), mod_entry.translations.len());
-                                mod_detail_section(
-                                    ui,
-                                    (&mkey, "translations"),
-                                    RichText::new(label).size(12.0).color(INK_PRIMARY),
-                                    |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            for tr in &mod_entry.translations {
-                                                pixel_badge(ui, tr, JUNIMO_SOFT, JUNIMO_LO);
+                            if let Some(files) = self.mod_translations.locale_resources(&mod_entry.path, i18n::active_lang()) {
+                                if files.is_empty() && mod_entry.translations.is_empty() {
+                                    ui.label(RichText::new(resource_title(false)).size(12.0).color(INK_MUTED));
+                                } else {
+                                    mod_detail_section(
+                                        ui,
+                                        (&mkey, "translations", i18n::active_lang().code()),
+                                        RichText::new(resource_title(!files.is_empty())).size(12.0).color(INK_PRIMARY),
+                                        |ui| {
+                                            for file in files {
+                                                ui.add(egui::Label::new(file.as_str()).truncate());
                                             }
-                                        });
-                                    },
-                                );
+                                            if !mod_entry.translations.is_empty() {
+                                                ui.weak(i18n::tr("匹配的翻译包", "匹配的翻譯包", "Matched translation packs"));
+                                                for name in &mod_entry.translations {
+                                                    ui.add(egui::Label::new(name.as_str()).truncate());
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
                             }
                         });
                         ui.add_space(6.0);
@@ -1877,10 +1924,10 @@ impl JunimoApp {
                             let active_id = self.profiles.active_profile_id.clone();
                             for p in self.profiles.profiles.clone() {
                                 if ui.selectable_label(active_id == p.id, &p.name).clicked() {
-                                    self.maybe_backup_on_action("切换方案前");
-                                    self.profiles.active_profile_id = p.id;
-                                    self.profiles.save();
-                                    need_reload = true;
+                                    match self.apply_profile_choice(Some(p.id)) {
+                                        Ok(changed) => need_reload |= changed,
+                                        Err(reason) => self.set_status(reason, true),
+                                    }
                                 }
                             }
                         });
@@ -1926,11 +1973,10 @@ impl JunimoApp {
                         if pixel_chip_button(ui, "创建", PixelBtnStyle::Green).clicked()
                             && !self.new_profile_name.trim().is_empty()
                         {
-                            let n = self.new_profile_name.trim().to_string();
-                            self.new_profile_name.clear();
-                            self.show_new_profile_bar = false;
-                            self.profiles.create_profile(n, self.new_profile_save.take(), self.new_profile_copy_current);
-                            need_reload = true;
+                            match self.apply_profile_choice(None) {
+                                Ok(changed) => need_reload |= changed,
+                                Err(reason) => self.set_status(reason, true),
+                            }
                         }
                     });
                 }
@@ -2251,17 +2297,7 @@ impl JunimoApp {
                                             action_toggle = Some(idx);
                                         }
                                         pixel_badge(ui, m.category.label(), cat_color, Color32::WHITE);
-                                        if !m.translations.is_empty() {
-                                            let tr_lbl = if m.translations.len() > 1 {
-                                                format!("已汉化 ({})", m.translations.len())
-                                            } else {
-                                                "已汉化".to_string()
-                                            };
-                                            pixel_badge(ui, &tr_lbl, JUNIMO_SOFT, JUNIMO_LO)
-                                                .on_hover_text(format!("已匹配汉化：
-{}", m.translations.join("
-")));
-                                        }
+                                        render_locale_badge(ui, self.mod_translations.locale_resources(&m.path, i18n::active_lang()));
                                         if has_upd {
                                             pixel_badge(ui, "可更新", HONEY_SOFT, WOOD_DARK);
                                         }
@@ -2438,15 +2474,7 @@ impl JunimoApp {
                                             ui.label(RichText::new(orig).size(11.5).color(Color32::from_rgb(138, 96, 56)));
                                         }
                                         pixel_badge(ui, m.category.label(), cat_color, Color32::WHITE);
-                                        if !m.translations.is_empty() {
-                                            let tr_lbl = if m.translations.len() > 1 {
-                                                format!("已汉化 ({})", m.translations.len())
-                                            } else {
-                                                "已汉化".to_string()
-                                            };
-                                            pixel_badge(ui, &tr_lbl, JUNIMO_SOFT, JUNIMO_LO)
-                                                .on_hover_text(format!("已匹配汉化：\n{}", m.translations.join("\n")));
-                                        }
+                                        render_locale_badge(ui, self.mod_translations.locale_resources(&m.path, i18n::active_lang()));
                                         if !m.missing_deps.is_empty() {
                                             pixel_badge(ui, "缺前置", BERRY_SOFT, BERRY_LO);
                                         }

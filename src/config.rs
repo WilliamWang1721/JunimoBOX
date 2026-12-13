@@ -296,6 +296,12 @@ pub struct AppConfig {
     pub active_theme_id: String,
     #[serde(default)]
     pub classic_mod_action_display: ClassicModActionDisplay,
+    #[cfg(any(target_os = "macos", test))]
+    #[serde(default)]
+    pub mac_classic_titlebar: bool,
+    #[cfg(any(target_os = "macos", test))]
+    #[serde(default)]
+    pub mac_titlebar_reduce_motion: bool,
     #[serde(default = "default_wiki_lang")]
     pub wiki_lang: String,
     #[serde(default = "default_true", alias = "enable_vfs_beta")]

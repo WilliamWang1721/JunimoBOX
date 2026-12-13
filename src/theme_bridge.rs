@@ -31,6 +31,7 @@ pub struct BridgeStateSnapshot {
     pub active_theme_id: String,
     #[serde(default)]
     pub god_mode_enabled: bool,
+    pub wiki_language_switch_visible: bool,
     pub wiki_lang: String,
     pub active_profile_name: String,
     pub game_running: bool,

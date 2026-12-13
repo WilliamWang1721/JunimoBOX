@@ -89,3 +89,26 @@ JunimoBox 支持**双引擎主题架构**：默认启动始终加载内置的「
 ## 4. 打包与分发
 
 将包含 `theme.json`（及 `dist/` 静态构建产物）的文件夹直接压缩为 `.zip` 即可分发。用户在 JunimoBox「系统设置 → 外观与主题」点击「安装主题 (.zip)」即可完成校验、安装与切换。
+
+## macOS 经典标题栏：启用默认值前的验收
+
+仅在**禁用外网、无个人数据、带图形会话的临时 Mac** 上操作。没有相应环境就跳过并记为未验证，保持系统标题栏默认开启。仅修改 HOME 不能隔离剪贴板、系统偏好或外网；应用启动还会检查 SMAPI。无需辅助功能授权、登录或系统截屏权限。
+
+1. 用已缓存的依赖从仓库根目录执行以下命令。锁定的 eframe 0.31.1 Glow 测试构建会在第二次渲染后导出自己的帧缓冲并退出。**不要**对发布包设置 `EFRAME_SCREENSHOT_TO`。
+   ```bash
+   set -eu
+   tmp=$(mktemp -d)
+   mkdir -p "$tmp/.junimobox"
+   version=$(awk -F'"' '/^version = / {print $2;exit}' Cargo.toml)
+   cat > "$tmp/.junimobox/config.json" <<JSON
+   {"onboarding_dismissed":true,"active_theme_id":"stardew-native","mac_classic_titlebar":true,"auto_check_updates":false,"check_game_updates_on_start":false,"last_seen_changelog_version":"$version"}
+   JSON
+   cargo test --locked --offline mac_chrome
+   cargo build --locked --offline --target-dir "$tmp/build" --features eframe/__screenshot
+   HOME="$tmp" EFRAME_SCREENSHOT_TO="$tmp/title.png" python3 -c 'import subprocess,sys; subprocess.run([sys.argv[1]],timeout=30,check=True)' "$tmp/build/debug/junimobox"
+   test -s "$tmp/title.png"
+   echo "$tmp/title.png"
+   ```
+2. 核对左上角只有一份祝尼魔和标题，右侧内容没有新增顶栏。PNG 不包含系统窗口边框，也不能验证原生事件。
+3. 同一临时环境中用 `HOME="$tmp" "$tmp/build/debug/junimobox"` 交互检查：悬停、Tab 聚焦、减少动画、最小化/恢复、绿色全屏/退出全屏、拖动空白处、边缘缩放、系统菜单和 ⌘Q。重开引导、切换主题、打开模组详情，确认按钮仍可用且不盖住内容。仅用测试游戏验证关闭/⌘Q 警告，取消后游戏仍在运行。
+4. 关闭自定义标题栏，正常退出再启动，确认系统控件恢复。全新配置首次引导必须保留原生标题栏。销毁临时环境。

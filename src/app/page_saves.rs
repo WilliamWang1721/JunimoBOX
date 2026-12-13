@@ -464,7 +464,7 @@ impl JunimoApp {
         }
     }
 
-    fn editor_has_draft(&self) -> bool {
+    pub(super) fn editor_has_draft(&self) -> bool {
         self.save_config_editor.is_dirty()
             || self.pending_backpack_shrink.is_some()
             || self.page_saves.suspended.is_some()

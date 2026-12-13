@@ -93,6 +93,8 @@ pub struct ModEntry {
 
 #[derive(Debug, Clone)]
 pub struct AttachedTranslation {
+    /// A name match is a suggestion, not proof of an installed language resource.
+    pub verified_target: bool,
     pub dir_name: String,
     pub name: String,
 }
@@ -484,10 +486,6 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
         let search_haystack = format!("{name}\0{author}\0{dir_name}").to_lowercase();
         let has_config_json = path.join("config.json").is_file();
         let has_previewable_skins = crate::cp_preview::mod_has_previewable_skins(&path);
-        let mut init_translations = Vec::new();
-        if mod_has_builtin_zh_i18n(&path, 0) {
-            init_translations.push("内置中文 (i18n/zh.json)".to_string());
-        }
         mods.push(ModEntry {
             dir_name,
             path,
@@ -502,7 +500,7 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
             nexus_id,
             cover_nexus_id: cover_nexus_id(&manifests),
             category,
-            translations: init_translations,
+            translations: Vec::new(),
             attached_translations: Vec::new(),
             search_haystack,
             is_unmatched_translation: false,
@@ -1891,40 +1889,6 @@ fn classify_mod(name: &str, desc: &str, path: &Path, deps: &[String]) -> ModCate
     ModCategory::Other
 }
 
-fn mod_has_builtin_zh_i18n(dir: &Path, depth: usize) -> bool {
-    if depth > 3 {
-        return false;
-    }
-    let i18n_dir = dir.join("i18n");
-    if i18n_dir.is_dir() {
-        if let Ok(rd) = fs::read_dir(&i18n_dir) {
-            for ent in rd.flatten() {
-                if let Some(fname) = ent.file_name().to_str() {
-                    let low = fname.to_ascii_lowercase();
-                    if low == "zh.json" || low == "zh-cn.json" || low == "zh_cn.json" || low == "zh-tw.json" {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(rd) = fs::read_dir(dir) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if p.is_dir() {
-                let name = ent.file_name();
-                let s = name.to_string_lossy();
-                if !s.starts_with('.') && !s.eq_ignore_ascii_case("assets") && !s.eq_ignore_ascii_case("i18n") {
-                    if mod_has_builtin_zh_i18n(&p, depth + 1) {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 fn is_framework_mod_id(uid: &str) -> bool {
     let low = uid.to_ascii_lowercase();
     matches!(
@@ -2039,9 +2003,17 @@ fn merge_translation_mods(mods: &mut Vec<ModEntry>) {
             .map(|(j, _)| j);
 
         if let Some(p_idx) = parent_idx {
+            let mut targets = m.required_deps.iter().filter(|id| !is_framework_mod_id(id));
+            let verified_target = m.unique_ids.len() == 1 && targets.next().is_some_and(|id| {
+                !id.trim().is_empty() && targets.next().is_none()
+                    && mods[p_idx].unique_ids.iter().any(|owner| owner.eq_ignore_ascii_case(id))
+                    && mods.iter().flat_map(|candidate| &candidate.unique_ids)
+                        .filter(|owner| owner.eq_ignore_ascii_case(id)).take(2).count() == 1
+            });
             attachments.push((
                 p_idx,
                 AttachedTranslation {
+                    verified_target,
                     dir_name: m.dir_name.clone(),
                     name: m.name.clone(),
                 },

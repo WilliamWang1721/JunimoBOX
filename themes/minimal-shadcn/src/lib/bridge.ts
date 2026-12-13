@@ -32,6 +32,7 @@ export interface BridgeStateSnapshot {
   app_version: string
   active_theme_id: string
   god_mode_enabled: boolean
+  wiki_language_switch_visible: boolean
   wiki_lang: "zh" | "en"
   active_profile_name: string
   game_running: boolean
@@ -92,6 +93,7 @@ export const FALLBACK_STATE: BridgeStateSnapshot = {
   app_version: "3.3.0",
   active_theme_id: "minimal-shadcn",
   god_mode_enabled: false,
+  wiki_language_switch_visible: false,
   wiki_lang: "zh",
   active_profile_name: "默认配置方案",
   game_running: false,

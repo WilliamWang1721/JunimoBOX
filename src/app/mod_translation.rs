@@ -20,6 +20,7 @@ type Pack = Arc<HashMap<String, String>>;
 
 #[derive(Default)]
 struct Catalog {
+    resources: HashMap<PathBuf, Vec<String>>,
     labels: HashSet<String>,
     names: HashSet<String>,
     packages: HashMap<String, Pack>,
@@ -85,7 +86,89 @@ fn setting_words(text: &str) -> bool {
             .all(|word| vocab.contains(word.to_ascii_lowercase().as_str()))
 }
 
-fn inspect(dir: &Path, lang: AppLang, catalog: &mut Catalog) {
+// The game's generic zh.json is Simplified Chinese. Traditional Chinese
+// requires an explicit Traditional tag. default.json declares no language.
+fn locale_rank(lang: AppLang, file: &str) -> Option<usize> {
+    let normalized = file.to_ascii_lowercase().replace('_', "-");
+    let tag = normalized.strip_suffix(".json")?;
+    let aliases: &[&str] = match lang {
+        AppLang::ZhHans => &["zh-cn", "zh-hans", "zh-hans-cn", "zh-sg", "zh"],
+        AppLang::ZhHant => &["zh-tw", "zh-hant", "zh-hant-tw", "zh-hk", "zh-mo"],
+        AppLang::En => &["en", "en-us", "en-gb", "en-ca", "en-au"],
+        AppLang::Fr => &["fr", "fr-fr", "fr-ca"],
+        AppLang::Ru => &["ru", "ru-ru"],
+        AppLang::Es => &["es", "es-es", "es-mx", "es-419"],
+        AppLang::Ja => &["ja", "ja-jp"],
+        AppLang::Ko => &["ko", "ko-kr"],
+        AppLang::De => &["de", "de-de"],
+        AppLang::PtBr => &["pt-br", "pt"],
+    };
+    aliases.iter().position(|candidate| *candidate == tag)
+}
+
+fn locale_document(folder: &Path, lang: AppLang) -> Option<(String, Value)> {
+    let mut choices: Vec<_> = fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .take(512)
+        .filter_map(|entry| {
+            let file = entry.file_name().into_string().ok()?;
+            Some((locale_rank(lang, &file)?, file))
+        })
+        .collect();
+    choices.sort_unstable();
+    choices.into_iter().find_map(|(_, file)| {
+        let doc = read_json(&folder.join(&file))?;
+        doc.as_object()?
+            .iter()
+            .any(|(key, value)| {
+                !key.trim().is_empty() && value.as_str().is_some_and(|s| !s.trim().is_empty())
+            })
+            .then_some((file, doc))
+    })
+}
+
+fn record_resource(catalog: &mut Catalog, owner: &Path, dir: &Path, file: &str) {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    catalog
+        .resources
+        .entry(owner.to_owned())
+        .or_default()
+        .push(format!("{name}/i18n/{file}"));
+}
+
+// Linked packs are scanned only for badge evidence: never add their names,
+// config keys, or translated strings to the automatic translation queue.
+fn linked_resources(owner: &Path, pack: &Path, lang: AppLang, catalog: &mut Catalog) {
+    if !directory(pack) {
+        return;
+    }
+    let inspect = |dir: &Path, catalog: &mut Catalog| {
+        let folder = dir.join("i18n");
+        if !directory(&folder)
+            || !read_json(&dir.join("manifest.json"))
+                .and_then(|m| serde_json::from_value::<crate::mods::RawManifest>(m).ok())
+                .and_then(|m| m.unique_id)
+                .is_some_and(|id| !id.trim().is_empty())
+        {
+            return;
+        }
+        if let Some((file, _)) = locale_document(&folder, lang) {
+            record_resource(catalog, owner, dir, &file);
+        }
+    };
+    if pack.join("manifest.json").is_file() {
+        inspect(pack, catalog);
+    } else if let Ok(entries) = fs::read_dir(pack) {
+        for entry in entries.flatten().take(256) {
+            if directory(&entry.path()) {
+                inspect(&entry.path(), catalog);
+            }
+        }
+    }
+}
+
+fn inspect(owner: &Path, dir: &Path, lang: AppLang, catalog: &mut Catalog) {
     let Some(manifest) = read_json(&dir.join("manifest.json")) else {
         return;
     };
@@ -113,16 +196,13 @@ fn inspect(dir: &Path, lang: AppLang, catalog: &mut Catalog) {
     let mut local = HashMap::new();
     let folder = dir.join("i18n");
     if directory(&folder) {
+        let translated = locale_document(&folder, lang).map(|(file, doc)| {
+            if dir == owner || !owner.join("manifest.json").exists() {
+                record_resource(catalog, owner, dir, &file);
+            }
+            doc
+        });
         if let Some(Value::Object(source)) = read_json(&folder.join("default.json")) {
-            let code = lang.code();
-            let short = if lang == AppLang::ZhHant {
-                code
-            } else {
-                code.split('-').next().unwrap_or(code)
-            };
-            let translated = [code.to_string(), code.to_lowercase(), short.to_string()]
-                .into_iter()
-                .find_map(|tag| read_json(&folder.join(format!("{tag}.json"))));
             for (key, value) in source {
                 let Some(text) = value
                     .as_str()
@@ -173,13 +253,13 @@ fn scan(dirs: Vec<PathBuf>, lang: AppLang) -> Catalog {
         if !directory(&dir) {
             continue;
         }
-        inspect(&dir, lang, &mut result);
+        inspect(&dir, &dir, lang, &mut result);
         // Match the editor's supported one-layer package wrappers.
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten().take(256) {
                 let path = entry.path();
                 if directory(&path) && path.join("manifest.json").is_file() {
-                    inspect(&path, lang, &mut result);
+                    inspect(&dir, &path, lang, &mut result);
                 }
             }
         }
@@ -200,6 +280,14 @@ pub(super) struct Warmup {
 impl Warmup {
     pub(super) fn invalidate(&mut self) {
         self.rescan = true;
+        self.catalog.resources.clear();
+    }
+
+    pub(super) fn locale_resources(&self, owner: &Path, lang: AppLang) -> Option<&[String]> {
+        if self.rescan || self.scan.is_some() || self.state?.0 != lang {
+            return None;
+        }
+        Some(self.catalog.resources.get(owner).map_or(&[], Vec::as_slice))
     }
     pub(super) fn package(&self, id: &str) -> Option<Pack> {
         self.catalog.packages.get(&id.to_ascii_lowercase()).cloned()
@@ -290,10 +378,26 @@ impl JunimoApp {
             warm.rescan = false;
             self.translator.cancel_mod_translation();
             let dirs = self.mods.iter().map(|m| m.path.clone()).collect::<Vec<_>>();
+            let linked: Vec<_> = self
+                .mods
+                .iter()
+                .flat_map(|m| {
+                    m.attached_translations
+                        .iter()
+                        .filter(|tr| tr.verified_target)
+                        .filter_map(|tr| {
+                            Some((m.path.clone(), m.path.parent()?.join(&tr.dir_name)))
+                        })
+                })
+                .collect();
             let (tx, rx) = mpsc::sync_channel(1);
             warm.scan = Some(rx);
             std::thread::spawn(move || {
-                let _ = tx.send(scan(dirs, lang));
+                let mut catalog = scan(dirs, lang);
+                for (owner, pack) in linked {
+                    linked_resources(&owner, &pack, lang, &mut catalog);
+                }
+                let _ = tx.send(catalog);
             });
         } else if enabled || names {
             warm.drain(&mut self.translator);
@@ -305,6 +409,99 @@ impl JunimoApp {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn local_resources_require_a_real_language_file_and_invalidate_without_network() {
+        let tmp =
+            crate::util::TempPathGuard::new(crate::util::unique_temp_path("resource_lang", ""));
+        let owner = tmp.path();
+        let i18n = owner.join("i18n");
+        fs::create_dir_all(&i18n).unwrap();
+        fs::write(
+            owner.join("manifest.json"),
+            r#"{"Name":"Engine","UniqueID":"core.demo"}"#,
+        )
+        .unwrap();
+        fs::write(
+            i18n.join("default.json"),
+            r#"{"config.name":"English text"}"#,
+        )
+        .unwrap();
+        fs::write(i18n.join("zh.json"), r#"{"config.name":"简体"}"#).unwrap();
+        let check = |lang| scan(vec![owner.to_owned()], lang);
+        assert!(check(AppLang::En).resources.is_empty());
+        assert!(check(AppLang::ZhHant).resources.is_empty());
+        assert!(check(AppLang::ZhHans).resources.contains_key(owner));
+        for raw in ["{}", "not-json", r#"{"hello":42}"#, r#"{"hello":"   "}"#] {
+            fs::write(i18n.join("en.json"), raw).unwrap();
+            assert!(check(AppLang::En).resources.is_empty());
+        }
+        for (tag, lang) in [
+            ("zh_TW", AppLang::ZhHant),
+            ("EN-us", AppLang::En),
+            ("fr", AppLang::Fr),
+            ("ru", AppLang::Ru),
+            ("es", AppLang::Es),
+            ("ja-JP", AppLang::Ja),
+            ("ko", AppLang::Ko),
+            ("de", AppLang::De),
+            ("pt_BR", AppLang::PtBr),
+        ] {
+            let file = format!("{tag}.json");
+            fs::write(i18n.join(&file), r#"{"config.name":"Example"}"#).unwrap();
+            let mut warm = Warmup::default();
+            warm.state = Some((lang, false, false));
+            warm.replace(check(lang), false, false);
+            assert!(warm.locale_resources(owner, lang).unwrap()[0].ends_with(&file));
+            assert!(warm.pending.is_empty());
+            assert!(warm.locale_resources(owner, AppLang::ZhHans).is_none());
+            warm.invalidate();
+            assert!(warm.locale_resources(owner, lang).is_none());
+        }
+    }
+
+    #[test]
+    fn matched_names_are_not_language_proof_and_linked_text_is_never_queued() {
+        let tmp =
+            crate::util::TempPathGuard::new(crate::util::unique_temp_path("linked_locale", ""));
+        let parent = tmp.path().join("Lantern");
+        let pack = tmp.path().join("Lantern Translation");
+        fs::create_dir_all(&parent).unwrap();
+        fs::create_dir_all(pack.join("i18n")).unwrap();
+        fs::write(
+            parent.join("manifest.json"),
+            r#"{"Name":"Lantern","UniqueID":"test.lantern"}"#,
+        )
+        .unwrap();
+        fs::write(pack.join("i18n/zh-CN.json"), r#"{"config.label":"名称"}"#).unwrap();
+        for (target, ok) in [
+            ("unknown.id", false),
+            ("Pathoschild.ContentPatcher", false),
+            ("TEST.LANTERN", true),
+        ] {
+            fs::write(
+                pack.join("manifest.json"),
+                json!({
+                    "UniqueID":"fan.resources","Name":"Lantern Translation",
+                    "Dependencies":[{"UniqueID":target}]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mods = crate::mods::scan_mods(tmp.path());
+            let owner = mods.iter().find(|m| m.dir_name == "Lantern").unwrap();
+            assert_eq!(owner.translations, ["Lantern Translation"]);
+            assert_eq!(owner.attached_translations[0].verified_target, ok);
+            let mut catalog = Catalog::default();
+            if owner.attached_translations[0].verified_target {
+                linked_resources(&parent, &pack, AppLang::En, &mut catalog);
+                assert!(catalog.resources.is_empty());
+                linked_resources(&parent, &pack, AppLang::ZhHans, &mut catalog);
+            }
+            assert_eq!(catalog.resources.contains_key(&parent), ok);
+            assert!(catalog.labels.is_empty() && catalog.names.is_empty());
+        }
+    }
 
     #[test]
     fn startup_install_schema_and_locale_are_incremental_without_opening_editor() {
