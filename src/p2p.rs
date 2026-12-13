@@ -279,6 +279,8 @@ pub enum P2pEvent {
 pub enum P2pCommand {
     #[cfg(test)]
     DropNextHubFrame(mpsc::Sender<Vec<u8>>),
+    #[cfg(test)]
+    DeliverHubFrame(SocketAddr, Vec<u8>),
     AddPeer(SocketAddr),
     ApprovePeer(SocketAddr),
     KickPeer(SocketAddr, String),
@@ -2478,6 +2480,8 @@ fn run_coop_worker(
         }
 
         // 2. Process UI commands
+        #[cfg(test)]
+        let mut loopback_frame = None;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 P2pCommand::AddPeer(addr) => {
@@ -2626,6 +2630,12 @@ fn run_coop_worker(
                 }
                 #[cfg(test)]
                 P2pCommand::DropNextHubFrame(tx) => drop_next_hub = Some(tx),
+                #[cfg(test)]
+                P2pCommand::DeliverHubFrame(from, packet) => {
+                    assert!(from.ip().is_loopback() && packet.starts_with(PKT_DATA));
+                    loopback_frame = Some((from, packet));
+                    break; // Deliver one datagram this tick, just like the socket.
+                }
                 P2pCommand::SendHubPayload { peer, payload, launch_scope } => {
                     let now = Instant::now();
                     if let Some(pkt) = peers.get_mut(&peer)
@@ -2771,7 +2781,16 @@ fn run_coop_worker(
         }
 
         // 4. Receive UDP packets from remote peers
-        if let Some((n, from)) = sock.receive(&mut buf)? {
+        #[cfg(not(test))]
+        let received = sock.receive(&mut buf)?;
+        #[cfg(test)]
+        let received = if let Some((from, packet)) = loopback_frame {
+            buf[..packet.len()].copy_from_slice(&packet);
+            Some((packet.len(), from))
+        } else {
+            sock.receive(&mut buf)?
+        };
+        if let Some((n, from)) = received {
             if n >= 4 {
                 // On Host side (LAN or Tailscale), auto-accept incoming connections without needing manual peer code entry!
                 if is_host
@@ -3764,10 +3783,17 @@ mod room_payload_tests {
     fn launch_notice_recovers_lost_request_and_receipt_once_on_loopback() {
         use crate::coop_hub::{CoopHubMessage, CoopHubRuntime};
         use crate::p2p::save_transfer::tests::endpoint;
-        fn next<T>(handle: &P2pTunnelHandle, pick: impl Fn(P2pEvent) -> Option<T>) -> T {
+        #[track_caller]
+        fn next<T>(handle: &P2pTunnelHandle, phase: &str, pick: impl Fn(P2pEvent) -> Option<T>) -> T {
             let end = Instant::now() + Duration::from_secs(6);
             loop {
-                let event = handle.rx.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap();
+                let event = handle.rx.recv_timeout(end.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| panic!("{phase}: {error}"));
+                match &event {
+                    P2pEvent::Failed(reason) | P2pEvent::PeerTimedOut { reason, .. }
+                    | P2pEvent::PeerDisconnected { reason, .. } => panic!("{phase}: {reason}"),
+                    _ => {}
+                }
                 if let Some(value) = pick(event) { return value; }
             }
         }
@@ -3776,7 +3802,7 @@ mod room_payload_tests {
         let mut owner = CoopHubRuntime::default();
         let mut visitor = CoopHubRuntime::default();
         guest.add_peer(h);
-        next(&host, |ev| match ev {
+        next(&host, "host waiting for guest inventory", |ev| match ev {
             P2pEvent::PeerUpdated(p) if p.crypto_check.status == CheckStatus::Pass
                 && p.remote_mods.is_some() => Some(()),
             _ => None,
@@ -3786,13 +3812,20 @@ mod room_payload_tests {
             P2pEvent::PeerUpdated(p) if p.can_share_room() => Some(p),
             _ => None,
         };
-        assert!(owner.admit_room_peer(P2pRole::Host, &next(&host, admitted)));
-        assert!(visitor.admit_room_peer(P2pRole::Guest, &next(&guest, admitted)));
-        let drop_frame = |handle: &P2pTunnelHandle, frame| {
+        assert!(owner.admit_room_peer(P2pRole::Host, &next(&host, "host approval", admitted)));
+        assert!(visitor.admit_room_peer(P2pRole::Guest, &next(&guest, "guest admission", admitted)));
+
+        // Admission above is real loopback UDP. This loss script consumes both
+        // retries, so another OS datagram loss would stall the simulated clock.
+        // Take each sealed frame at send_to, drop exactly the two scripted ones,
+        // and hand the others to the peer's normal receive/decrypt path.
+        let seal = |handle: &P2pTunnelHandle, to, frame: crate::coop_hub::LaunchFrame| {
+            assert_eq!(frame.peer, to);
             let (capture, rx) = mpsc::channel();
             handle.cmd_tx.send(P2pCommand::DropNextHubFrame(capture)).unwrap();
             handle.send_launch_frame(frame);
-            rx.recv_timeout(Duration::from_secs(3)).expect("first frame was not queued");
+            rx.recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|error| panic!("sealing launch frame for {to}: {error}"))
         };
         let notice = |ev| match ev {
             P2pEvent::HubPayload { peer, payload } => Some((peer, CoopHubMessage::decode(&payload).unwrap())),
@@ -3800,22 +3833,24 @@ mod room_payload_tests {
         };
         let start = Instant::now();
         owner.begin_host_notice(7, start);
-        drop_frame(&host, owner.poll_launch_frames(P2pRole::Host, Some(7), start).pop().unwrap());
+        let lost = seal(&host, g, owner.poll_launch_frames(P2pRole::Host, Some(7), start).pop().unwrap());
         for ms in [500, 2000] {
             let now = start + Duration::from_millis(ms);
-            host.send_launch_frame(owner.poll_launch_frames(P2pRole::Host, Some(7), now).pop().unwrap());
-            let (from, msg) = next(&guest, notice);
+            let packet = seal(&host, g, owner.poll_launch_frames(P2pRole::Host, Some(7), now).pop().unwrap());
+            assert_ne!(packet, lost, "each retry must use a fresh envelope");
+            guest.cmd_tx.send(P2pCommand::DeliverHubFrame(h, packet)).unwrap();
+            let phase = if ms == 500 { "first notice retry" } else { "retry after lost receipt" };
+            let (from, msg) = next(&guest, phase, notice);
             assert_eq!(from, h);
             visitor.receive_room_message(P2pRole::Guest, from, msg);
             assert_eq!(visitor.take_recent_host_launch(), (ms == 500).then_some(h));
             let ack = visitor.poll_launch_frames(P2pRole::Guest, None, Instant::now()).pop().unwrap();
-            if ms == 500 {
-                drop_frame(&guest, ack);
-            } else {
-                guest.send_launch_frame(ack);
+            let receipt = seal(&guest, h, ack);
+            if ms != 500 {
+                host.cmd_tx.send(P2pCommand::DeliverHubFrame(g, receipt)).unwrap();
             }
         }
-        let (from, ack) = next(&host, notice);
+        let (from, ack) = next(&host, "host waiting for second receipt", notice);
         assert_eq!(from, g);
         owner.receive_room_message(P2pRole::Host, from, ack);
         let done = owner.host_notice_progress(start + Duration::from_secs(6)).unwrap();
