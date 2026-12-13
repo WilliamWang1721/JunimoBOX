@@ -560,6 +560,23 @@ impl JunimoApp {
         }).percent
     }
 
+    pub(super) fn coop_launch_mods_verified_for_peer(&self, peer: &PeerHandshakeSnapshot) -> bool {
+        if !self.is_admitted_coop_peer(peer.peer_addr) || peer.version_check.status != CheckStatus::Pass {
+            return false;
+        }
+        let current = self.current_coop_inventory_key();
+        // Locally verified post-sync hashes are useful, but a received
+        // percentage is never evidence for launching without a warning.
+        if let Some(room) = self.coop_auto.guest.as_ref().filter(|room| room.peer == peer.peer_addr) {
+            if room.verified_library.as_ref() == Some(&current) && self.guest_coop_readiness(room) == 100 {
+                return true;
+            }
+        }
+        !self.coop_auto.opening_inventory_changed
+            && self.coop_auto.opening_inventory.as_ref() == Some(&current)
+            && peer.mods_check.status == CheckStatus::Pass && peer.remote_mods.is_some()
+    }
+
     pub(super) fn render_coop_auto_sync(&mut self, ui: &mut egui::Ui) {
         let selected = self.coop_selected_peer.and_then(|addr| self.coop_peers.iter().find(|peer| peer.peer_addr == addr));
         let original = self.coop_auto.opening_inventory.is_some() && !self.coop_auto.opening_inventory_changed;

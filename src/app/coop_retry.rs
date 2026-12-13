@@ -219,7 +219,7 @@ impl CoopRetry {
 
 use super::{
     ActiveView, CheckStatus, CoopStartConfig, CoopTransportMode, JunimoApp,
-    P2pRole, PeerHandshakeSnapshot, PixelBtnStyle, PixelIcon, i18n,
+    NatType, P2pRole, PeerHandshakeSnapshot, PixelBtnStyle, PixelIcon, i18n,
     p2p_view::CoopLobbyStep, pixel_button,
 };
 use crate::theme::{ClassicModalSpec, classic_modal};
@@ -240,6 +240,7 @@ struct RetryNotice {
     role: P2pRole,
     reason: RetryFailure,
     offer_tailscale: bool,
+    symmetric_nat_hint: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -256,6 +257,9 @@ pub(super) struct CoopRecovery {
     current: Option<RetryAttempt>,
     generation: u64,
     notice: Option<RetryNotice>,
+    // Only existing STUN evidence from the current worker. A timeout alone
+    // tells us nothing about NAT, and retries may observe a changed network.
+    attempt_nat: Option<NatType>,
     pub(super) guest_tailscale_access: bool,
 }
 
@@ -269,6 +273,7 @@ impl CoopRecovery {
         self.current = None;
         self.generation = self.generation.wrapping_add(1);
         self.notice = None;
+        self.attempt_nat = None;
         self.guest_tailscale_access = false;
     }
 
@@ -293,7 +298,11 @@ impl CoopRecovery {
             _ => return,
         };
         if let Some(role) = self.launch.as_ref().map(|config| config.role) {
-            self.notice = Some(RetryNotice { target, role, reason, offer_tailscale });
+            let symmetric_nat_hint = offer_tailscale
+                && target.route == RetryRoute::DirectP2p
+                && reason.is_transient()
+                && self.attempt_nat == Some(NatType::SymmetricHard);
+            self.notice = Some(RetryNotice { target, role, reason, offer_tailscale, symmetric_nat_hint });
         }
     }
 
@@ -372,6 +381,7 @@ impl JunimoApp {
     }
 
     fn restart_coop_worker(&mut self, config: CoopStartConfig, peer: Option<SocketAddr>) {
+        self.coop_recovery.attempt_nat = None;
         if let Some(handle) = self.p2p_handle.take() {
             handle.stop();
         }
@@ -387,7 +397,8 @@ impl JunimoApp {
         }
     }
 
-    pub(super) fn coop_retry_endpoint_ready(&mut self) {
+    pub(super) fn coop_retry_endpoint_ready(&mut self, nat_type: NatType) {
+        self.coop_recovery.attempt_nat = Some(nat_type);
         if let Some(attempt) = self.coop_recovery.current.filter(|attempt| attempt.target.peer.is_none()) {
             self.coop_recovery.progress(attempt, RetryProgress::Ready, Instant::now());
         }
@@ -499,7 +510,7 @@ impl JunimoApp {
         let title = i18n::localize_str("联机帮助");
         let message = match notice.reason {
             RetryFailure::TransportUnavailable | RetryFailure::HandshakeStalled => match notice.target.route {
-                RetryRoute::DirectP2p => "没有连上。请确认房间仍开着，联机码是最新的，并检查双方防火墙。也可以尝试 Tailscale。",
+                RetryRoute::DirectP2p => "直连未成功。请先确认房间仍开着，联机码是最新的。双方在同一网络时可用局域网联机；异地可考虑让双方登录 Tailscale，再由房主重开房间。",
                 RetryRoute::Lan => "没有连上。请确认双方在同一个 Wi-Fi 或局域网，并检查防火墙是否允许 JunimoBOX 联机。",
                 RetryRoute::Tailscale => "没有连上。请确认双方都已登录 Tailscale 并加入同一个网络，再用房主发来的新联机码。",
             },
@@ -515,6 +526,10 @@ impl JunimoApp {
         let dismissed = classic_modal(ctx, egui::Id::new("coop_retry_help"), ClassicModalSpec {
             title: &title, subtitle: None, icon: PixelIcon::Alert, width: 450.0, body_height: 180.0,
         }, |ui| {
+            if notice.symmetric_nat_hint {
+                ui.label(i18n::localize_str("这台设备的网络检测结果像对称型 NAT，可能限制直连，但不能确定是这次连接失败的原因。").as_ref());
+                ui.add_space(6.0);
+            }
             ui.label(i18n::localize_str(message).as_ref());
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
@@ -591,6 +606,77 @@ mod tests {
             RetryAction::OfferTailscale { target, reason: RetryFailure::TransportUnavailable },
         );
         assert_eq!(state.poll(now + Duration::from_secs(100)), RetryAction::None);
+    }
+
+    fn guest_config(transport: CoopTransportMode) -> CoopStartConfig {
+        CoopStartConfig {
+            role: P2pRole::Guest,
+            transport,
+            session_mode: crate::p2p::CoopSessionMode::Duo,
+            display_name: String::new(),
+            room_name: String::new(),
+            smapi_version: String::new(),
+            game_version: String::new(),
+            tailscale_ip: None,
+            embedded: None,
+            encrypt_traffic: true,
+            require_host_approval: true,
+            advertise_lan_room: false,
+            local_mods: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_latest_local_symmetric_nat_estimate_appears_after_direct_retry_exhaustion() {
+        for (route, nat, expected) in [
+            (RetryRoute::DirectP2p, Some(NatType::SymmetricHard), true),
+            (RetryRoute::DirectP2p, Some(NatType::Unknown), false),
+            (RetryRoute::DirectP2p, Some(NatType::ConeFriendly), false),
+            (RetryRoute::DirectP2p, None, false),
+            (RetryRoute::Lan, Some(NatType::SymmetricHard), false),
+        ] {
+            let mut driver = CoopRecovery::default();
+            let now = Instant::now();
+            let transport = match route {
+                RetryRoute::Lan => CoopTransportMode::Lan,
+                _ => CoopTransportMode::StunP2p,
+            };
+            let config = guest_config(transport);
+            let peer = target(route).peer;
+            driver.start(config, peer, now);
+            let mut attempt = driver.current.unwrap();
+            let last_failure = if route == RetryRoute::DirectP2p {
+                driver.attempt_nat = Some(NatType::SymmetricHard);
+                for attempt_time in [now, now + Duration::from_secs(1)] {
+                    driver.fail(attempt, RetryFailure::HandshakeStalled, attempt_time);
+                    assert!(!driver.notice_open(), "automatic retries are silent");
+                    let delay = Duration::from_secs(u64::from(attempt.ordinal) + 1);
+                    let RetryAction::Retry(next) = driver.policy.poll(attempt_time + delay) else {
+                        panic!("expected direct retry");
+                    };
+                    attempt = next;
+                }
+                now + Duration::from_secs(3)
+            } else {
+                now
+            };
+            driver.attempt_nat = nat;
+            driver.fail(attempt, RetryFailure::HandshakeStalled, last_failure);
+            let notice = driver.notice.expect("final failure should offer help");
+            assert_eq!(notice.symmetric_nat_hint, expected);
+            assert_eq!(notice.offer_tailscale, route == RetryRoute::DirectP2p);
+        }
+    }
+
+    #[test]
+    fn local_nat_estimate_does_not_override_a_specific_failure() {
+        let mut driver = CoopRecovery::default();
+        let now = Instant::now();
+        driver.start(guest_config(CoopTransportMode::StunP2p), target(RetryRoute::DirectP2p).peer, now);
+        driver.attempt_nat = Some(NatType::SymmetricHard);
+        let attempt = driver.current.unwrap();
+        driver.fail(attempt, RetryFailure::IncompatibleVersion, now);
+        assert!(!driver.notice.unwrap().symmetric_nat_hint);
     }
 
     #[test]
@@ -681,6 +767,7 @@ mod tests {
             role: P2pRole::Guest,
             reason: RetryFailure::HandshakeStalled,
             offer_tailscale: true,
+            symmetric_nat_hint: false,
         };
         driver.notice = Some(notice);
         assert!(driver.apply_notice_choice(notice, RecoveryChoice::Dismiss));
@@ -702,6 +789,7 @@ mod tests {
             role: P2pRole::Guest,
             reason: RetryFailure::HostApprovalPending,
             offer_tailscale: false,
+            symmetric_nat_hint: false,
         };
         driver.notice = Some(notice);
         assert!(!driver.apply_notice_choice(notice, RecoveryChoice::Retry));

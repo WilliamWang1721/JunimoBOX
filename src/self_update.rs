@@ -1,6 +1,7 @@
 //! GitHub Release auto-updater (Stable, Preview and opt-in Nightly channels) + safe data-preserving overwrite installer.
 
 use crate::config::UpdateChannel;
+use crate::github_http::{self, Failure};
 use serde::Deserialize;
 use std::fs;
 use std::io::{Read, Write};
@@ -41,7 +42,7 @@ pub enum UpdateCheckEvent {
     UpdateAvailable(ReleaseInfo),
     CheckFailed {
         channel: UpdateChannel,
-        error: String,
+        error: Failure,
     },
     DownloadProgress {
         downloaded: u64,
@@ -51,7 +52,7 @@ pub enum UpdateCheckEvent {
         path: PathBuf,
         release: ReleaseInfo,
     },
-    DownloadFailed(String),
+    DownloadFailed(Failure),
 }
 
 #[derive(Deserialize)]
@@ -218,22 +219,22 @@ fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
 const RELEASES_PER_PAGE: usize = 100;
 const MAX_RELEASE_PAGES: usize = 3;
 
-fn fetch_release_page(page: usize) -> Result<Vec<GhRelease>, String> {
+fn fetch_release_page(page: usize) -> Result<Vec<GhRelease>, Failure> {
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page={RELEASES_PER_PAGE}&page={page}");
     ureq::get(&url)
         .set("User-Agent", concat!("JunimoBox/", env!("CARGO_PKG_VERSION")))
         .set("Accept", "application/vnd.github+json")
         .timeout(std::time::Duration::from_secs(12))
         .call()
-        .map_err(|e| format!("无法连接 GitHub 检查更新: {e}"))?
+        .map_err(|e| github_http::request_error("update release request", "无法连接 GitHub 检查更新", e))?
         .into_json()
-        .map_err(|e| format!("解析 GitHub Release 失败: {e}"))
+        .map_err(|e| github_http::response_error("update release response", "解析 GitHub Release 失败", e))
 }
 
 fn check_releases(
     requested: UpdateChannel,
     current: &str,
-    mut fetch: impl FnMut(usize) -> Result<Vec<GhRelease>, String>,
+    mut fetch: impl FnMut(usize) -> Result<Vec<GhRelease>, Failure>,
 ) -> UpdateCheckEvent {
     let mut best: Option<(semver::Version, ReleaseInfo)> = None;
     let mut compatible = false;
@@ -332,7 +333,7 @@ pub fn spawn_download_release_asset(
         {
             Ok(r) => r,
             Err(e) => {
-                let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("下载更新包失败: {e}")));
+                let _ = tx.send(UpdateCheckEvent::DownloadFailed(github_http::request_error("update download request", "下载更新包失败", e)));
                 return;
             }
         };
@@ -353,7 +354,7 @@ pub fn spawn_download_release_asset(
         let mut file = match fs::File::create(&target_path) {
             Ok(f) => f,
             Err(e) => {
-                let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("创建临时文件失败: {e}")));
+                let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("创建临时文件失败: {e}").into()));
                 return;
             }
         };
@@ -371,7 +372,7 @@ pub fn spawn_download_release_asset(
                 Ok(n) => {
                     if let Err(e) = file.write_all(&buf[..n]) {
                         drop(file);
-                        let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("写入更新包失败: {e}")));
+                        let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("写入更新包失败: {e}").into()));
                         return;
                     }
                     hasher.update(&buf[..n]);
@@ -383,7 +384,7 @@ pub fn spawn_download_release_asset(
                 }
                 Err(e) => {
                     drop(file);
-                    let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("网络中断，下载失败: {e}")));
+                    let _ = tx.send(UpdateCheckEvent::DownloadFailed(github_http::response_error("update download response", "网络中断，下载失败", e)));
                     return;
                 }
             }
@@ -396,7 +397,7 @@ pub fn spawn_download_release_asset(
         }
         if let Err(e) = file.flush().and_then(|_| file.sync_all()) {
             drop(file);
-            let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("写入更新包失败: {e}")));
+            let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!("写入更新包失败: {e}").into()));
             return;
         }
         drop(file);
@@ -410,7 +411,7 @@ pub fn spawn_download_release_asset(
             let _ = tx.send(UpdateCheckEvent::DownloadFailed(format!(
                 "更新包大小不对（收到 {downloaded} 字节，应为 {} 字节），可能下载不完整，已删除，请重试",
                 release.asset_size
-            )));
+            ).into()));
             return;
         }
         if let Some(expected) = &release.asset_sha256 {
@@ -1353,6 +1354,18 @@ mod tests {
         assert!(matches!(event, UpdateCheckEvent::NoCompatibleRelease { .. }));
         assert!(matches!(check_releases(UpdateChannel::Stable, "4.3.2", |_| Err("offline".into())),
             UpdateCheckEvent::CheckFailed { channel: UpdateChannel::Stable, .. }));
+    }
+
+    #[test]
+    fn timeout_after_a_partial_release_listing_is_still_a_failure() {
+        let result = check_releases(UpdateChannel::Stable, "4.3.2", |page| match page {
+            1 => Ok((0..RELEASES_PER_PAGE).map(|_| fixture("v4.3.2", false)).collect()),
+            2 => Err(Failure::Timeout),
+            _ => panic!("fetch continued after timeout"),
+        });
+        assert!(matches!(result, UpdateCheckEvent::CheckFailed {
+            channel: UpdateChannel::Stable, error: Failure::Timeout
+        }));
     }
 
     #[test]

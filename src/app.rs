@@ -131,6 +131,7 @@ mod command_palette;
 mod live_photo_view;
 mod onboarding;
 mod advisor_panel;
+mod coop_game_launch;
 mod coop_hub_panel;
 mod coop_auto_mod;
 mod coop_friends;
@@ -327,7 +328,7 @@ pub struct JunimoApp {
 
     // SMAPI version check & auto-installer
     latest_smapi: Option<SmapiRelease>,
-    release_rx: Option<Receiver<Result<SmapiRelease, String>>>,
+    release_rx: Option<Receiver<Result<SmapiRelease, crate::github_http::Failure>>>,
     install_rx: Option<Receiver<InstallEvent>>,
     install_progress: f32,
     install_stage: String,
@@ -400,6 +401,7 @@ pub struct JunimoApp {
     coop_require_admission: bool,
     coop_host_shared_info: bool,
     coop_room_bound_save: Option<String>,
+    coop_game_launch: coop_game_launch::CoopGameLaunchUi,
     coop_auto_mod_sync: bool,
     coop_auto: coop_auto_mod::CoopAutoMods,
     coop_lobby_step: p2p_view::CoopLobbyStep,
@@ -407,6 +409,7 @@ pub struct JunimoApp {
     coop_peers: Vec<PeerHandshakeSnapshot>,
     coop_selected_peer: Option<std::net::SocketAddr>,
     coop_lan_scanner: LanRoomScanner,
+    coop_host_lan_discoverable: bool,
     tailscale: TailscaleManager,
     tailscale_opened_url: String,
     p2p_role: Option<P2pRole>,
@@ -1039,6 +1042,7 @@ impl JunimoApp {
             coop_require_admission: true,
             coop_host_shared_info: false,
             coop_room_bound_save: None,
+            coop_game_launch: coop_game_launch::CoopGameLaunchUi::default(),
             coop_auto_mod_sync: false,
             coop_auto: coop_auto_mod::CoopAutoMods::default(),
             coop_lobby_step: p2p_view::CoopLobbyStep::ChooseRole,
@@ -1046,6 +1050,7 @@ impl JunimoApp {
             coop_peers: Vec::new(),
             coop_selected_peer: None,
             coop_lan_scanner: LanRoomScanner::new(),
+            coop_host_lan_discoverable: false,
             tailscale: TailscaleManager::new(),
             tailscale_opened_url: String::new(),
             p2p_role: None,
@@ -2432,6 +2437,7 @@ impl eframe::App for JunimoApp {
         }
         self.tour_anchors.clear();
         self.poll_background_tasks(ctx);
+        self.poll_coop_game_launch();
         self.sync_native_game_exit_guard();
         if self.exit_gate.closing {
             return;

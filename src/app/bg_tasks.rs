@@ -410,9 +410,11 @@ impl JunimoApp {
                         self.set_status(format!("SMAPI {ver} 安装/更新成功"), false);
                         finished = true;
                     }
-                    InstallEvent::Failed(err) => {
-                        self.install_stage = format!("安装失败: {err}");
-                        self.set_status(err, true);
+                    InstallEvent::Failed(error) => {
+                        let timed_out = error.is_timeout();
+                        let message = error.user_message();
+                        self.install_stage = if timed_out { message.clone() } else { format!("安装失败: {message}") };
+                        self.set_status(message, true);
                         finished = true;
                     }
                 }
@@ -490,7 +492,8 @@ impl JunimoApp {
                         opened_browser_fallback = true;
                         finished = true;
                     }
-                    NexusEvent::Failed(err) => {
+                    NexusEvent::Failed(error) => {
+                        let err = error.user_message();
                         self.nexus_stage.clear();
                         self.last_nexus_result = Some(Err(err.clone()));
                         self.finish_bg_task_by_kind("nexus_dl", BgTaskStatus::Error, err.clone());
@@ -628,7 +631,12 @@ impl JunimoApp {
                         done = true;
                         if channel != active { continue; }
                         self.clear_update_offer();
-                        self.self_update_status = error;
+                        let timed_out = error.is_timeout();
+                        let message = error.user_message();
+                        if timed_out {
+                            self.set_status(message.clone(), true);
+                        }
+                        self.self_update_status = message;
                     }
                     UpdateCheckEvent::DownloadProgress { downloaded, total } => {
                         if self.self_update_downloading && self.self_update_available.is_some() {
@@ -647,13 +655,19 @@ impl JunimoApp {
                         self.self_update_status = i18n::localize_str("更新已下载，等待安装").into_owned();
                         self.request_guarded_exit(ctx, ExitIntent::InstallUpdate);
                     }
-                    UpdateCheckEvent::DownloadFailed(err) => {
+                    UpdateCheckEvent::DownloadFailed(error) => {
                         done = true;
                         if !self.self_update_downloading { continue; }
                         self.self_update_downloading = false;
                         self.self_update_progress = None;
-                        self.self_update_status = err.clone();
-                        self.show_important_notice("下载更新失败", err, true);
+                        let timed_out = error.is_timeout();
+                        let message = error.user_message();
+                        self.self_update_status = message.clone();
+                        if timed_out {
+                            self.set_status(message, true);
+                        } else {
+                            self.show_important_notice("下载更新失败", message, true);
+                        }
                     }
                 }
             }
@@ -701,11 +715,8 @@ impl JunimoApp {
             }
         }
 
-        if self.view != ActiveView::P2p {
-            self.coop_lan_scanner.stop();
-        }
+        self.poll_coop_nearby_rooms(ctx);
         if self.view == ActiveView::P2p {
-            self.coop_lan_scanner.poll();
             if self.tailscale.poll() {
                 if let TailscaleState::WaitingForSignIn { ref auth_url } = self.tailscale.snapshot.state {
                     if !auth_url.is_empty() && self.tailscale_opened_url != *auth_url {
@@ -733,8 +744,9 @@ impl JunimoApp {
             let mut failed = false;
             for ev in events {
                 match ev {
-                    P2pEvent::EndpointReady { bind_addr, share_code, nat_type, .. } => {
-                        self.coop_retry_endpoint_ready();
+                    P2pEvent::EndpointReady { bind_addr, share_code, nat_type, local_game_port, .. } => {
+                        self.set_coop_guest_join_port(local_game_port);
+                        self.coop_retry_endpoint_ready(nat_type);
                         if copy_fresh_host_room_code(self.p2p_role, &self.p2p_my_code, &share_code) {
                             ctx.copy_text(share_code.clone());
                             self.set_status(i18n::localize_str("房间码已复制。"), false);

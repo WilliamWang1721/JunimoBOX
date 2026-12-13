@@ -11,6 +11,7 @@ pub(super) enum CoopLobbyStep {
     HostRoute,
     HostPreferences,
     GuestCode,
+    NearbyRooms,
 }
 
 const COOP_GROUP_CAPACITIES: [u8; 4] = [3, 4, 6, 8];
@@ -20,6 +21,13 @@ fn next_coop_share_revision(last: &mut Option<u64>) -> u64 {
     let next = last.map_or(now, |last| now.max(last.saturating_add(1)));
     *last = Some(next);
     next
+}
+
+fn can_present_coop_admission(peer: &PeerHandshakeSnapshot) -> bool {
+    peer.encrypted && !peer.admitted && peer.rejected_reason.is_none()
+        && peer.crypto_check.status == CheckStatus::Pass
+        && matches!(peer.version_check.status, CheckStatus::Pass | CheckStatus::Warn)
+        && peer.remote_mods.is_some()
 }
 
 fn contains_coop_endpoint(value: &str) -> bool {
@@ -144,6 +152,7 @@ impl JunimoApp {
         self.p2p_nat_hard = false;
         self.p2p_connected_hint = None;
         self.coop_room_bound_save = None;
+        self.coop_game_launch = Default::default();
         self.peer_mods = None;
         self.coop_peers.clear();
         self.coop_selected_peer = None;
@@ -221,6 +230,9 @@ impl JunimoApp {
             // The lobby setting controls badge visibility, never transport security.
             encrypt_traffic: true,
             require_host_approval: self.coop_require_admission,
+            advertise_lan_room: role == P2pRole::Host
+                && self.coop_transport == CoopTransportMode::Lan
+                && self.coop_host_lan_discoverable,
             local_mods,
         }, peer);
     }
@@ -730,9 +742,6 @@ impl JunimoApp {
             if let Some(save) = &self.coop_room_bound_save {
                 ui.weak(format!("{} · {save}", i18n::localize_str("存档")));
             }
-            if let Some(hint) = &self.p2p_connected_hint {
-                ui.label(hint);
-            }
             // Hosts can still invite another teammate; guests should not be
             // presented with join/discovery controls again once admitted.
             if self.p2p_role == Some(P2pRole::Host) && !self.p2p_my_code.is_empty() {
@@ -876,14 +885,7 @@ impl JunimoApp {
                                                 h.kick_peer(peer.peer_addr, "房主移出了该成员");
                                             }
                                         }
-                                        if !peer.admitted
-                                            && peer.version_check.status != CheckStatus::Fail
-                                            && peer.crypto_check.status == CheckStatus::Pass
-                                            && pixel_chip_button(ui, "放行加入", PixelBtnStyle::Green).clicked() {
-                                                if let Some(h) = &self.p2p_handle {
-                                                    h.approve_peer(peer.peer_addr);
-                                                }
-                                            }
+
                                     }
                                     if !duo && peer.remote_mods.is_some() {
                                         if self.coop_selected_peer == Some(peer.peer_addr) {
@@ -1112,22 +1114,28 @@ impl JunimoApp {
     }
 
     fn render_coop_lobby(&mut self, ui: &mut egui::Ui) {
-        // The first screen is intentionally just the two role choices. Do
-        // not revive the old banner/tutorial, settings, or nearby-room lists.
+        // Keep the two main choices. Nearby discovery is an optional action,
+        // never a list or network listener opened as a side effect of navigation.
         if self.coop_lobby_step == CoopLobbyStep::ChooseRole {
-            ui.add_space(((ui.available_height() - 110.0) * 0.47).max(0.0));
+            ui.add_space(((ui.available_height() - 152.0) * 0.47).max(0.0));
             ui.vertical_centered(|ui| {
                 if pixel_button_sized(ui, "我要建房", PixelBtnStyle::Green, egui::vec2(196.0, 44.0)).clicked() {
                     self.coop_host_shared_info = false;
                     self.coop_hub_panel.selected_preset_id = None;
                     self.coop_hub_panel.preset_delete_pending = false;
                     self.coop_auto_mod_sync = false;
+                    self.coop_host_lan_discoverable = false;
                     self.coop_require_admission = true;
                     self.coop_lobby_step = CoopLobbyStep::HostSize;
                 }
                 ui.add_space(10.0);
                 if pixel_button_sized(ui, "我要加入", PixelBtnStyle::Parchment, egui::vec2(196.0, 44.0)).clicked() {
                     self.coop_lobby_step = CoopLobbyStep::GuestCode;
+                }
+                ui.add_space(8.0);
+                if pixel_chip_button(ui, "搜索局域网房间", PixelBtnStyle::Parchment).clicked() {
+                    self.coop_lobby_step = CoopLobbyStep::NearbyRooms;
+                    self.start_coop_nearby_search();
                 }
             });
             return;
@@ -1148,12 +1156,12 @@ impl JunimoApp {
     }
 
     fn render_coop_lobby_step(&mut self, ui: &mut egui::Ui) {
-        use CoopLobbyStep::{ChooseRole, GuestCode, HostCapacity, HostIdentity, HostPreferences, HostRoute, HostSize};
+        use CoopLobbyStep::{ChooseRole, GuestCode, HostCapacity, HostIdentity, HostPreferences, HostRoute, HostSize, NearbyRooms};
         let step = self.coop_lobby_step;
         let is_duo = matches!(self.coop_session_mode, CoopSessionMode::Duo);
         let previous = match step {
             ChooseRole => return,
-            HostSize | GuestCode => ChooseRole,
+            HostSize | GuestCode | NearbyRooms => ChooseRole,
             HostCapacity => HostSize,
             HostIdentity => if is_duo { HostSize } else { HostCapacity },
             HostRoute => HostIdentity,
@@ -1164,12 +1172,14 @@ impl JunimoApp {
                 self.coop_hub_panel.selected_preset_id = None;
                 self.coop_hub_panel.preset_delete_pending = false;
             }
+            if step == NearbyRooms { self.coop_lan_scanner.stop(); }
             self.coop_lobby_step = previous;
             return;
         }
         ui.add_space(8.0);
         stardew_panel(ui, |ui| match step {
             ChooseRole => {}
+            NearbyRooms => self.render_coop_nearby_rooms(ui),
             HostSize => {
                 pixel_bold_label(ui, "选择房间类型", 19.0, INK_PRIMARY);
                 ui.add_space(8.0);
@@ -1275,6 +1285,11 @@ impl JunimoApp {
                 ui.weak(sync_help.as_ref());
                 ui.add_space(8.0);
                 let transport = self.selected_coop_host_transport();
+                if transport == CoopTransportMode::Lan {
+                    let label = i18n::localize_str("允许同一网络的玩家找到房间");
+                    let help = i18n::localize_str("开启后，同一网络的人可以看到房间名和你的昵称。");
+                    ui.checkbox(&mut self.coop_host_lan_discoverable, label.as_ref()).on_hover_text(help.as_ref());
+                }
                 if transport == CoopTransportMode::Tailscale && self.tailscale.snapshot.self_ip.is_none() {
                     self.render_coop_tailscale_access(ui);
                 }
@@ -1291,6 +1306,7 @@ impl JunimoApp {
             }
             GuestCode => {
                 pixel_bold_label(ui, "输入房主联机码。", 19.0, INK_PRIMARY);
+                ui.weak(i18n::localize_str("只需一人建房，其他玩家填写房主的联机码。").as_ref());
                 ui.add_space(8.0);
                 ui.label(i18n::localize_str("房主联机码").as_ref());
                 let input = ui.add(egui::TextEdit::singleline(&mut self.p2p_peer_input)
@@ -1320,20 +1336,6 @@ impl JunimoApp {
                     }
                 }
 
-                let rooms = self.coop_lan_scanner.active_rooms();
-                if !rooms.is_empty() {
-                    ui.add_space(6.0);
-                    egui::CollapsingHeader::new(i18n::localize_str("附近的房间").as_ref())
-                        .id_salt("coop_lobby_lan_rooms")
-                        .show_unindented(ui, |ui| {
-                            for room in rooms {
-                                let label = format!("{} ({}/{})", room.room_name, room.player_count, room.max_players);
-                                if pixel_chip_button(ui, &label, PixelBtnStyle::Parchment).clicked() {
-                                    self.join_coop_room(CoopTransportMode::Lan, room.host_addr);
-                                }
-                            }
-                        });
-                }
             }
         });
         if step == GuestCode && self.p2p_role.is_none() {
@@ -1342,9 +1344,99 @@ impl JunimoApp {
         }
     }
 
+    fn start_coop_nearby_search(&mut self) {
+        if self.coop_lan_scanner.start().is_err() {
+            self.set_status(i18n::localize_str("无法搜索局域网房间，请重试或输入房间码。"), true);
+        }
+    }
+
+    pub(super) fn poll_coop_nearby_rooms(&mut self, ctx: &egui::Context) {
+        if self.view == ActiveView::P2p && self.p2p_role.is_none()
+            && self.coop_lobby_step == CoopLobbyStep::NearbyRooms
+        {
+            if self.coop_lan_scanner.poll() {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        } else {
+            self.coop_lan_scanner.stop();
+            if self.view != ActiveView::P2p && self.coop_lobby_step == CoopLobbyStep::NearbyRooms {
+                self.coop_lobby_step = CoopLobbyStep::ChooseRole;
+            }
+        }
+    }
+
+    fn select_nearby_coop_room(&mut self, addr: std::net::SocketAddr) {
+        // Discovery is unsigned and unverified. Fill the usual join field; a
+        // separate Join click and the unchanged admission process are required.
+        self.p2p_peer_input = crate::p2p::encode_peer_code_for(CoopTransportMode::Lan, addr);
+        self.coop_lan_scanner.stop();
+        self.coop_lobby_step = CoopLobbyStep::GuestCode;
+    }
+
+    fn render_coop_nearby_rooms(&mut self, ui: &mut egui::Ui) {
+        pixel_bold_label(ui, "附近的房间", 19.0, INK_PRIMARY);
+        ui.weak(i18n::localize_str("只显示同一网络中允许被找到的房间。").as_ref());
+        if self.coop_lan_scanner.is_searching() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(i18n::localize_str("正在搜索…").as_ref());
+                if pixel_chip_button(ui, "取消搜索", PixelBtnStyle::Parchment).clicked() {
+                    self.coop_lan_scanner.stop();
+                    self.coop_lobby_step = CoopLobbyStep::ChooseRole;
+                }
+            });
+        } else if pixel_chip_button(ui, "重新搜索", PixelBtnStyle::Parchment).clicked() {
+            self.start_coop_nearby_search();
+        }
+        let rooms = self.coop_lan_scanner.active_rooms();
+        if rooms.is_empty() && !self.coop_lan_scanner.is_searching() {
+            ui.weak(i18n::localize_str("暂未找到房间。也可以输入房主发来的房间码。").as_ref());
+        }
+        for room in rooms {
+            ui.separator();
+            ui.label(RichText::new(room.room_name).strong().color(INK_PRIMARY));
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(format!("{} · {}   {}/{}", i18n::localize_str("房主"),
+                    room.host_name, room.player_count, room.max_players));
+                let label = if room.player_count == room.max_players { "房间已满" } else { "选用房间码" };
+                if ui.add_enabled_ui(room.player_count < room.max_players, |ui|
+                    pixel_chip_button(ui, label, PixelBtnStyle::Parchment)
+                ).inner.clicked() {
+                    self.select_nearby_coop_room(room.host_addr);
+                }
+            });
+        }
+    }
+
     fn join_coop_room(&mut self, route: CoopTransportMode, address: std::net::SocketAddr) {
         self.coop_transport = route;
         self.launch_coop_role_for(P2pRole::Guest, Some(address));
+    }
+
+    fn render_coop_admission_requests(&self, ui: &mut egui::Ui) {
+        if self.p2p_role != Some(P2pRole::Host) {
+            return;
+        }
+        let pending: Vec<_> = self.coop_peers.iter().filter(|peer| can_present_coop_admission(peer)).collect();
+        if pending.is_empty() {
+            return;
+        }
+        stardew_panel(ui, |ui| {
+            pixel_bold_label(ui, "加入请求", 16.0, INK_PRIMARY);
+            for peer in pending {
+                ui.horizontal_wrapped(|ui| {
+                    let name: String = peer.display_name.chars().filter(|ch| !ch.is_control()).take(48).collect();
+                    ui.label(name);
+                    if ui.add_enabled_ui(self.p2p_handle.is_some(),
+                        |ui| pixel_chip_button(ui, "放行加入", PixelBtnStyle::Green)).inner.clicked() {
+                        if let Some(worker) = &self.p2p_handle {
+                            worker.approve_peer(peer.peer_addr);
+                        }
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
     }
 
     pub(super) fn render_p2p_view(&mut self, ui: &mut egui::Ui) {
@@ -1357,6 +1449,7 @@ impl JunimoApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             let gap = 8.0;
+            self.render_coop_admission_requests(ui);
             if connected {
                 self.render_connected_room_summary(ui);
                 if self.p2p_role.is_none() { return; }
@@ -1382,7 +1475,7 @@ impl JunimoApp {
                         "正在准备房间码…"
                     } else if self.p2p_role == Some(P2pRole::Host) {
                         "把房间码发给好友。"
-                    } else if self.coop_peers.iter().any(|peer| peer.encrypted && peer.crypto_check.status == CheckStatus::Pass && !peer.admitted && peer.rejected_reason.is_none()) {
+                    } else if self.coop_peers.iter().any(can_present_coop_admission) {
                         "正在等待房主确认…"
                     } else {
                         "正在连接房间…"
@@ -1410,6 +1503,9 @@ impl JunimoApp {
                             });
                     }
                 });
+            }
+            if connected {
+                self.render_coop_game_launch(ui);
             }
             self.render_coop_auto_sync(ui);
 
@@ -1525,6 +1621,8 @@ mod inline_room_tests {
                 let start = frame(&mut app, Vec::new());
                 let host = label_rect(&start, "我要建房").unwrap();
                 let guest = label_rect(&start, "我要加入").unwrap();
+                assert!(label_rect(&start, "搜索局域网房间").is_some());
+                assert!(!app.coop_lan_scanner.is_searching());
                 assert!((host.center().x - view.center().x).abs() < 5.0);
                 assert!((guest.center().x - view.center().x).abs() < 5.0);
                 for key in ["选择房间类型", "房主联机码", "选择联机方式", "固定联机档案与在线请求"] {
@@ -1600,6 +1698,25 @@ mod inline_room_tests {
                 assert!(app.p2p_handle.is_none());
             }
         }
+    }
+
+    #[test]
+    fn selecting_a_nearby_room_only_prefills_the_guest_join_step() {
+        let ctx = egui::Context::default();
+        let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.coop_lobby_step = CoopLobbyStep::NearbyRooms;
+        let found = "192.168.1.5:49329".parse().unwrap();
+        app.select_nearby_coop_room(found);
+        assert_eq!(app.coop_lobby_step, CoopLobbyStep::GuestCode);
+        assert_eq!(coop_join_target(&app.p2p_peer_input), Some((CoopTransportMode::Lan, found)));
+        assert!(!app.coop_lan_scanner.is_searching());
+        assert!(app.p2p_role.is_none() && app.p2p_handle.is_none());
+
+        app.coop_lobby_step = CoopLobbyStep::NearbyRooms;
+        app.view = ActiveView::Dashboard;
+        app.poll_coop_nearby_rooms(&ctx);
+        assert_eq!(app.coop_lobby_step, CoopLobbyStep::ChooseRole);
+        assert!(!app.coop_lan_scanner.is_searching());
     }
 
     #[test]
@@ -1771,6 +1888,18 @@ mod inline_room_tests {
             safety_fingerprint: String::new(), mod_trust_code: String::new(),
             encrypted: true, admitted: false, rejected_reason: None, remote_mods: None,
         };
+        assert!(!can_present_coop_admission(&guest));
+        assert!(!has_text(&render(&mut app), i18n::localize_str("放行加入").as_ref()));
+        guest.remote_mods = Some(Vec::new());
+        assert!(can_present_coop_admission(&guest));
+        app.coop_peers.push(guest.clone());
+        assert!(has_text(&render(&mut app), i18n::localize_str("放行加入").as_ref()));
+        let mut mismatched = guest.clone();
+        mismatched.version_check.status = CheckStatus::Fail;
+        assert!(!can_present_coop_admission(&mismatched));
+        mismatched.version_check.status = CheckStatus::Pass;
+        mismatched.rejected_reason = Some("Refused".into());
+        assert!(!can_present_coop_admission(&mismatched));
         assert!(!app.coop_hub.admit_room_peer(P2pRole::Host, &guest));
         assert!(!has_text(&render(&mut app), label.as_ref()));
         guest.admitted = true;
@@ -1847,6 +1976,8 @@ mod inline_room_tests {
                 let connected = frame(&mut app, Vec::new());
                 assert!(present(&connected, "已加入房间"));
                 assert!(present(&connected, "保存为联机档案"));
+                assert!(present(&connected, "启动星露谷"));
+                assert!(!present(&before, "启动星露谷"));
                 assert!(!present(&connected, "好友模式") && !present(&connected, "复制联机码"));
                 assert!(!present(&connected, "房间协作")
                     && !present(&connected, "今日分工 / 献祭分配板")

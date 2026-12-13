@@ -1,3 +1,4 @@
+use crate::github_http::{self, Failure};
 use crate::config::AppConfig;
 use crate::mods::install_managed_archive;
 use serde::Deserialize;
@@ -23,7 +24,7 @@ pub enum NexusEvent {
     Installed { mod_name: String },
     AlreadyCurrent { mod_name: String, version: String },
     OpenBrowserFallback { url: String, reason: String },
-    Failed(String),
+    Failed(Failure),
 }
 
 #[derive(Debug, Clone)]
@@ -289,7 +290,7 @@ pub fn spawn_nxm_download_with_cookie(
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         if let Err(err) = download_nxm_inner(&link, &api_key, &session_cookie, &mods_dir, (keep_old_version, false), &tx) {
-            let _ = tx.send(NexusEvent::Failed(err));
+            let _ = tx.send(NexusEvent::Failed(err.into()));
         }
     });
     rx
@@ -385,7 +386,7 @@ pub fn spawn_mod_update_by_id_with_cookie(
                         expires: None,
                     };
                     if let Err(err) = download_nxm_inner(&link, "", &session_cookie, &mods_dir, (keep_old_version, true), &tx) {
-                        let _ = tx.send(NexusEvent::Failed(err));
+                        let _ = tx.send(NexusEvent::Failed(err.into()));
                     }
                     return;
                 }
@@ -468,7 +469,7 @@ pub fn spawn_mod_update_by_id_with_cookie(
                     reason: "免费账号需在网页点击「Mod Manager Download」触发授权下载，已为你打开页面！".into(),
                 });
             } else {
-                let _ = tx.send(NexusEvent::Failed(err));
+                let _ = tx.send(NexusEvent::Failed(err.into()));
             }
         }
     });
@@ -883,16 +884,21 @@ fn download_direct_zip_inner(
     mods_dir: &Path,
     keep_old: bool,
     tx: &Sender<NexusEvent>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let _ = tx.send(NexusEvent::Progress {
         label: "正在连接链接下载 Mod 压缩包…".into(),
         ratio: 0.1,
     });
 
+    let github = github_http::is_official_download(url);
     let resp = nexus_agent(60).get(url.trim())
         .set("User-Agent", crate::util::APP_USER_AGENT)
         .call()
-        .map_err(|e| format!("下载链接请求失败: {e}"))?;
+        .map_err(|e| if github {
+            github_http::request_error("Mod archive request", "下载链接请求失败", e)
+        } else {
+            format!("下载链接请求失败: {e}").into()
+        })?;
 
     let total: u64 = resp
         .header("Content-Length")
@@ -921,7 +927,11 @@ fn download_direct_zip_inner(
     let mut got: u64 = 0;
 
     loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("下载中断: {e}"))?;
+        let n = reader.read(&mut buf).map_err(|e| if github {
+            github_http::response_error("Mod archive response", "下载中断", e)
+        } else {
+            format!("下载中断: {e}").into()
+        })?;
         if n == 0 {
             break;
         }
@@ -1034,7 +1044,7 @@ fn download_github_inner(
     target_dir: &Path,
     keep_old: bool,
     tx: &Sender<NexusEvent>,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let _ = tx.send(NexusEvent::Progress {
         label: format!("正在解析 GitHub 仓库 {owner}/{repo} 最新发布…"),
         ratio: 0.08,
@@ -1048,22 +1058,24 @@ fn download_github_inner(
     {
         Ok(resp) => resp
             .into_json()
-            .map_err(|e| format!("解析 GitHub Release 失败: {e}"))?,
-        Err(_) => {
+            .map_err(|e| github_http::response_error("Mod release response", "解析 GitHub Release 失败", e))?,
+        Err(error) if github_http::use_release_list_fallback(&error) => {
             // Fallback to first release in /releases if latest is prerelease-only
             let list_url = format!("https://api.github.com/repos/{owner}/{repo}/releases?per_page=1");
             let resp = nexus_agent(15).get(&list_url)
                 .set("User-Agent", crate::util::APP_USER_AGENT)
                 .set("Accept", "application/vnd.github+json")
                 .call()
-                .map_err(|e| format!("无法获取 GitHub 仓库 {owner}/{repo} 发布信息: {e}"))?;
+                .map_err(|e| github_http::request_error("Mod release list request", format!("无法获取 GitHub 仓库 {owner}/{repo} 发布信息"), e))?;
             let list: Vec<GhRepoRelease> = resp
                 .into_json()
-                .map_err(|e| format!("解析 GitHub 发布列表失败: {e}"))?;
+                .map_err(|e| github_http::response_error("Mod release list response", "解析 GitHub 发布列表失败", e))?;
             list.into_iter()
                 .next()
                 .ok_or_else(|| format!("仓库 {owner}/{repo} 暂无可用的 Release 发布包"))?
         }
+        Err(error) => return Err(github_http::request_error("Mod release request",
+            format!("无法获取 GitHub 仓库 {owner}/{repo} 发布信息"), error)),
     };
 
     let chosen_url = release

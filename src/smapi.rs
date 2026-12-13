@@ -1,3 +1,4 @@
+use crate::github_http::{self, Failure};
 use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -18,7 +19,7 @@ pub enum InstallEvent {
     Progress { stage: String, ratio: f32 },
     Log(String),
     Done(String),
-    Failed(String),
+    Failed(Failure),
 }
 
 #[derive(Debug, Clone)]
@@ -38,7 +39,7 @@ struct GhAsset {
     browser_download_url: String,
 }
 
-pub fn fetch_latest_smapi_release() -> Result<SmapiRelease, String> {
+pub fn fetch_latest_smapi_release() -> Result<SmapiRelease, Failure> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(10))
         .timeout_read(std::time::Duration::from_secs(20))
@@ -47,11 +48,11 @@ pub fn fetch_latest_smapi_release() -> Result<SmapiRelease, String> {
         .set("User-Agent", "JunimoBox/0.3")
         .set("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| format!("无法连接 GitHub 获取 SMAPI 版本: {e}"))?;
+        .map_err(|e| github_http::request_error("SMAPI release request", "无法连接 GitHub 获取 SMAPI 版本", e))?;
 
     let gh: GhRelease = resp
         .into_json()
-        .map_err(|e| format!("解析 GitHub 发布信息失败: {e}"))?;
+        .map_err(|e| github_http::response_error("SMAPI release response", "解析 GitHub 发布信息失败", e))?;
 
     let asset = gh
         .assets
@@ -194,7 +195,7 @@ pub fn spawn_smapi_installer(game_dir: PathBuf) -> Receiver<InstallEvent> {
     rx
 }
 
-fn run_install_flow(game_dir: &Path, tx: &Sender<InstallEvent>) -> Result<(), String> {
+fn run_install_flow(game_dir: &Path, tx: &Sender<InstallEvent>) -> Result<(), Failure> {
     let _ = tx.send(InstallEvent::Progress {
         stage: "正在查询 GitHub 最新 SMAPI 版本…".into(),
         ratio: 0.08,
@@ -219,10 +220,15 @@ fn run_install_flow(game_dir: &Path, tx: &Sender<InstallEvent>) -> Result<(), St
         .timeout_connect(std::time::Duration::from_secs(15))
         .timeout_read(std::time::Duration::from_secs(60))
         .build();
+    let github = github_http::is_official_download(&release.download_url);
     let resp = dl_agent.get(&release.download_url)
         .set("User-Agent", "JunimoBox/0.3")
         .call()
-        .map_err(|e| format!("下载 SMAPI 安装包失败: {e}"))?;
+        .map_err(|e| if github {
+            github_http::request_error("SMAPI installer request", "下载 SMAPI 安装包失败", e)
+        } else {
+            format!("下载 SMAPI 安装包失败: {e}").into()
+        })?;
 
     let total_bytes: u64 = resp
         .header("Content-Length")
@@ -237,7 +243,11 @@ fn run_install_flow(game_dir: &Path, tx: &Sender<InstallEvent>) -> Result<(), St
     loop {
         let n = reader
             .read(&mut buf)
-            .map_err(|e| format!("下载读取中断: {e}"))?;
+            .map_err(|e| if github {
+                github_http::response_error("SMAPI installer response", "下载读取中断", e)
+            } else {
+                format!("下载读取中断: {e}").into()
+            })?;
         if n == 0 {
             break;
         }
@@ -338,7 +348,7 @@ fn run_install_flow(game_dir: &Path, tx: &Sender<InstallEvent>) -> Result<(), St
         return Err(format!(
             "SMAPI 安装器返回错误码 ({:?})，请确认所选目录为{dir_hint}",
             status.code()
-        ));
+        ).into());
     }
 
     let _ = clear_macos_quarantine(game_dir);

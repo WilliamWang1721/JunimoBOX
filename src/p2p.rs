@@ -172,6 +172,8 @@ impl PeerHandshakeSnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LanRoomBeacon {
+    #[serde(default)]
+    visible: bool,
     pub room_name: String,
     pub host_name: String,
     pub host_addr: SocketAddr,
@@ -196,6 +198,7 @@ pub struct CoopStartConfig {
     pub embedded: Option<crate::tailscale::PacketPipe>,
     pub encrypt_traffic: bool,
     pub require_host_approval: bool,
+    pub advertise_lan_room: bool,
     pub local_mods: Vec<PeerModSummary>,
 }
 
@@ -438,7 +441,7 @@ pub fn compute_mod_diff(local: &[PeerModSummary], remote: &[PeerModSummary]) -> 
     diff
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct HandshakeHello {
     proto_version: u16,
     app_version: String,
@@ -707,10 +710,11 @@ struct LanBeaconRoute {
     destination: SocketAddr,
 }
 
-fn lan_beacon_routes(share_addr: SocketAddr) -> Vec<LanBeaconRoute> {
+fn lan_beacon_routes(share_addr: SocketAddr, interfaces: &[(Ipv4Addr, Ipv4Addr)]) -> Vec<LanBeaconRoute> {
     fn ready(ip: Ipv4Addr, broadcast: Ipv4Addr, advertised_ip: IpAddr) -> Option<LanBeaconRoute> {
         let socket = UdpSocket::bind((ip, 0)).ok()?;
         socket.set_broadcast(true).ok()?;
+        socket.set_ttl(1).ok()?;
         socket.set_nonblocking(true).ok()?;
         Some(LanBeaconRoute {
             socket,
@@ -718,14 +722,19 @@ fn lan_beacon_routes(share_addr: SocketAddr) -> Vec<LanBeaconRoute> {
             destination: SocketAddr::from((broadcast, LAN_DISCOVERY_PORT)),
         })
     }
-    let mut routes = local_lan_broadcast_routes().into_iter()
+    let mut routes = interfaces.iter().copied()
+        .filter(|(ip, _)| local_discovery_ip(*ip))
         .filter_map(|(ip, broadcast)| ready(ip, broadcast, IpAddr::V4(ip)))
         .collect::<Vec<_>>();
     // Preserve discovery on targets without interface enumeration, and on a
     // system where every directed broadcast socket is temporarily unavailable.
     if routes.is_empty() {
-        if let Some(route) = ready(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST, share_addr.ip()) {
-            routes.push(route);
+        if let IpAddr::V4(ip) = share_addr.ip() {
+            if local_discovery_ip(ip) {
+                if let Some(route) = ready(ip, Ipv4Addr::BROADCAST, IpAddr::V4(ip)) {
+                    routes.push(route);
+                }
+            }
         }
     }
     routes
@@ -747,70 +756,123 @@ fn lan_peer_code_alternatives(
     }).collect()
 }
 
+fn local_discovery_ip(ip: Ipv4Addr) -> bool {
+    // Never advertise or accept rooms via public, Tailscale (CGNAT), or loopback IPs.
+    ip.is_private() || ip.is_link_local()
+}
+
+const LAN_ROOM_BEACON_MAX_BYTES: usize = 1024;
+const LAN_ROOMS_MAX: usize = 24;
+const LAN_READS_PER_POLL: usize = 32;
+const LAN_SEARCH_DURATION: Duration = Duration::from_secs(15);
+const LAN_ROOM_TTL: Duration = Duration::from_secs(6);
+
+fn fit_lan_room_label(text: &str, max_chars: usize) -> String {
+    text.chars().filter(|c| !c.is_control() && !matches!(c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )).take(max_chars).collect::<String>().trim().to_owned()
+}
+
 fn decode_lan_room_beacon(packet: &[u8], from: SocketAddr) -> Option<LanRoomBeacon> {
-    let mut beacon: LanRoomBeacon = serde_json::from_slice(packet.strip_prefix(PKT_LAN_BEACON)?).ok()?;
-    let from_ip = match from {
-        SocketAddr::V4(a) if !a.ip().is_unspecified() && !a.ip().is_multicast() && !a.ip().is_broadcast() => *a.ip(),
-        _ => return None,
-    };
-    if !beacon.host_addr.is_ipv4() || beacon.host_addr.port() == 0 {
+    if packet.len() > LAN_ROOM_BEACON_MAX_BYTES {
         return None;
     }
-    // The packet arrived on a reachable path. Reuse its source address,
-    // but use the advertised game socket port, not the beacon socket's port.
+    let from_ip = match from {
+        SocketAddr::V4(a) if local_discovery_ip(*a.ip()) => *a.ip(),
+        _ => return None,
+    };
+    let mut beacon: LanRoomBeacon = serde_json::from_slice(packet.strip_prefix(PKT_LAN_BEACON)?).ok()?;
+    if !beacon.visible || !beacon.host_addr.is_ipv4() || beacon.host_addr.port() == 0
+        || beacon.proto_version != COOP_PROTO_VERSION
+        || beacon.player_count == 0 || beacon.player_count > beacon.max_players
+        || beacon.max_players < 2 || beacon.max_players > 8
+        || beacon.max_players != 1 + beacon.session_mode.max_guests()
+    {
+        return None;
+    }
+    beacon.room_name = fit_lan_room_label(&beacon.room_name, 48);
+    beacon.host_name = fit_lan_room_label(&beacon.host_name, 32);
+    if beacon.room_name.is_empty() || beacon.host_name.is_empty() {
+        return None;
+    }
+    // Use the private packet source rather than any address in an untrusted beacon.
+    // This is an unverified suggestion only; the normal room handshake still applies.
     beacon.host_addr.set_ip(IpAddr::V4(from_ip));
     Some(beacon)
 }
 
-/// Non-blocking LAN room listener for discovering nearby JunimoBox LAN hosts.
+/// Timed passive search for opt-in LAN hosts. Never sends probes nor opens on page load.
 pub struct LanRoomScanner {
     sock: Option<UdpSocket>,
-    pub rooms: HashMap<SocketAddr, (LanRoomBeacon, Instant)>,
+    deadline: Option<Instant>,
+    rooms: HashMap<SocketAddr, (LanRoomBeacon, Instant)>,
 }
 
 impl LanRoomScanner {
-    /// Creates an idle scanner: no socket is opened until the Co-op page calls `poll()`.
     pub fn new() -> Self {
-        Self {
-            sock: None,
-            rooms: HashMap::new(),
-        }
+        Self { sock: None, deadline: None, rooms: HashMap::new() }
     }
 
-    /// Opens the LAN discovery socket on first use (only while the Co-op page is shown).
-    fn ensure_socket(&mut self) {
-        if self.sock.is_some() {
-            return;
-        }
-        if let Ok(s) = UdpSocket::bind(("0.0.0.0", LAN_DISCOVERY_PORT)) {
-            let _ = s.set_nonblocking(true);
-            let _ = s.set_broadcast(true);
-            self.sock = Some(s);
-        }
+    pub fn start(&mut self) -> std::io::Result<()> {
+        self.stop();
+        let socket = UdpSocket::bind(("0.0.0.0", LAN_DISCOVERY_PORT))?;
+        socket.set_nonblocking(true)?;
+        self.sock = Some(socket);
+        self.deadline = Some(Instant::now() + LAN_SEARCH_DURATION);
+        Ok(())
     }
 
-    /// Closes the discovery socket so nothing listens on the LAN while Co-op is not in use.
     pub fn stop(&mut self) {
         self.sock = None;
+        self.deadline = None;
         self.rooms.clear();
     }
 
-    pub fn poll(&mut self) {
-        self.ensure_socket();
-        if let Some(s) = &self.sock {
-            let mut buf = [0u8; 2048];
-            while let Ok((n, from)) = s.recv_from(&mut buf) {
-                if let Some(beacon) = decode_lan_room_beacon(&buf[..n], from) {
-                    self.rooms.insert(beacon.host_addr, (beacon, Instant::now()));
+    pub fn is_searching(&self) -> bool {
+        self.sock.is_some()
+    }
+
+    fn remember(&mut self, beacon: LanRoomBeacon, now: Instant) {
+        if self.rooms.len() < LAN_ROOMS_MAX || self.rooms.contains_key(&beacon.host_addr) {
+            self.rooms.insert(beacon.host_addr, (beacon, now));
+        }
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let now = Instant::now();
+        self.rooms.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < LAN_ROOM_TTL);
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.sock = None;
+            self.deadline = None;
+        }
+        let mut buf = [0u8; LAN_ROOM_BEACON_MAX_BYTES + 1];
+        for _ in 0..LAN_READS_PER_POLL {
+            let Some(s) = &self.sock else { break; };
+            match s.recv_from(&mut buf) {
+                Ok((n, from)) => {
+                    if let Some(beacon) = decode_lan_room_beacon(&buf[..n], from) {
+                        self.remember(beacon, now);
+                    }
+                }
+                // Windows can report WSAEMSGSIZE instead of truncated UDP;
+                // treat it as a dropped oversized beacon, not a failed search.
+                Err(error) if error.raw_os_error() == Some(10040) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    self.sock = None;
+                    self.deadline = None;
+                    break;
                 }
             }
         }
-        self.rooms.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(6));
+        self.is_searching() || !self.rooms.is_empty()
     }
 
     pub fn active_rooms(&self) -> Vec<LanRoomBeacon> {
-        let mut list: Vec<LanRoomBeacon> = self.rooms.values().map(|(b, _)| b.clone()).collect();
-        list.sort_by(|a, b| a.room_name.cmp(&b.room_name));
+        let mut list: Vec<_> = self.rooms.values().map(|(b, _)| b.clone()).collect();
+        list.sort_by(|a, b| a.room_name.cmp(&b.room_name)
+            .then_with(|| a.host_name.cmp(&b.host_name))
+            .then_with(|| a.host_addr.cmp(&b.host_addr)));
         list
     }
 }
@@ -1211,6 +1273,17 @@ pub fn start_coop_session_with_auto_sync_source(
 
 type RecvFileBuffer = (String, u32, u32, Vec<Option<Vec<u8>>>);
 
+const ADMISSION_RETRY_INTERVAL: Duration = Duration::from_millis(350);
+const ADMISSION_RETRY_WINDOW: Duration = Duration::from_millis(2_200);
+const ADMISSION_RETRY_COUNT: u8 = 5;
+
+struct AdmissionRetry {
+    payload: Vec<u8>,
+    next_at: Instant,
+    stop_at: Instant,
+    remaining: u8,
+}
+
 struct PeerSession {
     addr: SocketAddr,
     started_at: Instant,
@@ -1230,6 +1303,7 @@ struct PeerSession {
     mods_check: HandshakeCheckItem,
     admitted: bool,
     rejected_reason: Option<String>,
+    admission_retry: Option<AdmissionRetry>,
     friend_pair_reported: bool,
 
     // Reliable chunked Mod manifest exchange
@@ -1303,6 +1377,7 @@ impl PeerSession {
             },
             admitted: false,
             rejected_reason: None,
+            admission_retry: None,
             friend_pair_reported: false,
             mods_sent_chunks: mods_chunks,
             mods_acked: false,
@@ -1379,6 +1454,193 @@ impl PeerSession {
     fn can_share_room(&self) -> bool {
         self.admitted && self.encrypt_active && self.crypto_confirmed && self.cipher.is_some()
             && self.crypto_check.status == CheckStatus::Pass
+    }
+
+    fn set_handshake_cipher(&mut self, cipher: CoopSessionCipher) {
+        // Retry permission belongs to the exact cipher instance that was
+        // present when the host admitted this peer, not to an address.
+        self.admission_retry = None;
+        self.cipher = Some(cipher);
+    }
+
+    fn handshake_ack_packet(&self, local: &HandshakeHello) -> Option<Vec<u8>> {
+        let cipher = self.cipher.as_ref()?;
+        let ack = HandshakeAck {
+            hello: local.clone(),
+            verify_tag: cipher.verify_tag,
+            version_ok: self.version_check.status != CheckStatus::Fail,
+            version_note: self.version_check.summary.clone(),
+            crypto_ok: true,
+        };
+        let payload = serde_json::to_vec(&ack).ok()?;
+        let mut packet = Vec::with_capacity(4 + payload.len());
+        packet.extend_from_slice(PKT_HELLO_ACK);
+        packet.extend_from_slice(&payload);
+        Some(packet)
+    }
+
+    fn note_encryption_downgrade(&mut self) {
+        self.crypto_check = HandshakeCheckItem {
+            status: CheckStatus::Fail,
+            summary: "对方未开启端到端加密，已拒绝降级连接".into(),
+        };
+    }
+
+    /// Idempotent discovery. A repeated plain HELLO may repair a lost ACK,
+    /// but cannot replace a cipher, rewind counters, or change pinned metadata.
+    fn receive_peer_hello(
+        &mut self, remote: HandshakeHello, local: &HandshakeHello,
+        keypair: &CoopKeypair, is_host: bool,
+    ) -> (Option<Vec<u8>>, bool) {
+        if self.cipher.is_some() || self.crypto_confirmed {
+            let matching = self.remote_hello.as_ref() == Some(&remote);
+            return (if matching { self.handshake_ack_packet(local) } else { None }, false);
+        }
+
+        self.transport_up = true;
+        self.version_check = evaluate_version_check(local, &remote).0;
+        if local.encrypt_traffic && !remote.encrypt_traffic {
+            self.note_encryption_downgrade();
+            return (None, true);
+        }
+
+        match CoopSessionCipher::derive(keypair, &remote.x25519_pub, is_host) {
+            Ok(cipher) => {
+                self.encrypt_active = local.encrypt_traffic && remote.encrypt_traffic;
+                let fp = cipher.safety_fingerprint.clone();
+                self.remote_hello = Some(remote);
+                self.set_handshake_cipher(cipher);
+                self.crypto_check = HandshakeCheckItem {
+                    status: CheckStatus::Pass,
+                    summary: if self.encrypt_active {
+                        format!("{CIPHER_SUITE_NAME} · 指纹 {fp}")
+                    } else {
+                        format!("已握手（传输层保护）· 指纹 {fp}")
+                    },
+                };
+                (self.handshake_ack_packet(local), true)
+            }
+            Err(error) => {
+                self.crypto_check = HandshakeCheckItem { status: CheckStatus::Fail, summary: error };
+                (None, true)
+            }
+        }
+    }
+
+    fn receive_peer_ack(
+        &mut self, ack: HandshakeAck, local: &HandshakeHello,
+        keypair: &CoopKeypair, is_host: bool,
+    ) -> (Option<Vec<u8>>, bool) {
+        if self.crypto_confirmed || !ack.crypto_ok {
+            return (None, false);
+        }
+
+        if let Some(cipher) = self.cipher.as_ref() {
+            // The ACK is plain wire metadata. It may confirm the candidate
+            // but cannot replace it, even if it claims the same public key.
+            if self.remote_hello.as_ref() != Some(&ack.hello) || cipher.verify_tag != ack.verify_tag {
+                return (None, false);
+            }
+        } else {
+            // ACK may arrive before HELLO. Validate its proof before storing
+            // the initial identity or updating checks.
+            let Ok(cipher) = CoopSessionCipher::derive(keypair, &ack.hello.x25519_pub, is_host) else {
+                return (None, false);
+            };
+            if cipher.verify_tag != ack.verify_tag {
+                return (None, false);
+            }
+            if local.encrypt_traffic && !ack.hello.encrypt_traffic {
+                self.note_encryption_downgrade();
+                return (None, true);
+            }
+            self.encrypt_active = local.encrypt_traffic && ack.hello.encrypt_traffic;
+            self.version_check = evaluate_version_check(local, &ack.hello).0;
+            self.remote_hello = Some(ack.hello);
+            self.set_handshake_cipher(cipher);
+        }
+
+        let Some(cipher) = self.cipher.as_ref() else { return (None, false); };
+        self.transport_up = true;
+        self.crypto_confirmed = true;
+        self.crypto_check = HandshakeCheckItem {
+            status: CheckStatus::Pass,
+            summary: if self.encrypt_active {
+                format!("已确认 {CIPHER_SUITE_NAME} · 指纹 {}", cipher.safety_fingerprint)
+            } else {
+                format!("已确认 · 指纹 {}", cipher.safety_fingerprint)
+            },
+        };
+        (self.handshake_ack_packet(local), true)
+    }
+
+    fn admit_on_host(&mut self, now: Instant, reason: &str) -> Option<Vec<u8>> {
+        if self.admitted || self.rejected_reason.is_some() || !self.crypto_confirmed
+            || (self.encrypt_active && self.cipher.is_none())
+            || self.crypto_check.status != CheckStatus::Pass
+            || !matches!(self.version_check.status, CheckStatus::Pass | CheckStatus::Warn)
+        {
+            return None;
+        }
+        let payload = serde_json::to_vec(&HandshakeAdmit {
+            admitted: true, reason: reason.into(),
+        }).ok()?;
+        self.admitted = true;
+        let first = self.seal_or_plain(PKT_ADMIT, &payload);
+        if self.can_share_room() {
+            self.admission_retry = Some(AdmissionRetry {
+                payload,
+                next_at: now + ADMISSION_RETRY_INTERVAL,
+                stop_at: now + ADMISSION_RETRY_WINDOW,
+                remaining: ADMISSION_RETRY_COUNT,
+            });
+        }
+        Some(first)
+    }
+
+    fn next_admission_retry(&mut self, now: Instant) -> Option<Vec<u8>> {
+        let mut retry = self.admission_retry.take()?;
+        if !self.can_share_room() || self.rejected_reason.is_some()
+            || !matches!(self.version_check.status, CheckStatus::Pass | CheckStatus::Warn)
+            || now >= retry.stop_at || retry.remaining == 0
+        {
+            return None;
+        }
+        if now < retry.next_at {
+            self.admission_retry = Some(retry);
+            return None;
+        }
+        // A guest may have processed enough other packets to retire the
+        // original nonce. Reseal under the same current cipher for freshness.
+        let packet = self.seal_or_plain(PKT_ADMIT, &retry.payload);
+        retry.remaining -= 1;
+        if retry.remaining > 0 {
+            retry.next_at = now + ADMISSION_RETRY_INTERVAL;
+            self.admission_retry = Some(retry);
+        }
+        Some(packet)
+    }
+
+    /// Returns the new admitted value only when the guest actually changed
+    /// state. A negative decision is terminal for this session.
+    fn receive_guest_admission(&mut self, body: &[u8]) -> Option<bool> {
+        if !self.crypto_confirmed || self.crypto_check.status != CheckStatus::Pass
+            || self.rejected_reason.is_some()
+        {
+            return None;
+        }
+        let bytes = self.open_or_plain(PKT_ADMIT, body)?;
+        let admit = serde_json::from_slice::<HandshakeAdmit>(&bytes).ok()?;
+        if admit.admitted {
+            if self.admitted || !matches!(self.version_check.status, CheckStatus::Pass | CheckStatus::Warn) {
+                return None;
+            }
+            self.admitted = true;
+        } else {
+            self.admitted = false;
+            self.rejected_reason = Some(admit.reason);
+        }
+        Some(self.admitted)
     }
 
     fn seal_or_plain(&mut self, tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -2050,16 +2312,16 @@ fn run_coop_worker(
         transport: cfg.transport,
     });
 
-    // Optional LAN room broadcast socket (Host only)
-    let broadcasts_lan = cfg.role == P2pRole::Host && cfg.transport == CoopTransportMode::Lan;
+    let is_lan_host = cfg.role == P2pRole::Host && cfg.transport == CoopTransportMode::Lan;
+    let broadcasts_lan = is_lan_host && cfg.advertise_lan_room;
     let refresh_lan_routes = || {
-        let routes = lan_beacon_routes(share_addr);
+        let interfaces = local_lan_broadcast_routes();
         if let Ok(mut codes) = lan_codes_shared.lock() {
-            *codes = lan_peer_code_alternatives(share_addr, routes.iter().map(|route| route.advertised_ip));
+            *codes = lan_peer_code_alternatives(share_addr, interfaces.iter().map(|(ip, _)| IpAddr::V4(*ip)));
         }
-        routes
+        if broadcasts_lan { lan_beacon_routes(share_addr, &interfaces) } else { Vec::new() }
     };
-    let mut lan_bcast_routes = if broadcasts_lan { refresh_lan_routes() } else { Vec::new() };
+    let mut lan_bcast_routes = if is_lan_host { refresh_lan_routes() } else { Vec::new() };
     let mut last_beacon = Instant::now() - Duration::from_secs(5);
     let mut last_lan_route_refresh = Instant::now();
 
@@ -2073,31 +2335,35 @@ fn run_coop_worker(
 
     while !stop.load(Ordering::Relaxed) {
         // 1. Announce the room on each directly attached LAN subnet.
+        // Alternate manual LAN codes still follow interface changes even in a private room.
+        if is_lan_host && last_lan_route_refresh.elapsed() >= Duration::from_secs(15) {
+            lan_bcast_routes = refresh_lan_routes();
+            last_lan_route_refresh = Instant::now();
+        }
         if broadcasts_lan && last_beacon.elapsed() >= Duration::from_millis(1500) {
-            // A VM bridge/VPN interface may come up or change address while
-            // the host is running, so do not keep the startup route set forever.
-            if last_lan_route_refresh.elapsed() >= Duration::from_secs(15) {
-                lan_bcast_routes = refresh_lan_routes();
-                last_lan_route_refresh = Instant::now();
-            }
             let mut beacon = LanRoomBeacon {
-                room_name: if cfg.room_name.trim().is_empty() {
-                    format!("{} 的农场", local_hello.display_name)
-                } else {
-                    cfg.room_name.clone()
-                },
-                host_name: local_hello.display_name.clone(),
+                visible: true,
+                room_name: fit_lan_room_label(
+                    if cfg.room_name.trim().is_empty() { &local_hello.display_name } else { &cfg.room_name },
+                    48,
+                ),
+                host_name: fit_lan_room_label(&local_hello.display_name, 32),
                 host_addr: share_addr,
                 app_version: local_hello.app_version.clone(),
                 proto_version: COOP_PROTO_VERSION,
                 session_mode: cfg.session_mode,
                 player_count: 1 + peers.values().filter(|p| p.admitted).count(),
                 max_players: 1 + max_guests,
-                mod_count: cfg.local_mods.len(),
+                // The public LAN list does not share this room’s Mod profile.
+                mod_count: 0,
             };
             for route in &lan_bcast_routes {
+                if !matches!(route.advertised_ip, IpAddr::V4(ip) if local_discovery_ip(ip)) {
+                    continue;
+                }
                 beacon.host_addr.set_ip(route.advertised_ip);
                 if let Ok(payload) = serde_json::to_vec(&beacon) {
+                    if PKT_LAN_BEACON.len() + payload.len() > LAN_ROOM_BEACON_MAX_BYTES { continue; }
                     let mut pkt = Vec::with_capacity(4 + payload.len());
                     pkt.extend_from_slice(PKT_LAN_BEACON);
                     pkt.extend_from_slice(&payload);
@@ -2139,24 +2405,15 @@ fn run_coop_worker(
                 P2pCommand::ApprovePeer(addr) => {
                     if is_host {
                         if let Some(p) = peers.get_mut(&addr) {
-                            // Even explicit consent must never bypass protocol or encryption checks.
-                            if p.admitted || !p.crypto_confirmed
-                                || p.crypto_check.status != CheckStatus::Pass
-                                || p.version_check.status == CheckStatus::Fail
-                                || p.remote_mods.is_none()
-                            {
+                            // Explicit consent is only available once the
+                            // verified Mod inventory has been received.
+                            if p.remote_mods.is_none() {
                                 continue;
                             }
-                            p.admitted = true;
-                            p.rejected_reason = None;
-                            let admit = HandshakeAdmit {
-                                admitted: true,
-                                reason: "房主已放行加入".into(),
+                            let Some(packet) = p.admit_on_host(Instant::now(), "房主已放行加入") else {
+                                continue;
                             };
-                            if let Ok(payload) = serde_json::to_vec(&admit) {
-                                let pkt = p.seal_or_plain(PKT_ADMIT, &payload);
-                                let _ = sock.send_to(&pkt, addr);
-                            }
+                            let _ = sock.send_to(&packet, addr);
                             let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
                             let _ = tx.send(P2pEvent::Connected {
                                 peer: addr,
@@ -2280,6 +2537,11 @@ fn run_coop_worker(
         // 3. Periodic punch, handshake hello, mod-manifest chunks, and file transfers per peer
         let mut timed_out = Vec::new();
         for (&addr, p) in peers.iter_mut() {
+            if is_host {
+                if let Some(packet) = p.next_admission_retry(Instant::now()) {
+                    let _ = sock.send_to(&packet, addr);
+                }
+            }
             if !p.friend_pair_reported && p.can_share_room() {
                 if let (Some(cipher), Some(hello)) = (&p.cipher, &p.remote_hello) {
                     p.friend_pair_reported = true;
@@ -2420,8 +2682,10 @@ fn run_coop_worker(
                 }
 
                 if let Some(p) = peers.get_mut(&from) {
-                    p.last_seen = Instant::now();
                     let tag = &buf[..4];
+                    if tag != PKT_HELLO && tag != PKT_HELLO_ACK {
+                        p.last_seen = Instant::now();
+                    }
 
                     if tag == PKT_PUNCH {
                         let _ = sock.send_to(PKT_ACK, from);
@@ -2436,120 +2700,21 @@ fn run_coop_worker(
                             p.rtt_ms = p.last_punch.elapsed().as_millis().min(999) as u64;
                             let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
                         }
-                    } else if tag == PKT_HELLO {
-                        if let Ok(remote_hello) = serde_json::from_slice::<HandshakeHello>(&buf[4..n]) {
-                            p.transport_up = true;
-                            let (ver_item, ver_ok) = evaluate_version_check(&local_hello, &remote_hello);
-                            p.version_check = ver_item.clone();
-                            p.remote_hello = Some(remote_hello.clone());
-
-                            if local_hello.encrypt_traffic && !remote_hello.encrypt_traffic {
-                                p.encrypt_active = false;
-                                p.crypto_confirmed = false;
-                                p.crypto_check = HandshakeCheckItem {
-                                    status: CheckStatus::Fail,
-                                    summary: "对方未开启端到端加密，已拒绝降级连接".into(),
-                                };
-                                let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
-                                continue;
-                            }
-                            let encrypt_active = local_hello.encrypt_traffic && remote_hello.encrypt_traffic;
-                            p.encrypt_active = encrypt_active;
-
-                            match CoopSessionCipher::derive(&keypair, &remote_hello.x25519_pub, is_host) {
-                                Ok(cipher) => {
-                                    let vtag = cipher.verify_tag;
-                                    let fp = cipher.safety_fingerprint.clone();
-                                    p.cipher = Some(cipher);
-                                    p.crypto_check = HandshakeCheckItem {
-                                        status: CheckStatus::Pass,
-                                        summary: if encrypt_active {
-                                            format!("{CIPHER_SUITE_NAME} · 指纹 {fp}")
-                                        } else {
-                                            format!("已握手（传输层保护）· 指纹 {fp}")
-                                        },
-                                    };
-                                    let ack = HandshakeAck {
-                                        hello: local_hello.clone(),
-                                        verify_tag: vtag,
-                                        version_ok: ver_ok,
-                                        version_note: ver_item.summary.clone(),
-                                        crypto_ok: true,
-                                    };
-                                    if let Ok(payload) = serde_json::to_vec(&ack) {
-                                        let mut pkt = Vec::with_capacity(4 + payload.len());
-                                        pkt.extend_from_slice(PKT_HELLO_ACK);
-                                        pkt.extend_from_slice(&payload);
-                                        let _ = sock.send_to(&pkt, from);
-                                    }
-                                }
-                                Err(e) => {
-                                    p.crypto_check = HandshakeCheckItem {
-                                        status: CheckStatus::Fail,
-                                        summary: e,
-                                    };
-                                }
-                            }
-                            let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
+                    } else if tag == PKT_HELLO || tag == PKT_HELLO_ACK {
+                        let (reply, changed) = if tag == PKT_HELLO {
+                            serde_json::from_slice::<HandshakeHello>(&buf[4..n]).ok()
+                                .map_or((None, false), |hello| p.receive_peer_hello(hello, &local_hello, &keypair, is_host))
+                        } else {
+                            serde_json::from_slice::<HandshakeAck>(&buf[4..n]).ok()
+                                .map_or((None, false), |ack| p.receive_peer_ack(ack, &local_hello, &keypair, is_host))
+                        };
+                        if reply.is_some() || changed {
+                            p.last_seen = Instant::now();
                         }
-                    } else if tag == PKT_HELLO_ACK {
-                        if let Ok(ack) = serde_json::from_slice::<HandshakeAck>(&buf[4..n]) {
-                            p.transport_up = true;
-                            let (ver_item, ver_ok) = evaluate_version_check(&local_hello, &ack.hello);
-                            p.version_check = ver_item;
-                            p.remote_hello = Some(ack.hello.clone());
-                            if local_hello.encrypt_traffic && !ack.hello.encrypt_traffic {
-                                p.encrypt_active = false;
-                                p.crypto_confirmed = false;
-                                p.crypto_check = HandshakeCheckItem {
-                                    status: CheckStatus::Fail,
-                                    summary: "对方未开启端到端加密，已拒绝降级连接".into(),
-                                };
-                                let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
-                                continue;
-                            }
-                            let encrypt_active = local_hello.encrypt_traffic && ack.hello.encrypt_traffic;
-                            p.encrypt_active = encrypt_active;
-
-                            if p.cipher.is_none() {
-                                if let Ok(c) = CoopSessionCipher::derive(&keypair, &ack.hello.x25519_pub, is_host) {
-                                    p.cipher = Some(c);
-                                }
-                            }
-                            if let Some(c) = &p.cipher {
-                                if c.verify_tag == ack.verify_tag && ack.crypto_ok {
-                                    let was_confirmed = p.crypto_confirmed;
-                                    p.crypto_confirmed = true;
-                                    p.crypto_check = HandshakeCheckItem {
-                                        status: CheckStatus::Pass,
-                                        summary: if encrypt_active {
-                                            format!("已确认 {CIPHER_SUITE_NAME} · 指纹 {}", c.safety_fingerprint)
-                                        } else {
-                                            format!("已确认 · 指纹 {}", c.safety_fingerprint)
-                                        },
-                                    };
-                                    if !was_confirmed {
-                                        let reply_ack = HandshakeAck {
-                                            hello: local_hello.clone(),
-                                            verify_tag: c.verify_tag,
-                                            version_ok: ver_ok,
-                                            version_note: p.version_check.summary.clone(),
-                                            crypto_ok: true,
-                                        };
-                                        if let Ok(payload) = serde_json::to_vec(&reply_ack) {
-                                            let mut pkt = Vec::with_capacity(4 + payload.len());
-                                            pkt.extend_from_slice(PKT_HELLO_ACK);
-                                            pkt.extend_from_slice(&payload);
-                                            let _ = sock.send_to(&pkt, from);
-                                        }
-                                    }
-                                } else {
-                                    p.crypto_check = HandshakeCheckItem {
-                                        status: CheckStatus::Fail,
-                                        summary: "加密指纹校验失败，已拒绝建立隧道".into(),
-                                    };
-                                }
-                            }
+                        if let Some(packet) = reply {
+                            let _ = sock.send_to(&packet, from);
+                        }
+                        if changed {
                             let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
                         }
                     } else if tag == PKT_MODS_CHUNK && p.crypto_confirmed {
@@ -2620,24 +2785,19 @@ fn run_coop_worker(
                                             && p.crypto_check.status == CheckStatus::Pass
                                             && (p.mods_check.status == CheckStatus::Pass || may_align)
                                         {
-                                            p.admitted = true;
-                                            let admit = HandshakeAdmit {
-                                                admitted: true,
-                                                reason: if p.mods_check.status == CheckStatus::Pass {
-                                                    "握手与 Mod 校验全部通过".into()
-                                                } else {
-                                                    "已加入，等待确认并同步房主的模组".into()
-                                                },
+                                            let reason = if p.mods_check.status == CheckStatus::Pass {
+                                                "握手与 Mod 校验全部通过"
+                                            } else {
+                                                "已加入，等待确认并同步房主的模组"
                                             };
-                                            if let Ok(payload) = serde_json::to_vec(&admit) {
-                                                let pkt = p.seal_or_plain(PKT_ADMIT, &payload);
-                                                let _ = sock.send_to(&pkt, from);
+                                            if let Some(packet) = p.admit_on_host(Instant::now(), reason) {
+                                                let _ = sock.send_to(&packet, from);
+                                                let _ = tx.send(P2pEvent::Connected {
+                                                    peer: from,
+                                                    rtt_ms: p.rtt_ms,
+                                                    local_join_hint: "请在星露谷内正常开启「合作 → 主持游戏」（默认 UDP 24642）".into(),
+                                                });
                                             }
-                                            let _ = tx.send(P2pEvent::Connected {
-                                                peer: from,
-                                                rtt_ms: p.rtt_ms,
-                                                local_join_hint: "请在星露谷内正常开启「合作 → 主持游戏」（默认 UDP 24642）".into(),
-                                            });
                                         }
                                         let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
                                     }
@@ -2651,25 +2811,16 @@ fn run_coop_worker(
                     // Only the configured host is authoritative for admission. In
                     // particular, an unapproved guest cannot admit its own session.
                     } else if tag == PKT_ADMIT && !is_host && p.crypto_confirmed {
-                        if let Some(raw) = p.open_or_plain(PKT_ADMIT, &buf[4..n]) {
-                            if let Ok(admit) = serde_json::from_slice::<HandshakeAdmit>(&raw) {
-                                p.admitted = admit.admitted;
-                                if admit.admitted {
-                                    p.rejected_reason = None;
-                                    let hint = if is_host {
-                                        "请在星露谷内正常开启「合作 → 主持游戏」（默认 UDP 24642）".into()
-                                    } else {
-                                        format!("请在星露谷内选择「合作 → 加入局域网游戏」，输入 127.0.0.1:{local_port}")
-                                    };
-                                    let _ = tx.send(P2pEvent::Connected {
-                                        peer: from,
-                                        rtt_ms: p.rtt_ms,
-                                        local_join_hint: hint,
-                                    });
-                                } else {
-                                    p.rejected_reason = Some(admit.reason);
-                                }
-                                let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
+                        if let Some(admitted) = p.receive_guest_admission(&buf[4..n]) {
+                            let _ = tx.send(P2pEvent::PeerUpdated(Box::new(p.snapshot())));
+                            if admitted {
+                                let _ = tx.send(P2pEvent::Connected {
+                                    peer: from,
+                                    rtt_ms: p.rtt_ms,
+                                    local_join_hint: format!(
+                                        "请在星露谷内选择「合作 → 加入局域网游戏」，输入 127.0.0.1:{local_port}"
+                                    ),
+                                });
                             }
                         }
                     } else if tag == PKT_BYE {
@@ -2810,6 +2961,12 @@ fn run_coop_worker(
                         }
                     } else if tag == PKT_DATA && p.admitted && p.crypto_confirmed {
                         if let Some(payload) = p.open_or_plain(PKT_DATA, &buf[4..n]) {
+                            if is_host && p.can_share_room() {
+                                // Existing clients only send game/room data
+                                // after admission. Receipt makes retries moot;
+                                // no new ACK or wire format is needed.
+                                p.admission_retry = None;
+                            }
                             if let Some(hub) = payload.strip_prefix(HUB_FRAME_MAGIC) {
                                 if p.can_share_room() && hub.len() <= MAX_HUB_FRAME_PAYLOAD {
                                     let _ = tx.send(P2pEvent::HubPayload {
@@ -3193,9 +3350,9 @@ mod lan_route_tests {
         assert_eq!(decode_peer_code(&choices[0].1), Some(SocketAddr::from((vm, 49329))));
     }
 
-    #[test]
-    fn lan_beacon_uses_reachable_source_address_with_original_room_port() {
-        let mut advertised = LanRoomBeacon {
+    fn sample_lan_beacon() -> LanRoomBeacon {
+        LanRoomBeacon {
+            visible: true,
             room_name: "Synthetic Mac/Wi-Fi".into(),
             host_name: "Host".into(),
             host_addr: "192.168.1.18:49329".parse().unwrap(),
@@ -3205,7 +3362,74 @@ mod lan_route_tests {
             player_count: 1,
             max_players: 2,
             mod_count: 0,
-        };
+        }
+    }
+
+    fn beacon_packet(beacon: &LanRoomBeacon) -> Vec<u8> {
+        let mut packet = PKT_LAN_BEACON.to_vec();
+        packet.extend(serde_json::to_vec(beacon).unwrap());
+        packet
+    }
+
+    #[test]
+    fn lan_beacon_requires_private_route_and_bounded_valid_wire_fields() {
+        let beacon = sample_lan_beacon();
+        let packet = beacon_packet(&beacon);
+        for addr in ["8.8.8.8:50111", "100.80.5.3:50111", "127.0.0.1:50111",
+            "255.255.255.255:50111", "224.2.2.2:50111", "[::1]:50111"]
+        {
+            assert!(decode_lan_room_beacon(&packet, addr.parse().unwrap()).is_none(), "{addr}");
+        }
+        let source = "169.254.1.20:50111".parse().unwrap();
+        assert!(decode_lan_room_beacon(&packet, source).is_some());
+        let mut too_big = packet.clone();
+        too_big.resize(LAN_ROOM_BEACON_MAX_BYTES + 1, b' ');
+        assert!(decode_lan_room_beacon(&too_big, source).is_none());
+        let mut legacy_packet = PKT_LAN_BEACON.to_vec();
+        let mut legacy = serde_json::to_value(&beacon).unwrap();
+        legacy.as_object_mut().unwrap().remove("visible");
+        legacy_packet.extend(serde_json::to_vec(&legacy).unwrap());
+        assert!(decode_lan_room_beacon(&legacy_packet, source).is_none(), "legacy host did not opt in");
+        let mut invalid = beacon.clone();
+        invalid.visible = false;
+        assert!(decode_lan_room_beacon(&beacon_packet(&invalid), source).is_none());
+        invalid = beacon.clone();
+        invalid.player_count = 3;
+        assert!(decode_lan_room_beacon(&beacon_packet(&invalid), source).is_none());
+        invalid = beacon.clone();
+        invalid.proto_version = COOP_PROTO_VERSION.wrapping_add(1);
+        assert!(decode_lan_room_beacon(&beacon_packet(&invalid), source).is_none());
+        invalid = beacon;
+        invalid.host_name = "a\n\u{202e}lie".into();
+        invalid.room_name = "近".repeat(49);
+        let safe = decode_lan_room_beacon(&beacon_packet(&invalid), source).unwrap();
+        assert_eq!(safe.host_name, "alie");
+        assert_eq!(safe.room_name.chars().count(), 48);
+    }
+
+    #[test]
+    fn lan_scanner_is_inert_until_explicitly_opened_and_caps_cached_beacons() {
+        let mut scan = LanRoomScanner::new();
+        assert!(!scan.poll());
+        assert!(!scan.is_searching());
+        let time = Instant::now() - LAN_ROOM_TTL;
+        for port in 49000..49050 {
+            let mut beacon = sample_lan_beacon();
+            beacon.host_addr.set_port(port);
+            scan.remember(beacon, time);
+        }
+        assert_eq!(scan.active_rooms().len(), LAN_ROOMS_MAX);
+        assert!(!scan.poll());
+        assert!(scan.active_rooms().is_empty());
+        scan.remember(sample_lan_beacon(), Instant::now());
+        scan.stop();
+        assert!(!scan.poll());
+        assert!(scan.active_rooms().is_empty());
+    }
+
+    #[test]
+    fn lan_beacon_uses_reachable_source_address_with_original_room_port() {
+        let mut advertised = sample_lan_beacon();
         let source: SocketAddr = "10.211.55.2:50200".parse().unwrap();
         let packet = |beacon: &LanRoomBeacon| {
             let mut packet = PKT_LAN_BEACON.to_vec();
@@ -3227,27 +3451,33 @@ mod room_payload_tests {
 
     #[test]
     fn admitted_companions_exchange_hub_updates_through_the_real_loopback_worker() {
-        exercise_room(false, false, false);
+        exercise_room(false, false, false, false);
     }
 
     #[test]
     fn host_review_blocks_room_access_until_explicit_approval() {
-        exercise_room(true, false, false);
+        exercise_room(true, false, false, false);
     }
 
     #[test]
     fn exact_automatic_mod_transfer_uses_admitted_encrypted_room_and_ticket() {
-        exercise_room(true, true, false);
+        exercise_room(true, true, false, false);
     }
 
     #[test]
     fn opted_in_encrypted_room_admits_guests_missing_host_mods_when_review_is_disabled() {
-        exercise_room(false, true, false);
+        exercise_room(false, true, false, false);
     }
 
     #[test]
     fn cancelled_auto_request_can_be_retried_in_the_same_room() {
-        exercise_room(true, true, true);
+        exercise_room(true, true, true, false);
+    }
+
+    #[test]
+    fn loopback_guest_recovers_first_lost_admission_and_connects_only_once() {
+        exercise_room(false, false, false, true);
+        exercise_room(true, false, false, true);
     }
 
     #[test]
@@ -3312,7 +3542,126 @@ mod room_payload_tests {
         assert!(auto_chunk(&frame(1, 0, 1, CHUNK_SIZE + 1)).is_none());
     }
 
-    fn exercise_room(require_host_approval: bool, automatic: bool, cancel_first_request: bool) {
+    #[test]
+    fn late_handshake_packets_preserve_pinned_identity_counters_and_admission_retry() {
+        fn hello(public: [u8; 32], name: &str) -> HandshakeHello {
+            HandshakeHello {
+                proto_version: COOP_PROTO_VERSION, app_version: "test".into(), smapi_version: "test".into(),
+                game_version: "1.6".into(), display_name: name.into(), platform: "fixture".into(),
+                transport: CoopTransportMode::Tailscale, session_mode: CoopSessionMode::Duo,
+                x25519_pub: public, cipher_suite: CIPHER_SUITE_NAME.into(), encrypt_traffic: true,
+                mod_count: 0, mods_digest: "fixture".into(), auto_mod_sync: false, auto_sync_capable: false,
+            }
+        }
+        let host_key = CoopKeypair::generate().unwrap();
+        let guest_key = CoopKeypair::generate().unwrap();
+        let local = hello(host_key.public, "Host");
+        let remote = hello(guest_key.public, "Guest");
+        let mut host = PeerSession::new("127.0.0.1:3001".parse().unwrap(), true, Vec::new());
+        let mut guest = PeerSession::new("127.0.0.1:3000".parse().unwrap(), false, Vec::new());
+
+        let (host_ack, seeded) = host.receive_peer_hello(remote.clone(), &local, &host_key, true);
+        assert!(seeded);
+        let host_ack = host_ack.unwrap();
+        // A valid ACK may legitimately arrive before the corresponding HELLO.
+        let decoded = serde_json::from_slice::<HandshakeAck>(&host_ack[4..]).unwrap();
+        let (guest_ack, guest_confirmed) = guest.receive_peer_ack(decoded, &remote, &guest_key, false);
+        assert!(guest_confirmed && guest.crypto_confirmed);
+        let guest_ack = guest_ack.unwrap();
+        let valid_ack = serde_json::from_slice::<HandshakeAck>(&guest_ack[4..]).unwrap();
+        let mut changed = valid_ack.clone();
+        changed.hello.display_name = "Unexpected identity".into();
+        changed.hello.encrypt_traffic = false;
+        assert_eq!(host.receive_peer_ack(changed.clone(), &local, &host_key, true), (None, false));
+        assert!(!host.crypto_confirmed);
+        assert_eq!(host.receive_peer_ack(valid_ack, &local, &host_key, true).1, true);
+
+        let accepted = guest.seal_or_plain(PKT_DATA, b"prior encrypted packet");
+        assert!(host.open_or_plain(PKT_DATA, &accepted[4..]).is_some());
+        let now = Instant::now();
+        let first_admission = host.admit_on_host(now, "host approved").unwrap();
+
+        let (reply, metadata_changed) = host.receive_peer_hello(remote.clone(), &local, &host_key, true);
+        assert_eq!(reply.as_deref(), Some(host_ack.as_slice()));
+        assert!(!metadata_changed);
+        assert_eq!(host.receive_peer_hello(changed.hello.clone(), &local, &host_key, true), (None, false));
+        assert_eq!(host.receive_peer_ack(changed, &local, &host_key, true), (None, false));
+        assert_eq!(host.remote_hello, Some(remote));
+        assert!(host.crypto_confirmed && host.encrypt_active && host.admitted);
+        assert!(host.open_or_plain(PKT_DATA, &accepted[4..]).is_none(), "late HELLO must not reset replay state");
+
+        let resend = host.next_admission_retry(now + ADMISSION_RETRY_INTERVAL).unwrap();
+        assert_ne!(first_admission, resend);
+        assert_eq!(guest.receive_guest_admission(&resend[4..]), Some(true));
+    }
+
+    #[test]
+    fn admission_retries_are_fresh_bounded_and_never_reopen_terminal_guest_state() {
+        fn peers() -> (PeerSession, PeerSession) {
+            let host_key = CoopKeypair::generate().unwrap();
+            let guest_key = CoopKeypair::generate().unwrap();
+            let mut host = PeerSession::new("127.0.0.1:3001".parse().unwrap(), true, Vec::new());
+            let mut guest = PeerSession::new("127.0.0.1:3000".parse().unwrap(), false, Vec::new());
+            host.set_handshake_cipher(CoopSessionCipher::derive(&host_key, &guest_key.public, true).unwrap());
+            guest.set_handshake_cipher(CoopSessionCipher::derive(&guest_key, &host_key.public, false).unwrap());
+            for p in [&mut host, &mut guest] {
+                p.crypto_confirmed = true;
+                p.encrypt_active = true;
+                p.crypto_check.status = CheckStatus::Pass;
+                p.version_check.status = CheckStatus::Pass;
+            }
+            (host, guest)
+        }
+
+        let now = Instant::now();
+        let (mut host, mut guest) = peers();
+        let dropped = host.admit_on_host(now, "test only").unwrap();
+        assert_eq!(&dropped[..4], PKT_ADMIT);
+        assert!(!guest.admitted);
+        assert!(host.next_admission_retry(now).is_none());
+        // Large room snapshots can move the receive window past the first
+        // lost frame. A fresh retry must still decrypt and admit once.
+        for _ in 0..70 {
+            let payload = host.seal_or_plain(PKT_DATA, b"room fixture");
+            assert!(guest.open_or_plain(PKT_DATA, &payload[4..]).is_some());
+        }
+        assert!(guest.receive_guest_admission(&dropped[4..]).is_none());
+        let retry = host.next_admission_retry(now + ADMISSION_RETRY_INTERVAL).unwrap();
+        assert_ne!(retry, dropped);
+        assert_eq!(guest.receive_guest_admission(&retry[4..]), Some(true));
+        let extra = host.next_admission_retry(now + ADMISSION_RETRY_INTERVAL * 2).unwrap();
+        assert_eq!(guest.receive_guest_admission(&extra[4..]), None);
+        let rejection = serde_json::to_vec(&HandshakeAdmit { admitted: false, reason: "fixture denial".into() }).unwrap();
+        let negative = host.seal_or_plain(PKT_ADMIT, &rejection);
+        assert_eq!(guest.receive_guest_admission(&negative[4..]), Some(false));
+        let delayed = host.next_admission_retry(now + ADMISSION_RETRY_INTERVAL * 3).unwrap();
+        assert_eq!(guest.receive_guest_admission(&delayed[4..]), None);
+        assert!(!guest.admitted && guest.rejected_reason.is_some());
+        assert!(host.next_admission_retry(now + ADMISSION_RETRY_WINDOW).is_none());
+
+        let (mut host, _) = peers();
+        host.admit_on_host(now, "bounded test").unwrap();
+        for n in 1..=ADMISSION_RETRY_COUNT {
+            assert!(host.next_admission_retry(now + ADMISSION_RETRY_INTERVAL * u32::from(n)).is_some());
+        }
+        assert!(host.next_admission_retry(now + ADMISSION_RETRY_INTERVAL * (u32::from(ADMISSION_RETRY_COUNT) + 1)).is_none());
+
+        let (mut host, _) = peers();
+        host.admit_on_host(now, "trust ends after removal").unwrap();
+        host.admitted = false;
+        assert!(host.next_admission_retry(now + ADMISSION_RETRY_INTERVAL).is_none());
+        let (mut host, _) = peers();
+        host.admit_on_host(now, "do not cross key changes").unwrap();
+        host.set_handshake_cipher(host.cipher.clone().unwrap());
+        assert!(host.next_admission_retry(now + ADMISSION_RETRY_INTERVAL).is_none());
+
+        let (mut plain, _) = peers();
+        plain.encrypt_active = false;
+        assert!(plain.admit_on_host(now, "legacy decision remains one-shot").is_some());
+        assert!(plain.next_admission_retry(now + ADMISSION_RETRY_INTERVAL).is_none());
+    }
+
+    fn exercise_room(require_host_approval: bool, automatic: bool, cancel_first_request: bool, drop_first_admission: bool) {
         struct Stop(P2pTunnelHandle);
         impl Drop for Stop {
             fn drop(&mut self) { self.0.stop(); }
@@ -3338,6 +3687,7 @@ mod room_payload_tests {
                 embedded: None,
                 encrypt_traffic: true,
                 require_host_approval,
+                advertise_lan_room: false,
                 local_mods,
             }, host_offers))
         }
@@ -3366,6 +3716,58 @@ mod room_payload_tests {
             _ => None,
         });
 
+        struct TestForwarder {
+            stop: Arc<AtomicBool>,
+            positive_packets: Arc<std::sync::atomic::AtomicUsize>,
+            _thread: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for TestForwarder {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                let _ = self._thread.take().unwrap().join();
+            }
+        }
+        let (forwarder, host_addr, guest_addr) = if drop_first_admission {
+            let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+            relay.set_read_timeout(Some(Duration::from_millis(30))).unwrap();
+            let front = relay.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (stop_signal, counter) = (stop.clone(), count.clone());
+            let thread = std::thread::spawn(move || {
+                let mut buf = [0; 65_535];
+                let mut original_hello: Option<Vec<u8>> = None;
+                while !stop_signal.load(Ordering::Relaxed) {
+                    let Ok((n, src)) = relay.recv_from(&mut buf) else { continue; };
+                    if src == host_addr {
+                        if buf[..n].starts_with(PKT_ADMIT) && counter.fetch_add(1, Ordering::Relaxed) == 0 {
+                            // One genuine handshake retry may arrive late.
+                            // It must repair the ACK without resetting the host.
+                            if let Some(hello) = original_hello.as_deref() {
+                                let _ = relay.send_to(hello, host_addr);
+                            }
+                            continue; // Drop only the first positive decision.
+                        }
+                        let _ = relay.send_to(&buf[..n], guest_addr);
+                    } else if src == guest_addr {
+                        if buf[..n].starts_with(PKT_HELLO) {
+                            original_hello = Some(buf[..n].to_vec());
+                        } else if original_hello.is_none() && buf[..n].starts_with(PKT_HELLO_ACK) {
+                            if let Ok(ack) = serde_json::from_slice::<HandshakeAck>(&buf[4..n]) {
+                                let mut fixture = PKT_HELLO.to_vec();
+                                fixture.extend(serde_json::to_vec(&ack.hello).unwrap());
+                                original_hello = Some(fixture);
+                            }
+                        }
+                        let _ = relay.send_to(&buf[..n], host_addr);
+                    }
+                }
+            });
+            (Some(TestForwarder { stop, positive_packets: count, _thread: Some(thread) }), front, front)
+        } else {
+            (None, host_addr, guest_addr)
+        };
+
         guest.0.add_peer(host_addr);
         if require_host_approval {
             event(&host.0, |e| match e {
@@ -3383,6 +3785,19 @@ mod room_payload_tests {
                 P2pEvent::PeerUpdated(peer) if peer.peer_addr == addr && peer.can_share_room() => Some(()),
                 _ => None,
             });
+        }
+
+        if let Some(forwarder) = &forwarder {
+            let deadline = Instant::now() + ADMISSION_RETRY_INTERVAL * 3;
+            let mut connected_count = 0;
+            while let Ok(e) = guest.0.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                if matches!(e, P2pEvent::Connected { peer, .. } if peer == host_addr) {
+                    connected_count += 1;
+                }
+                if Instant::now() >= deadline { break; }
+            }
+            assert!(forwarder.positive_packets.load(Ordering::Relaxed) >= 3);
+            assert_eq!(connected_count, 1);
         }
 
         if let Some(offer) = offer {

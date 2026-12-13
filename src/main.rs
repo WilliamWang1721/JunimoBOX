@@ -8,6 +8,7 @@ mod mod_org;
 mod mod_versions;
 mod companion;
 mod gift_guide;
+mod github_http;
 mod notifications;
 mod checkup;
 mod compat_db;
