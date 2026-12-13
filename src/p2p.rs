@@ -3043,6 +3043,16 @@ fn run_coop_worker(
     for peer in peers.values_mut() {
         send_session_departure(&sock, "对方已离开联机房间", peer);
     }
+    // UDP has no delivery guarantee. Keep the socket alive for one more
+    // send on this worker (not the UI thread), once per room, not per peer.
+    // Only reseal for established encrypted peers. A receiver that already
+    // removed this session ignores BYE; it cannot create a new session.
+    if matches!(&sock, GameSocket::System(_)) && peers.values().any(PeerSession::can_share_room) {
+        thread::sleep(Duration::from_millis(30));
+        for peer in peers.values_mut().filter(|p| p.can_share_room()) {
+            send_session_departure(&sock, "对方已离开联机房间", peer);
+        }
+    }
     Ok(())
 }
 
@@ -3775,9 +3785,16 @@ mod room_payload_tests {
             let thread = std::thread::spawn(move || {
                 let mut buf = [0; 65_535];
                 let mut original_hello: Option<Vec<u8>> = None;
+                let mut dropped_departure = false;
                 while !stop_signal.load(Ordering::Relaxed) {
                     let Ok((n, src)) = relay.recv_from(&mut buf) else { continue; };
                     if src == host_addr {
+                        // A successful send does not guarantee UDP delivery,
+                        // particularly when the sender closes immediately.
+                        if buf[..n].starts_with(PKT_BYE) && !dropped_departure {
+                            dropped_departure = true;
+                            continue;
+                        }
                         if buf[..n].starts_with(PKT_ADMIT) && counter.fetch_add(1, Ordering::Relaxed) == 0 {
                             // One genuine handshake retry may arrive late.
                             // It must repair the ACK without resetting the host.
