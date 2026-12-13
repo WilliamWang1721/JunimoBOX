@@ -943,6 +943,7 @@ impl JunimoApp {
             }
         }
 
+        self.poll_save_migration(ctx);
         self.poll_coop_auto_mods();
         self.tick_coop_recovery(ctx);
 

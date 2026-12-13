@@ -223,6 +223,7 @@ impl JunimoApp {
             }
             Some(Box::new(move || selected.and_then(prepare_host_offers)) as crate::p2p::AutoSyncSource)
         } else { None };
+        self.save_migration.reset_room();
         self.p2p_handle = Some(crate::p2p::start_coop_session_with_auto_sync_source(config, source));
     }
 

@@ -148,6 +148,7 @@ mod bisect_run;
 mod predictor_panel;
 mod sections;
 mod backup_view;
+mod save_migration;
 mod bg_tasks;
 mod exit_guard;
 #[cfg(any(target_os = "macos", test))]
@@ -295,6 +296,7 @@ pub struct JunimoApp {
     library_dir: PathBuf,
     profiles: ProfileStore,
     detected_saves: Vec<String>,
+    save_migration: save_migration::Migration,
     save_previews: Vec<SavePreviewCard>,
     primary_discovery: primary_defaults::Discovery,
     mods: Vec<ModEntry>,
@@ -976,6 +978,7 @@ impl JunimoApp {
             library_dir,
             profiles,
             detected_saves,
+            save_migration: Default::default(),
             save_previews,
             primary_discovery: Default::default(),
             mods: Vec::new(),
@@ -1591,6 +1594,9 @@ impl JunimoApp {
     }
 
     fn block_game_start_during_cloud_pull(&mut self) -> bool {
+        if self.block_while_importing_save() {
+            return true;
+        }
         let pulling = self.cloud_sync_is_pulling && self.cloud_sync_rx.is_some();
         if pulling {
             self.set_status("Cloud sync is pulling data. Wait for it to finish before starting the game.", true);

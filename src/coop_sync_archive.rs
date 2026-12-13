@@ -113,7 +113,7 @@ fn private_segment(name: &str) -> bool {
 
 /// Permit Unicode display assets, but reject paths interpreted specially by
 /// Windows (devices, streams, trailing dot/space), even when built on Unix.
-fn safe_segment(name: &str) -> Option<()> {
+pub(crate) fn safe_segment(name: &str) -> Option<()> {
     fn unsafe_scalar(c: char) -> bool {
         // Reject Windows 8.3 alias spellings, device streams, and invisible
         // control/format characters whose treatment can vary by filesystem.
@@ -141,7 +141,7 @@ fn safe_segment(name: &str) -> Option<()> {
     Some(())
 }
 
-fn filesystem_alias_key(path: &str) -> String {
+pub(crate) fn filesystem_alias_key(path: &str) -> String {
     let normalizer = ComposingNormalizer::new_nfkc();
     let uppercase = normalizer.normalize(path).to_uppercase();
     normalizer.normalize(&uppercase).into_owned()
@@ -275,7 +275,7 @@ fn has_one_link(_file: &File) -> io::Result<bool> {
     Err(io::Error::other("Cannot verify Mod file identity on this platform."))
 }
 
-fn open_file(root: &Path, path: &Path) -> Result<File, String> {
+pub(crate) fn open_file(root: &Path, path: &Path) -> Result<File, String> {
     if !path.canonicalize().map_err(err)?.starts_with(root) {
         return Err("A Mod file goes outside its folder.".into());
     }
