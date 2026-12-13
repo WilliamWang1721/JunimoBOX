@@ -1185,7 +1185,10 @@ mod pull_transaction_tests {
         let recovery = fs::read_dir(&library).unwrap()
             .map(|x| x.unwrap().path())
             .find(|p| p.is_dir()).unwrap();
-        assert!(err.contains(&recovery.display().to_string()));
+        // The pull plan uses canonical absolute paths (Windows can add its
+        // extended-length prefix), while read_dir preserves the input spelling.
+        let reported_path = recovery.canonicalize().unwrap();
+        assert!(err.contains(&reported_path.display().to_string()), "{err}");
         assert_eq!(fs::read(recovery.join("previous")).unwrap(), b"old");
     }
 
@@ -1215,7 +1218,10 @@ mod pull_transaction_tests {
         let recovery = fs::read_dir(&library).unwrap()
             .map(|x| x.unwrap().path())
             .find(|p| p.is_dir()).unwrap();
-        assert!(err.contains(&recovery.display().to_string()));
+        // The pull plan uses canonical absolute paths (Windows can add its
+        // extended-length prefix), while read_dir preserves the input spelling.
+        let reported_path = recovery.canonicalize().unwrap();
+        assert!(err.contains(&reported_path.display().to_string()), "{err}");
         assert_eq!(fs::read(recovery.join("previous")).unwrap(), b"old");
         assert!(!library.join("second").exists());
     }
