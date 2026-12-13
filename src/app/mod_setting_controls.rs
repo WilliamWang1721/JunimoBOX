@@ -3,6 +3,8 @@ use super::*;
 use egui::{Response, SliderClamping, TextEdit, WidgetInfo, WidgetType};
 use serde_json::Number;
 
+pub(super) mod hotkey;
+
 const MAX_DEPTH: usize = 32;
 // egui's numeric widgets use f64 internally. Above this limit neighboring
 // integers may map to the same float, so those fields use exact text editing.
@@ -411,6 +413,10 @@ fn render_config_value(
             });
         }
         _ => setting_row(ui, label, "", path, |ui| match value {
+            Value::String(text) if crate::hotkey_mapping::config_binding(path, text)
+                || ui.memory(|m| m.has_focus(ui.make_persistent_id("shortcut"))) => {
+                hotkey::editor(ui, ui.make_persistent_id("shortcut"), text, None);
+            }
             Value::String(text) => {
                 let width = ui.available_width().clamp(1.0, 200.0);
                 ui.add(TextEdit::singleline(text).desired_width(width));

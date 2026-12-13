@@ -15,6 +15,7 @@ mod compat_db;
 mod farm_planner;
 mod i18n_audit;
 mod cloud_sync;
+mod hotkey_mapping;
 mod keybinds;
 mod predictor;
 mod shopping_list;

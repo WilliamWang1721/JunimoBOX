@@ -10,6 +10,47 @@ use crate::pixel_icons::{paint_pixel_icon_at, PixelIcon};
 use crate::theme::{mix, PixelShapes, GOLD_COIN, GOLD_LO, PARCHMENT_CARD, WOOD_MID};
 use egui::{Align2, Id, Pos2, Rect, Sense};
 
+fn farm_alert_menu(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let label = i18n::localize_str(if enabled { "提醒: 开" } else { "提醒: 关" });
+    let style = if enabled { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment };
+    let button = pixel_chip_button(ui, &format!("{label} ▾"), style);
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_ref()));
+    if button.has_focus() {
+        ui.painter().rect_stroke(
+            button.rect.expand(1.0), 0.0, egui::Stroke::new(1.5_f32, INK_PRIMARY), egui::StrokeKind::Outside,
+        );
+    }
+    let width = (ui.ctx().screen_rect().width() - 48.0).clamp(100.0, 300.0);
+    let panel = |ui: &mut egui::Ui| {
+        ui.set_width(width);
+        egui::ScrollArea::vertical()
+            .max_height((ui.ctx().screen_rect().height() - 200.0).max(80.0))
+            .show(ui, contents);
+    };
+    if ui.layout().is_vertical() {
+        // The narrow header already hosts this action inside its overflow menu.
+        // Expand in place so clicking a switch won't dismiss the parent menu.
+        let id = button.id.with("alert_panel");
+        let mut open = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+        if button.clicked() {
+            open = !open;
+            ui.data_mut(|d| d.insert_temp(id, open));
+        }
+        if open {
+            panel(ui);
+        }
+    } else {
+        let mut menu = egui::menu::BarState::load(ui.ctx(), ui.id());
+        menu.bar_menu(&button, panel);
+        menu.store(ui.ctx(), ui.id());
+    }
+    button
+}
+
 const KPI_H: f32 = 104.0;
 const GROUP_H: f32 = 172.0;
 
@@ -111,110 +152,102 @@ impl JunimoApp {
     ) {
         page_header_banner(ui, PixelIcon::Sparkle, "游戏实时看板", |ui| {
             let alerts_on = self.config.notify_desktop_enabled || self.config.notify_ingame_enabled;
-            let alert_btn_txt = format!(
-                "{} ▾",
-                i18n::localize_str(if alerts_on { "提醒: 开" } else { "提醒: 关" })
-            );
-            ui.menu_button(
-                RichText::new(alert_btn_txt)
-                    .size(12.0)
-                    .strong()
-                    .color(if alerts_on { JUNIMO_GREEN } else { INK_MUTED }),
-                |ui| {
-                    ui.set_min_width(300.0);
-                    ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
-                    let mut dirty = false;
-                    pixel_bold_label(ui, "桌面系统通知与游戏内提醒", 13.0, INK_PRIMARY);
-                    ui.add_space(4.0);
+            farm_alert_menu(ui, alerts_on, |ui| {
+                ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
+                let mut dirty = false;
+                ui.add(egui::Label::new(
+                    RichText::new(i18n::localize_str("桌面系统通知与游戏内提醒")).strong().size(13.0).color(INK_PRIMARY),
+                ).wrap());
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if toggle_switch(ui, self.config.notify_desktop_enabled).clicked() {
+                        self.config.notify_desktop_enabled = !self.config.notify_desktop_enabled;
+                        dirty = true;
+                    }
+                    ui.label(RichText::new(i18n::localize_str("桌面系统通知")).size(12.0).color(INK_PRIMARY));
+                });
+                ui.horizontal(|ui| {
+                    if toggle_switch(ui, self.config.notify_ingame_enabled).clicked() {
+                        self.config.notify_ingame_enabled = !self.config.notify_ingame_enabled;
+                        dirty = true;
+                    }
+                    ui.label(RichText::new(i18n::localize_str("游戏内提醒")).size(12.0).color(INK_PRIMARY));
+                });
+                ui.add_space(6.0);
+                for (flag, lbl) in [
+                    (0u8, "作物待浇水 / 换季枯萎 / 机器完工"),
+                    (1u8, "01:50 快晕倒 / 低血量与体力"),
+                    (2u8, "明日预告（雨天/猪车/生日）"),
+                ] {
+                    let cur = match flag {
+                        0 => self.config.notify_crops_and_machines,
+                        1 => self.config.notify_late_night_and_vitals,
+                        _ => self.config.notify_tomorrow_preview,
+                    };
                     ui.horizontal(|ui| {
-                        if toggle_switch(ui, self.config.notify_desktop_enabled).clicked() {
-                            self.config.notify_desktop_enabled = !self.config.notify_desktop_enabled;
+                        if toggle_switch(ui, cur).clicked() {
+                            match flag {
+                                0 => self.config.notify_crops_and_machines = !cur,
+                                1 => self.config.notify_late_night_and_vitals = !cur,
+                                _ => self.config.notify_tomorrow_preview = !cur,
+                            }
                             dirty = true;
                         }
-                        ui.label(RichText::new(i18n::localize_str("桌面系统通知")).size(12.0).color(INK_PRIMARY));
-                        ui.add_space(10.0);
-                        if toggle_switch(ui, self.config.notify_ingame_enabled).clicked() {
-                            self.config.notify_ingame_enabled = !self.config.notify_ingame_enabled;
+                        ui.add(egui::Label::new(RichText::new(i18n::localize_str(lbl)).size(12.0).color(INK_PRIMARY)).wrap());
+                    });
+                }
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(i18n::localize_str("出货箱满多少提醒：")).size(11.5).color(INK_MUTED));
+                    for (val, lbl) in [(0i64, "关闭"), (5_000, "5千g"), (10_000, "1万g"), (50_000, "5万g"), (100_000, "10万g")] {
+                        let sel = self.config.notify_shipping_threshold == val;
+                        if pixel_chip_button(ui, lbl, if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment }).clicked() {
+                            self.config.notify_shipping_threshold = val;
                             dirty = true;
                         }
-                        ui.label(RichText::new(i18n::localize_str("游戏内提醒")).size(12.0).color(INK_PRIMARY));
-                    });
-                    ui.add_space(6.0);
-                    for (flag, lbl) in [
-                        (0u8, "作物待浇水 / 换季枯萎 / 机器完工"),
-                        (1u8, "01:50 快晕倒 / 低血量与体力"),
-                        (2u8, "明日预告（雨天/猪车/生日）"),
-                    ] {
-                        let cur = match flag {
-                            0 => self.config.notify_crops_and_machines,
-                            1 => self.config.notify_late_night_and_vitals,
-                            _ => self.config.notify_tomorrow_preview,
-                        };
-                        ui.horizontal(|ui| {
-                            if toggle_switch(ui, cur).clicked() {
-                                match flag {
-                                    0 => self.config.notify_crops_and_machines = !cur,
-                                    1 => self.config.notify_late_night_and_vitals = !cur,
-                                    _ => self.config.notify_tomorrow_preview = !cur,
-                                }
-                                dirty = true;
-                            }
-                            ui.label(RichText::new(i18n::localize_str(lbl)).size(12.0).color(INK_PRIMARY));
-                        });
                     }
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(i18n::localize_str("出货箱满多少提醒：")).size(11.5).color(INK_MUTED));
-                        for (val, lbl) in [(0i64, "关闭"), (5_000, "5千g"), (10_000, "1万g"), (50_000, "5万g"), (100_000, "10万g")] {
-                            let sel = self.config.notify_shipping_threshold == val;
-                            if pixel_chip_button(ui, lbl, if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment }).clicked() {
-                                self.config.notify_shipping_threshold = val;
-                                dirty = true;
-                            }
-                        }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(i18n::localize_str("低血/体力警戒线：")).size(11.5).color(INK_MUTED));
-                        for pct in [15i32, 20, 30] {
-                            let sel = self.config.notify_low_vital_pct == pct;
-                            if pixel_chip_button(ui, &format!("{pct}%"), if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment }).clicked() {
-                                self.config.notify_low_vital_pct = pct;
-                                dirty = true;
-                            }
-                        }
-                    });
-                    ui.add_space(6.0);
-                    if pixel_chip_button(ui, "发一条测试通知", PixelBtnStyle::Green).clicked() {
-                        let is_zh = i18n::active_lang().is_chinese();
-                        let (t, b) = if is_zh {
-                            ("通知测试", "桌面系统通知已就绪，挂机或冻结游戏时也会及时提醒。")
-                        } else {
-                            ("Notification Test", "Desktop alerts are active for AFK and frozen-game sessions.")
-                        };
-                        self.notifications.record_alert(if is_zh { "测试" } else { "Test" }, t, b, false);
-                        crate::notifications::send_desktop_notification(t, b, false);
-                        if self.companion.is_live_save_loaded() && self.config.notify_ingame_enabled {
-                            self.companion.send_hud_notify(format!("JunimoBox: {t} — {b}"), false);
-                        }
-                        self.set_status("已发送测试通知", false);
-                    }
-                    if !self.notifications.recent_alerts.is_empty() {
-                        ui.add_space(8.0);
-                        pixel_bold_label(ui, "最近提醒", 12.0, INK_MUTED);
-                        for item in &self.notifications.recent_alerts {
-                            let col = if item.urgent { BERRY_WARN } else { INK_PRIMARY };
-                            ui.label(
-                                RichText::new(format!("{} {} · {}", item.time_label, item.title, item.body))
-                                    .size(11.5)
-                                    .color(col),
-                            );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(i18n::localize_str("低血/体力警戒线：")).size(11.5).color(INK_MUTED));
+                    for pct in [15i32, 20, 30] {
+                        let sel = self.config.notify_low_vital_pct == pct;
+                        if pixel_chip_button(ui, &format!("{pct}%"), if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment }).clicked() {
+                            self.config.notify_low_vital_pct = pct;
+                            dirty = true;
                         }
                     }
-                    if dirty {
-                        self.config.save();
+                });
+                ui.add_space(6.0);
+                if pixel_chip_button(ui, "发一条测试通知", PixelBtnStyle::Green).clicked() {
+                    let is_zh = i18n::active_lang().is_chinese();
+                    let (t, b) = if is_zh {
+                        ("通知测试", "桌面系统通知已就绪，挂机或冻结游戏时也会及时提醒。")
+                    } else {
+                        ("Notification Test", "Desktop alerts are active for AFK and frozen-game sessions.")
+                    };
+                    self.notifications.record_alert(if is_zh { "测试" } else { "Test" }, t, b, false);
+                    crate::notifications::send_desktop_notification(t, b, false);
+                    if self.companion.is_live_save_loaded() && self.config.notify_ingame_enabled {
+                        self.companion.send_hud_notify(format!("JunimoBox: {t} — {b}"), false);
                     }
-                },
-            );
+                    self.set_status("已发送测试通知", false);
+                }
+                if !self.notifications.recent_alerts.is_empty() {
+                    ui.add_space(8.0);
+                    pixel_bold_label(ui, "最近提醒", 12.0, INK_MUTED);
+                    for item in &self.notifications.recent_alerts {
+                        let col = if item.urgent { BERRY_WARN } else { INK_PRIMARY };
+                        ui.label(
+                            RichText::new(format!("{} {} · {}", item.time_label, item.title, item.body))
+                                .size(11.5)
+                                .color(col),
+                        );
+                    }
+                }
+                if dirty {
+                    self.config.save();
+                }
+            });
             let top_lbl = if self.dashboard_always_on_top { "取消置顶" } else { "浮屏置顶" };
             if pixel_chip_button(ui, top_lbl, if self.dashboard_always_on_top { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment })
                 .clicked()
@@ -1135,6 +1168,47 @@ mod dashboard_layout_tests {
                     });
                 });
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod alert_chip_tests {
+    use super::*;
+
+    #[test]
+    fn alert_chip_matches_pin_and_opens_with_keyboard_in_both_layouts() {
+        for narrow in [false, true] {
+            let ctx = egui::Context::default();
+            let frame = |key: Option<egui::Key>| {
+                let events = key.into_iter().map(|key| egui::Event::Key {
+                    key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default(),
+                }).collect();
+                let mut opened = false;
+                let _ = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(if narrow { 320.0 } else { 900.0 }, 480.0))),
+                    events, ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let row = |ui: &mut egui::Ui| {
+                            let alert = farm_alert_menu(ui, !narrow, |ui| {
+                                assert!(ui.available_width() <= 300.0);
+                                opened = true;
+                            });
+                            let pin = pixel_chip_button(ui, "浮屏置顶", PixelBtnStyle::Parchment);
+                            assert_eq!(alert.rect.height(), pin.rect.height());
+                            assert_eq!(alert.rect.height(), 28.0);
+                            alert.request_focus();
+                        };
+                        if narrow { ui.vertical(row); } else { ui.horizontal(row); }
+                    });
+                });
+                opened
+            };
+            assert!(!frame(None));
+            assert!(frame(Some(egui::Key::Enter)));
+            assert!(frame(None));
+            assert!(!frame(Some(egui::Key::Enter)));
         }
     }
 }

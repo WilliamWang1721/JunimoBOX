@@ -373,6 +373,9 @@ impl JunimoApp {
                     match res {
                         Ok(mut map) => {
                             retain_applicable_updates(&mut map, &self.mods);
+                            for (check, name) in self.current_during_batch.drain(..) {
+                                check.reconcile(&self.mods, &self.profiles.active().id, &name, &check.version, &mut map);
+                            }
                             let cnt = map.len();
                             self.available_updates = map;
                             self.finish_bg_task_by_kind("update_check", BgTaskStatus::Completed, format!("发现 {cnt} 个 Mod 可更新"));
@@ -458,9 +461,22 @@ impl JunimoApp {
                         self.nexus_progress = 1.0;
                         self.nexus_stage.clear();
                         self.waiting_for_nxm_before_next_batch = false;
-                        let msg = format!("{mod_name} {version} · {}", i18n::localize_str("已是最新版本"));
+                        let confirmed = self.nexus_check.take().is_some_and(|check| {
+                            if !check.reconcile(&self.mods, &self.profiles.active().id, &mod_name, &version, &mut self.available_updates) {
+                                return false;
+                            }
+                            if self.update_check_rx.is_some() {
+                                self.current_during_batch.push((check, mod_name.clone()));
+                            }
+                            true
+                        });
+                        let msg = if confirmed {
+                            format!("{mod_name} {version} · {}", i18n::localize_str("已是最新版本"))
+                        } else {
+                            format!("{mod_name} · Nexus {version}")
+                        };
                         self.finish_bg_task_by_kind("nexus_dl", BgTaskStatus::Completed, msg.clone());
-                        self.set_status(msg, false);
+                        if confirmed { self.set_status(msg, false); }
                         finished = true;
                     }
                     NexusEvent::Installed { mod_name } => {
@@ -505,6 +521,7 @@ impl JunimoApp {
             }
             if finished {
                 self.nexus_rx = None;
+                self.nexus_check = None;
                 self.reload_mods();
                 if let Some(next_nxm) = self.pending_nxm_queue.pop_front() {
                     self.handle_nxm_url(&next_nxm);
@@ -1067,6 +1084,7 @@ impl JunimoApp {
                     ctx.request_repaint();
                 }
                 CompanionEvent::Disconnected => {
+                    if self.gmcm_connected { self.keybind_map.clear(); }
                     self.gmcm_connected = false;
                     if self.live_god_synced_save.take().is_some() {
                         self.god_fields = None;
@@ -1189,9 +1207,11 @@ impl JunimoApp {
                         {
                             self.mod_translations.live_schema(&mods);
                         }
+                        self.keybind_map.refresh_live(&self.mods, &mods, self.companion.is_live_save_loaded());
                         self.gmcm_mods = mods;
                     }
                     Err(_) => {
+                        if self.gmcm_connected { self.keybind_map.clear(); }
                         self.gmcm_connected = false;
                     }
                 },

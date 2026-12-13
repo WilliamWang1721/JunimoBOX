@@ -628,6 +628,30 @@ pub fn classic_modal(
     spec: ClassicModalSpec<'_>,
     add_contents: impl FnOnce(&mut Ui),
 ) -> bool {
+    classic_modal_with_action(ctx, id, spec, None, add_contents)
+}
+
+/// An explicit completion action replaces the close glyph for live editors.
+pub fn classic_modal_with_action(
+    ctx: &egui::Context,
+    id: egui::Id,
+    spec: ClassicModalSpec<'_>,
+    action: Option<&str>,
+    add_contents: impl FnOnce(&mut Ui),
+) -> bool {
+    classic_modal_with_footer(ctx, id, spec, action, None, add_contents, |_| {})
+}
+
+/// Reserve exactly one action row outside the body clip, if this editor needs one.
+pub fn classic_modal_with_footer(
+    ctx: &egui::Context,
+    id: egui::Id,
+    spec: ClassicModalSpec<'_>,
+    action: Option<&str>,
+    footer_height: Option<f32>,
+    add_contents: impl FnOnce(&mut Ui),
+    add_footer: impl FnOnce(&mut Ui),
+) -> bool {
     const SCREEN_GUTTER: f32 = 12.0;
     // Matches stardew_panel's wood-frame padding. Reserve the gutter outside
     // the entire frame, not just outside its content.
@@ -636,6 +660,8 @@ pub fn classic_modal(
     let frame_width = spec.width.min((screen.width() - SCREEN_GUTTER * 2.0).max(1.0));
     let content_width = (frame_width - WOOD_MARGIN.x).max(1.0);
     let area = egui::Modal::default_area(id).default_width(frame_width);
+    // Reserve room for the fixed action row on the first sizing pass.
+    let area = if footer_height.is_some() { area.default_height(screen.height()) } else { area };
     let first_frame = ctx.memory(|m| !m.areas().visible_last_frame(&area.layer()));
     let mut dismiss = false;
     let modal = egui::Modal::new(id)
@@ -652,7 +678,14 @@ pub fn classic_modal(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let available = ui.available_width();
-                            let close_width = available.min(32.0).max(1.0);
+                            let action_width = action.map_or(32.0, |text| {
+                                let label = crate::i18n::localize_str(text);
+                                let size = ui.painter().layout_no_wrap(
+                                    label.into_owned(), FontId::proportional(14.0), Color32::WHITE,
+                                ).size();
+                                (size.x + 22.0).clamp(64.0, 116.0)
+                            });
+                            let close_width = available.min(action_width).max(1.0);
                             let gap = if available >= 48.0 { 8.0 } else { 0.0 };
                             let icon_width = if available >= 140.0 { 24.0 + gap } else { 0.0 };
                             ui.spacing_mut().item_spacing.x = gap;
@@ -689,9 +722,11 @@ pub fn classic_modal(
                                 );
                             }
                             let close = pixel_button_sized(
-                                ui, "×", PixelBtnStyle::Parchment, Vec2::new(close_width, 28.0),
+                                ui, action.unwrap_or("×"),
+                                if action.is_some() { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                Vec2::new(close_width, 28.0),
                             );
-                            let label = crate::i18n::localize_str("关闭窗口");
+                            let label = crate::i18n::localize_str(action.unwrap_or("关闭窗口"));
                             close.widget_info(|| {
                                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_ref())
                             });
@@ -723,7 +758,8 @@ pub fn classic_modal(
                 ui.painter().set(header_bg, header_shapes.into_shape());
 
                 ui.add_space(8.0);
-                let body_height = (screen.height() - SCREEN_GUTTER * 2.0 - WOOD_MARGIN.y
+                let reserved = footer_height.map_or(0.0, |h| h + ui.spacing().item_spacing.y);
+                let body_height = (screen.height() - reserved - SCREEN_GUTTER * 2.0 - WOOD_MARGIN.y
                     - (ui.cursor().top() - start_y))
                     .min(spec.body_height)
                     .max(1.0);
@@ -747,6 +783,9 @@ pub fn classic_modal(
                     };
                     scroll.show(ui, add_contents);
                 });
+                if let Some(height) = footer_height {
+                    ui.allocate_ui(Vec2::new(content_width, height), add_footer);
+                }
             });
         });
     dismiss || modal.should_close()
@@ -814,6 +853,71 @@ mod classic_modal_tests {
             },
         );
         (dismiss, body_clip, desk_clicks)
+    }
+
+    #[test]
+    fn mod_detail_actions_stay_clickable_while_body_scrolls() {
+        use crate::i18n::{self, AppLang};
+        for lang in [AppLang::ZhHans, AppLang::En] {
+            i18n::set_active_lang(lang);
+            for size in [Vec2::new(320.0, 218.0), Vec2::new(1152.0, 700.0)] {
+                let ctx = egui::Context::default();
+                let frame = |events, scroll: bool, editable: bool| {
+                    let mut closed = false;
+                    let mut saved = false;
+                    let mut footer = Rect::NOTHING;
+                    let mut clip = Rect::NOTHING;
+                    let mut first_y = 0.0;
+                    let _ = ctx.run(egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        events,
+                        ..Default::default()
+                    }, |ctx| {
+                        closed = classic_modal_with_footer(
+                            ctx, egui::Id::new("detail_fixture"),
+                            ClassicModalSpec {
+                                title: &"超长名称LongUnbrokenName".repeat(50),
+                                subtitle: None, icon: PixelIcon::Gear,
+                                width: 672.0, body_height: size.y,
+                            },
+                            None, editable.then_some(32.0),
+                            |ui| {
+                                clip = ui.clip_rect();
+                                first_y = ui.cursor().top();
+                                ui.add_space(2000.0);
+                                if scroll {
+                                    ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                                }
+                            },
+                            |ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let button = pixel_button(ui, "保存设置", PixelBtnStyle::Green);
+                                    footer = button.rect;
+                                    saved = button.clicked();
+                                });
+                            },
+                        );
+                    });
+                    (closed, saved, footer, clip, first_y)
+                };
+                // Let the anchored area settle; read_response uses the previous frame.
+                for _ in 0..4 { frame(vec![], false, true); }
+                let (_, _, footer, clip, start) = frame(vec![], true, true);
+                let close = ctx.memory(|m| m.focused()).unwrap();
+                let close_rect = ctx.read_response(close).unwrap().rect;
+                assert!(close_rect.bottom() < clip.top() && close_rect.left() > size.x / 2.0);
+                assert!(footer.top() >= clip.bottom() && footer.bottom() < size.y - 12.0);
+                for _ in 0..24 {
+                    frame(vec![], false, true);
+                }
+                let (closed, saved, after, _, end) = frame(click(footer.center()), false, true);
+                assert!(end < start && saved && !closed);
+                assert_eq!(after, footer);
+                assert_eq!(ctx.read_response(close).unwrap().rect, close_rect);
+                assert!(frame(click(close_rect.center()), false, true).0);
+                assert_eq!(frame(vec![], false, false).2, Rect::NOTHING);
+            }
+        }
     }
 
     #[test]

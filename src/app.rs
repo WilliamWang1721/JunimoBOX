@@ -26,7 +26,7 @@ use crate::companion::{
 use crate::gmcm::GmcmModSchema;
 use crate::cloud_sync::{detect_default_cloud_dir, spawn_cloud_sync, SyncDirection, SyncProtocol};
 use crate::i18n::{self, AppLang};
-use crate::keybinds::{scan_all_keybinds, KeybindEntry, KeybindOwnerKind};
+use crate::keybinds::Heatmap;
 use crate::process_ctrl::{format_duration_hms, freeze_game_process, resume_game_process, set_game_window_visible};
 use crate::save_slimmer::slim_stardew_save;
 use crate::timelapse::{
@@ -148,8 +148,10 @@ mod exit_guard;
 use exit_guard::{ExitGate, ExitIntent};
 mod editor_view;
 mod modals;
+mod classic_menu;
 mod mods_view;
 mod mod_setting_controls;
+mod heatmap_view;
 mod mod_translation;
 mod p2p_view;
 mod settings_view;
@@ -369,6 +371,8 @@ pub struct JunimoApp {
     // Nexus / GitHub / Thumbnails
     nexus_user: Option<NexusUser>,
     nexus_rx: Option<Receiver<NexusEvent>>,
+    nexus_check: Option<crate::updates::NexusCheck>,
+    current_during_batch: Vec<(crate::updates::NexusCheck, String)>,
     nexus_progress: f32,
     nexus_stage: String,
     link_import_input: String,
@@ -684,7 +688,7 @@ pub struct JunimoApp {
     conflict_gallery_a_textures: Vec<(String, egui::TextureHandle)>,
     conflict_gallery_b_textures: Vec<(String, egui::TextureHandle)>,
     // Keybind Heatmap Cache
-    keybind_map: HashMap<String, Vec<KeybindEntry>>,
+    keybind_map: Heatmap,
     selected_keybind_cap: Option<String>,
     // Timelapse & Branded Screenshot Studio
     timelapse_selected_save: Option<(PathBuf, String)>,
@@ -1016,6 +1020,8 @@ impl JunimoApp {
             god_fields: None,
             nexus_user: None,
             nexus_rx: None,
+            nexus_check: None,
+            current_during_batch: Vec::new(),
             nexus_progress: 0.0,
             nexus_stage: String::new(),
             link_import_input: String::new(),
@@ -1280,7 +1286,7 @@ impl JunimoApp {
             conflict_gallery_idx: None,
             conflict_gallery_a_textures: Vec::new(),
             conflict_gallery_b_textures: Vec::new(),
-            keybind_map: HashMap::new(),
+            keybind_map: Heatmap::default(),
             selected_keybind_cap: None,
             timelapse_selected_save: None,
             timelapse_auto_frame_border: true,
@@ -1339,6 +1345,7 @@ impl JunimoApp {
         if self.update_check_rx.is_some() || self.mods.is_empty() {
             return;
         }
+        self.current_during_batch.clear();
         self.update_check_rx = Some(spawn_batch_update_check(self.mods.clone()));
         self.register_bg_task("update_check", "后台批量检查 Mod 更新".into(), "正在查询 SMAPI 更新…".into());
     }
@@ -1390,6 +1397,7 @@ impl JunimoApp {
     }
 
     fn reload_mods(&mut self) {
+        self.keybind_map = Heatmap::default();
         self.local_peer_mods_cache = None;
         self.paths.refresh();
         self.library_dir = self.config.active_library_path();
@@ -1850,8 +1858,10 @@ impl JunimoApp {
             format!("下载 Mod：{mod_name}"),
             self.nexus_stage.clone(),
         );
-        let installed_version = crate::updates::installed_main_version(&self.mods, &mod_name, id)
-            .map(str::to_owned);
+        self.nexus_check = crate::updates::NexusCheck::capture(
+            &self.mods, &self.profiles.active().id, &mod_name, id, &self.available_updates,
+        );
+        let installed_version = self.nexus_check.as_ref().map(|check| check.version.clone());
         self.nexus_rx = Some(spawn_mod_update_by_id_with_cookie(
             id,
             mod_name,

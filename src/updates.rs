@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModUpdateInfo {
     unique_id: String,
     nexus_id: Option<u64>,
@@ -90,11 +90,11 @@ pub(crate) fn is_newer_mod_version(latest: &str, installed: &str) -> bool {
 
 // The Nexus project ID by itself doesn't identify a Mod or a file variant.
 // Never suppress an install on the basis of a fuzzy name or a multi-Mod pack.
-pub(crate) fn installed_main_version<'a>(
+fn installed_main<'a>(
     mods: &'a [ModEntry],
     name: &str,
     nexus_id: u64,
-) -> Option<&'a str> {
+) -> Option<&'a ModEntry> {
     let mut candidates = mods.iter().filter(|m| m.nexus_id == Some(nexus_id));
     let entry = candidates.next()?;
     if candidates.next().is_some()
@@ -103,7 +103,54 @@ pub(crate) fn installed_main_version<'a>(
     {
         return None;
     }
-    Some(&entry.version)
+    Some(entry)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NexusCheck {
+    profile: String,
+    path: std::path::PathBuf,
+    dir: String,
+    id: String,
+    nexus: u64,
+    pub version: String,
+    offer: Option<ModUpdateInfo>,
+}
+
+impl NexusCheck {
+    pub fn capture(mods: &[ModEntry], profile: &str, name: &str, nexus: u64,
+        updates: &HashMap<String, ModUpdateInfo>) -> Option<Self> {
+        let m = installed_main(mods, name, nexus)?;
+        Some(Self {
+            profile: profile.to_owned(), path: m.path.clone(), dir: m.dir_name.clone(),
+            id: m.unique_ids[0].clone(), nexus, version: m.version.clone(),
+            offer: updates.get(&m.dir_name).cloned(),
+        })
+    }
+
+    // Only retire the exact offer behind this request. A concurrent check
+    // may have found a different version, project or distribution source.
+    pub fn reconcile(&self, mods: &[ModEntry], profile: &str, name: &str, version: &str,
+        updates: &mut HashMap<String, ModUpdateInfo>) -> bool {
+        if self.version != version
+            || Self::capture(mods, profile, name, self.nexus, updates).as_ref() != Some(self)
+        {
+            return false;
+        }
+        if let Some(offer) = &self.offer {
+            let url = offer.url.trim().to_ascii_lowercase();
+            let project = url.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/');
+            if offer.nexus_id != Some(self.nexus)
+                || !offer.unique_id.eq_ignore_ascii_case(self.id.trim())
+                || !["https://www.nexusmods.com", "https://nexusmods.com"].iter()
+                    .any(|host| project == format!("{host}/stardewvalley/mods/{}", self.nexus))
+            {
+                return false;
+            }
+            updates.remove(&self.dir);
+        }
+        true
+    }
 }
 
 // An update check runs on a snapshot. Recheck its identity and version both
@@ -268,6 +315,9 @@ mod tests {
 
     #[test]
     fn update_target_must_match_a_single_nexus_install() {
+        fn installed_main_version<'a>(mods: &'a [ModEntry], name: &str, nexus: u64) -> Option<&'a str> {
+            installed_main(mods, name, nexus).map(|m| m.version.as_str())
+        }
         let root = library();
         write_mod(&root, "Current", "2.6.1", "Pathoschild.Automate");
         let mut mods = scan_mods(root.path());
@@ -298,6 +348,51 @@ mod tests {
         let mut conflicting = offers("2.6.1");
         conflicting.extend(offers("2.7.0"));
         assert!(collect_updates(&mods, conflicting).is_empty());
+    }
+
+    #[test]
+    fn manual_current_result_retires_only_the_exact_nexus_offer_and_its_late_replay() {
+        let root = library();
+        write_mod(&root, "Automate", "2.6.1", "Pathoschild.Automate");
+        let mods = scan_mods(root.path());
+        let mut badges = collect_updates(&mods, offers("2.7.0-beta.1"));
+        badges.insert("Unrelated".into(), badges["Automate"].clone());
+        let check = NexusCheck::capture(&mods, "Farm", "Automate", 1063, &badges).unwrap();
+        let mut delayed = badges.clone();
+        for map in [&mut badges, &mut delayed] {
+            assert!(check.reconcile(&mods, "Farm", "Automate", "2.6.1", map));
+            assert!(!map.contains_key("Automate"));
+            assert!(map.contains_key("Unrelated"));
+        }
+        let mut newer = collect_updates(&mods, offers("2.7.0"));
+        assert!(!check.reconcile(&mods, "Farm", "Automate", "2.6.1", &mut newer));
+        assert_eq!(newer["Automate"].latest_version, "2.7.0");
+    }
+
+    #[test]
+    fn manual_current_result_rejects_stale_ambiguous_or_unrelated_sources() {
+        let root = library();
+        write_mod(&root, "Automate", "2.6.1", "Pathoschild.Automate");
+        let mods = scan_mods(root.path());
+        let mut badges = collect_updates(&mods, offers("2.7.0"));
+        let check = NexusCheck::capture(&mods, "Farm", "Automate", 1063, &badges).unwrap();
+        assert!(!check.reconcile(&mods, "Other", "Automate", "2.6.1", &mut badges));
+        assert!(!check.reconcile(&mods, "Farm", "Automate", "2.6.0", &mut badges));
+        let mut changed = mods.clone();
+        changed[0].path.push("another-library");
+        assert!(!check.reconcile(&changed, "Farm", "Automate", "2.6.1", &mut badges));
+        changed = mods.clone();
+        changed[0].unique_ids[0] = "Replacement".into();
+        assert!(!check.reconcile(&changed, "Farm", "Automate", "2.6.1", &mut badges));
+        changed = mods.clone();
+        changed.push(mods[0].clone());
+        assert!(!check.reconcile(&changed, "Farm", "Automate", "2.6.1", &mut badges));
+        for url in ["https://www.nexusmods.com/stardewvalley/mods/10630", "https://example.org/another-source", ""] {
+            badges.get_mut("Automate").unwrap().url = url.to_owned();
+            let other = NexusCheck::capture(&mods, "Farm", "Automate", 1063, &badges).unwrap();
+            assert!(!other.reconcile(&mods, "Farm", "Automate", "2.6.1", &mut badges));
+            assert!(badges.contains_key("Automate"));
+        }
     }
 
     #[test]

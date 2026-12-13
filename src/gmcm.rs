@@ -23,6 +23,7 @@ pub struct GmcmOption {
     pub min: Option<f64>,
     pub max: Option<f64>,
     pub interval: Option<f64>,
+    pub keybind_list: Option<bool>,
     pub allowed_values: Option<Vec<String>>,
     pub choice_labels: Option<std::collections::BTreeMap<String, String>>,
 }

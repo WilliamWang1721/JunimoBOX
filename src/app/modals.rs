@@ -3,6 +3,30 @@
 use super::*;
 use crate::theme::{classic_modal, ClassicModalSpec};
 
+fn category_chip(ui: &mut egui::Ui, label: &str, style: PixelBtnStyle) -> egui::Response {
+    let text = i18n::localize_str(label);
+    let width = ui.painter().layout_no_wrap(
+        text.clone().into_owned(), egui::FontId::proportional(14.0), INK_PRIMARY,
+    ).size().x + 18.0;
+    let size = Vec2::new(width.min(ui.available_width()), 28.0);
+    pixel_button_sized(ui, label, style, size).on_hover_text(text)
+}
+
+fn preset_icon_tile(ui: &mut egui::Ui, icon: ModBadgeIcon, active: bool) -> egui::Response {
+    // Reserve one whole square before painting. Nested horizontal frames size
+    // themselves to the rest of the row and can defeat the parent's wrapping.
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::click());
+    let highlighted = active || response.hovered() || response.has_focus();
+    let bg = if highlighted { JUNIMO_SOFT } else { PARCHMENT_BG };
+    let stroke = if active { Stroke::new(2.5_f32, JUNIMO_GREEN) } else { Stroke::new(1.5_f32, WOOD_BORDER) };
+    ui.painter().rect(rect, 3.0, bg, stroke, egui::StrokeKind::Inside);
+    let mut tile = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(8.0)));
+    draw_mod_badge_icon(&mut tile, icon, 2.0);
+    let label = i18n::localize_str(icon.label());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label.as_ref()));
+    response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label)
+}
+
 fn render_skin_preview_tiles(ui: &mut egui::Ui, textures: &[(String, String, egui::TextureHandle)]) {
     if textures.is_empty() {
         stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
@@ -1378,124 +1402,103 @@ impl JunimoApp {
 
         // 2. Per-Mod Tag / Category / Preset Pixel Icon Editor Modal
         if let Some((mkey, mname)) = self.editing_mod_org.clone() {
-            if stardew_modal_backdrop(ctx, "mod_org_dim", 175) {
-                self.editing_mod_org = None;
-            }
+            let title = i18n::localize_str("标签/图标");
+            if crate::theme::classic_modal_with_action(
+                ctx,
+                egui::Id::new("mod_org_modal"),
+                ClassicModalSpec {
+                    title: title.as_ref(),
+                    subtitle: Some(&mname),
+                    icon: PixelIcon::Tag,
+                    width: 540.0,
+                    body_height: 456.0,
+                },
+                Some("完成"),
+                |ui| {
+                    let cur_meta = self.mod_org.get_meta(&mkey).cloned().unwrap_or_default();
 
-            egui::Area::new(egui::Id::new("mod_org_modal"))
-                .sense(modal_pointer_sense())
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.set_width(540.0);
-                    stardew_panel(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            pixel_bold_label(ui, &format!("编辑标签与图标 · {mname}"), 16.5, INK_PRIMARY);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if pixel_chip_button(ui, "完成", PixelBtnStyle::Green).clicked() {
-                                    self.editing_mod_org = None;
-                                }
-                            });
+                    // Preset Pixel Icons
+                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            pixel_bold_label(ui, "预设像素风图标", 13.5, INK_PRIMARY);
+                            if cur_meta.icon.is_some()
+                                && pixel_chip_button(ui, "清除图标", PixelBtnStyle::Parchment).clicked()
+                            {
+                                self.mod_org.set_mod_icon(&mkey, None);
+                            }
                         });
-                        ui.add_space(8.0);
-                        let cur_meta = self.mod_org.get_meta(&mkey).cloned().unwrap_or_default();
-
-                        // Preset Pixel Icons
-                        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                            ui.horizontal(|ui| {
-                                pixel_bold_label(ui, "预设像素风图标", 13.5, INK_PRIMARY);
-                                if cur_meta.icon.is_some()
-                                    && pixel_chip_button(ui, "清除图标", PixelBtnStyle::Parchment).clicked()
-                                {
-                                    self.mod_org.set_mod_icon(&mkey, None);
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            for &icon in ModBadgeIcon::ALL {
+                                if preset_icon_tile(ui, icon, cur_meta.icon == Some(icon)).clicked() {
+                                    self.mod_org.set_mod_icon(&mkey, Some(icon));
                                 }
-                            });
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                                for &icon in ModBadgeIcon::ALL {
-                                    let active = cur_meta.icon == Some(icon);
-                                    let bg = if active { JUNIMO_SOFT } else { PARCHMENT_BG };
-                                    let border = if active { JUNIMO_GREEN } else { WOOD_BORDER };
-                                    let resp = egui::Frame::new()
-                                        .fill(bg)
-                                        .stroke(Stroke::new(1.5_f32, border))
-                                        .inner_margin(Margin::symmetric(6, 4))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                draw_mod_badge_icon(ui, icon, 1.6);
-                                                ui.label(RichText::new(icon.label()).size(11.5).color(INK_PRIMARY));
-                                            });
-                                        })
-                                        .response
-                                        .interact(egui::Sense::click())
-                                        .on_hover_cursor(CursorIcon::PointingHand);
-                                    if resp.clicked() {
-                                        self.mod_org.set_mod_icon(&mkey, Some(icon));
-                                    }
-                                }
-                            });
+                            }
                         });
-                        ui.add_space(8.0);
+                    });
+                    ui.add_space(8.0);
 
-                        // Colored Tags
-                        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                            pixel_bold_label(ui, "打上彩色标签（可多选）", 13.5, INK_PRIMARY);
-                            ui.add_space(6.0);
-                            let tags = self.mod_org.tags.clone();
-                            ui.horizontal_wrapped(|ui| {
-                                for t in tags {
-                                    let has = cur_meta.tags.iter().any(|id| id == &t.id);
-                                    let bg = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
-                                    let lbl = if has { format!("✓ {}", t.name) } else { t.name.clone() };
-                                    if pixel_badge(
-                                        ui,
-                                        &lbl,
-                                        if has { bg } else { bg.gamma_multiply(0.55) },
-                                        Color32::WHITE,
-                                    )
-                                    .interact(egui::Sense::click())
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                    {
-                                        self.mod_org.toggle_mod_tag(&mkey, &t.id);
-                                    }
-                                }
-                            });
-                        });
-                        ui.add_space(8.0);
-
-                        // Manual Custom Category
-                        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                            pixel_bold_label(ui, "手动归属分类", 13.5, INK_PRIMARY);
-                            ui.add_space(6.0);
-                            let cats = self.mod_org.custom_categories.clone();
-                            ui.horizontal_wrapped(|ui| {
-                                if pixel_chip_button(
+                    // Colored Tags
+                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                        ui.add(egui::Label::new(RichText::new(i18n::localize_str("打上彩色标签（可多选）")).strong().size(13.5).color(INK_PRIMARY)).wrap());
+                        ui.add_space(6.0);
+                        let tags = self.mod_org.tags.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            for t in tags {
+                                let has = cur_meta.tags.iter().any(|id| id == &t.id);
+                                let bg = Color32::from_rgb(t.color[0], t.color[1], t.color[2]);
+                                let lbl = if has { format!("✓ {}", t.name) } else { t.name.clone() };
+                                if pixel_badge(
                                     ui,
-                                    "未分类",
-                                    if cur_meta.custom_category.is_none() { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                    &lbl,
+                                    if has { bg } else { bg.gamma_multiply(0.55) },
+                                    Color32::WHITE,
+                                )
+                                .interact(egui::Sense::click())
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                                {
+                                    self.mod_org.toggle_mod_tag(&mkey, &t.id);
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    // Manual Custom Category
+                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                        ui.add(egui::Label::new(RichText::new(i18n::localize_str("手动归属分类")).strong().size(13.5).color(INK_PRIMARY)).wrap());
+                        ui.add_space(6.0);
+                        let cats = self.mod_org.custom_categories.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            if category_chip(
+                                ui,
+                                "未分类",
+                                if cur_meta.custom_category.is_none() { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                            )
+                            .clicked()
+                            {
+                                self.mod_org.set_mod_category(&mkey, None);
+                            }
+                            for c in cats {
+                                let active = cur_meta.custom_category.as_deref() == Some(c.as_str());
+                                if category_chip(
+                                    ui,
+                                    &c,
+                                    if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
                                 )
                                 .clicked()
                                 {
-                                    self.mod_org.set_mod_category(&mkey, None);
+                                    self.mod_org.set_mod_category(&mkey, Some(c));
                                 }
-                                for c in cats {
-                                    let active = cur_meta.custom_category.as_deref() == Some(c.as_str());
-                                    if pixel_chip_button(
-                                        ui,
-                                        &c,
-                                        if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                                    )
-                                    .clicked()
-                                    {
-                                        self.mod_org.set_mod_category(&mkey, Some(c));
-                                    }
-                                }
-                            });
+                            }
                         });
                     });
-                });
+                },
+            ) {
+                self.editing_mod_org = None;
+            }
         }
     }
 
@@ -2650,5 +2653,65 @@ mod skin_preview_dialog_tests {
         }]);
         assert!(app.skin_preview_title.is_none());
         assert!(app.skin_preview_textures.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod preset_dialog_tests {
+    use super::*;
+
+    #[test]
+    fn preset_editor_bounds_tiles_and_pins_done_above_scrolling_content() {
+        let ctx = egui::Context::default();
+        let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.mod_org.custom_categories = vec!["长分类LongCategory".repeat(40); 25];
+        app.mod_org.tags = vec![crate::mod_org::ModTagDef {
+            id: "fixture".into(),
+            name: "测试标签LongTag".repeat(40),
+            color: [40, 100, 50],
+        }];
+        for (width, lang) in [
+            (1280.0, i18n::AppLang::En),
+            (320.0, i18n::AppLang::ZhHans),
+            (400.0, i18n::AppLang::En),
+        ] {
+            i18n::set_active_lang(lang);
+            app.editing_mod_org = Some(("fixture".into(), "超长名称LongModName".repeat(60)));
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 380.0));
+            let mut frame = |events| {
+                ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                    app.render_mod_org_modals(ctx);
+                })
+            };
+            frame(vec![]);
+            frame(vec![]);
+            let output = frame(vec![]);
+            let bounds = ctx.memory(|m| m.area_rect(egui::Id::new("mod_org_modal")).unwrap());
+            assert!(screen.shrink(10.0).contains_rect(bounds), "{bounds:?} at {width}");
+            assert!(bounds.width() <= 541.0);
+            let mut tiles = vec![];
+            let mut done = None;
+            for shape in output.shapes {
+                match shape.shape {
+                    egui::Shape::Rect(r) if r.rect.size() == Vec2::splat(36.0) => {
+                        assert!(bounds.contains_rect(r.rect));
+                        tiles.push(r.rect);
+                    }
+                    egui::Shape::Text(t) if t.galley.text() == i18n::localize_str("完成") => {
+                        done = Some(t.pos + 0.5 * t.galley.size());
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(tiles.len(), ModBadgeIcon::ALL.len());
+            assert!(tiles.last().unwrap().top() > tiles[0].top());
+            let pos = done.expect("visible completion action");
+            assert!(pos.x > bounds.right() - 90.0 && pos.y < bounds.top() + 60.0);
+            let click = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            };
+            frame(vec![egui::Event::PointerMoved(pos), click(true), click(false)]);
+            assert!(app.editing_mod_org.is_none());
+        }
     }
 }
