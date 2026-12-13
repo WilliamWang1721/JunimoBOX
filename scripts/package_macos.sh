@@ -32,6 +32,7 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUN
 
 cp "target/release/$BIN_NAME" "$APP_BUNDLE/Contents/MacOS/$BIN_NAME"
 cp "assets/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+cp -R "assets/macos/zh-Hans.lproj" "$APP_BUNDLE/Contents/Resources/"
 cp LICENSE THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/"
 if [ "${JUNIMO_REQUIRE_BUNDLED_FFMPEG:-0}" = "1" ] || [ -d target/ffmpeg-bundle ]; then
   python3 scripts/check_live_photo_ffmpeg.py target/ffmpeg-bundle

@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -379,9 +379,16 @@ pub struct P2pTunnelHandle {
     stop_flag: Arc<AtomicBool>,
     pub rx: Receiver<P2pEvent>,
     cmd_tx: mpsc::Sender<P2pCommand>,
+    lan_code_alternatives: Arc<Mutex<Vec<(Ipv4Addr, String)>>>,
 }
 
 impl P2pTunnelHandle {
+    /// Other direct LAN paths for this host (e.g. a VM adapter), encoded in
+    /// the unchanged JBOXLAN format. These stay in the local invite chooser.
+    pub fn lan_peer_code_alternatives(&self) -> Vec<(Ipv4Addr, String)> {
+        self.lan_code_alternatives.lock().ok().map(|codes| codes.clone()).unwrap_or_default()
+    }
+
     pub fn add_peer(&self, peer: SocketAddr) {
         let _ = self.cmd_tx.send(P2pCommand::AddPeer(peer));
     }
@@ -456,6 +463,173 @@ pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
     None
 }
 
+// A default-route probe only finds one IPv4 address. On macOS the
+// Parallels shared/host-only adapter can be on a separate subnet from Wi-Fi,
+// and a limited broadcast normally follows only the primary route.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn lan_broadcast_address(ip: Ipv4Addr, mask: Ipv4Addr) -> Option<Ipv4Addr> {
+    let ip = u32::from(ip);
+    let mask = u32::from(mask);
+    let host_bits = !mask;
+    if mask == 0 || host_bits < 3 || host_bits & host_bits.wrapping_add(1) != 0 {
+        return None;
+    }
+    Some(Ipv4Addr::from(ip | host_bits))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn ipv4_with_omitted_zero_suffix(bytes: &[u8]) -> Ipv4Addr {
+    let mut octets = [0; 4];
+    let len = bytes.len().min(octets.len());
+    octets[..len].copy_from_slice(&bytes[..len]);
+    Ipv4Addr::from(octets)
+}
+
+// SAFETY: the pointer originates from a live getifaddrs() record.
+#[cfg(target_os = "macos")]
+unsafe fn read_lan_sockaddr_v4(sockaddr: *const libc::sockaddr, is_mask: bool) -> Option<Ipv4Addr> {
+    if sockaddr.is_null() {
+        return None;
+    }
+    let bytes = sockaddr.cast::<u8>();
+    let len = bytes.read() as usize;
+    let offset = std::mem::offset_of!(libc::sockaddr_in, sin_addr);
+    if len < offset || (!is_mask && len < offset + 4) {
+        return None;
+    }
+    // Darwin may omit trailing zero octets from a netmask. Do not
+    // manufacture a full sockaddr_in reference to this shortened record.
+    let family = bytes.add(1).read();
+    if family != libc::AF_INET as u8 && !(is_mask && family == libc::AF_UNSPEC as u8) {
+        return None;
+    }
+    let octets = std::slice::from_raw_parts(bytes.add(offset), (len - offset).min(4));
+    Some(ipv4_with_omitted_zero_suffix(octets))
+}
+
+// SAFETY: the pointer originates from a live getifaddrs() record.
+#[cfg(target_os = "linux")]
+unsafe fn read_lan_sockaddr_v4(sockaddr: *const libc::sockaddr, _is_mask: bool) -> Option<Ipv4Addr> {
+    if sockaddr.is_null() || (*sockaddr).sa_family as libc::c_int != libc::AF_INET {
+        return None;
+    }
+    let addr = std::ptr::addr_of!((*sockaddr.cast::<libc::sockaddr_in>()).sin_addr.s_addr);
+    Some(Ipv4Addr::from(addr.read_unaligned().to_ne_bytes()))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn local_lan_broadcast_routes() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let mut head = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+        return Vec::new();
+    }
+    struct Interfaces(*mut libc::ifaddrs);
+    impl Drop for Interfaces {
+        fn drop(&mut self) {
+            // SAFETY: the list is owned by getifaddrs and freed exactly once.
+            unsafe { libc::freeifaddrs(self.0) };
+        }
+    }
+    let list = Interfaces(head);
+    let mut cursor = list.0;
+    let mut routes = Vec::new();
+    // SAFETY: the C-owned linked list and socket address storage live until
+    // `list` is dropped. Read only addresses marked AF_INET.
+    unsafe {
+        while let Some(interface) = cursor.as_ref() {
+            cursor = interface.ifa_next;
+            let flags = interface.ifa_flags as libc::c_uint;
+            let required = (libc::IFF_UP | libc::IFF_BROADCAST) as libc::c_uint;
+            if flags & required != required
+                || flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) as libc::c_uint != 0
+            {
+                continue;
+            }
+            let (Some(ip), Some(mask)) = (
+                read_lan_sockaddr_v4(interface.ifa_addr, false),
+                read_lan_sockaddr_v4(interface.ifa_netmask, true),
+            ) else {
+                continue;
+            };
+            if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
+                continue;
+            }
+            if let Some(broadcast) = lan_broadcast_address(ip, mask) {
+                routes.push((ip, broadcast));
+            }
+        }
+    }
+    routes.sort_unstable();
+    routes.dedup();
+    routes
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn local_lan_broadcast_routes() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    Vec::new()
+}
+
+struct LanBeaconRoute {
+    socket: UdpSocket,
+    advertised_ip: IpAddr,
+    destination: SocketAddr,
+}
+
+fn lan_beacon_routes(share_addr: SocketAddr) -> Vec<LanBeaconRoute> {
+    fn ready(ip: Ipv4Addr, broadcast: Ipv4Addr, advertised_ip: IpAddr) -> Option<LanBeaconRoute> {
+        let socket = UdpSocket::bind((ip, 0)).ok()?;
+        socket.set_broadcast(true).ok()?;
+        socket.set_nonblocking(true).ok()?;
+        Some(LanBeaconRoute {
+            socket,
+            advertised_ip,
+            destination: SocketAddr::from((broadcast, LAN_DISCOVERY_PORT)),
+        })
+    }
+    let mut routes = local_lan_broadcast_routes().into_iter()
+        .filter_map(|(ip, broadcast)| ready(ip, broadcast, IpAddr::V4(ip)))
+        .collect::<Vec<_>>();
+    // Preserve discovery on targets without interface enumeration, and on a
+    // system where every directed broadcast socket is temporarily unavailable.
+    if routes.is_empty() {
+        if let Some(route) = ready(Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST, share_addr.ip()) {
+            routes.push(route);
+        }
+    }
+    routes
+}
+
+fn lan_peer_code_alternatives(
+    primary: SocketAddr,
+    addresses: impl IntoIterator<Item = IpAddr>,
+) -> Vec<(Ipv4Addr, String)> {
+    let mut alternatives = addresses.into_iter().filter_map(|ip| match ip {
+        IpAddr::V4(v4) if ip != primary.ip() && !v4.is_unspecified() => Some(v4),
+        _ => None,
+    }).collect::<Vec<_>>();
+    alternatives.sort_unstable();
+    alternatives.dedup();
+    alternatives.into_iter().map(|ip| {
+        let code = encode_peer_code_for(CoopTransportMode::Lan, SocketAddr::from((ip, primary.port())));
+        (ip, code)
+    }).collect()
+}
+
+fn decode_lan_room_beacon(packet: &[u8], from: SocketAddr) -> Option<LanRoomBeacon> {
+    let mut beacon: LanRoomBeacon = serde_json::from_slice(packet.strip_prefix(PKT_LAN_BEACON)?).ok()?;
+    let from_ip = match from {
+        SocketAddr::V4(a) if !a.ip().is_unspecified() && !a.ip().is_multicast() && !a.ip().is_broadcast() => *a.ip(),
+        _ => return None,
+    };
+    if !beacon.host_addr.is_ipv4() || beacon.host_addr.port() == 0 {
+        return None;
+    }
+    // The packet arrived on a reachable path. Reuse its source address,
+    // but use the advertised game socket port, not the beacon socket's port.
+    beacon.host_addr.set_ip(IpAddr::V4(from_ip));
+    Some(beacon)
+}
+
 /// Non-blocking LAN room listener for discovering nearby JunimoBox LAN hosts.
 pub struct LanRoomScanner {
     sock: Option<UdpSocket>,
@@ -493,11 +667,9 @@ impl LanRoomScanner {
         self.ensure_socket();
         if let Some(s) = &self.sock {
             let mut buf = [0u8; 2048];
-            while let Ok((n, _from)) = s.recv_from(&mut buf) {
-                if n > 4 && &buf[..4] == PKT_LAN_BEACON {
-                    if let Ok(beacon) = serde_json::from_slice::<LanRoomBeacon>(&buf[4..n]) {
-                        self.rooms.insert(beacon.host_addr, (beacon, Instant::now()));
-                    }
+            while let Ok((n, from)) = s.recv_from(&mut buf) {
+                if let Some(beacon) = decode_lan_room_beacon(&buf[..n], from) {
+                    self.rooms.insert(beacon.host_addr, (beacon, Instant::now()));
                 }
             }
         }
@@ -837,9 +1009,11 @@ pub fn start_coop_session(cfg: CoopStartConfig) -> P2pTunnelHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop_flag);
+    let lan_code_alternatives = Arc::new(Mutex::new(Vec::new()));
+    let lan_codes_shared = Arc::clone(&lan_code_alternatives);
 
     thread::spawn(move || {
-        if let Err(err) = run_coop_worker(cfg, ev_tx.clone(), cmd_rx, stop_clone) {
+        if let Err(err) = run_coop_worker(cfg, ev_tx.clone(), cmd_rx, stop_clone, lan_codes_shared) {
             let _ = ev_tx.send(P2pEvent::Failed(err));
         }
     });
@@ -848,6 +1022,7 @@ pub fn start_coop_session(cfg: CoopStartConfig) -> P2pTunnelHandle {
         stop_flag,
         rx: ev_rx,
         cmd_tx,
+        lan_code_alternatives,
     }
 }
 
@@ -1201,6 +1376,7 @@ fn run_coop_worker(
     tx: mpsc::Sender<P2pEvent>,
     cmd_rx: Receiver<P2pCommand>,
     stop: Arc<AtomicBool>,
+    lan_codes_shared: Arc<Mutex<Vec<(Ipv4Addr, String)>>>,
 ) -> Result<(), String> {
     let (sock, share_addr, nat_type) = bind_session(&cfg, &tx)?;
 
@@ -1263,14 +1439,17 @@ fn run_coop_worker(
     });
 
     // Optional LAN room broadcast socket (Host only)
-    let lan_bcast_sock = if cfg.role == P2pRole::Host && cfg.transport == CoopTransportMode::Lan {
-        UdpSocket::bind("0.0.0.0:0").ok().inspect(|s| {
-            let _ = s.set_broadcast(true);
-        })
-    } else {
-        None
+    let broadcasts_lan = cfg.role == P2pRole::Host && cfg.transport == CoopTransportMode::Lan;
+    let refresh_lan_routes = || {
+        let routes = lan_beacon_routes(share_addr);
+        if let Ok(mut codes) = lan_codes_shared.lock() {
+            *codes = lan_peer_code_alternatives(share_addr, routes.iter().map(|route| route.advertised_ip));
+        }
+        routes
     };
+    let mut lan_bcast_routes = if broadcasts_lan { refresh_lan_routes() } else { Vec::new() };
     let mut last_beacon = Instant::now() - Duration::from_secs(5);
+    let mut last_lan_route_refresh = Instant::now();
 
     let host_stardew_addr: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 24642);
     let mut guest_game_client: Option<SocketAddr> = None;
@@ -1282,32 +1461,39 @@ fn run_coop_worker(
     let max_guests = cfg.session_mode.max_guests();
 
     while !stop.load(Ordering::Relaxed) {
-        // 1. Broadcast LAN room discovery beacon every 1.5s when hosting on LAN
-        if let Some(bs) = &lan_bcast_sock {
-            if last_beacon.elapsed() >= Duration::from_millis(1500) {
-                let beacon = LanRoomBeacon {
-                    room_name: if cfg.room_name.trim().is_empty() {
-                        format!("{} 的农场", local_hello.display_name)
-                    } else {
-                        cfg.room_name.clone()
-                    },
-                    host_name: local_hello.display_name.clone(),
-                    host_addr: share_addr,
-                    app_version: local_hello.app_version.clone(),
-                    proto_version: COOP_PROTO_VERSION,
-                    session_mode: cfg.session_mode,
-                    player_count: 1 + peers.values().filter(|p| p.admitted).count(),
-                    max_players: 1 + max_guests,
-                    mod_count: cfg.local_mods.len(),
-                };
+        // 1. Announce the room on each directly attached LAN subnet.
+        if broadcasts_lan && last_beacon.elapsed() >= Duration::from_millis(1500) {
+            // A VM bridge/VPN interface may come up or change address while
+            // the host is running, so do not keep the startup route set forever.
+            if last_lan_route_refresh.elapsed() >= Duration::from_secs(15) {
+                lan_bcast_routes = refresh_lan_routes();
+                last_lan_route_refresh = Instant::now();
+            }
+            let mut beacon = LanRoomBeacon {
+                room_name: if cfg.room_name.trim().is_empty() {
+                    format!("{} 的农场", local_hello.display_name)
+                } else {
+                    cfg.room_name.clone()
+                },
+                host_name: local_hello.display_name.clone(),
+                host_addr: share_addr,
+                app_version: local_hello.app_version.clone(),
+                proto_version: COOP_PROTO_VERSION,
+                session_mode: cfg.session_mode,
+                player_count: 1 + peers.values().filter(|p| p.admitted).count(),
+                max_players: 1 + max_guests,
+                mod_count: cfg.local_mods.len(),
+            };
+            for route in &lan_bcast_routes {
+                beacon.host_addr.set_ip(route.advertised_ip);
                 if let Ok(payload) = serde_json::to_vec(&beacon) {
                     let mut pkt = Vec::with_capacity(4 + payload.len());
                     pkt.extend_from_slice(PKT_LAN_BEACON);
                     pkt.extend_from_slice(&payload);
-                    let _ = bs.send_to(&pkt, ("255.255.255.255", LAN_DISCOVERY_PORT));
+                    let _ = route.socket.send_to(&pkt, route.destination);
                 }
-                last_beacon = Instant::now();
             }
+            last_beacon = Instant::now();
         }
 
         // 2. Process UI commands
@@ -2275,6 +2461,59 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod lan_route_tests {
+    use super::*;
+
+    #[test]
+    fn lan_routes_cover_primary_wifi_and_a_separate_virtual_subnet() {
+        let wifi = Ipv4Addr::new(192, 168, 1, 18);
+        let vm = Ipv4Addr::new(10, 211, 55, 2);
+        let mask = Ipv4Addr::new(255, 255, 255, 0);
+        assert_eq!(lan_broadcast_address(wifi, mask), Some(Ipv4Addr::new(192, 168, 1, 255)));
+        assert_eq!(lan_broadcast_address(vm, mask), Some(Ipv4Addr::new(10, 211, 55, 255)));
+        assert_eq!(ipv4_with_omitted_zero_suffix(&[255, 255, 255]), mask);
+        assert_eq!(ipv4_with_omitted_zero_suffix(&[255, 255]), Ipv4Addr::new(255, 255, 0, 0));
+        assert_eq!(lan_broadcast_address(vm, Ipv4Addr::new(255, 255, 255, 128)), Some(Ipv4Addr::new(10, 211, 55, 127)));
+        for mask in [Ipv4Addr::UNSPECIFIED, Ipv4Addr::BROADCAST, Ipv4Addr::new(255, 0, 255, 0)] {
+            assert_eq!(lan_broadcast_address(vm, mask), None);
+        }
+        let main = SocketAddr::from((wifi, 49329));
+        let choices = lan_peer_code_alternatives(main, [IpAddr::V4(wifi), IpAddr::V4(vm), IpAddr::V4(vm)]);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].0, vm);
+        assert!(choices[0].1.starts_with("JBOXLAN:"));
+        assert_eq!(decode_peer_code(&choices[0].1), Some(SocketAddr::from((vm, 49329))));
+    }
+
+    #[test]
+    fn lan_beacon_uses_reachable_source_address_with_original_room_port() {
+        let mut advertised = LanRoomBeacon {
+            room_name: "Synthetic Mac/Wi-Fi".into(),
+            host_name: "Host".into(),
+            host_addr: "192.168.1.18:49329".parse().unwrap(),
+            app_version: "4.3.5".into(),
+            proto_version: COOP_PROTO_VERSION,
+            session_mode: CoopSessionMode::Duo,
+            player_count: 1,
+            max_players: 2,
+            mod_count: 0,
+        };
+        let source: SocketAddr = "10.211.55.2:50200".parse().unwrap();
+        let packet = |beacon: &LanRoomBeacon| {
+            let mut packet = PKT_LAN_BEACON.to_vec();
+            packet.extend(serde_json::to_vec(beacon).unwrap());
+            packet
+        };
+        let visible_room = decode_lan_room_beacon(&packet(&advertised), source).unwrap();
+        assert_eq!(visible_room.host_addr, "10.211.55.2:49329".parse().unwrap());
+        assert_eq!(visible_room.room_name, advertised.room_name);
+        advertised.host_addr.set_port(0);
+        assert!(decode_lan_room_beacon(&packet(&advertised), source).is_none());
+        assert!(decode_lan_room_beacon(b"not a beacon", source).is_none());
+    }
+}
 
 #[cfg(test)]
 mod room_payload_tests {

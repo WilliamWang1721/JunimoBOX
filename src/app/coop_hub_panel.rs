@@ -23,15 +23,15 @@ use egui::{Color32, ComboBox, RichText, TextEdit, Ui};
 pub enum CoopHubTab {
     TasksAndBundles,
     SharedProgressAndPanel,
-    AntiCheatAudit,
+    Members,
 }
 
 impl CoopHubTab {
     pub fn label(self) -> &'static str {
         match self {
-            Self::TasksAndBundles => "今日分工与献祭",
-            Self::SharedProgressAndPanel => "共享进度与面板",
-            Self::AntiCheatAudit => "上帝模式与防作弊审计",
+            Self::TasksAndBundles => "分工",
+            Self::SharedProgressAndPanel => "共享进度",
+            Self::Members => "成员",
         }
     }
 
@@ -39,7 +39,7 @@ impl CoopHubTab {
         &[
             Self::TasksAndBundles,
             Self::SharedProgressAndPanel,
-            Self::AntiCheatAudit,
+            Self::Members,
         ]
     }
 }
@@ -122,8 +122,8 @@ impl CoopHubPanelState {
         self.shopping_quick_input.clear();
     }
 
-    pub fn is_audit_tab(&self) -> bool {
-        self.active_tab == CoopHubTab::AntiCheatAudit
+    pub fn is_members_tab(&self) -> bool {
+        self.active_tab == CoopHubTab::Members
     }
 }
 
@@ -138,8 +138,8 @@ pub struct CoopHubRenderCtx<'a> {
     pub local_mod_pack_hash: &'a str,
     pub is_tunnel_connected: bool,
     pub connected_peer_names: &'a [String],
+    pub pending_members: usize,
     pub local_panel: Option<&'a PeerSharedPanel>,
-    pub local_integrity: Option<&'a PeerIntegrityReport>,
 }
 
 /// Side-effect actions emitted by `render_coop_hub_panel` for `JunimoApp` to execute.
@@ -174,8 +174,6 @@ pub fn render_coop_hub_panel(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let (done_cnt, total_cnt) = runtime.task_board.active_counts();
-            pixel_bold_label(ui, "房间协作", 15.5, INK_PRIMARY);
-
             for &tab in CoopHubTab::all() {
                 let active = state.active_tab == tab;
                 let style = if active {
@@ -183,20 +181,18 @@ pub fn render_coop_hub_panel(
                 } else {
                     PixelBtnStyle::Parchment
                 };
+                let label = i18n::localize_str(tab.label());
                 let label = match tab {
-                    CoopHubTab::TasksAndBundles if total_cnt > 0 => {
-                        format!("{} ({done_cnt}/{total_cnt})", tab.label())
+                    CoopHubTab::TasksAndBundles if total_cnt > 0 => format!("{label} ({done_cnt}/{total_cnt})"),
+                    CoopHubTab::Members if ctx.pending_members > 0 => {
+                        format!("{label} · {} {}", ctx.pending_members, i18n::localize_str("待确认"))
                     }
-                    _ => tab.label().to_string(),
+                    _ => label.into_owned(),
                 };
                 if pixel_chip_button(ui, &label, style).clicked() {
                     state.active_tab = tab;
                 }
             }
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                pixel_badge(ui, "✓ 加密同步通道已就绪", JUNIMO_SOFT, JUNIMO_LO);
-            });
         });
     });
 
@@ -209,9 +205,7 @@ pub fn render_coop_hub_panel(
         CoopHubTab::SharedProgressAndPanel => {
             render_shared_panel_tab(ui, state, runtime, ctx, &mut actions);
         }
-        CoopHubTab::AntiCheatAudit => {
-            render_anti_cheat_tab(ui, runtime, ctx, &mut actions);
-        }
+        CoopHubTab::Members => {}
     }
 
     actions
@@ -306,136 +300,76 @@ fn render_tasks_tab(
     ctx: &CoopHubRenderCtx<'_>,
     actions: &mut Vec<CoopHubUiAction>,
 ) {
-    // Toolbar: templates + filters + sync
     stardew_panel(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            pixel_bold_label(ui, "今日分工 / 献祭分配板", 15.5, INK_PRIMARY);
-            ui.add_space(6.0);
-            if pixel_chip_button(ui, "+ 导入今日日常模板", PixelBtnStyle::Green).clicked() {
-                let created = runtime.task_board.apply_template(
-                    &FarmTaskBoard::template_daily_chores(),
-                    ctx.local_peer_name,
-                );
-                for item in created {
-                    actions.push(CoopHubUiAction::BroadcastMessage(
-                        CoopHubMessage::TaskUpsert(item),
-                    ));
-                }
-            }
-            if pixel_chip_button(ui, "+ 导入社区中心冲刺模板", PixelBtnStyle::Gold).clicked() {
-                let created = runtime.task_board.apply_template(
-                    &FarmTaskBoard::template_community_center_rush(),
-                    ctx.local_peer_name,
-                );
-                for item in created {
-                    actions.push(CoopHubUiAction::BroadcastMessage(
-                        CoopHubMessage::TaskUpsert(item),
-                    ));
-                }
-            }
-            if pixel_chip_button(ui, "全量同步给队友", PixelBtnStyle::Wood).clicked() {
-                actions.push(CoopHubUiAction::BroadcastMessage(
-                    CoopHubMessage::TaskBoardSync(runtime.task_board.tasks.clone()),
-                ));
-            }
-        });
-
-        ui.add_space(6.0);
-
-        // Add new task row
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
+            let entry = ui.add(
                 TextEdit::singleline(&mut state.new_task_title)
-                    .desired_width(210.0)
-                    .hint_text(i18n::localize_str("新增分工或献祭项（如：收集5个金星防风草）").as_ref()),
+                    .desired_width(240.0)
+                    .hint_text(i18n::localize_str("输入任务").as_ref()),
             );
-
-            ComboBox::from_id_salt("coop_hub_new_task_cat")
-                .selected_text(state.new_task_category.label())
-                .width(104.0)
-                .show_ui(ui, |ui| {
-                    for &cat in TaskCategory::all() {
-                        ui.selectable_value(&mut state.new_task_category, cat, cat.label());
-                    }
-                });
-
-            ui.add(
-                TextEdit::singleline(&mut state.new_task_assignee)
-                    .desired_width(96.0)
-                    .hint_text(i18n::localize_str("认领人(可选)").as_ref()),
-            );
-
-            ui.add(
-                TextEdit::singleline(&mut state.new_task_note)
-                    .desired_width(150.0)
-                    .hint_text(i18n::localize_str("备注（位置/数量）").as_ref()),
-            );
-
             let can_add = !state.new_task_title.trim().is_empty();
-            if ui
-                .add_enabled_ui(can_add, |ui| {
-                    pixel_chip_button(ui, "添加分工", PixelBtnStyle::Green)
-                })
-                .inner
-                .clicked()
-            {
-                let assignee = if state.new_task_assignee.trim().is_empty() {
-                    None
-                } else {
-                    Some(state.new_task_assignee.clone())
-                };
+            let clicked = ui.add_enabled_ui(can_add, |ui| pixel_chip_button(ui, "添加分工", PixelBtnStyle::Green))
+                .inner.clicked();
+            if can_add && (clicked || (entry.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))) {
+                let assignee = (!state.new_task_assignee.trim().is_empty()).then(|| state.new_task_assignee.trim().to_owned());
                 let item = runtime.task_board.create_task(
-                    state.new_task_title.clone(),
+                    state.new_task_title.trim().to_owned(),
                     state.new_task_category,
                     assignee,
-                    state.new_task_note.clone(),
+                    std::mem::take(&mut state.new_task_note),
                     ctx.local_peer_name,
                 );
                 state.new_task_title.clear();
-                state.new_task_note.clear();
-                actions.push(CoopHubUiAction::BroadcastMessage(
-                    CoopHubMessage::TaskUpsert(item),
-                ));
+                actions.push(CoopHubUiAction::BroadcastMessage(CoopHubMessage::TaskUpsert(item)));
             }
         });
 
-        ui.add_space(6.0);
-
-        // Category filter chips
-        ui.horizontal_wrapped(|ui| {
-            let all_active = state.task_category_filter.is_none();
-            if pixel_chip_button(
-                ui,
-                "全部",
-                if all_active {
-                    PixelBtnStyle::Gold
-                } else {
-                    PixelBtnStyle::Parchment
-                },
-            )
-            .clicked()
-            {
-                state.task_category_filter = None;
-            }
-            for &cat in TaskCategory::all() {
-                let active = state.task_category_filter == Some(cat);
-                if pixel_chip_button(
-                    ui,
-                    cat.label(),
-                    if active {
-                        PixelBtnStyle::Gold
-                    } else {
-                        PixelBtnStyle::Parchment
-                    },
-                )
-                .clicked()
-                {
-                    state.task_category_filter = Some(cat);
-                }
-            }
-            ui.add_space(8.0);
-            pixel_checkbox(ui, &mut state.hide_done_tasks, "隐藏已完成");
-        });
+        egui::CollapsingHeader::new(i18n::localize_str("任务选项").as_ref())
+            .id_salt("coop_task_options")
+            .default_open(state.task_category_filter.is_some() || state.hide_done_tasks)
+            .show_unindented(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ComboBox::from_id_salt("coop_hub_new_task_cat")
+                        .selected_text(i18n::localize_str(state.new_task_category.label()).as_ref())
+                        .width(104.0)
+                        .show_ui(ui, |ui| {
+                            for &cat in TaskCategory::all() {
+                                ui.selectable_value(&mut state.new_task_category, cat, i18n::localize_str(cat.label()).as_ref());
+                            }
+                        });
+                    ui.add(TextEdit::singleline(&mut state.new_task_assignee).desired_width(96.0)
+                        .hint_text(i18n::localize_str("认领人(可选)").as_ref()));
+                    ui.add(TextEdit::singleline(&mut state.new_task_note).desired_width(150.0)
+                        .hint_text(i18n::localize_str("备注（位置/数量）").as_ref()));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if pixel_chip_button(ui, "+ 导入今日日常模板", PixelBtnStyle::Parchment).clicked() {
+                        for item in runtime.task_board.apply_template(&FarmTaskBoard::template_daily_chores(), ctx.local_peer_name) {
+                            actions.push(CoopHubUiAction::BroadcastMessage(CoopHubMessage::TaskUpsert(item)));
+                        }
+                    }
+                    if pixel_chip_button(ui, "+ 导入社区中心冲刺模板", PixelBtnStyle::Parchment).clicked() {
+                        for item in runtime.task_board.apply_template(&FarmTaskBoard::template_community_center_rush(), ctx.local_peer_name) {
+                            actions.push(CoopHubUiAction::BroadcastMessage(CoopHubMessage::TaskUpsert(item)));
+                        }
+                    }
+                    if pixel_chip_button(ui, "全量同步给队友", PixelBtnStyle::Parchment).clicked() {
+                        actions.push(CoopHubUiAction::BroadcastMessage(CoopHubMessage::TaskBoardSync(runtime.task_board.tasks.clone())));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ComboBox::from_id_salt("coop_hub_task_filter")
+                        .selected_text(i18n::localize_str(state.task_category_filter.map_or("全部", TaskCategory::label)).as_ref())
+                        .width(104.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut state.task_category_filter, None, i18n::localize_str("全部").as_ref());
+                            for &cat in TaskCategory::all() {
+                                ui.selectable_value(&mut state.task_category_filter, Some(cat), i18n::localize_str(cat.label()).as_ref());
+                            }
+                        });
+                    pixel_checkbox(ui, &mut state.hide_done_tasks, "隐藏已完成");
+                });
+            });
     });
 
     ui.add_space(6.0);
@@ -457,7 +391,7 @@ fn render_tasks_tab(
     if visible_tasks.is_empty() {
         stardew_card(ui, PARCHMENT_CARD, WOOD_OUTLINE, |ui| {
             ui.label(
-                RichText::new(crate::i18n::localize_str("当前没有待办分工。可以点击上方「导入今日日常模板」或「导入社区中心冲刺模板」快速开始，修改会自动经加密通道同步给所有队友。").as_ref())
+                RichText::new(crate::i18n::localize_str("暂无待办任务。").as_ref())
                     .size(13.0)
                     .color(INK_MUTED),
             );
@@ -984,21 +918,38 @@ fn labeled_toggle(ui: &mut Ui, label: &str, value: &mut bool) -> bool {
 // Tab 3: 上帝模式与防作弊审计
 // ============================================================================
 
+pub fn render_room_member_audit(
+    ui: &mut Ui,
+    runtime: &CoopHubRuntime,
+    local_integrity: Option<&PeerIntegrityReport>,
+    local_peer_id: &str,
+) -> Vec<CoopHubUiAction> {
+    let mut actions = Vec::new();
+    egui::CollapsingHeader::new(i18n::localize_str("进阶审计").as_ref())
+        .id_salt("coop_member_audit")
+        .show_unindented(ui, |ui| {
+            render_anti_cheat_tab(ui, runtime, local_integrity, local_peer_id, &mut actions);
+        });
+    actions
+}
+
 fn render_anti_cheat_tab(
     ui: &mut Ui,
     runtime: &CoopHubRuntime,
-    ctx: &CoopHubRenderCtx<'_>,
+    local_integrity: Option<&PeerIntegrityReport>,
+    local_peer_id: &str,
     actions: &mut Vec<CoopHubUiAction>,
 ) {
+    let local_mod_pack_hash = local_integrity.map(|rep| rep.mod_pack_hash.as_str()).unwrap_or_default();
     let mut reports: Vec<PeerIntegrityReport> = Vec::new();
-    if let Some(local) = ctx.local_integrity {
+    if let Some(local) = local_integrity {
         reports.push(local.clone());
     }
     let mut remote_keys: Vec<String> = runtime.integrity_reports.keys().cloned().collect();
     remote_keys.sort();
     for k in remote_keys {
         if let Some(rep) = runtime.integrity_reports.get(&k) {
-            if rep.peer_id != ctx.local_peer_id {
+            if rep.peer_id != local_peer_id {
                 reports.push(rep.clone());
             }
         }
@@ -1057,7 +1008,7 @@ fn render_anti_cheat_tab(
             ModRiskLevel::AssistUtility => (HONEY_SOFT, INK_PRIMARY, GOLD_COIN),
             ModRiskLevel::CheatOrGodMode => (BERRY_SOFT, BERRY_WARN, BERRY_WARN),
         };
-        let is_me = rep.peer_id == ctx.local_peer_id;
+        let is_me = rep.peer_id == local_peer_id;
         stardew_card(ui, PARCHMENT_CARD, border, |ui| {
             ui.horizontal_wrapped(|ui| {
                 pixel_bold_label(
@@ -1078,8 +1029,8 @@ fn render_anti_cheat_tab(
                     INK_MUTED,
                 );
 
-                if !ctx.local_mod_pack_hash.is_empty() && !rep.mod_pack_hash.is_empty() {
-                    if rep.mod_pack_hash == ctx.local_mod_pack_hash {
+                if !local_mod_pack_hash.is_empty() && !rep.mod_pack_hash.is_empty() {
+                    if rep.mod_pack_hash == local_mod_pack_hash {
                         pixel_badge(ui, "✓ Mod 包哈希一致", JUNIMO_SOFT, JUNIMO_LO);
                     } else {
                         pixel_badge(

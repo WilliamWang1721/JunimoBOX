@@ -3851,46 +3851,6 @@ impl JunimoApp {
 }
 
 impl JunimoApp {
-    fn align_local_profile_to_remote(&mut self, remote_mods: &[PeerModSummary]) {
-        let remote_ids: HashSet<String> = remote_mods
-            .iter()
-            .map(|m| m.unique_id.to_lowercase())
-            .collect();
-        let mut enabled_cnt = 0usize;
-        let mut disabled_cnt = 0usize;
-        for m in &self.mods {
-            if is_smapi_builtin_mod(m) {
-                continue;
-            }
-            let in_remote = m
-                .unique_ids
-                .iter()
-                .any(|u| remote_ids.contains(&u.to_lowercase()));
-            if in_remote && !m.enabled {
-                self.profiles.set_enabled_in_active(&m.dir_name, true);
-                for tr in &m.attached_translations {
-                    self.profiles.set_enabled_in_active(&tr.dir_name, true);
-                }
-                enabled_cnt += 1;
-            } else if !in_remote && m.enabled {
-                self.profiles.set_enabled_in_active(&m.dir_name, false);
-                for tr in &m.attached_translations {
-                    self.profiles.set_enabled_in_active(&tr.dir_name, false);
-                }
-                disabled_cnt += 1;
-            }
-        }
-        self.reload_mods();
-        self.set_status(
-            format!("已自动对齐本地 Mod 开关：开启 {enabled_cnt} 个，停用多余 {disabled_cnt} 个"),
-            false,
-        );
-    }
-
-}
-
-
-impl JunimoApp {
 
 
 

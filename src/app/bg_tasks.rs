@@ -745,31 +745,15 @@ impl JunimoApp {
             let mut failed = false;
             for ev in events {
                 match ev {
-                    P2pEvent::EndpointReady {
-                        bind_addr,
-                        share_code,
-                        nat_type,
-                        local_game_port,
-                        transport,
-                    } => {
+                    P2pEvent::EndpointReady { bind_addr, share_code, nat_type, .. } => {
                         self.p2p_my_code = share_code;
                         self.p2p_nat_label = format!("{} ({bind_addr})", nat_type.label());
                         self.p2p_nat_hard = nat_type == NatType::SymmetricHard;
-                        self.p2p_status = match (self.p2p_role, transport) {
-                            (Some(P2pRole::Host), CoopTransportMode::Lan) => {
-                                "局域网房间已广播，同网段好友可直接发现加入，或复制联机码".into()
-                            }
-                            (Some(P2pRole::Host), CoopTransportMode::Tailscale) => {
-                                "Tailscale 房间已就绪，发给好友联机码即可直连并自动握手".into()
-                            }
-                            (Some(P2pRole::Host), CoopTransportMode::StunP2p) => {
-                                "已生成打洞房主码，发给好友并填入对方回传码".into()
-                            }
-                            (_, CoopTransportMode::StunP2p) => {
-                                format!("已生成好友码（本地端口 {local_game_port}），互换后点开始直连")
-                            }
-                            _ => format!("好友端点已就绪（本地端口 {local_game_port}），请选择房间或填入房主码"),
-                        };
+                        self.p2p_status = if self.p2p_role == Some(P2pRole::Host) {
+                            i18n::localize_str("把联机码发给好友。")
+                        } else {
+                            i18n::localize_str("输入房主发给你的联机码。")
+                        }.into_owned();
                     }
                     P2pEvent::Status(s) => self.p2p_status = s,
                     P2pEvent::PeerUpdated(snap) => {
@@ -820,17 +804,12 @@ impl JunimoApp {
                         }
                         self.p2p_status = format!("成员 {peer} 已断开：{reason}");
                     }
-                    P2pEvent::Connected {
-                        peer,
-                        rtt_ms,
-                        local_join_hint,
-                    } => {
+                    P2pEvent::Connected { local_join_hint, .. } => {
                         play_sfx(Sfx::CoopConnect);
-                        self.p2p_status = format!("✓ 握手通过，加密隧道已放行 · {peer} ({rtt_ms} ms)");
+                        self.p2p_status = i18n::localize_str("联机已连接。").into_owned();
                         self.p2p_connected_hint = Some(local_join_hint);
                     }
                     P2pEvent::PeerModsReceived { peer, mods } => {
-                        let cnt = mods.len();
                         if let Some(snapshot) = self.coop_peers.iter_mut().find(|p| p.peer_addr == peer) {
                             snapshot.remote_mods = Some(mods.clone());
                         }
@@ -840,16 +819,14 @@ impl JunimoApp {
                         if self.coop_selected_peer == Some(peer) {
                             self.peer_mods = Some(mods);
                         }
-                        self.set_status(format!("已收到 {peer} 的 {cnt} 个 Mod 清单与内容哈希"), false);
                     }
                     P2pEvent::SyncRequestedByPeer { peer, unique_ids } => {
-                        let cnt = unique_ids.len();
                         self.p2p_incoming_sync_req = Some((peer, unique_ids));
-                        self.set_status(format!("成员 {peer} 请求加密直连同步 {cnt} 个缺失 Mod，请在「联机」页确认"), false);
+                        self.set_status(i18n::localize_str("有好友请求获取模组，请到联机页面确认。"), false);
                     }
                     P2pEvent::SyncRejectedByPeer(_peer) => {
                         self.p2p_transfer_progress = None;
-                        self.set_status("对方拒绝了本次 Mod 传输请求", true);
+                        self.set_status(i18n::localize_str("好友没有同意发送模组。"), true);
                     }
                     P2pEvent::ModTransferProgress { peer, mod_name, ratio, sending } => {
                         self.p2p_transfer_progress = Some((peer, mod_name, ratio, sending));
@@ -868,9 +845,9 @@ impl JunimoApp {
                                 Ok(installed_dir) => {
                                     self.profiles.set_enabled_in_active(&installed_dir, true);
                                     self.reload_mods();
-                                    self.set_status(format!("✓ 已通过加密直连接收并自动安装启用：{mod_name}"), false);
+                                    self.set_status(i18n::localize_str("已安装并开启：{mod}").replace("{mod}", &mod_name), false);
                                 }
-                                Err(e) => self.set_status(format!("P2P 解压安装 {mod_name} 失败: {e}"), true),
+                                Err(e) => self.set_status(i18n::localize_str("无法安装「{mod}」：{error}").replace("{mod}", &mod_name).replace("{error}", &e.to_string()), true),
                             }
                             let _ = fs::remove_file(&tmp_zip);
                         }

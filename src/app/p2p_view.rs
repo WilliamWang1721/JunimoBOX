@@ -2,6 +2,33 @@
 
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoopLocalMod<'a> {
+    Missing,
+    Disabled(&'a str),
+    VersionMismatch(&'a str),
+    NeedsManualReview,
+}
+
+fn classify_coop_local_mod<'a>(
+    remote_version: &str,
+    candidates: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
+) -> CoopLocalMod<'a> {
+    let mut candidates = candidates.into_iter();
+    let Some((folder, installed_version, is_enabled)) = candidates.next() else {
+        return CoopLocalMod::Missing;
+    };
+    if candidates.next().is_some() || is_enabled {
+        return CoopLocalMod::NeedsManualReview;
+    }
+    let installed_version = installed_version.trim();
+    let remote_version = remote_version.trim();
+    if !installed_version.is_empty() && !remote_version.is_empty() && installed_version != remote_version {
+        return CoopLocalMod::VersionMismatch(installed_version);
+    }
+    CoopLocalMod::Disabled(folder)
+}
+
 impl JunimoApp {
     pub(super) fn coop_invites(&mut self) -> &mut crate::p2p::CoopInviteService {
         self.coop_invite_service.get_or_insert_with(|| crate::p2p::CoopInviteService::new(
@@ -319,7 +346,7 @@ impl JunimoApp {
 
     fn render_coop_tools_inline(&mut self, ui: &mut egui::Ui, connected: bool) {
         if connected && self.local_coop_integrity.is_none()
-            && self.coop_hub_panel.is_audit_tab()
+            && self.coop_hub_panel.is_members_tab()
         {
             self.refresh_local_coop_integrity();
         }
@@ -352,8 +379,12 @@ impl JunimoApp {
                     local_mod_pack_hash: &mod_hash,
                     is_tunnel_connected: connected,
                     connected_peer_names: &peer_names,
+                    pending_members: self.coop_peers.iter().filter(|peer| {
+                        !peer.admitted && peer.rejected_reason.is_none()
+                            && peer.version_check.status != CheckStatus::Fail
+                            && peer.crypto_check.status != CheckStatus::Fail
+                    }).count(),
                     local_panel: local_panel.as_ref(),
-                    local_integrity: self.local_coop_integrity.as_ref(),
                 };
                 if connected {
                     coop_hub_panel::render_coop_hub_panel(
@@ -368,15 +399,367 @@ impl JunimoApp {
         self.dispatch_coop_hub_actions(actions);
     }
 
+    fn render_connected_room_summary(&mut self, ui: &mut egui::Ui) {
+        stardew_panel(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let title = if self.p2p_role == Some(P2pRole::Host) {
+                    self.coop_room_name.trim()
+                } else {
+                    self.coop_peers.iter().find(|peer| peer.admitted)
+                        .map_or("", |peer| peer.display_name.trim())
+                };
+                pixel_bold_label(ui, if title.is_empty() { "联机房间" } else { title }, 18.0, INK_PRIMARY);
+                pixel_badge(ui, "已加入房间", JUNIMO_SOFT, JUNIMO_LO);
+                if pixel_chip_button(ui, "断开并返回", PixelBtnStyle::Red).clicked() {
+                    self.clear_coop_room();
+                    self.p2p_peer_input.clear();
+                }
+            });
+            if let Some(hint) = &self.p2p_connected_hint {
+                ui.label(hint);
+            }
+            // Hosts can still invite another teammate; guests should not be
+            // presented with join/discovery controls again once admitted.
+            if self.p2p_role == Some(P2pRole::Host) && !self.p2p_my_code.is_empty() {
+                egui::CollapsingHeader::new(i18n::localize_str("邀请好友").as_ref())
+                    .id_salt("coop_connected_invite")
+                    .show_unindented(ui, |ui| self.render_coop_connection_fields(ui));
+            }
+        });
+    }
+
+    fn render_coop_connection_fields(&mut self, ui: &mut egui::Ui) {
+        let code_width = (ui.available_width() * 0.45).clamp(100.0, 280.0);
+        if self.p2p_role == Some(P2pRole::Host) {
+            if !self.p2p_my_code.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(i18n::localize_str("房间码").as_ref());
+                    let mut code_ro: &str = &self.p2p_my_code;
+                    ui.add_sized(Vec2::new(code_width, 28.0), egui::TextEdit::singleline(&mut code_ro));
+                    if pixel_button(ui, "复制联机码", PixelBtnStyle::Gold).clicked() {
+                        ui.ctx().copy_text(self.p2p_my_code.clone());
+                        self.set_status("已复制 JunimoBox 联机码", false);
+                    }
+                });
+                if self.coop_transport == CoopTransportMode::Lan {
+                    let alternates = self.p2p_handle.as_ref()
+                        .map(|handle| handle.lan_peer_code_alternatives())
+                        .unwrap_or_default();
+                    if !alternates.is_empty() {
+                        egui::CollapsingHeader::new(i18n::localize_str("其他局域网地址").as_ref())
+                            .id_salt("coop_lan_alternate_addresses")
+                            .show_unindented(ui, |ui| {
+                                for (ip, code) in alternates {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(ip.to_string());
+                                        if pixel_chip_button(ui, "复制联机码", PixelBtnStyle::Parchment).clicked() {
+                                            ui.ctx().copy_text(code);
+                                            self.set_status("已复制 JunimoBox 联机码", false);
+                                        }
+                                    });
+                                }
+                            });
+                    }
+                } else if self.coop_transport == CoopTransportMode::StunP2p {
+                    ui.weak(i18n::localize_str("直连失败时，可改用 Tailscale。").as_ref());
+                }
+            }
+            return;
+        }
+        if self.p2p_role != Some(P2pRole::Guest) { return; }
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(i18n::localize_str("房主联机码").as_ref());
+            ui.add_sized(
+                Vec2::new(code_width, 28.0),
+                egui::TextEdit::singleline(&mut self.p2p_peer_input)
+                    .hint_text(i18n::localize_str("粘贴 JBOX 联机码或 IP:端口…").as_ref()),
+            );
+            if pixel_button(ui, "连接", PixelBtnStyle::Green).clicked() {
+                if let Some(addr) = decode_peer_code(&self.p2p_peer_input) {
+                    if let Some(handle) = &self.p2p_handle {
+                        handle.add_peer(addr);
+                    }
+                    self.p2p_peer_input.clear();
+                } else {
+                    self.set_status("联机码或 IP:端口 格式无效", true);
+                }
+            }
+        });
+
+        // LAN Guest room discovery inside active session
+        if self.p2p_role == Some(P2pRole::Guest) && self.coop_transport == CoopTransportMode::Lan {
+            let rooms = self.coop_lan_scanner.active_rooms();
+            if !rooms.is_empty() {
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(i18n::localize_str("发现局域网房间：").as_ref()).size(12.5).color(INK_MUTED));
+                    for rm in rooms {
+                        if pixel_chip_button(
+                            ui,
+                            &format!("{} ({}/{})", rm.room_name, rm.player_count, rm.max_players),
+                            PixelBtnStyle::Green,
+                        )
+                        .clicked()
+                        {
+                            if let Some(h) = &self.p2p_handle {
+                                h.add_peer(rm.host_addr);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+    }
+
+    fn render_coop_member_cards(&mut self, ui: &mut egui::Ui, has_collaboration: bool) {
+        if ui.available_width() >= 700.0 {
+            ui.columns(2, |columns| {
+                let open_details = self.render_coop_member_confirmation(&mut columns[0]);
+                self.render_coop_mod_consistency(&mut columns[1], has_collaboration, open_details);
+            });
+        } else {
+            let open_details = self.render_coop_member_confirmation(ui);
+            ui.add_space(8.0);
+            self.render_coop_mod_consistency(ui, has_collaboration, open_details);
+        }
+    }
+
+    fn render_coop_member_confirmation(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut open_mod_details = false;
+        let peers_snapshot = self.coop_peers.clone();
+        let is_host = self.p2p_role == Some(P2pRole::Host);
+        stardew_panel(ui, |ui| {
+            pixel_bold_label(ui, "成员确认", 15.5, INK_PRIMARY);
+            if peers_snapshot.is_empty() {
+                ui.weak(i18n::localize_str("暂无其他成员。").as_ref());
+            } else {
+                    for peer in peers_snapshot {
+                        let card_bg = if peer.admitted {
+                            JUNIMO_SOFT
+                        } else if peer.version_check.status == CheckStatus::Fail
+                            || peer.crypto_check.status == CheckStatus::Fail
+                        {
+                            BERRY_SOFT
+                        } else {
+                            CREAM_CARD
+                        };
+                        stardew_card(ui, card_bg, WOOD_BORDER, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                pixel_bold_label(
+                                    ui,
+                                    &format!("{} ({})", peer.display_name, peer.platform),
+                                    14.5,
+                                    INK_PRIMARY,
+                                );
+                                if peer.admitted {
+                                    pixel_badge(ui, "已加入房间", JUNIMO_SOFT, JUNIMO_LO);
+                                } else {
+                                    pixel_badge(ui, "待确认", HONEY_SOFT, WOOD_DARK);
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                    if is_host {
+                                        if pixel_chip_button(ui, "踢出", PixelBtnStyle::Red).clicked() {
+                                            if let Some(h) = &self.p2p_handle {
+                                                h.kick_peer(peer.peer_addr, "房主移出了该成员");
+                                            }
+                                        }
+                                        if !peer.admitted
+                                            && peer.version_check.status != CheckStatus::Fail
+                                            && peer.crypto_check.status == CheckStatus::Pass
+                                            && pixel_chip_button(ui, "放行加入", PixelBtnStyle::Green).clicked() {
+                                                if let Some(h) = &self.p2p_handle {
+                                                    h.approve_peer(peer.peer_addr);
+                                                }
+                                            }
+                                    }
+                                    if peer.remote_mods.is_some() {
+                                        if self.coop_selected_peer == Some(peer.peer_addr) {
+                                            pixel_badge(ui, "正在查看 Mod", HONEY_SOFT, WOOD_DARK);
+                                        } else if pixel_chip_button(ui, "查看 Mod 差异", PixelBtnStyle::Parchment).clicked() {
+                                            self.coop_selected_peer = Some(peer.peer_addr);
+                                            self.peer_mods = peer.remote_mods.clone();
+                                            open_mod_details = true;
+                                        }
+                                    }
+                            });
+                            egui::CollapsingHeader::new(i18n::localize_str("连接详情").as_ref())
+                                .id_salt(("coop_member_checks", peer.peer_addr))
+                                .default_open(!peer.admitted)
+                                .show_unindented(ui, |ui| {
+                                        ui.weak(format!("{} · {} ms", peer.peer_addr, peer.rtt_ms));
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (prefix, item) in [
+                                            ("版本", &peer.version_check),
+                                            ("加密", &peer.crypto_check),
+                                            ("Mod", &peer.mods_check),
+                                        ] {
+                                            let (bg, fg, icon) = match item.status {
+                                                CheckStatus::Pass => (JUNIMO_SOFT, JUNIMO_GREEN, "✓"),
+                                                CheckStatus::Warn => (HONEY_SOFT, WOOD_DARK, "⚠"),
+                                                CheckStatus::Fail => (BERRY_SOFT, BERRY_WARN, "✕"),
+                                                CheckStatus::Pending => (PARCHMENT_DIM, INK_MUTED, "…"),
+                                            };
+                                            pixel_badge(ui, &format!("{} {icon} {}", i18n::localize_str(prefix), item.summary), bg, fg);
+                                        }
+                                    });
+                                    if let Some(ref rej) = peer.rejected_reason {
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new(format!("拒绝原因：{rej}")).size(12.0).color(BERRY_WARN));
+                                    }
+                                });
+                        });
+                        ui.add_space(6.0);
+                    }
+            }
+        });
+        open_mod_details
+    }
+
+    fn render_coop_mod_consistency(&mut self, ui: &mut egui::Ui, has_collaboration: bool, open_mod_details: bool) {
+        stardew_panel(ui, |ui| {
+            pixel_bold_label(ui, "模组一致性", 15.5, INK_PRIMARY);
+            let Some(remote_mods) = self.peer_mods.clone() else {
+                ui.weak(i18n::localize_str("等待成员发送模组清单。").as_ref());
+                return;
+            };
+            if self.local_peer_mods_cache.is_none() {
+                self.local_peer_mods_cache = Some(self.build_local_peer_mods());
+            }
+            let diff = compute_mod_diff(self.local_peer_mods_cache.as_deref().unwrap_or_default(), &remote_mods);
+            if diff.is_identical() {
+                pixel_badge(ui, "模组一致", JUNIMO_SOFT, JUNIMO_LO);
+                return;
+            }
+            let target_peer = self.coop_selected_peer.or_else(|| self.coop_peers.first().map(|peer| peer.peer_addr))
+                .filter(|addr| self.coop_peers.iter().any(|peer| peer.peer_addr == *addr && peer.encrypted));
+            let mut missing = Vec::new();
+            let mut disabled = Vec::new();
+            let mut wrong_version = Vec::new();
+            let mut manual = Vec::new();
+            for remote in &diff.missing_locally {
+                let candidates = self.mods.iter()
+                    .filter(|local| !is_smapi_builtin_mod(local)
+                        && (local.dir_name.eq_ignore_ascii_case(&remote.unique_id)
+                            || local.unique_ids.iter().any(|id| id.eq_ignore_ascii_case(&remote.unique_id))))
+                    .map(|local| (local.dir_name.as_str(), local.version.as_str(), local.enabled));
+                match classify_coop_local_mod(&remote.version, candidates) {
+                    CoopLocalMod::Missing => missing.push(remote),
+                    CoopLocalMod::Disabled(folder) => disabled.push((remote, folder.to_owned())),
+                    CoopLocalMod::VersionMismatch(version) => wrong_version.push((remote, version.to_owned())),
+                    CoopLocalMod::NeedsManualReview => manual.push(remote),
+                }
+            }
+
+            egui::CollapsingHeader::new(i18n::localize_str("Mod 差异").as_ref())
+                .id_salt("coop_mod_details")
+                .default_open(!has_collaboration)
+                .open(open_mod_details.then_some(true))
+                .show_unindented(ui, |ui| {
+                    if !missing.is_empty() {
+                        pixel_bold_label(ui, "缺少的模组", 14.0, BERRY_WARN);
+                        for remote in &missing {
+                            ui.label(format!("• {} (v{})", remote.name, remote.version));
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if let (Some(handle), Some(peer)) = (&self.p2p_handle, target_peer) {
+                                if pixel_chip_button(ui, "向好友获取", PixelBtnStyle::Green).clicked() {
+                                    handle.request_mod_sync(peer, missing.iter().map(|remote| remote.unique_id.clone()).collect());
+                                }
+                            }
+                            if pixel_chip_button(ui, "从 Nexus 下载", PixelBtnStyle::Parchment).clicked() {
+                                let mut queued = 0;
+                                for remote in &missing {
+                                    if let Some(id) = remote.nexus_id
+                                        .or_else(|| lookup_known_prereq_nexus_id(&remote.name))
+                                        .or_else(|| lookup_known_prereq_nexus_id(&remote.unique_id))
+                                    {
+                                        self.batch_update_queue.push_back((remote.name.clone(), id));
+                                        queued += 1;
+                                    }
+                                }
+                                if queued > 0 {
+                                    self.pump_batch_update_queue();
+                                } else {
+                                    self.set_status(i18n::localize_str("这些模组暂无 Nexus 下载信息。"), true);
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+                    }
+
+                    if !disabled.is_empty() {
+                        pixel_bold_label(ui, "已安装，未开启", 14.0, WOOD_DARK);
+                        for (remote, _) in &disabled {
+                            ui.label(&remote.name);
+                        }
+                        if pixel_chip_button(ui, "一键开启", PixelBtnStyle::Green).clicked() {
+                            let mut folders = HashSet::new();
+                            for (_, folder) in disabled {
+                                if folders.insert(folder.clone()) {
+                                    self.profiles.set_enabled_in_active(&folder, true);
+                                }
+                            }
+                            self.reload_mods();
+                            self.set_status(i18n::localize_str("已开启选中的模组。"), false);
+                        }
+                        ui.add_space(6.0);
+                    }
+
+                    if !wrong_version.is_empty() || !diff.version_mismatch.is_empty() {
+                        pixel_bold_label(ui, "版本不一致", 14.0, WOOD_DARK);
+                        let local = i18n::localize_str("本机");
+                        let friend = i18n::localize_str("好友");
+                        for (remote, installed) in wrong_version.iter()
+                            .map(|(remote, version)| (*remote, version))
+                            .chain(diff.version_mismatch.iter().map(|(remote, version)| (remote, version)))
+                        {
+                            ui.label(format!("{}: {local} v{installed} · {friend} v{}", remote.name, remote.version));
+                        }
+                        ui.add_space(6.0);
+                    }
+
+                    if !manual.is_empty() {
+                        pixel_bold_label(ui, "请在模组库确认", 14.0, WOOD_DARK);
+                        for remote in &manual {
+                            ui.label(&remote.name);
+                        }
+                        ui.add_space(6.0);
+                    }
+
+                    if !diff.extra_locally.is_empty() {
+                        pixel_bold_label(ui, "本机多出的模组", 14.0, WOOD_DARK);
+                        for remote in &diff.extra_locally {
+                            ui.label(format!("• {} (v{})", remote.name, remote.version));
+                        }
+                        ui.add_space(6.0);
+                    }
+
+                    if !diff.content_mismatch.is_empty() {
+                        pixel_bold_label(ui, "模组文件不同", 14.0, BERRY_WARN);
+                        for (remote, _) in &diff.content_mismatch {
+                            ui.label(&remote.name);
+                        }
+                    }
+                });
+        });
+    }
+
     pub(super) fn render_p2p_view(&mut self, ui: &mut egui::Ui) {
-        self.render_view_first_time_guide(ui, "p2p", self.p2p_connected_hint.is_some());
-        page_header_banner(
-            ui,
-            PixelIcon::Coop,
-            "联机",
-            "局域网 / P2P 打洞 / Tailscale 异地组网 · 双人与多人联机 · 版本/加密/Mod 四重握手",
-            |_| {},
-        );
+        let connected = self.coop_hub.room_ready()
+            || self.coop_peers.iter().any(|peer| peer.admitted);
+        self.render_view_first_time_guide(ui, "p2p", connected);
+        if !connected {
+            page_header_banner(
+                ui,
+                PixelIcon::Coop,
+                "联机",
+                "局域网 / P2P 打洞 / Tailscale 异地组网 · 双人与多人联机 · 版本/加密/Mod 四重握手",
+                |_| {},
+            );
+        }
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             let full_w = ui.available_width().max(480.0);
@@ -698,241 +1081,73 @@ impl JunimoApp {
                 return;
             }
 
-            // Active Session Panel
-            stardew_panel(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let role_txt = if self.p2p_role == Some(P2pRole::Host) { "房主模式" } else { "好友模式" };
-                    pixel_bold_label(ui, role_txt, 17.0, INK_PRIMARY);
-                    pixel_badge(ui, self.coop_transport.label(), HONEY_SOFT, WOOD_DARK);
-                    pixel_badge(ui, &self.coop_session_mode.label(), CREAM_CARD, INK_PRIMARY);
-                    if !self.p2p_nat_label.is_empty() {
-                        pixel_badge(
-                            ui,
-                            &self.p2p_nat_label,
-                            if self.p2p_nat_hard { BERRY_SOFT } else { JUNIMO_SOFT },
-                            if self.p2p_nat_hard { BERRY_WARN } else { JUNIMO_GREEN },
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if connected {
+                self.render_connected_room_summary(ui);
+                if self.p2p_role.is_none() { return; }
+            } else {
+                stardew_panel(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let role = if self.p2p_role == Some(P2pRole::Host) { "房主模式" } else { "好友模式" };
+                        pixel_bold_label(ui, role, 17.0, INK_PRIMARY);
                         if pixel_chip_button(ui, "断开并返回", PixelBtnStyle::Red).clicked() {
                             self.clear_coop_room();
                             self.p2p_peer_input.clear();
                         }
                     });
-                });
+                    if self.p2p_role.is_none() { return; }
 
-                ui.add_space(10.0);
-
-                if !self.p2p_my_code.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.label(i18n::localize_str("1. 我的联机码:").as_ref());
-                        let mut code_ro: &str = &self.p2p_my_code;
-                        ui.add_sized(Vec2::new(280.0, 28.0), egui::TextEdit::singleline(&mut code_ro));
-                        if pixel_button(ui, "复制联机码", PixelBtnStyle::Gold).clicked() {
-                            ui.ctx().copy_text(self.p2p_my_code.clone());
-                            self.set_status("已复制 JunimoBox 联机码", false);
-                        }
-                    });
-                    ui.add_space(8.0);
-                    let need_peer_input = self.p2p_role == Some(P2pRole::Guest)
-                        || self.coop_transport == CoopTransportMode::StunP2p;
-                    if need_peer_input {
-                        ui.horizontal(|ui| {
-                            let lbl = if self.p2p_role == Some(P2pRole::Host) {
-                                "2. 添加好友码:"
-                            } else {
-                                "2. 填入房主码:"
-                            };
-                            ui.label(lbl);
-                            ui.add_sized(
-                                Vec2::new(280.0, 28.0),
-                                egui::TextEdit::singleline(&mut self.p2p_peer_input)
-                                    .hint_text(i18n::localize_str("粘贴 JBOX 联机码或 IP:端口…").as_ref()),
-                            );
-                            let btn_lbl = if self.p2p_role == Some(P2pRole::Host) {
-                                "添加并握手"
-                            } else {
-                                "连接并握手"
-                            };
-                            if pixel_button(ui, btn_lbl, PixelBtnStyle::Green).clicked() {
-                                if let Some(addr) = decode_peer_code(&self.p2p_peer_input) {
-                                    if let Some(h) = &self.p2p_handle {
-                                        h.add_peer(addr);
-                                    }
-                                    self.p2p_peer_input.clear();
-                                } else {
-                                    self.set_status("联机码或 IP:端口 格式无效", true);
-                                }
-                            }
-                        });
-                    }
-                }
-
-                // LAN Guest room discovery inside active session
-                if self.p2p_role == Some(P2pRole::Guest) && self.coop_transport == CoopTransportMode::Lan {
-                    let rooms = self.coop_lan_scanner.active_rooms();
-                    if !rooms.is_empty() {
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(i18n::localize_str("发现局域网房间：").as_ref()).size(12.5).color(INK_MUTED));
-                            for rm in rooms {
-                                if pixel_chip_button(
-                                    ui,
-                                    &format!("{} ({}/{})", rm.room_name, rm.player_count, rm.max_players),
-                                    PixelBtnStyle::Green,
-                                )
-                                .clicked()
-                                {
-                                    if let Some(h) = &self.p2p_handle {
-                                        h.add_peer(rm.host_addr);
-                                    }
-                                }
-                            }
-                        });
-                    }
-                }
-
-                ui.add_space(10.0);
-                stardew_card(
-                    ui,
-                    if self.p2p_connected_hint.is_some() { JUNIMO_SOFT } else { WARM_SURFACE },
-                    WOOD_BORDER,
-                    |ui| {
-                        pixel_bold_label(ui, &self.p2p_status, 14.0, INK_PRIMARY);
-                        if let Some(hint) = &self.p2p_connected_hint {
-                            ui.label(hint);
-                        }
-                    },
-                );
-            });
-
-            if self.coop_hub.room_ready() {
-                ui.add_space(gap);
-                self.render_coop_tools_inline(ui, true);
-            } else if self.p2p_role.is_some() {
-                ui.add_space(gap);
-                stardew_panel(ui, |ui| {
-                    ui.label(i18n::localize_str("队友通过加密握手后，房间协作会在这里自动显示。").as_ref());
-                });
-            }
-
-            // Handshake & Multi-Peer Roster Panel (Version / Crypto / Mods / Admission)
-            if !self.coop_peers.is_empty() {
-                ui.add_space(gap);
-                let peers_snapshot = self.coop_peers.clone();
-                let is_host = self.p2p_role == Some(P2pRole::Host);
-                stardew_panel(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        pixel_bold_label(
-                            ui,
-                            &format!("联机握手与成员确认（{} 位）", peers_snapshot.len()),
-                            16.0,
-                            INK_PRIMARY,
-                        );
-                    });
-                    ui.add_space(8.0);
-                    for peer in peers_snapshot {
-                        let card_bg = if peer.admitted {
-                            JUNIMO_SOFT
-                        } else if peer.version_check.status == CheckStatus::Fail
-                            || peer.crypto_check.status == CheckStatus::Fail
-                        {
-                            BERRY_SOFT
-                        } else {
-                            CREAM_CARD
-                        };
-                        stardew_card(ui, card_bg, WOOD_BORDER, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                pixel_bold_label(
-                                    ui,
-                                    &format!("{} ({})", peer.display_name, peer.platform),
-                                    14.5,
-                                    INK_PRIMARY,
-                                );
-                                pixel_badge(
-                                    ui,
-                                    &format!("{} · {} ms", peer.peer_addr, peer.rtt_ms),
-                                    CREAM_CARD,
-                                    INK_MUTED,
-                                );
-                                if peer.admitted {
-                                    pixel_badge(ui, "✓ 已放行联机", JUNIMO_GREEN, Color32::WHITE);
-                                } else {
-                                    pixel_badge(ui, "等待握手/准入", HONEY_SOFT, WOOD_DARK);
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if is_host {
-                                        if pixel_chip_button(ui, "踢出", PixelBtnStyle::Red).clicked() {
-                                            if let Some(h) = &self.p2p_handle {
-                                                h.kick_peer(peer.peer_addr, "房主移出了该成员");
-                                            }
-                                        }
-                                        if !peer.admitted
-                                            && peer.version_check.status != CheckStatus::Fail
-                                            && peer.crypto_check.status == CheckStatus::Pass
-                                            && pixel_chip_button(ui, "放行加入", PixelBtnStyle::Green).clicked() {
-                                                if let Some(h) = &self.p2p_handle {
-                                                    h.approve_peer(peer.peer_addr);
-                                                }
-                                            }
-                                    }
-                                    if peer.remote_mods.is_some() {
-                                        let selected = self.coop_selected_peer == Some(peer.peer_addr);
-                                        if pixel_chip_button(
-                                            ui,
-                                            if selected { "正在查看 Mod" } else { "查看 Mod 差异" },
-                                            if selected { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
-                                        )
-                                        .clicked()
-                                        {
-                                            self.coop_selected_peer = Some(peer.peer_addr);
-                                            self.peer_mods = peer.remote_mods.clone();
-                                        }
+                    let failed = self.p2p_status.contains("失败")
+                        || self.p2p_status.contains("超时")
+                        || self.p2p_status.starts_with('✕');
+                    let progress = if failed {
+                        "连接失败，可以重试。"
+                    } else if self.p2p_role == Some(P2pRole::Host) && self.p2p_my_code.is_empty() {
+                        "正在准备房间码…"
+                    } else if self.p2p_role == Some(P2pRole::Host) {
+                        "把房间码发给好友。"
+                    } else if !self.coop_peers.is_empty() {
+                        "正在连接房间…"
+                    } else {
+                        "输入房主联机码。"
+                    };
+                    ui.label(i18n::localize_str(progress).as_ref());
+                    self.render_coop_connection_fields(ui);
+                    if !self.p2p_nat_label.is_empty() || !self.p2p_status.is_empty() {
+                        egui::CollapsingHeader::new(i18n::localize_str("连接详情").as_ref())
+                            .id_salt("coop_setup_technical_details")
+                            .show_unindented(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    pixel_badge(ui, self.coop_transport.label(), HONEY_SOFT, WOOD_DARK);
+                                    pixel_badge(ui, &self.coop_session_mode.label(), CREAM_CARD, INK_PRIMARY);
+                                    if !self.p2p_nat_label.is_empty() {
+                                        pixel_badge(ui, &self.p2p_nat_label,
+                                            if self.p2p_nat_hard { BERRY_SOFT } else { JUNIMO_SOFT },
+                                            if self.p2p_nat_hard { BERRY_WARN } else { JUNIMO_LO });
                                     }
                                 });
-                            });
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                for (prefix, item) in [
-                                    ("① 版本", &peer.version_check),
-                                    ("② 加密", &peer.crypto_check),
-                                    ("③ Mod", &peer.mods_check),
-                                ] {
-                                    let (bg, fg, icon) = match item.status {
-                                        CheckStatus::Pass => (JUNIMO_SOFT, JUNIMO_GREEN, "✓"),
-                                        CheckStatus::Warn => (HONEY_SOFT, WOOD_DARK, "⚠"),
-                                        CheckStatus::Fail => (BERRY_SOFT, BERRY_WARN, "✕"),
-                                        CheckStatus::Pending => (PARCHMENT_DIM, INK_MUTED, "…"),
-                                    };
-                                    pixel_badge(ui, &format!("{prefix} {icon} {}", item.summary), bg, fg);
+                                if !self.p2p_status.is_empty() {
+                                    ui.label(&self.p2p_status);
                                 }
                             });
-                            if let Some(ref rej) = peer.rejected_reason {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(format!("拒绝原因：{rej}")).size(12.0).color(BERRY_WARN));
-                            }
-                        });
-                        ui.add_space(6.0);
                     }
                 });
             }
-
             // Host Mutual-Consent Banner for Incoming Encrypted Mod Transfer Request
             if let Some((req_peer, req_ids)) = self.p2p_incoming_sync_req.clone() {
                 ui.add_space(10.0);
                 stardew_card(ui, HONEY_SOFT, JUNIMO_GREEN, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        pixel_badge(ui, "加密直连同步请求", JUNIMO_GREEN, Color32::WHITE);
+                        pixel_badge(ui, "模组请求", JUNIMO_GREEN, Color32::WHITE);
                         pixel_bold_label(
                             ui,
-                            &format!("成员 {req_peer} 请求通过加密通道获取 {} 个缺失 Mod，是否同意发送？", req_ids.len()),
+                            &format!("{} · {} ({})", req_peer, i18n::localize_str("缺少的模组"), req_ids.len()),
                             14.0,
                             INK_PRIMARY,
                         );
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if pixel_button(ui, "同意并加密发送", PixelBtnStyle::Green).clicked() {
+                        if pixel_button(ui, "同意发送", PixelBtnStyle::Green).clicked() {
                             let mut to_send = Vec::new();
                             for uid in &req_ids {
                                 if let Some(m) = self.mods.iter().find(|m| {
@@ -959,182 +1174,27 @@ impl JunimoApp {
 
             if let Some((_peer, ref mname, ratio, sending)) = self.p2p_transfer_progress.clone() {
                 ui.add_space(8.0);
-                let dir_txt = if sending { "加密直连发送中" } else { "加密直连接收中" };
+                let dir_txt = if sending { i18n::localize_str("正在发送模组") } else { i18n::localize_str("正在接收模组") };
                 pixel_progress_bar(ui, ratio, &format!("{dir_txt}：{mname} ({:.0}%)", ratio * 100.0), JUNIMO_GREEN);
             }
 
-            // Clean-room JunimoBox-to-JunimoBox Mod Consistency & Content-Hash Checker
-            if let Some(remote_mods) = self.peer_mods.clone() {
-                ui.add_space(12.0);
-                if self.local_peer_mods_cache.is_none() {
-                    self.local_peer_mods_cache = Some(self.build_local_peer_mods());
-                }
-                let local_mods = self.local_peer_mods_cache.clone().unwrap_or_default();
-                let diff = compute_mod_diff(&local_mods, &remote_mods);
-                let target_peer = self
-                    .coop_selected_peer
-                    .or_else(|| self.coop_peers.first().map(|p| p.peer_addr));
-
-                stardew_panel(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        draw_pixel_icon(ui, PixelIcon::Chest, 2.2);
-                        pixel_bold_label(ui, "双方 Mod 内容与一致性校验", 16.0, INK_PRIMARY);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if diff.is_identical() {
-                                pixel_badge(ui, &format!("✓ 完全一致 ({} 个)", local_mods.len()), JUNIMO_SOFT, JUNIMO_LO);
-                            } else {
-                                if pixel_chip_button(ui, "一键对齐本地开关", PixelBtnStyle::Gold).clicked() {
-                                    self.align_local_profile_to_remote(&remote_mods);
-                                }
-                                if !diff.missing_locally.is_empty() {
-                                    if let Some(tp) = target_peer {
-                                        if pixel_chip_button(
-                                            ui,
-                                            &format!("加密直连拉取缺失 ({})", diff.missing_locally.len()),
-                                            PixelBtnStyle::Green,
-                                        )
-                                        .clicked()
-                                        {
-                                            let req_ids: Vec<String> = diff
-                                                .missing_locally
-                                                .iter()
-                                                .map(|m| m.unique_id.clone())
-                                                .collect();
-                                            if let Some(h) = &self.p2p_handle {
-                                                h.request_mod_sync(tp, req_ids);
-                                            }
-                                        }
-                                    }
-                                }
-                                pixel_badge(
-                                    ui,
-                                    &format!(
-                                        "缺 {} · 多 {} · 版本差 {} · 内容差 {}",
-                                        diff.missing_locally.len(),
-                                        diff.extra_locally.len(),
-                                        diff.version_mismatch.len(),
-                                        diff.content_mismatch.len()
-                                    ),
-                                    BERRY_SOFT,
-                                    BERRY_WARN,
-                                );
-                            }
-                        });
-                    });
-
-                    ui.add_space(8.0);
-                    if diff.is_identical() {
-                        ui.label(
-                            RichText::new(i18n::localize_str("双方已启用的 Mod 清单、版本与内容哈希完全一致，可以直接进游戏联机。").as_ref())
-                                .size(13.0)
-                                .color(JUNIMO_GREEN),
-                        );
-                    } else {
-                        if !diff.missing_locally.is_empty() {
-                            ui.horizontal(|ui| {
-                                pixel_bold_label(
-                                    ui,
-                                    &format!("我缺少的 Mod（{} 个）", diff.missing_locally.len()),
-                                    14.0,
-                                    BERRY_WARN,
-                                );
-                                if pixel_chip_button(ui, "一键补齐缺失 Mod", PixelBtnStyle::Green).clicked() {
-                                    let mut queued = 0usize;
-                                    for m in &diff.missing_locally {
-                                        let nid = m
-                                            .nexus_id
-                                            .or_else(|| lookup_known_prereq_nexus_id(&m.name))
-                                            .or_else(|| lookup_known_prereq_nexus_id(&m.unique_id));
-                                        if let Some(id) = nid {
-                                            self.batch_update_queue.push_back((m.name.clone(), id));
-                                            queued += 1;
-                                        }
-                                    }
-                                    if queued > 0 {
-                                        self.pump_batch_update_queue();
-                                        self.set_status(format!("已加入 {queued} 个缺失 Mod 到下载队列"), false);
-                                    } else {
-                                        self.set_status("缺失 Mod 未包含 Nexus ID，可使用上方加密直连拉取", true);
-                                    }
-                                }
-                            });
-                            ui.add_space(4.0);
-                            for m in &diff.missing_locally {
-                                ui.label(format!("• {} (v{} · {})", m.name, m.version, m.unique_id));
-                            }
-                            ui.add_space(8.0);
-                        }
-
-                        if !diff.extra_locally.is_empty() {
-                            let mut disable_extras = false;
-                            ui.horizontal(|ui| {
-                                pixel_bold_label(
-                                    ui,
-                                    &format!("我多出的 Mod（{} 个）", diff.extra_locally.len()),
-                                    14.0,
-                                    WOOD_DARK,
-                                );
-                                if pixel_chip_button(ui, "临时关闭多余项", PixelBtnStyle::Gold).clicked() {
-                                    disable_extras = true;
-                                }
-                            });
-                            ui.add_space(4.0);
-                            for m in &diff.extra_locally {
-                                ui.label(format!("• {} (v{})", m.name, m.version));
-                            }
-                            if disable_extras {
-                                let extra_ids: HashSet<String> = diff
-                                    .extra_locally
-                                    .iter()
-                                    .map(|m| m.unique_id.to_lowercase())
-                                    .collect();
-                                let to_disable: Vec<String> = self
-                                    .mods
-                                    .iter()
-                                    .filter(|m| {
-                                        m.unique_ids.iter().any(|u| extra_ids.contains(&u.to_lowercase()))
-                                            || extra_ids.contains(&m.dir_name.to_lowercase())
-                                    })
-                                    .map(|m| m.dir_name.clone())
-                                    .collect();
-                                for d in to_disable {
-                                    self.profiles.set_enabled_in_active(&d, false);
-                                }
-                                self.reload_mods();
-                                self.set_status("已临时关闭对方未安装的多余 Mod", false);
-                            }
-                            ui.add_space(8.0);
-                        }
-
-                        if !diff.version_mismatch.is_empty() {
-                            pixel_bold_label(
-                                ui,
-                                &format!("版本不一致（{} 个）", diff.version_mismatch.len()),
-                                14.0,
-                                WOOD_DARK,
-                            );
-                            for (rm, local_ver) in &diff.version_mismatch {
-                                ui.label(format!("• {}：本地 v{} ⇄ 对方 v{}", rm.name, local_ver, rm.version));
-                            }
-                            ui.add_space(6.0);
-                        }
-
-                        if !diff.content_mismatch.is_empty() {
-                            pixel_bold_label(
-                                ui,
-                                &format!("文件内容哈希不一致（{} 个）", diff.content_mismatch.len()),
-                                14.0,
-                                BERRY_WARN,
-                            );
-                            for (rm, local_hash) in &diff.content_mismatch {
-                                ui.label(format!(
-                                    "• {} (v{})：本地 #{} ⇄ 对方 #{}",
-                                    rm.name, rm.version, local_hash, rm.content_hash
-                                ));
-                            }
-                        }
-                    }
-                });
+            if self.coop_hub.room_ready() {
+                ui.add_space(gap);
+                self.render_coop_tools_inline(ui, true);
+            }
+            let has_collaboration = self.coop_hub.room_ready();
+            if (!has_collaboration || self.coop_hub_panel.is_members_tab())
+                && (!self.coop_peers.is_empty() || self.peer_mods.is_some())
+            {
+                ui.add_space(gap);
+                self.render_coop_member_cards(ui, has_collaboration);
+            }
+            if self.coop_hub.room_ready() && self.coop_hub_panel.is_members_tab() {
+                ui.add_space(gap);
+                let actions = coop_hub_panel::render_room_member_audit(
+                    ui, &self.coop_hub, self.local_coop_integrity.as_ref(), &self.coop_local_peer_id,
+                );
+                self.dispatch_coop_hub_actions(actions);
             }
         });
     }
@@ -1168,7 +1228,7 @@ mod inline_room_tests {
                 egui::CentralPanel::default().show(ctx, |ui| app.render_p2p_view(ui));
             }).shapes.into_iter().map(|shape| shape.shape).collect()
         };
-        let label = i18n::localize_str("房间协作");
+        let label = i18n::localize_str("共享进度");
         assert!(!has_text(&render(&mut app), label.as_ref()));
 
         let pass = HandshakeCheckItem { status: CheckStatus::Pass, summary: String::new() };
@@ -1188,4 +1248,127 @@ mod inline_room_tests {
         app.clear_coop_room();
         assert!(!has_text(&render(&mut app), label.as_ref()));
     }
+
+    #[test]
+    fn connected_guest_has_one_room_header_and_three_clear_sections() {
+        use crate::p2p::{HandshakeCheckItem, PeerHandshakeSnapshot};
+
+        fn text_rects(shapes: &[egui::epaint::ClippedShape], label: &str) -> Vec<egui::Rect> {
+            fn collect(shape: &egui::Shape, label: &str, out: &mut Vec<egui::Rect>) {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        out.push(text.galley.rect.translate(text.pos.to_vec2()));
+                    }
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes { collect(shape, label, out); }
+                    }
+                    _ => {}
+                }
+            }
+            let mut result = Vec::new();
+            for clipped in shapes { collect(&clipped.shape, label, &mut result); }
+            result
+        }
+
+        for locale in [AppLang::ZhHans, AppLang::En] {
+            for width in [520.0, 920.0] {
+                let ctx = egui::Context::default();
+                let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+                i18n::set_active_lang(locale);
+                app.p2p_role = Some(P2pRole::Guest);
+                app.p2p_my_code = "JBOX test room".into();
+                app.p2p_status = "Technical handshake state".into();
+                app.p2p_nat_label = "Technical NAT address".into();
+                let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 950.0));
+                let frame = |app: &mut JunimoApp, events| ctx.run(egui::RawInput {
+                    screen_rect: Some(viewport), events, ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.render_p2p_view(ui));
+                });
+                let present = |scene: &egui::FullOutput, key: &str| !text_rects(&scene.shapes, i18n::localize_str(key).as_ref()).is_empty();
+                let before = frame(&mut app, Vec::new());
+                assert!(present(&before, "好友模式") && present(&before, "房主联机码"), "{locale:?} {width}");
+                assert!(!present(&before, "复制联机码") && !present(&before, "房间码")
+                    && !present(&before, "队友通过加密握手后，房间协作会在这里自动显示。")
+                    && !present(&before, "已加入房间"));
+                assert!(present(&before, "连接详情") && !present(&before, "Technical NAT address")
+                    && !present(&before, "Technical handshake state"));
+
+                let pass = HandshakeCheckItem { status: CheckStatus::Pass, summary: "Test trust info".into() };
+                let host = PeerHandshakeSnapshot {
+                    peer_addr: ([127, 0, 0, 1], 44111).into(),
+                    display_name: "Fixture host".into(),
+                    platform: "Linux".into(), app_version: "4.3".into(), smapi_version: "4.3".into(),
+                    rtt_ms: 2, version_check: pass.clone(), crypto_check: pass.clone(), mods_check: pass,
+                    safety_fingerprint: "fixture-fingerprint".into(),
+                    encrypted: true, admitted: true, rejected_reason: None, remote_mods: Some(Vec::new()),
+                };
+                assert!(app.coop_hub.admit_room_peer(P2pRole::Guest, &host));
+                app.coop_selected_peer = Some(host.peer_addr);
+                app.coop_peers.push(host);
+                app.p2p_connected_hint = Some("Fixture game join address".into());
+                app.peer_mods = Some(vec![PeerModSummary {
+                    unique_id: "fixture.missing".into(), name: "Fixture Mod".into(),
+                    version: "1.0".into(), nexus_id: None, content_hash: "fixture".into(),
+                }]);
+
+                let connected = frame(&mut app, Vec::new());
+                assert!(present(&connected, "已加入房间"));
+                assert!(!present(&connected, "好友模式") && !present(&connected, "复制联机码"));
+                assert!(!present(&connected, "房间协作")
+                    && !present(&connected, "今日分工 / 献祭分配板")
+                    && !present(&connected, "连接详情")
+                    && !present(&connected, "进阶审计"));
+                let mut nav = Vec::new();
+                for title in ["分工", "共享进度", "成员"] {
+                    let rects = text_rects(&connected.shapes, i18n::localize_str(title).as_ref());
+                    assert_eq!(rects.len(), 1, "{locale:?} {width}: {title}");
+                    let rect = rects[0];
+                    assert!(viewport.contains_rect(rect));
+                    assert!(nav.iter().all(|other| !rect.intersects(*other)));
+                    nav.push(rect);
+                }
+                let pos = nav[2].center();
+                let click = |pressed| egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                };
+                let members = frame(&mut app, vec![egui::Event::PointerMoved(pos), click(true), click(false)]);
+                assert!(app.coop_hub_panel.is_members_tab(), "{locale:?} {width}");
+                assert!(present(&members, "连接详情") && present(&members, "进阶审计")
+                    && present(&members, "Mod 差异") && present(&members, "正在查看 Mod")
+                    && !present(&members, "查看 Mod 差异"));
+                let left = text_rects(&members.shapes, i18n::localize_str("成员确认").as_ref())[0];
+                let right = text_rects(&members.shapes, i18n::localize_str("模组一致性").as_ref())[0];
+                if width > 700.0 {
+                    assert!(right.left() > left.right() && (right.top() - left.top()).abs() < 4.0);
+                } else {
+                    assert!(right.top() > left.bottom() && (right.left() - left.left()).abs() < 4.0);
+                }
+                assert!(!present(&members, "房主联机码"));
+                app.clear_coop_room();
+                app.p2p_role = Some(P2pRole::Host);
+                app.coop_transport = CoopTransportMode::StunP2p;
+                app.p2p_my_code = "Synthetic host room code".into();
+                let setup = frame(&mut app, Vec::new());
+                assert!(present(&setup, "房间码") && present(&setup, "复制联机码")
+                    && !present(&setup, "房主联机码") && !present(&setup, "添加好友码:"));
+                assert!(!present(&members, "自动检测房间内每位玩家是否安装了 CJB 作弊菜单、物品生成器、TimeSpeed、无限体力、骷髅洞穴电梯等作弊/辅助 Mod，以及是否触发过 JunimoBOX 内置上帝模式。"));
+            }
+        }
+    }
+
+
+    #[test]
+    fn mod_repairs_do_not_treat_installed_disabled_or_mismatched_mods_as_missing() {
+        assert_eq!(classify_coop_local_mod("1.0", []), CoopLocalMod::Missing);
+        assert_eq!(classify_coop_local_mod("1.0", [("local-folder", "1.0", false)]),
+            CoopLocalMod::Disabled("local-folder"));
+        assert_eq!(classify_coop_local_mod("1.0", [("older-folder", "0.9", false)]),
+            CoopLocalMod::VersionMismatch("0.9"));
+        assert_eq!(classify_coop_local_mod("1.0", [("active-folder", "1.0", true)]),
+            CoopLocalMod::NeedsManualReview);
+        assert_eq!(classify_coop_local_mod("1.0", [("one", "1.0", false), ("two", "1.0", false)]),
+            CoopLocalMod::NeedsManualReview);
+    }
+
 }

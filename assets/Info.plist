@@ -24,6 +24,8 @@
 	<string>4.2.0</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>11.0</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>JunimoBOX uses your local network to find and connect to Stardew Valley co-op rooms.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
