@@ -1296,6 +1296,15 @@ const ADMISSION_RETRY_DELAYS: [Duration; 8] = [
     Duration::from_millis(1500), Duration::from_secs(3), Duration::from_secs(6),
 ];
 
+const SHOPPING_RETRY_DELAY: Duration = Duration::from_millis(80);
+const SHOPPING_RETRY_CAP: usize = 8;
+
+struct ShoppingRetry {
+    peer: SocketAddr,
+    queued: Instant,
+    packet: Vec<u8>,
+}
+
 struct AdmissionRetry {
     peer: SocketAddr,
     payload: Vec<u8>,
@@ -1324,6 +1333,7 @@ struct PeerSession {
     admitted: bool,
     rejected_reason: Option<String>,
     admission_retry: Option<AdmissionRetry>,
+    shopping_retries: VecDeque<ShoppingRetry>,
     friend_pair_reported: bool,
 
     // Reliable chunked Mod manifest exchange
@@ -1398,6 +1408,7 @@ impl PeerSession {
             admitted: false,
             rejected_reason: None,
             admission_retry: None,
+            shopping_retries: VecDeque::new(),
             friend_pair_reported: false,
             mods_sent_chunks: mods_chunks,
             mods_acked: false,
@@ -1480,7 +1491,45 @@ impl PeerSession {
         // Retry permission belongs to the exact cipher instance that was
         // present when the host admitted this peer, not to an address.
         self.admission_retry = None;
+        self.shopping_retries.clear();
         self.cipher = Some(cipher);
+    }
+
+    fn seal_hub_update(&mut self, payload: &[u8], now: Instant) -> Option<Vec<u8>> {
+        if !self.can_share_room() || payload.len() > MAX_HUB_FRAME_PAYLOAD {
+            return None;
+        }
+        let mut framed = Vec::with_capacity(HUB_FRAME_MAGIC.len() + payload.len());
+        framed.extend_from_slice(HUB_FRAME_MAGIC);
+        framed.extend_from_slice(payload);
+        let packet = self.seal_or_plain(PKT_DATA, &framed);
+        // A shopping edit is a one-shot delta, not a periodic snapshot.
+        // Keep the original ciphertext: resealing would defeat replay dedup.
+        if packet.len() <= 1200 && matches!(crate::coop_hub::CoopHubMessage::decode(payload),
+            Ok(crate::coop_hub::CoopHubMessage::ShoppingCheckSync { .. }))
+        {
+            if self.shopping_retries.len() >= SHOPPING_RETRY_CAP {
+                self.shopping_retries.pop_front();
+            }
+            self.shopping_retries.push_back(ShoppingRetry {
+                peer: self.addr, queued: now, packet: packet.clone(),
+            });
+        }
+        Some(packet)
+    }
+
+    fn next_shopping_retry(&mut self, now: Instant) -> Option<Vec<u8>> {
+        let next = self.shopping_retries.front()?;
+        if !self.can_share_room() || self.rejected_reason.is_some() || next.peer != self.addr
+            || !matches!(self.version_check.status, CheckStatus::Pass | CheckStatus::Warn)
+        {
+            self.shopping_retries.clear();
+            return None;
+        }
+        let age = now.saturating_duration_since(next.queued);
+        if age < SHOPPING_RETRY_DELAY { return None; }
+        let retry = self.shopping_retries.pop_front()?;
+        (age < Duration::from_millis(500)).then_some(retry.packet)
     }
 
     fn handshake_ack_packet(&self, local: &HandshakeHello) -> Option<Vec<u8>> {
@@ -2542,14 +2591,10 @@ fn run_coop_worker(
                     }
                 }
                 P2pCommand::SendHubPayload { peer, payload } => {
-                    if payload.len() <= MAX_HUB_FRAME_PAYLOAD {
-                        if let Some(p) = peers.get_mut(&peer).filter(|p| p.can_share_room()) {
-                            let mut framed = Vec::with_capacity(HUB_FRAME_MAGIC.len() + payload.len());
-                            framed.extend_from_slice(HUB_FRAME_MAGIC);
-                            framed.extend_from_slice(&payload);
-                            let pkt = p.seal_or_plain(PKT_DATA, &framed);
-                            let _ = sock.send_to(&pkt, peer);
-                        }
+                    if let Some(pkt) = peers.get_mut(&peer)
+                        .and_then(|p| p.seal_hub_update(&payload, Instant::now()))
+                    {
+                        let _ = sock.send_to(&pkt, peer);
                     }
                 }
             }
@@ -2560,6 +2605,12 @@ fn run_coop_worker(
         for (&addr, p) in peers.iter_mut() {
             if is_host {
                 if let Some(packet) = p.next_admission_retry(Instant::now()) {
+                    let _ = sock.send_to(&packet, addr);
+                }
+            }
+            // At most one queued datagram per peer per worker tick.
+            if !stop.load(Ordering::Relaxed) && p.addr == addr {
+                if let Some(packet) = p.next_shopping_retry(Instant::now()) {
                     let _ = sock.send_to(&packet, addr);
                 }
             }
@@ -3626,26 +3677,65 @@ mod room_payload_tests {
         assert_eq!(guest.receive_guest_admission(&resend[4..]), Some(true));
     }
 
+    fn encrypted_peers() -> (PeerSession, PeerSession) {
+        let host_key = CoopKeypair::generate().unwrap();
+        let guest_key = CoopKeypair::generate().unwrap();
+        let mut host = PeerSession::new("127.0.0.1:3001".parse().unwrap(), true, Vec::new());
+        let mut guest = PeerSession::new("127.0.0.1:3000".parse().unwrap(), false, Vec::new());
+        host.set_handshake_cipher(CoopSessionCipher::derive(&host_key, &guest_key.public, true).unwrap());
+        guest.set_handshake_cipher(CoopSessionCipher::derive(&guest_key, &host_key.public, false).unwrap());
+        for p in [&mut host, &mut guest] {
+            p.crypto_confirmed = true;
+            p.encrypt_active = true;
+            p.crypto_check.status = CheckStatus::Pass;
+            p.version_check.status = CheckStatus::Pass;
+        }
+        (host, guest)
+    }
+
+    #[test]
+    fn shopping_retry_is_one_identical_session_bound_frame_only() {
+        use crate::coop_hub::CoopHubMessage;
+        let now = Instant::now();
+        let due = now + SHOPPING_RETRY_DELAY;
+        let (mut host, mut guest) = encrypted_peers();
+        let edit = |key: &str| CoopHubMessage::ShoppingCheckSync {
+            item_key: key.into(), checked: true, by: "Guest".into(), updated_at_ms: 123,
+        }.encode().unwrap();
+        let payload = edit("Tulip");
+        assert!(guest.seal_hub_update(&payload, now).is_none());
+        guest.admitted = true;
+        host.admitted = true;
+        let original = guest.seal_hub_update(&payload, now).unwrap();
+        assert!(guest.next_shopping_retry(now).is_none());
+        let copy = guest.next_shopping_retry(due).unwrap();
+        assert_eq!(original, copy);
+        assert!(guest.next_shopping_retry(due).is_none());
+        assert!(host.open_or_plain(PKT_DATA, &original[4..]).is_some());
+        assert!(host.open_or_plain(PKT_DATA, &copy[4..]).is_none());
+
+        let launch = CoopHubMessage::RoomStartRequested { sequence: 1 }.encode().unwrap();
+        guest.seal_hub_update(&launch, now).unwrap();
+        guest.seal_hub_update(&edit(&"x".repeat(1400)), now).unwrap();
+        assert!(guest.shopping_retries.is_empty());
+        for _ in 0..20 { guest.seal_hub_update(&payload, now).unwrap(); }
+        assert_eq!(guest.shopping_retries.len(), SHOPPING_RETRY_CAP);
+        assert!(guest.next_shopping_retry(now + Duration::from_secs(1)).is_none());
+        guest.set_handshake_cipher(guest.cipher.clone().unwrap());
+        assert!(guest.shopping_retries.is_empty());
+        guest.seal_hub_update(&payload, now).unwrap();
+        guest.addr.set_port(3009);
+        assert!(guest.next_shopping_retry(due).is_none());
+        guest.seal_hub_update(&payload, now).unwrap();
+        guest.admitted = false;
+        assert!(guest.next_shopping_retry(due).is_none());
+        assert!(guest.shopping_retries.is_empty());
+    }
+
     #[test]
     fn admission_retries_are_fresh_bounded_and_never_reopen_terminal_guest_state() {
-        fn peers() -> (PeerSession, PeerSession) {
-            let host_key = CoopKeypair::generate().unwrap();
-            let guest_key = CoopKeypair::generate().unwrap();
-            let mut host = PeerSession::new("127.0.0.1:3001".parse().unwrap(), true, Vec::new());
-            let mut guest = PeerSession::new("127.0.0.1:3000".parse().unwrap(), false, Vec::new());
-            host.set_handshake_cipher(CoopSessionCipher::derive(&host_key, &guest_key.public, true).unwrap());
-            guest.set_handshake_cipher(CoopSessionCipher::derive(&guest_key, &host_key.public, false).unwrap());
-            for p in [&mut host, &mut guest] {
-                p.crypto_confirmed = true;
-                p.encrypt_active = true;
-                p.crypto_check.status = CheckStatus::Pass;
-                p.version_check.status = CheckStatus::Pass;
-            }
-            (host, guest)
-        }
-
         let now = Instant::now();
-        let (mut host, mut guest) = peers();
+        let (mut host, mut guest) = encrypted_peers();
         let dropped = host.admit_on_host(now, "test only").unwrap();
         assert_eq!(&dropped[..4], PKT_ADMIT);
         assert!(!guest.admitted);
@@ -3672,7 +3762,7 @@ mod room_payload_tests {
 
         // Lose every decision during a 2.5s outage. The first delayed
         // retry recovers exactly once; even a silent guest has a hard cap.
-        let (mut host, mut guest) = peers();
+        let (mut host, mut guest) = encrypted_peers();
         host.admit_on_host(now, "bounded test").unwrap();
         let mut due = now;
         for delay in ADMISSION_RETRY_DELAYS {
@@ -3687,22 +3777,22 @@ mod room_payload_tests {
         assert!(guest.admitted && host.admission_retry.is_none());
         assert!(host.next_admission_retry(due + Duration::from_secs(1)).is_none());
 
-        let (mut host, _) = peers();
+        let (mut host, _) = encrypted_peers();
         host.admit_on_host(now, "address change").unwrap();
         host.addr = "127.0.0.1:3002".parse().unwrap();
         assert!(host.next_admission_retry(now + ADMISSION_RETRY_INTERVAL).is_none());
         assert!(host.admission_retry.is_none());
 
-        let (mut host, _) = peers();
+        let (mut host, _) = encrypted_peers();
         host.admit_on_host(now, "trust ends after removal").unwrap();
         host.admitted = false;
         assert!(host.next_admission_retry(now + ADMISSION_RETRY_INTERVAL).is_none());
-        let (mut host, _) = peers();
+        let (mut host, _) = encrypted_peers();
         host.admit_on_host(now, "do not cross key changes").unwrap();
         host.set_handshake_cipher(host.cipher.clone().unwrap());
         assert!(host.next_admission_retry(now + ADMISSION_RETRY_INTERVAL).is_none());
 
-        let (mut plain, _) = peers();
+        let (mut plain, _) = encrypted_peers();
         plain.encrypt_active = false;
         assert!(plain.admit_on_host(now, "legacy decision remains one-shot").is_some());
         assert!(plain.next_admission_retry(now + ADMISSION_RETRY_INTERVAL).is_none());
@@ -3786,6 +3876,7 @@ mod room_payload_tests {
                 let mut buf = [0; 65_535];
                 let mut original_hello: Option<Vec<u8>> = None;
                 let mut dropped_departure = false;
+                let mut dropped_shopping = false;
                 while !stop_signal.load(Ordering::Relaxed) {
                     let Ok((n, src)) = relay.recv_from(&mut buf) else { continue; };
                     if src == host_addr {
@@ -3805,6 +3896,11 @@ mod room_payload_tests {
                         }
                         let _ = relay.send_to(&buf[..n], guest_addr);
                     } else if src == guest_addr {
+                        // The only guest DATA in this fixture is the shopping edit.
+                        if buf[..n].starts_with(PKT_DATA) && !dropped_shopping {
+                            dropped_shopping = true;
+                            continue;
+                        }
                         if buf[..n].starts_with(PKT_HELLO) {
                             original_hello = Some(buf[..n].to_vec());
                         } else if original_hello.is_none() && buf[..n].starts_with(PKT_HELLO_ACK) {
