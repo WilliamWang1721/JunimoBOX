@@ -1,0 +1,449 @@
+name: JunimoBOX 4.3.5 Nightly (verified Mac Companion)
+on:
+  push:
+    branches:
+      - 'release/nightly-manual/v4.3.5-nightly.20261213'
+env:
+  REQUIRE_COMPANION: "1"
+  JUNIMO_REQUIRE_BUNDLED_FFMPEG: "1"
+  JUNIMO_REQUIRE_FRESH_COMPANION: "1"
+  RELEASE_SOURCE: '3e1c1f6afed248e3ce44ca200a8ff3630b5d34d1'
+permissions:
+  contents: read
+concurrency:
+  group: junimobox-nightly-manual-435-once
+  cancel-in-progress: false
+jobs:
+  preflight-release:
+    if: github.event.created && !github.event.forced && !github.event.deleted && github.repository == 'WilliamWang1721/JunimoBOX'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      channel: ${{ steps.version.outputs.channel }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_SOURCE }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate reviewed source, prior run and release version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$RELEASE_SOURCE"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/49081832582" | jq -e --arg source "$RELEASE_SOURCE" '.head_sha == $source and .head_branch == "main" and .event == "push" and .status == "completed" and .conclusion == "success"' >/dev/null
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/junimo-releases.json"
+          policy="$(python3 scripts/check_release_versions.py --commit "$RELEASE_SOURCE" --tag "v4.3.5-nightly.20261213" --releases-json "$RUNNER_TEMP/junimo-releases.json" --allow-nightly)"
+          test "$(jq -er .channel <<< "$policy")" = nightly
+          printf 'tag=%s\nchannel=%s\n' "$(jq -er .tag <<< "$policy")" "$(jq -er .channel <<< "$policy")" >> "$GITHUB_OUTPUT"
+
+  retire-queued-linux-attempt:
+    needs: preflight-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Cancel only the superseded Nightly still waiting for its Linux runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run="repos/$GITHUB_REPOSITORY/actions/runs/49082389160"
+          gh api "$run" > "$RUNNER_TEMP/previous-release.json"
+          jq -e --arg source "$RELEASE_SOURCE" '
+            .head_sha == $source and .head_branch == "release/nightly/v4.3.5-nightly.20261213"
+          ' "$RUNNER_TEMP/previous-release.json" >/dev/null
+          if jq -e '.status == "completed" and .conclusion != "success"' "$RUNNER_TEMP/previous-release.json" >/dev/null; then
+            exit 0
+          fi
+          jq -e '.status == "queued"' "$RUNNER_TEMP/previous-release.json" >/dev/null
+          gh api "$run/jobs" | jq -e '
+            any(.jobs[]; .id == 150980175415 and .name == "build-companion" and .status == "queued")
+            and all(.jobs[]; .name == "preflight-release" or .name == "build-companion")
+          ' >/dev/null
+          gh api --method POST "$run/cancel"
+          for attempt in {1..24}; do
+            if gh api "$run" | jq -e '.status == "completed" and .conclusion == "cancelled"' >/dev/null; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::The superseded release run has not finished cancelling."
+          exit 1
+
+  build-companion:
+    needs: retire-queued-linux-attempt
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      artifact_name: ${{ steps.intake.outputs.artifact_name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_SOURCE }}
+          persist-credentials: false
+      - name: Verify the exact maintainer-built Mac Companion
+        id: intake
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact="$(mktemp -d "$RUNNER_TEMP/junimobox-companion.XXXXXX")"
+          gh api "repos/$GITHUB_REPOSITORY/git/blobs/12be9aa51df512a481f7d0673c316655dd1c0ce8" --jq .content | base64 --decode > "$artifact/JunimoBox.Companion.dll"
+          gh api "repos/$GITHUB_REPOSITORY/git/blobs/594ce7aede77ac9b265396df3af0ce5c4ffbdc22" --jq .content | base64 --decode > "$artifact/build.json"
+          printf '%s  %s\n' 'a42cf8a7d9a328bc66852fb7de2289653f5f3c18abe401cc163344276281e3c8' "$artifact/JunimoBox.Companion.dll" | sha256sum --check --strict
+          python3 scripts/release_companion.py verify "$artifact" "$RELEASE_SOURCE"
+          echo "artifact_dir=$artifact" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=companion-source-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.intake.outputs.artifact_name }}
+          path: |
+            ${{ steps.intake.outputs.artifact_dir }}/JunimoBox.Companion.dll
+            ${{ steps.intake.outputs.artifact_dir }}/build.json
+          if-no-files-found: error
+          retention-days: 14
+
+  build-macos:
+    needs: build-companion
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          ref: ${{ env.RELEASE_SOURCE }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-companion.outputs.artifact_name }}
+          path: ${{ runner.temp }}/fresh-companion
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: themes/minimal-shadcn/package-lock.json
+      - name: Build bundled Minimal Shadcn theme
+        working-directory: themes/minimal-shadcn
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache-dependency-path: tsnet_helper/go.sum
+      - name: Build-check experimental tsnet sidecar (not included in release)
+        working-directory: tsnet_helper
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go mod verify
+          go test -mod=readonly ./...
+      - name: Generate bundled changelog from git commits
+        run: python3 scripts/generate_changelog.py
+      - uses: ./.github/actions/build-live-photo-ffmpeg
+      - name: Build macOS Apple Silicon DMG
+        env:
+          JUNIMO_COMPANION_ARTIFACT_DIR: ${{ runner.temp }}/fresh-companion
+          JUNIMO_COMPANION_EXPECTED_COMMIT: ${{ env.RELEASE_SOURCE }}
+        run: |
+          chmod +x scripts/package_macos.sh
+          ./scripts/package_macos.sh
+          mounted="$(mktemp -d "$RUNNER_TEMP/junimobox-dmg.XXXXXX")"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mounted" dist/JunimoBOX-arm64.dmg
+          trap 'hdiutil detach "$mounted"' EXIT
+          cmp "$JUNIMO_COMPANION_ARTIFACT_DIR/JunimoBox.Companion.dll" \
+            "$mounted/JunimoBOX.app/Contents/Resources/Companion/JunimoBox.Companion.dll"
+          cmp companion_mod/manifest.json "$mounted/JunimoBOX.app/Contents/Resources/Companion/manifest.json"
+          python3 scripts/check_live_photo_ffmpeg.py "$mounted/JunimoBOX.app/Contents/Resources/FFmpeg"
+          python3 scripts/check_embedded_companion.py "$mounted/JunimoBOX.app/Contents/MacOS/junimobox" "$JUNIMO_COMPANION_ARTIFACT_DIR"
+      - name: Attest build provenance (macOS DMG)
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/*.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JunimoBOX-macOS-arm64-DMG
+          path: |
+            dist/*.dmg
+            dist/RELEASE_NOTES.md
+
+  build-windows:
+    needs: build-companion
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          ref: ${{ env.RELEASE_SOURCE }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-companion.outputs.artifact_name }}
+          path: ${{ runner.temp }}/fresh-companion
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: themes/minimal-shadcn/package-lock.json
+      - name: Build bundled Minimal Shadcn theme
+        working-directory: themes/minimal-shadcn
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Generate bundled changelog from git commits
+        shell: pwsh
+        run: python scripts/generate_changelog.py
+      - uses: ./.github/actions/build-live-photo-ffmpeg
+      - name: Build Windows x64 Max-Performance Release
+        env:
+          JUNIMO_COMPANION_ARTIFACT_DIR: ${{ runner.temp }}/fresh-companion
+          JUNIMO_COMPANION_EXPECTED_COMMIT: ${{ env.RELEASE_SOURCE }}
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/package_windows.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Windows packaging failed." }
+          $unpacked = Join-Path $env:RUNNER_TEMP "sealed-windows-package"
+          Expand-Archive -LiteralPath dist/JunimoBox-Windows-x64.zip -DestinationPath $unpacked
+          python scripts/check_live_photo_ffmpeg.py (Join-Path $unpacked "FFmpeg")
+          if ($LASTEXITCODE -ne 0) { throw "Missing or invalid FFmpeg in Windows ZIP" }
+          $built = Join-Path $env:JUNIMO_COMPANION_ARTIFACT_DIR "JunimoBox.Companion.dll"
+          $packaged = Join-Path $unpacked "Companion/JunimoBox.Companion.dll"
+          if ((Get-FileHash -LiteralPath $built).Hash -ne (Get-FileHash -LiteralPath $packaged).Hash) {
+            throw "Packaged Companion DLL does not match the source build."
+          }
+          if ((Get-FileHash -LiteralPath companion_mod/manifest.json).Hash -ne (Get-FileHash -LiteralPath (Join-Path $unpacked "Companion/manifest.json")).Hash) {
+            throw "Packaged Companion manifest does not match the source build."
+          }
+          python scripts/check_embedded_companion.py (Join-Path $unpacked "JunimoBox.exe") $env:JUNIMO_COMPANION_ARTIFACT_DIR
+          if ($LASTEXITCODE -ne 0) { throw "Packaged executable lacks the source-built Companion." }
+      - name: Attest build provenance (Windows zip)
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/JunimoBox-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JunimoBOX-Windows-x64
+          path: dist/JunimoBox-Windows-x64.zip
+
+  build-linux:
+    needs: build-companion
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          ref: ${{ env.RELEASE_SOURCE }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-companion.outputs.artifact_name }}
+          path: ${{ runner.temp }}/fresh-companion
+      - name: Install Linux GUI & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxdo-dev pkg-config libfuse2 \
+            desktop-file-utils appstream python3-yaml
+          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
+      - name: Validate Flatpak manifest, desktop entry & AppStream metainfo
+        run: |
+          desktop-file-validate packaging/flatpak/io.github.williamwang1721.JunimoBox.desktop
+          appstreamcli validate --no-net packaging/flatpak/io.github.williamwang1721.JunimoBox.metainfo.xml
+          python3 -c "import yaml; yaml.safe_load(open('packaging/flatpak/io.github.williamwang1721.JunimoBox.yml'))"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: themes/minimal-shadcn/package-lock.json
+      - name: Build bundled Minimal Shadcn theme
+        working-directory: themes/minimal-shadcn
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+          cache-dependency-path: tsnet_helper/go.sum
+      - name: Build-check experimental tsnet sidecar (not included in release)
+        working-directory: tsnet_helper
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go mod verify
+          go test -mod=readonly ./...
+      - name: Generate bundled changelog from git commits
+        run: python3 scripts/generate_changelog.py
+      - uses: ./.github/actions/build-live-photo-ffmpeg
+      - name: Build Linux x86_64 tar.gz & AppImage
+        env:
+          REQUIRE_APPIMAGE: "1"
+          JUNIMO_COMPANION_ARTIFACT_DIR: ${{ runner.temp }}/fresh-companion
+          JUNIMO_COMPANION_EXPECTED_COMMIT: ${{ env.RELEASE_SOURCE }}
+        run: |
+          chmod +x scripts/package_linux.sh
+          ./scripts/package_linux.sh
+          set -euo pipefail
+          built="$JUNIMO_COMPANION_ARTIFACT_DIR/JunimoBox.Companion.dll"
+          tar -xOzf dist/JunimoBOX-Linux-x86_64.tar.gz JunimoBOX-Linux-x86_64/Companion/JunimoBox.Companion.dll | cmp "$built" -
+          image="$PWD/dist/JunimoBOX-x86_64.AppImage"
+          scratch="$(mktemp -d "$RUNNER_TEMP/junimobox-appimage.XXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          tar -xOzf dist/JunimoBOX-Linux-x86_64.tar.gz JunimoBOX-Linux-x86_64/Companion/manifest.json | cmp companion_mod/manifest.json -
+          tar -xOzf dist/JunimoBOX-Linux-x86_64.tar.gz JunimoBOX-Linux-x86_64/JunimoBOX > "$scratch/tar-executable"
+          python3 scripts/check_embedded_companion.py "$scratch/tar-executable" "$JUNIMO_COMPANION_ARTIFACT_DIR"
+          tar -xzf dist/JunimoBOX-Linux-x86_64.tar.gz -C "$scratch"
+          python3 scripts/check_live_photo_ffmpeg.py "$scratch/JunimoBOX-Linux-x86_64/FFmpeg"
+          (cd "$scratch" && "$image" --appimage-extract >/dev/null)
+          python3 scripts/check_live_photo_ffmpeg.py "$scratch/squashfs-root/usr/bin/FFmpeg"
+          cmp "$built" "$scratch/squashfs-root/usr/bin/Companion/JunimoBox.Companion.dll"
+          cmp companion_mod/manifest.json "$scratch/squashfs-root/usr/bin/Companion/manifest.json"
+          python3 scripts/check_embedded_companion.py "$scratch/squashfs-root/usr/bin/JunimoBOX" "$JUNIMO_COMPANION_ARTIFACT_DIR"
+          ls -lh dist/*.tar.gz dist/*.AppImage
+      - name: Attest build provenance (Linux tar.gz & AppImage)
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JunimoBOX-Linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.AppImage
+
+  publish-release:
+    needs: [preflight-release, build-macos, build-windows, build-linux]
+    concurrency:
+      group: junimobox-release
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_SOURCE }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          pattern: JunimoBOX-*
+          merge-multiple: true
+      - name: Recheck version and release availability after builds
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight-release.outputs.tag }}
+          CHANNEL: ${{ needs.preflight-release.outputs.channel }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$RELEASE_SOURCE"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$RELEASE_SOURCE"
+          args=()
+          if [[ "$CHANNEL" == nightly ]]; then args+=(--allow-nightly); fi
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/junimo-releases.json"
+          policy="$(python3 scripts/check_release_versions.py --commit "$RELEASE_SOURCE" \
+            --tag "$TAG" --releases-json "$RUNNER_TEMP/junimo-releases.json" "${args[@]}")"
+          test "$(jq -er .channel <<< "$policy")" = "$CHANNEL"
+          IS_PRE=false
+          test "$CHANNEL" = nightly
+          IS_PRE=true
+          printf 'prerelease=%s\n' "$IS_PRE" >> "$GITHUB_OUTPUT"
+      - name: Verify every artifact against its build provenance attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(release-artifacts/*.dmg release-artifacts/*.zip release-artifacts/*.tar.gz release-artifacts/*.AppImage)
+          for asset in JunimoBOX-arm64.dmg JunimoBox-Windows-x64.zip JunimoBOX-Linux-x86_64.tar.gz JunimoBOX-x86_64.AppImage; do
+            test -s "release-artifacts/$asset" || { echo "::error::Missing $asset"; exit 1; }
+          done
+          for f in "${files[@]}"; do
+            echo "Verifying $f"
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY"
+          done
+      - name: Generate SHA256SUMS.txt, verification notes & Nexus description header
+        env:
+          TAG: ${{ needs.preflight-release.outputs.tag }}
+          CHANNEL: ${{ needs.preflight-release.outputs.channel }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          cd release-artifacts
+          files=(*.dmg *.zip *.tar.gz *.AppImage)
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          REPO="${GITHUB_REPOSITORY}"
+          VERIFY="gh attestation verify <file> --repo ${REPO}"
+          {
+            if [[ "$CHANNEL" == nightly ]]; then
+              printf '> **Nightly test build.** May be unstable. Back up your saves before use. Older Preview clients may also offer this prerelease.\n\n'
+            fi
+            cat RELEASE_NOTES.md
+            printf '\n\n---\n\n## Verify this download\n\n'
+            printf 'The desktop packages were built and attested by GitHub Actions. They embed the Companion DLL compiled separately by the maintainer on macOS from the same release commit, then checked by the workflow against the declared version and the pinned SHA-256.\n\n'
+            printf '```\n%s\n```\n\n' "$VERIFY"
+            printf 'SHA-256 (also attached as `SHA256SUMS.txt`):\n\n```\n'
+            cat SHA256SUMS.txt
+            printf '```\n\nVerify checksums locally with `sha256sum -c SHA256SUMS.txt` (Windows: `Get-FileHash <file> -Algorithm SHA256`).\n'
+          } > RELEASE_BODY.md
+          {
+            printf '[b]Verify your download / 校验下载[/b]\n'
+            printf 'These files are byte-identical to the GitHub Release %s. Built by GitHub Actions with signed build provenance - no local repackaging.\n' "$TAG"
+            printf '本页文件与 GitHub Release %s 字节级一致，由 GitHub Actions 构建并附带 GitHub 签发的构建溯源证明，没有本地二次打包。\n\n' "$TAG"
+            printf '[b]SHA256SUMS.txt[/b]\n[code]\n'
+            cat SHA256SUMS.txt
+            printf '[/code]\n[b]Verify / 验证[/b]\n[code]\n%s\n[/code]\n' "$VERIFY"
+            printf 'Release: https://github.com/%s/releases/tag/%s\n' "$REPO" "$TAG"
+          } > NEXUS_DESCRIPTION.txt
+      - name: Publish tri-platform Nightly prerelease
+        if: needs.preflight-release.outputs.channel == 'nightly'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight-release.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$RELEASE_SOURCE"
+          cd release-artifacts
+          gh release create "$TAG" JunimoBOX-arm64.dmg JunimoBox-Windows-x64.zip \
+            JunimoBOX-Linux-x86_64.tar.gz JunimoBOX-x86_64.AppImage SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SOURCE" --prerelease --latest=false \
+            --title "JunimoBOX $TAG (Nightly)" --notes-file RELEASE_BODY.md
