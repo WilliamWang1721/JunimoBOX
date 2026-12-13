@@ -137,6 +137,7 @@ mod coop_auto_mod;
 mod coop_friends;
 mod coop_clipboard;
 mod coop_qr;
+mod coop_preflight;
 mod coop_retry;
 mod bisect_panel;
 mod predictor_panel;
@@ -414,6 +415,7 @@ pub struct JunimoApp {
     tailscale_opened_url: String,
     p2p_role: Option<P2pRole>,
     p2p_handle: Option<P2pTunnelHandle>,
+    coop_preflight: coop_preflight::CoopPreflight,
     coop_recovery: coop_retry::CoopRecovery,
     p2p_my_code: String,
     p2p_nat_label: String,
@@ -1055,6 +1057,7 @@ impl JunimoApp {
             tailscale_opened_url: String::new(),
             p2p_role: None,
             p2p_handle: None,
+            coop_preflight: coop_preflight::CoopPreflight::startup(),
             coop_recovery: coop_retry::CoopRecovery::default(),
             p2p_my_code: String::new(),
             p2p_nat_label: String::new(),

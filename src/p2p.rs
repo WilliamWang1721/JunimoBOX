@@ -14,6 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod preflight;
+const STUN_PRIMARY: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
+
 pub const COOP_PROTO_VERSION: u16 = 2;
 pub const LAN_DISCOVERY_PORT: u16 = 24648;
 pub const COOP_INVITE_PORT: u16 = 24650;
@@ -586,16 +589,25 @@ pub fn decode_peer_code(input: &str) -> Option<SocketAddr> {
 /// Detects the primary local LAN IPv4 address using the OS routing table (zero packets transmitted).
 pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    routed_ipv4(&sock).ok().flatten()
+}
+
+fn routed_ipv4(sock: &UdpSocket) -> Result<Option<Ipv4Addr>, ()> {
+    use std::io::ErrorKind;
+    let mut unknown = false;
     for probe in ["223.5.5.5:80", "8.8.8.8:80", "1.1.1.1:80"] {
-        if sock.connect(probe).is_ok() {
-            if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
-                if !v4.ip().is_loopback() && !v4.ip().is_unspecified() {
-                    return Some(*v4.ip());
+        match sock.connect(probe) {
+            Ok(()) => match sock.local_addr() {
+                Ok(SocketAddr::V4(v4)) if !v4.ip().is_loopback() && !v4.ip().is_unspecified() => {
+                    return Ok(Some(*v4.ip()));
                 }
-            }
+                _ => unknown = true,
+            },
+            Err(e) if matches!(e.kind(), ErrorKind::NetworkUnreachable | ErrorKind::NetworkDown) => {}
+            Err(_) => unknown = true,
         }
     }
-    None
+    if unknown { Err(()) } else { Ok(None) }
 }
 
 // A default-route probe only finds one IPv4 address. On macOS the
@@ -2184,9 +2196,9 @@ fn bind_session(cfg: &CoopStartConfig, tx: &mpsc::Sender<P2pEvent>) -> Result<(G
         }
         CoopTransportMode::StunP2p => {
             let _ = tx.send(P2pEvent::Status("正在检查能否直连…".into()));
-            let stun1 = stun_binding_query(&sock, "stun.l.google.com:19302")
+            let stun1 = stun_binding_query(&sock, STUN_PRIMARY[0])
                 .or_else(|_| stun_binding_query(&sock, "stun1.l.google.com:19302"));
-            let stun2 = stun_binding_query(&sock, "stun.cloudflare.com:3478")
+            let stun2 = stun_binding_query(&sock, STUN_PRIMARY[1])
                 .or_else(|_| stun_binding_query(&sock, "stun2.l.google.com:19302"));
 
             match (stun1, stun2) {

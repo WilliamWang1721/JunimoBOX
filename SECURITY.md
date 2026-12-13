@@ -36,7 +36,8 @@ All HTTP goes through `ureq` in these files. Hosts are literals in the source un
 | `src/wiki.rs`, `src/wiki_webview.rs` | `stardewvalleywiki.com`, `zh.stardewvalleywiki.com`, `stardewvalley.fandom.com`, `stardewvalleyexpanded.wiki.gg`, `ridgesidevillage.wiki.gg`, `stardewmodding.wiki.gg`, `wiki.biligame.com`, `patchwiki.biligame.com` and wikis you add yourself | Page / image requests. SVE and Ridgeside are opt-in. Image hosts are checked against this allow-list (`is_allowed_wiki_image_url`, with tests for look-alike domains). Optional proxy URL setting | You browse the wiki tab |
 | `src/translate.rs` | `translate.googleapis.com`, `api-edge.cognitive.microsofttranslator.com`, `edge.microsoft.com` | Wiki text to translate. Off by default (`auto_translate_zh`) | You enable online translation |
 | `src/cloud_sync.rs` | A WebDAV/FTP/SMB target **you** configure (e.g. `dav.jianguoyun.com`); iCloud/OneDrive/Drive modes only copy into the local sync folder | Save / mod / config archives via a `curl` child process; credentials go through `curl -K -` on stdin, not argv | You press sync |
-| `src/p2p.rs` | `stun.l.google.com:19302`, `stun.cloudflare.com:3478` (UDP) and the peer you connect to | STUN binding requests to learn your public address; encrypted peer traffic | Only when you start a co-op session in STUN/P2P mode |
+| `src/p2p.rs` | `stun.l.google.com:19302`, `stun.cloudflare.com:3478` (UDP) plus session fallbacks `stun1.l.google.com:19302`, `stun2.l.google.com:19302` and the peer you connect to | STUN binding requests to learn your public address; encrypted peer traffic | When you start a co-op session in STUN/P2P mode |
+| `src/p2p/preflight.rs` | `stun.l.google.com:19302`, `stun.cloudflare.com:3478` (UDP) | DNS and up to two 20-byte STUN binding requests per provider. Providers see your public address; no peer contact, room data, mods or saves. No mapped address persisted. | Manual retest or explicit startup opt-in only. Default co-op precheck uses local socket bind and OS route selection only (no DNS or payload). |
 | `src/tailscale.rs`, `tsnet_helper/` | Tailscale's control plane / peers, handled by the Tailscale client | Tailscale login and tunnel traffic. Uses the system Tailscale CLI or the embedded `tsnet` sidecar (BSD-3-Clause `tailscale.com/tsnet`) | Only when you pick the Tailscale transport and sign in |
 
 Not network egress, but listed so nothing is a surprise: `src/live_photo.rs` and `src/fomod.rs` mention `ns.adobe.com` / `www.w3.org` only as XML namespace strings.
@@ -49,11 +50,13 @@ Not network egress, but listed so nothing is a surprise: `src/live_photo.rs` and
 | ephemeral (TCP) | `src/companion.rs` | `127.0.0.1:0` | Receives state pushes from the companion mod. The mod only accepts a loopback push URL (`invalid loopback pushUrl` check). Opened by the companion client at app start; unreachable from the network | While JunimoBOX runs |
 | ephemeral (TCP) | `src/theme_bridge.rs` | `127.0.0.1:0` | Local theme editor bridge. Origin check rejects look-alikes such as `127.0.0.1.evil.com` (unit-tested) | While a web theme / theme editor bridge is running (started on demand) |
 | ephemeral (TCP) | `src/wiki_webview.rs` | `127.0.0.1` | Chromium remote-debugging port for the embedded wiki view | While the wiki webview is open |
-| `24648` (UDP) | `src/p2p.rs` (`LanRoomScanner`) | `0.0.0.0` | Listens for LAN room beacons so the Co-op page can list nearby rooms. The socket is opened only while the Co-op page is shown and closed when you leave it | Co-op page visible |
+| `24650` (UDP, ephemeral fallback) | `src/app/coop_friends.rs`, `src/p2p.rs` | `0.0.0.0` | Passive invitation socket. Can reply to a saved friend's matching challenge. Legacy signaling is gated to co-op view or session. | App running after onboarding, independent of preflight |
+| `24648` (UDP) | `src/p2p.rs` (`LanRoomScanner`) | `0.0.0.0` | Listens for LAN room beacons so the Co-op page can list nearby rooms. The search lasts at most 15 seconds | Explicit LAN search |
+| UDP ephemeral | `src/p2p/preflight.rs` | `0.0.0.0` | Disposable IPv4 socket; no peer listener. Online checks have a six-second result deadline; system DNS may finish later. | Startup, manual retest or local refresh of a stale result on the route screen |
 | UDP ephemeral | `src/p2p.rs` | `0.0.0.0` | LAN / P2P co-op endpoint. Payloads use X25519 + ChaCha20-Poly1305 (`src/coop_crypto.rs`) | Only during a co-op session you started |
 | `24643` (UDP) | `src/p2p.rs` | `127.0.0.1` | Local proxy port the game joins on the guest side | Only during a co-op session |
 
-So the only non-loopback listeners are the two UDP rows above, and both exist only while the Co-op page is open / a co-op session is running. Everything else is bound to `127.0.0.1`.
+The non-loopback UDP sockets above are scoped to a check, search, invitation service or session. Everything else is bound to `127.0.0.1`.
 
 ## 5. Opt-in components / 默认关闭的高敏组件
 
@@ -66,6 +69,7 @@ Pinned by the unit test `config::opt_in_defaults_tests`.
 | God mode / live editor | **Off** | Settings |
 | Debug mode | **Off** | Settings |
 | Online translation (sends wiki text to Google/Microsoft) | **Off** | Settings |
+| Online P2P startup check | **Off** | Host route selection checkbox; preference stored separately in `coop-online-preflight` in app support storage |
 | P2P / LAN co-op, Tailscale / tsnet | Not started | You start a session on the Co-op page |
 | Cloud sync (WebDAV etc.) | Runs only on button press | You configure a target and press sync |
 

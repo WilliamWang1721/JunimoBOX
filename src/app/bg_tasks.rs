@@ -63,6 +63,7 @@ impl JunimoApp {
     }
 
     pub(super) fn poll_background_tasks(&mut self, ctx: &egui::Context) {
+        self.coop_preflight.poll(ctx);
         // Periodic auto-refresh of Mods directory (every 3s) to sync external manual add/remove
         if self.last_mods_watch_at.elapsed() >= Duration::from_secs(3) {
             self.last_mods_watch_at = Instant::now();

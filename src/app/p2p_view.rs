@@ -578,6 +578,10 @@ impl JunimoApp {
     fn create_room_with_selected_preset(&mut self) {
         let preset = self.selected_coop_preset().cloned();
         let route = self.selected_coop_host_transport();
+        if route == CoopTransportMode::StunP2p && self.coop_preflight.blocked() {
+            self.set_status(i18n::localize_str(self.coop_preflight.explanation()), true);
+            return;
+        }
         let mut local_save = None;
         if route == CoopTransportMode::Tailscale
             && self.tailscale.snapshot.backend == TailscaleBackend::EmbeddedTsnet
@@ -1239,12 +1243,14 @@ impl JunimoApp {
                 ui.add_space(8.0);
                 for (route, label, description) in [
                     (CoopTransportMode::Lan, "局域网", "在同一个 Wi-Fi 或局域网上一起玩。"),
-                    (CoopTransportMode::StunP2p, "互联网直连（P2P）", "不在同一个网络时可先试，双方网络都需要允许直连。"),
+                    (CoopTransportMode::StunP2p, "互联网直连（P2P）", self.coop_preflight.explanation()),
                     (CoopTransportMode::Tailscale, "Tailscale", "直连失败时，可使用双方都信任的同一个 Tailscale 网络。"),
                 ] {
                     let description = i18n::localize_str(description);
                     let active = self.coop_host_transport == route;
-                    if ui.selectable_label(active, i18n::localize_str(label).as_ref())
+                    let blocked = route == CoopTransportMode::StunP2p && self.coop_preflight.blocked();
+                    if ui.add_enabled(!blocked, egui::SelectableLabel::new(active, i18n::localize_str(label).as_ref()))
+                        .on_disabled_hover_text(description.as_ref())
                         .on_hover_text(description.as_ref()).clicked()
                     {
                         self.coop_host_transport = route;
@@ -1255,12 +1261,14 @@ impl JunimoApp {
                     ui.weak(description.as_ref());
                     ui.add_space(4.0);
                 }
+                self.coop_preflight.controls(ui);
                 if self.coop_host_transport == CoopTransportMode::Tailscale {
                     self.render_coop_tailscale_access(ui);
                 }
                 ui.add_space(8.0);
-                let route_ready = self.coop_host_transport != CoopTransportMode::Tailscale
-                    || self.tailscale.snapshot.self_ip.is_some();
+                let route_ready = (self.coop_host_transport != CoopTransportMode::Tailscale
+                    || self.tailscale.snapshot.self_ip.is_some())
+                    && (self.coop_host_transport != CoopTransportMode::StunP2p || !self.coop_preflight.blocked());
                 if ui.add_enabled_ui(route_ready, |ui| pixel_button(ui, "下一步", PixelBtnStyle::Green)).inner.clicked() {
                     self.coop_lobby_step = HostPreferences;
                 }
@@ -1293,7 +1301,12 @@ impl JunimoApp {
                 if transport == CoopTransportMode::Tailscale && self.tailscale.snapshot.self_ip.is_none() {
                     self.render_coop_tailscale_access(ui);
                 }
-                let can_launch = !self.coop_display_name.trim().is_empty()
+                let blocked = transport == CoopTransportMode::StunP2p && self.coop_preflight.blocked();
+                if blocked {
+                    ui.label(i18n::localize_str(self.coop_preflight.explanation()).as_ref());
+                    self.coop_preflight.controls(ui);
+                }
+                let can_launch = !blocked && !self.coop_display_name.trim().is_empty()
                     && (transport != CoopTransportMode::Tailscale || self.tailscale.snapshot.self_ip.is_some());
                 if ui.add_enabled_ui(can_launch, |ui| pixel_button(ui, "创建房间", PixelBtnStyle::Green)).inner.clicked() {
                     self.coop_display_name = self.coop_display_name.trim().to_owned();
@@ -1657,6 +1670,10 @@ mod inline_room_tests {
                 assert!(label_rect(&route, "固定联机档案").is_none());
                 assert!(label_rect(&route, "房间名称").is_none());
                 assert_eq!(app.coop_host_transport, CoopTransportMode::Lan);
+                app.coop_preflight.test_result(crate::p2p::preflight::DirectCheck::BindFailed);
+                click(&mut app, "互联网直连（P2P）");
+                assert_eq!(app.coop_host_transport, CoopTransportMode::Lan);
+                app.coop_preflight.test_result(crate::p2p::preflight::DirectCheck::VariableMapping);
                 click(&mut app, "互联网直连（P2P）");
                 assert_eq!(app.coop_host_transport, CoopTransportMode::StunP2p);
                 assert_eq!(app.coop_transport, CoopTransportMode::Lan);
