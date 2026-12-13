@@ -28,7 +28,7 @@ jobs:
           frames="$RUNNER_TEMP/trailer"
           mkdir "$frames"
           echo 'JunimoBOX Linux UI · 演示数据 · synthetic save and manifest fixtures, no game footage; feature-smapi.png is the real Live Photo panel' > "$frames/README.txt"
-          for page in mods editor bisect live install coop backup home; do
+          for page in editor bisect live install; do
             file="feature-$page"
             if [[ "$page" == live ]]; then file="feature-smapi"; fi
             home=$(mktemp -d "$RUNNER_TEMP/demo.XXXXXX")
@@ -37,7 +37,7 @@ jobs:
             sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs \
               env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$home" XDG_RUNTIME_DIR="$home/run" LANG=C.UTF-8 \
               LIBGL_ALWAYS_SOFTWARE=1 WINIT_UNIX_BACKEND=x11 TRAILER_VIEW="$page" \
-              timeout 25s xvfb-run -a -s '-screen 0 1600x900x24 -nolisten tcp' bash -ec '
+              timeout 25s xvfb-run -a -s '-screen 0 1120x690x24 -nolisten tcp' bash -ec '
                 test "$(id -u)" != 0
                 test "$(ip -o link show | wc -l)" -eq 1
                 app="$PWD/target/debug/junimobox"

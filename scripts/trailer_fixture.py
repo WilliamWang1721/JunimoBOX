@@ -41,7 +41,7 @@ if sys.argv[1] == 'build':
     main = Path('src/main.rs')
     text = main.read_text()
     assert '.with_inner_size([1120.0, 760.0])' in text
-    main.write_text(text.replace('.with_inner_size([1120.0, 760.0])', '.with_inner_size([1600.0, 900.0])'))
+    main.write_text(text.replace('.with_inner_size([1120.0, 760.0])', '.with_inner_size([1120.0, 690.0])'))
 elif sys.argv[1] == 'fixture':
     home = Path(os.environ['HOME'])
     profile = home / '.junimobox'
