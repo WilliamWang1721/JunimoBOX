@@ -4,12 +4,24 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
+// None identifies foreground requests (e.g. the changelog), which must not
+// depend on a player's Mod translation preference or block on a whole library.
+type Request = (AppLang, String, Option<usize>);
+type Reply = (AppLang, String, Option<usize>, Option<String>);
+
 pub struct TranslateManager {
-    tx: Sender<(AppLang, String)>,
-    rx: Receiver<(AppLang, String, Option<String>)>,
+    tx: Sender<Request>,
+    rx: Receiver<Reply>,
+    generation: Arc<AtomicUsize>,
+    warming: Option<String>,
+    pub mod_package: Option<Arc<HashMap<String, String>>>,
     pub target_lang: AppLang,
     pub cache: HashMap<String, String>,
     inflight: HashSet<String>,
@@ -24,9 +36,11 @@ impl TranslateManager {
     pub fn new_for_lang(target_lang: AppLang) -> Self {
         let cache = Self::load_cache(target_lang);
 
-        let (req_tx, req_rx) = mpsc::channel::<(AppLang, String)>();
-        let (res_tx, res_rx) = mpsc::channel::<(AppLang, String, Option<String>)>();
+        let (req_tx, req_rx) = mpsc::channel::<Request>();
+        let (res_tx, res_rx) = mpsc::channel::<Reply>();
 
+        let generation = Arc::new(AtomicUsize::new(0));
+        let current = generation.clone();
         thread::spawn(move || {
             let agent = ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(4))
@@ -34,7 +48,11 @@ impl TranslateManager {
             let mut ms_token: Option<(String, Instant)> = None;
             let mut google_failed_at: Option<Instant> = None;
 
-            while let Ok((lang, text)) = req_rx.recv() {
+            while let Ok((lang, text, ticket)) = req_rx.recv() {
+                let stale = || ticket.is_some_and(|id| current.load(Ordering::Acquire) != id);
+                if stale() {
+                    continue;
+                }
                 let try_google_first = google_failed_at
                     .map(|t| t.elapsed() >= Duration::from_secs(60))
                     .unwrap_or(true);
@@ -47,14 +65,17 @@ impl TranslateManager {
                         google_failed_at = None;
                     }
                 }
-                if translated.is_none() {
+                if translated.is_none() && !stale() {
                     translated = translate_microsoft(&agent, &text, lang, &mut ms_token);
                 }
-                let _ = res_tx.send((lang, text, translated));
+                let _ = res_tx.send((lang, text, ticket, translated));
             }
         });
 
         Self {
+            generation,
+            warming: None,
+            mod_package: None,
             tx: req_tx,
             rx: res_rx,
             target_lang,
@@ -64,7 +85,6 @@ impl TranslateManager {
         }
     }
 
-    /// Switch active translation target language, loading its isolated disk cache and clearing stale entries.
     pub fn flush_cache_now(&mut self) {
         if self.dirty_since.take().is_none() {
             return;
@@ -83,6 +103,8 @@ impl TranslateManager {
             return;
         }
         self.flush_cache_now();
+        self.cancel_mod_translation();
+        self.mod_package = None;
         self.target_lang = lang;
         self.cache = Self::load_cache(lang);
         self.inflight.clear();
@@ -114,7 +136,10 @@ impl TranslateManager {
 
     /// Enqueues all provided strings for async background translation into the active UI language
     /// and returns (translated_count, total_count).
-    pub fn enqueue_batch<'a>(&mut self, texts: impl IntoIterator<Item = &'a str>) -> (usize, usize) {
+    pub fn enqueue_batch<'a>(
+        &mut self,
+        texts: impl IntoIterator<Item = &'a str>,
+    ) -> (usize, usize) {
         let lang = self.target_lang;
         let mut total = 0usize;
         let mut done = 0usize;
@@ -129,7 +154,7 @@ impl TranslateManager {
             } else if !self.inflight.contains(trimmed) {
                 let owned = trimmed.to_string();
                 self.inflight.insert(owned.clone());
-                let _ = self.tx.send((lang, owned));
+                let _ = self.tx.send((lang, owned, None));
             }
         }
         (done, total)
@@ -141,12 +166,29 @@ impl TranslateManager {
 
     pub fn poll(&mut self) {
         let mut updated = false;
-        while let Ok((lang, src, out)) = self.rx.try_recv() {
+        while let Ok((lang, src, ticket, out)) = self.rx.try_recv() {
             if lang != self.target_lang {
                 continue;
             }
-            self.inflight.remove(&src);
-            if let Some(tr) = out {
+            if let Some(id) = ticket {
+                if self.generation.load(Ordering::Acquire) != id
+                    || self.warming.as_ref() != Some(&src)
+                {
+                    continue;
+                }
+                self.warming = None;
+                if self.cache.contains_key(&src) {
+                    continue;
+                }
+            } else {
+                self.inflight.remove(&src);
+            }
+            if let Some(tr) = out.filter(|text| {
+                ticket.is_none()
+                    || (!text.trim().is_empty()
+                        && text.len() <= 2048
+                        && !text.chars().any(char::is_control))
+            }) {
                 self.cache.insert(src, tr);
                 updated = true;
             }
@@ -155,7 +197,7 @@ impl TranslateManager {
             self.dirty_since = Some(Instant::now());
         }
         if let Some(since) = self.dirty_since {
-            if self.inflight.is_empty() || since.elapsed() >= Duration::from_secs(2) {
+            if since.elapsed() >= Duration::from_secs(2) {
                 self.flush_cache_now();
             }
         }
@@ -174,31 +216,60 @@ impl TranslateManager {
         if !self.inflight.contains(trimmed) {
             let owned = trimmed.to_string();
             self.inflight.insert(owned.clone());
-            let _ = self.tx.send((lang, owned));
+            let _ = self.tx.send((lang, owned, None));
         }
         raw
     }
 
-    /// Returns `(display_text, optional_original_text)` so callers can render the original
-    /// string in a distinct secondary color whenever translation is active.
-    pub fn get_pair(&mut self, raw: &str, enabled: bool) -> (String, Option<String>) {
+    // Only the library scanner may enqueue Mod data. Drawing a config editor,
+    // including a dynamic choice or a key which is actually a player name,
+    // must never implicitly send arbitrary text to the provider.
+    pub fn cached_label<'a>(&'a self, raw: &'a str, enabled: bool) -> &'a str {
+        if enabled {
+            self.mod_package
+                .as_ref()
+                .and_then(|pack| pack.get(raw.trim()))
+                .or_else(|| self.cache.get(raw.trim()))
+                .map(String::as_str)
+                .unwrap_or(raw)
+        } else {
+            raw
+        }
+    }
+
+    pub fn get_pair(&self, raw: &str, enabled: bool) -> (String, Option<String>) {
+        let translated = self.cached_label(raw, enabled);
+        if translated.eq_ignore_ascii_case(raw.trim()) {
+            (raw.to_owned(), None)
+        } else {
+            (translated.to_owned(), Some(raw.to_owned()))
+        }
+    }
+
+    pub fn cancel_mod_translation(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.warming = None;
+    }
+
+    pub fn warming(&self) -> bool {
+        self.warming.is_some()
+    }
+
+    /// At most one outstanding background job. The canonical fingerprint is
+    /// the full source label itself within a target-language-specific cache.
+    pub fn warm_label(&mut self, label: String) {
         let lang = self.target_lang;
-        let trimmed = raw.trim();
-        if !enabled || trimmed.is_empty() || already_in_target_lang(trimmed, lang) {
-            return (raw.to_string(), None);
+        if self.warming.is_some()
+            || self.cache.contains_key(&label)
+            || self.inflight.contains(&label)
+            || already_in_target_lang(&label, lang)
+        {
+            return;
         }
-        if let Some(tr) = self.cache.get(trimmed) {
-            if !tr.eq_ignore_ascii_case(trimmed) {
-                return (tr.clone(), Some(raw.to_string()));
-            }
-            return (raw.to_string(), None);
+        let ticket = self.generation.load(Ordering::Acquire);
+        if self.tx.send((lang, label.clone(), Some(ticket))).is_ok() {
+            self.warming = Some(label);
         }
-        if !self.inflight.contains(trimmed) {
-            let owned = trimmed.to_string();
-            self.inflight.insert(owned.clone());
-            let _ = self.tx.send((lang, owned));
-        }
-        (raw.to_string(), None)
     }
 }
 
@@ -212,7 +283,8 @@ fn contains_kana(s: &str) -> bool {
 }
 
 fn contains_hangul(s: &str) -> bool {
-    s.chars().any(|c| ('\u{AC00}'..='\u{D7AF}').contains(&c) || ('\u{1100}'..='\u{11FF}').contains(&c))
+    s.chars()
+        .any(|c| ('\u{AC00}'..='\u{D7AF}').contains(&c) || ('\u{1100}'..='\u{11FF}').contains(&c))
 }
 
 fn contains_cyrillic(s: &str) -> bool {
@@ -223,7 +295,13 @@ fn contains_cyrillic(s: &str) -> bool {
 pub fn already_in_target_lang(s: &str, lang: AppLang) -> bool {
     match lang {
         AppLang::ZhHans | AppLang::ZhHant => contains_cjk(s),
-        AppLang::En => !contains_cjk(s) && !contains_kana(s) && !contains_hangul(s) && !contains_cyrillic(s) && s.is_ascii(),
+        AppLang::En => {
+            !contains_cjk(s)
+                && !contains_kana(s)
+                && !contains_hangul(s)
+                && !contains_cyrillic(s)
+                && s.is_ascii()
+        }
         AppLang::Ja => contains_kana(s),
         AppLang::Ko => contains_hangul(s),
         AppLang::Ru => contains_cyrillic(s),
@@ -366,6 +444,104 @@ fn translate_microsoft(
 
 impl Drop for TranslateManager {
     fn drop(&mut self) {
+        self.cancel_mod_translation();
         self.flush_cache_now();
+    }
+}
+
+#[cfg(test)]
+mod mod_translation_tests {
+    use super::*;
+
+    fn harness(lang: AppLang) -> (TranslateManager, Receiver<Request>, Sender<Reply>) {
+        let (tx, requests) = mpsc::channel();
+        let (replies, rx) = mpsc::channel();
+        (
+            TranslateManager {
+                tx,
+                rx,
+                target_lang: lang,
+                cache: HashMap::new(),
+                inflight: HashSet::new(),
+                generation: Arc::default(),
+                warming: None,
+                mod_package: None,
+                dirty_since: None,
+            },
+            requests,
+            replies,
+        )
+    }
+
+    #[test]
+    fn cache_hit_never_sends_and_stale_invalid_or_failed_replies_never_replace() {
+        let (mut t, requests, replies) = harness(AppLang::Fr);
+        t.cache.insert("Speed".into(), "Vitesse".into());
+        t.warm_label("Speed".into());
+        assert!(requests.try_recv().is_err());
+        assert_eq!(t.cached_label("Speed", true), "Vitesse");
+        assert_eq!(t.cached_label("Speed", false), "Speed");
+        assert_eq!(t.cached_label("Untrusted", true), "Untrusted");
+        assert!(requests.try_recv().is_err());
+        t.warm_label("Distance".into());
+        let (lang, label, old) = requests.try_recv().unwrap();
+        t.cancel_mod_translation();
+        t.warm_label(label.clone());
+        let (_, _, new) = requests.try_recv().unwrap();
+        replies
+            .send((lang, label.clone(), old, Some("stale".into())))
+            .unwrap();
+        replies
+            .send((
+                AppLang::De,
+                label.clone(),
+                new,
+                Some("wrong language".into()),
+            ))
+            .unwrap();
+        t.poll();
+        assert!(t.warming());
+        assert_eq!(t.cache.len(), 1);
+        for invalid in [
+            None,
+            Some("  ".into()),
+            Some("bad\0reply".into()),
+            Some("x".repeat(2049)),
+        ] {
+            replies.send((lang, label.clone(), new, invalid)).unwrap();
+            t.poll();
+            assert!(!t.warming());
+            assert_eq!(t.cache.len(), 1);
+            t.warm_label(label.clone());
+            requests.try_recv().unwrap();
+        }
+        t.cache.insert(label.clone(), "manual".into());
+        replies
+            .send((lang, label.clone(), new, Some("online".into())))
+            .unwrap();
+        t.poll();
+        assert_eq!(t.cached_label(&label, true), "manual");
+    }
+
+    #[test]
+    fn one_background_slot_does_not_hold_foreground_dialog_open() {
+        let (mut t, requests, replies) = harness(AppLang::ZhHans);
+        t.warm_label("Speed".into());
+        t.warm_label("Distance".into());
+        assert!(!t.has_inflight());
+        let (lang, label, ticket) = requests.try_recv().unwrap();
+        assert_eq!(lang, AppLang::ZhHans);
+        assert!(requests.try_recv().is_err());
+        replies
+            .send((lang, label, ticket, Some("速度".into())))
+            .unwrap();
+        t.poll();
+        t.dirty_since = None; // No disk access during this test.
+        assert_eq!(t.cached_label("Speed", true), "速度");
+        t.warm_label("Speed".into());
+        assert!(requests.try_recv().is_err());
+        drop(requests);
+        t.warm_label("New".into());
+        assert!(!t.warming());
     }
 }

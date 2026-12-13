@@ -274,21 +274,28 @@ impl JunimoApp {
 
                         uniform_card(ui, &mut |ui| {
                             ui.horizontal(|ui| {
-                                pixel_bold_label(ui, "Mod 名称与设置项中文翻译（可选）", 15.5, INK_PRIMARY);
+                                pixel_bold_label(ui, "在线翻译 Mod 名称", 15.5, INK_PRIMARY);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if toggle_switch(ui, self.config.auto_translate_zh).clicked() {
                                         self.config.auto_translate_zh = !self.config.auto_translate_zh;
+                                        self.translator.cancel_mod_translation();
                                         self.config.save();
                                     }
-                                    ui.label(
-                                        RichText::new(crate::i18n::localize_str(if self.config.auto_translate_zh {
-                                            "已开启（保留原文）"
-                                        } else {
-                                            "默认关闭"
-                                        }).as_ref())
-                                        .size(12.5)
-                                        .color(INK_MUTED),
-                                    );
+                                    ui.label(RichText::new("Google / Microsoft").size(12.5).color(INK_MUTED));
+                                });
+                            });
+                        });
+                        ui.add_space(gap);
+                        uniform_card(ui, &mut |ui| {
+                            ui.horizontal(|ui| {
+                                pixel_bold_label(ui, "在线翻译 Mod 设置项", 15.5, INK_PRIMARY);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if toggle_switch(ui, self.config.auto_translate_mod_labels).clicked() {
+                                        self.config.auto_translate_mod_labels = !self.config.auto_translate_mod_labels;
+                                        self.translator.cancel_mod_translation();
+                                        self.config.save();
+                                    }
+                                    ui.label(RichText::new("Google / Microsoft").size(12.5).color(INK_MUTED));
                                 });
                             });
                         });

@@ -34,7 +34,7 @@ All HTTP goes through `ureq` in these files. Hosts are literals in the source un
 | `src/compat_db.rs` | `raw.githubusercontent.com` | Downloads the public SMAPI compatibility list; nothing about you is sent | Every `compat_sync_interval_hours` (default 24h; 0 disables) |
 | `src/smapi_log.rs`, `src/smapi_shortlink.rs` | `smapi.io` (`www.smapi.io` links are normalised to it) | Downloads a `smapi.io/log/<id>` log you ask to open. JunimoBOX never uploads logs | You open a smapi.io log link |
 | `src/wiki.rs`, `src/wiki_webview.rs` | `stardewvalleywiki.com`, `zh.stardewvalleywiki.com`, `stardewvalley.fandom.com`, `stardewvalleyexpanded.wiki.gg`, `ridgesidevillage.wiki.gg`, `stardewmodding.wiki.gg`, `wiki.biligame.com`, `patchwiki.biligame.com` and wikis you add yourself | Page / image requests. SVE and Ridgeside are opt-in. Image hosts are checked against this allow-list (`is_allowed_wiki_image_url`, with tests for look-alike domains). Optional proxy URL setting | You browse the wiki tab |
-| `src/translate.rs` | `translate.googleapis.com`, `api-edge.cognitive.microsofttranslator.com`, `edge.microsoft.com` | Wiki text to translate. Off by default (`auto_translate_zh`) | You enable online translation |
+| `src/translate.rs` | `translate.googleapis.com`, `api-edge.cognitive.microsofttranslator.com`, `edge.microsoft.com` | Public Mod names (`auto_translate_zh`) and static settings labels (`auto_translate_mod_labels`); no settings values, paths, or IDs. The same client also translates public release notes. | Mod names and settings have separate opt-ins (both off by default); a library scan or active game can warm the cache. Release notes are independent. |
 | `src/cloud_sync.rs` | A WebDAV/FTP/SMB target **you** configure (e.g. `dav.jianguoyun.com`); iCloud/OneDrive/Drive modes only copy into the local sync folder | Save / mod / config archives via a `curl` child process; credentials go through `curl -K -` on stdin, not argv | You press sync |
 | `src/p2p.rs` | `stun.l.google.com:19302`, `stun.cloudflare.com:3478` (UDP) plus session fallbacks `stun1.l.google.com:19302`, `stun2.l.google.com:19302` and the peer you connect to | STUN binding requests to learn your public address; encrypted peer traffic | When you start a co-op session in STUN/P2P mode |
 | `src/p2p/preflight.rs` | `stun.l.google.com:19302`, `stun.cloudflare.com:3478` (UDP) | DNS and up to two 20-byte STUN binding requests per provider. Providers see your public address; no peer contact, room data, mods or saves. No mapped address persisted. | Manual retest or explicit startup opt-in only. Default co-op precheck uses local socket bind and OS route selection only (no DNS or payload). |
@@ -68,7 +68,7 @@ Pinned by the unit test `config::opt_in_defaults_tests`.
 | Companion Live Photo | **Off** | Settings, after the companion is on |
 | God mode / live editor | **Off** | Settings |
 | Debug mode | **Off** | Settings |
-| Online translation (sends wiki text to Google/Microsoft) | **Off** | Settings |
+| Mod name and setting label translation (Google/Microsoft; separate switches) | **Off** | Settings |
 | Online P2P startup check | **Off** | Host route selection checkbox; preference stored separately in `coop-online-preflight` in app support storage |
 | P2P / LAN co-op, Tailscale / tsnet | Not started | You start a session on the Co-op page |
 | Cloud sync (WebDAV etc.) | Runs only on button press | You configure a target and press sync |

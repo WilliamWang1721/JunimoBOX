@@ -353,7 +353,7 @@ fn render_children(
             for (key, child) in map {
                 let child_path = if path.is_empty() { key.to_owned() } else { format!("{path}.{key}") };
                 let readable = readable_key(key);
-                let display = translator.get_or_request(&readable, auto_tr).to_owned();
+                let display = translator.cached_label(&readable, auto_tr).to_owned();
                 ui.push_id(("key", key), |ui| {
                     render_config_value(ui, child, &display, &child_path, Some(key), translator, auto_tr, depth + 1);
                 });

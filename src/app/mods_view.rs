@@ -2,7 +2,7 @@
 
 use super::*;
 use super::mod_setting_controls::{
-    collect_config_labels, edit_live_number, gmcm_control_row, render_config_fields, setting_switch,
+    edit_live_number, gmcm_control_row, render_config_fields, setting_switch,
 };
 use crate::config::ClassicModActionDisplay;
 
@@ -651,32 +651,12 @@ impl JunimoApp {
         let mut pending_gmcm_sets: Vec<(String, String, Value)> = Vec::new();
         let mut reset_gmcm_id: Option<String> = None;
         let mut save_cfg_now = false;
-        // Collect ALL strings across GMCM options & nested config.json (including collapsed sections)
-        let mut all_translatable: Vec<String> = vec![mod_entry.name.clone()];
-        if let Some(g_idx) = live_gmcm_idx {
-            for opt in &self.gmcm_mods[g_idx].options {
-                all_translatable.push(opt.name.clone());
-                if !opt.tooltip.is_empty() {
-                    all_translatable.push(opt.tooltip.clone());
-                }
-                if let Some(choices) = &opt.allowed_values {
-                    all_translatable.extend(choices.iter().map(|key| opt.choice_label(key).to_owned()));
-                }
-            }
-        }
-        if let Some(val) = &self.mod_settings_cfg_val {
-            collect_config_labels(val, &mut all_translatable, 0);
-        }
-        let (tr_done, tr_total) = if self.gmcm_show_translated {
-            self.translator.enqueue_batch(all_translatable.iter().map(String::as_str))
-        } else {
-            (0, all_translatable.len())
-        };
+        // The editor is a read-only consumer of already known labels.
+        // The switch changes presentation, never network consent.
+        self.translator.mod_package = live_gmcm_idx
+            .and_then(|idx| self.mod_translations.package(&self.gmcm_mods[idx].mod_id))
+            .or_else(|| mod_entry.unique_ids.first().and_then(|id| self.mod_translations.package(id)));
         let auto_tr = self.gmcm_show_translated;
-        if auto_tr && tr_done < tr_total {
-            ctx.request_repaint_after(Duration::from_millis(120));
-        }
-
         let title_screen_only = live_gmcm_idx.is_some_and(|i| self.gmcm_mods[i].title_screen_only);
         let has_interactive_gmcm = live_gmcm_idx.is_some_and(|i| self.gmcm_mods[i].has_controls());
         let live_gmcm_active = if has_interactive_gmcm && !self.mod_settings_force_json {
@@ -718,7 +698,7 @@ impl JunimoApp {
                         .max_height((viewport.height() - 55.0).max(65.0))
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                    let title_zh = self.translator.get_or_request(&mod_entry.name, auto_tr).to_string();
+                    let title_zh = self.translator.cached_label(&mod_entry.name, auto_tr).to_string();
                     ui.horizontal_wrapped(|ui| {
                         draw_pixel_icon(ui, PixelIcon::Gear, 2.4);
                         ui.add(egui::Label::new(RichText::new(format!("{} · {title_zh}", i18n::localize_str("模组详情")))
@@ -737,21 +717,12 @@ impl JunimoApp {
                         } else if live_gmcm_idx.is_some() {
                             pixel_badge(ui, "无标准可编辑控件", BERRY_SOFT, BERRY_LO);
                         }
-                            if tr_total > 0 {
-                                let (pill_lbl, pill_style, pill_tip) = if !self.gmcm_show_translated {
-                                    ("翻译设置".to_string(), PixelBtnStyle::Parchment, "点击异步全量翻译并本地缓存")
-                                } else if tr_done < tr_total {
-                                    (format!("翻译中 {tr_done}/{tr_total}"), PixelBtnStyle::Gold, "正在异步翻译全部设置项（含折叠项），点击可切回原文")
-                                } else {
-                                    ("翻译完成".to_string(), PixelBtnStyle::Green, "已全量翻译并持久化缓存，再次点击一键恢复原文")
-                                };
-                                if pixel_chip_button(ui, &pill_lbl, pill_style)
-                                    .on_hover_text(pill_tip)
-                                    .clicked()
-                                {
-                                    self.gmcm_show_translated = !self.gmcm_show_translated;
-                                }
+                        if self.config.auto_translate_mod_labels || !self.translator.cache.is_empty() || self.translator.mod_package.as_ref().is_some_and(|p| !p.is_empty()) {
+                            let text = if auto_tr { "恢复原文" } else { "翻译设置" };
+                            if pixel_chip_button(ui, text, PixelBtnStyle::Parchment).clicked() {
+                                self.gmcm_show_translated = !self.gmcm_show_translated;
                             }
+                        }
                     });
 
                     ui.add_space(10.0);
@@ -863,7 +834,7 @@ impl JunimoApp {
                                 } else {
                                     cur_indices.clear();
                                 }
-                                let t = self.translator.get_or_request(&opt.name, auto_tr).to_string();
+                                let t = self.translator.cached_label(&opt.name, auto_tr).to_string();
                                 cur_title = if t.trim().is_empty() { i18n::localize_str("常规设置").into_owned() } else { t };
                             } else {
                                 if opt.is_editable() {
@@ -884,8 +855,8 @@ impl JunimoApp {
                                                  opt: &mut crate::gmcm::GmcmOption,
                                                  translator: &mut TranslateManager,
                                                  pending: &mut Vec<(String, String, Value)>| {
-                            let opt_label = translator.get_or_request(&opt.name, auto_tr).to_string();
-                            let tip = translator.get_or_request(&opt.tooltip, auto_tr).to_string();
+                            let opt_label = translator.cached_label(&opt.name, auto_tr).to_string();
+                            let tip = translator.cached_label(&opt.tooltip, auto_tr).to_string();
                             if opt.kind != "paragraph" && !opt.is_editable() {
                                 return;
                             }
@@ -916,7 +887,7 @@ impl JunimoApp {
                                     gmcm_control_row(ui, &opt_label, &tip, |ui| {
                                             if let Some(allowed) = opt.allowed_values.as_ref().filter(|choices| !choices.is_empty()) {
                                                 let selected = if allowed.contains(&cur) {
-                                                    translator.get_or_request(opt.choice_label(&cur), auto_tr)
+                                                    translator.cached_label(opt.choice_label(&cur), auto_tr)
                                                 } else {
                                                     cur.as_str()
                                                 };
@@ -926,7 +897,7 @@ impl JunimoApp {
                                                     .width(ui.available_width().clamp(1.0, 150.0))
                                                     .show_ui(ui, |ui| {
                                                         for choice in allowed {
-                                                            let shown = translator.get_or_request(opt.choice_label(choice), auto_tr);
+                                                            let shown = translator.cached_label(opt.choice_label(choice), auto_tr);
                                                             if ui.selectable_label(&cur == choice, shown).clicked() && cur != *choice {
                                                                 new_choice = Some(choice.clone());
                                                             }
@@ -1050,7 +1021,7 @@ impl JunimoApp {
                                         for index in indices {
                                             let opt = &mut m.options[index];
                                             if opt.kind == "section" {
-                                                let lbl = self.translator.get_or_request(&opt.name, auto_tr).to_string();
+                                                let lbl = self.translator.cached_label(&opt.name, auto_tr).to_string();
                                                 ui.add_space(4.0);
                                                 pixel_bold_label(ui, &lbl, 14.5, WOOD_DARK);
                                             } else {
@@ -1167,6 +1138,7 @@ impl JunimoApp {
                 });
             });
 
+        self.translator.mod_package = None;
         for (mid, fid, val) in pending_gmcm_sets {
             self.companion.set_gmcm_option(mid, fid, val);
         }
@@ -2364,7 +2336,7 @@ impl JunimoApp {
                                             ui.add_space(4.0);
                                             let display_name = self
                                                 .translator
-                                                .get_or_request(&m.name, self.config.auto_translate_zh)
+                                                .cached_label(&m.name, self.config.auto_translate_zh)
                                                 .to_string();
                                             pixel_bold_label(
                                                 ui,

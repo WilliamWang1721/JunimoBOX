@@ -281,6 +281,8 @@ pub struct AppConfig {
     pub import_prefer_file_tree: bool,
     #[serde(default)]
     pub auto_translate_zh: bool,
+    #[serde(default)]
+    pub auto_translate_mod_labels: bool,
     #[serde(default = "default_true")]
     pub show_mod_profiler: bool,
     #[serde(default)]
@@ -1223,6 +1225,7 @@ mod opt_in_defaults_tests {
         assert!(!cfg.enable_companion_live_photo, "Companion Live Photo must be opt-in");
         assert!(!cfg.god_mode_enabled, "god mode must be opt-in");
         assert!(!cfg.enable_debug_mode, "debug mode must be opt-in");
+        assert!(!cfg.auto_translate_mod_labels);
         assert!(!cfg.auto_translate_zh, "online translation must be opt-in");
         assert!(cfg.nexus_api_key.is_empty());
         assert!(cfg.cloud_sync.password.is_empty());

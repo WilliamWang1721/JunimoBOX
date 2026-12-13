@@ -150,6 +150,7 @@ mod editor_view;
 mod modals;
 mod mods_view;
 mod mod_setting_controls;
+mod mod_translation;
 mod p2p_view;
 mod settings_view;
 mod tools_and_checkup_view;
@@ -499,6 +500,7 @@ pub struct JunimoApp {
 
     // Optional Google Translate for Mod names & config labels
     translator: TranslateManager,
+    mod_translations: mod_translation::Warmup,
 
     // Live runtime performance telemetry (CPU% & RAM MB)
     perf_history: PerfHistory,
@@ -1126,6 +1128,7 @@ impl JunimoApp {
             mod_settings_cfg_path: None,
             mod_settings_cfg_val: None,
             translator: TranslateManager::new(),
+            mod_translations: mod_translation::Warmup::default(),
             perf_history: PerfHistory::default(),
             perf_rx: None,
             perf_last_poll: Instant::now() - Duration::from_secs(5),
@@ -1391,6 +1394,7 @@ impl JunimoApp {
         self.paths.refresh();
         self.library_dir = self.config.active_library_path();
         self.mods = scan_library_mods(&self.library_dir, &self.profiles.active().enabled_mods);
+        self.mod_translations.invalidate();
         self.mark_coop_inventory_changed();
         retain_applicable_updates(&mut self.available_updates, &self.mods);
         for alert in &mut self.smart_alerts {

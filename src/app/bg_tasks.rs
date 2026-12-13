@@ -1184,6 +1184,11 @@ impl JunimoApp {
                         if self.gmcm_selected_mod_id.is_none() {
                             self.gmcm_selected_mod_id = mods.first().map(|m| m.mod_id.clone());
                         }
+                        if self.companion.connected && self.companion.handshake.is_healthy_for_current()
+                            && self.companion.handshake.supports("gmcm")
+                        {
+                            self.mod_translations.live_schema(&mods);
+                        }
                         self.gmcm_mods = mods;
                     }
                     Err(_) => {
@@ -1270,6 +1275,7 @@ impl JunimoApp {
             self.perf_history.reset();
         }
 
+        self.poll_mod_translations();
         self.translator.poll();
         ctx.request_repaint_after(Duration::from_millis(450));
     }
