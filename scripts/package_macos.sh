@@ -202,14 +202,33 @@ fi
 STAGING_KB="$(du -sk "$DMG_STAGING" | awk '{print $1}')"
 DMG_SIZE_MB="$(( (STAGING_KB / 1024) + 40 ))"
 
-hdiutil create \
-  -volname "$APP_NAME" \
-  -srcfolder "$DMG_STAGING" \
-  -fs HFS+ \
-  -fsargs "-c c=64,a=16,e=16" \
-  -format UDRW \
-  -size "${DMG_SIZE_MB}m" \
-  "$DMG_RW" >/dev/null
+# DiskImages on hosted macOS can briefly report a busy resource while
+# building the writable image. Retry only that error, from a clean output
+# path; a permanent error still fails this job and no checks are skipped.
+create_writable_dmg() {
+  local attempt log status
+  for attempt in 1 2 3; do
+    if log="$(LC_ALL=C hdiutil create \
+      -volname "$APP_NAME" \
+      -srcfolder "$DMG_STAGING" \
+      -fs HFS+ \
+      -fsargs "-c c=64,a=16,e=16" \
+      -format UDRW \
+      -size "${DMG_SIZE_MB}m" \
+      "$DMG_RW" 2>&1)"; then
+      return 0
+    else
+      status=$?
+    fi
+    printf '%s\n' "$log" >&2
+    if [ "$attempt" -eq 3 ] || [[ "$log" != *"Resource busy"* ]]; then
+      return "$status"
+    fi
+    rm -f -- "$DMG_RW" || return "$status"
+    sleep "$((attempt * 3))"
+  done
+}
+create_writable_dmg
 
 MOUNT_DEV=""
 MOUNT_DIR=""
