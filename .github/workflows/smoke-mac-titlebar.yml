@@ -1,0 +1,86 @@
+name: Classic macOS title bar (one-off)
+on:
+  push:
+    branches: [smoke/macos-titlebar-e531047]
+
+permissions:
+  contents: read
+
+jobs:
+  frame:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build diagnostic binary and isolated interaction tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          test -x /usr/bin/sandbox-exec
+          sw_vers
+          rustc --version
+          cargo build --locked --features eframe/__screenshot --bin junimobox
+          cargo test --locked --offline --features eframe/__screenshot --bin junimobox --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tmp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          rows = map(json.loads, (tmp / "build.json").read_text().splitlines())
+          (exe,) = [r["executable"] for r in rows if r.get("executable") and r["target"]["name"] == "junimobox" and r["profile"]["test"]]
+          (tmp / "test-bin").write_text(exe)
+          PY
+      - name: Run offline tests and compare two app framebuffers, not desktop screenshots
+        shell: bash
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d "$RUNNER_TEMP/title.XXXXXX")
+          frames="$RUNNER_TEMP/title-frames"
+          mkdir "$frames"
+          version=$(awk -F'"' '/^version = / {print $2;exit}' Cargo.toml)
+          app="$PWD/target/debug/junimobox"
+          cd "$work"
+          # No network, inherited tokens, repository profile or desktop capture.
+          # Do not retry unsandboxed if the runner cannot initialize its GUI.
+          isolated() {
+            local profile=$1
+            shift
+            mkdir -p "$profile/tmp"
+            env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$profile" CFFIXED_USER_HOME="$profile" TMPDIR="$profile/tmp/" LANG=en_US.UTF-8 \
+              /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny network*)' "$@"
+          }
+          tests=0
+          isolated "$work/tests" "$(cat "$RUNNER_TEMP/test-bin")" mac_chrome --test-threads=1 || tests=$?
+          for mode in native custom; do
+            custom=false
+            if [[ $mode == custom ]]; then custom=true; fi
+            home="$work/$mode"
+            mkdir -p "$home/.junimobox"
+            cat > "$home/.junimobox/config.json" <<JSON
+          {"onboarding_dismissed":true,"active_theme_id":"stardew-native","mac_classic_titlebar":$custom,"auto_check_updates":false,"check_game_updates_on_start":false,"last_seen_changelog_version":"$version","ui_lang":"zh-CN"}
+          JSON
+            png="$frames/$mode.png"
+            echo "Launching $mode: pinned eframe Glow diagnostic, timeout 45s"
+            isolated "$home" /usr/bin/env EFRAME_SCREENSHOT_TO="$png" /usr/bin/python3 -c 'import subprocess,sys; subprocess.run([sys.argv[1]],timeout=45,check=True)' "$app"
+            test -s "$png"
+            sips -g pixelWidth -g pixelHeight "$png"
+            sips -c 50 180 --cropOffset 0 0 "$png" --out "$frames/$mode-title.png"
+            shasum -a 256 "$frames/$mode-title.png"
+          done
+          if cmp -s "$frames/native-title.png" "$frames/custom-title.png"; then
+            echo "::error::The two top-left crops are identical; inspect the frames."
+            exit 1
+          fi
+          test "$tests" = 0
+          echo 'Framebuffers differ. AppKit hit testing, dragging and native fullscreen need manual verification.'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-titlebar-frames
+          path: ${{ runner.temp }}/title-frames/*.png
+          if-no-files-found: warn
+          retention-days: 1
