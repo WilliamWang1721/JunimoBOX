@@ -161,6 +161,12 @@ pub struct PeerHandshakeSnapshot {
     pub remote_mods: Option<Vec<PeerModSummary>>,
 }
 
+impl PeerHandshakeSnapshot {
+    pub fn can_share_room(&self) -> bool {
+        self.admitted && self.encrypted && self.crypto_check.status == CheckStatus::Pass
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LanRoomBeacon {
     pub room_name: String,
@@ -231,7 +237,7 @@ pub enum P2pEvent {
         zip_bytes: Vec<u8>,
     },
     HubPayload {
-        peer_id: String,
+        peer: SocketAddr,
         payload: Vec<u8>,
     },
     Failed(String),
@@ -244,9 +250,8 @@ pub enum P2pCommand {
     RequestModSync(SocketAddr, Vec<String>),
     ApproveModSync(SocketAddr, Vec<(String, PathBuf)>),
     RejectModSync(SocketAddr),
-    BroadcastHubPayload(Vec<u8>),
     SendHubPayload {
-        peer_id: String,
+        peer: SocketAddr,
         payload: Vec<u8>,
     },
 }
@@ -401,15 +406,8 @@ impl P2pTunnelHandle {
         let _ = self.cmd_tx.send(P2pCommand::RejectModSync(peer));
     }
 
-    pub fn broadcast_hub_payload(&self, payload: Vec<u8>) {
-        let _ = self.cmd_tx.send(P2pCommand::BroadcastHubPayload(payload));
-    }
-
-    pub fn send_hub_payload(&self, peer_id: impl Into<String>, payload: Vec<u8>) {
-        let _ = self.cmd_tx.send(P2pCommand::SendHubPayload {
-            peer_id: peer_id.into(),
-            payload,
-        });
+    pub fn send_hub_payload(&self, peer: SocketAddr, payload: Vec<u8>) {
+        let _ = self.cmd_tx.send(P2pCommand::SendHubPayload { peer, payload });
     }
 
     pub fn stop(&self) {
@@ -986,11 +984,16 @@ impl PeerSession {
             crypto_check: self.crypto_check.clone(),
             mods_check: self.mods_check.clone(),
             safety_fingerprint,
-            encrypted: self.encrypt_active,
+            encrypted: self.encrypt_active && self.crypto_confirmed && self.cipher.is_some(),
             admitted: self.admitted,
             rejected_reason: self.rejected_reason.clone(),
             remote_mods: self.remote_mods.clone(),
         }
+    }
+
+    fn can_share_room(&self) -> bool {
+        self.admitted && self.encrypt_active && self.crypto_confirmed && self.cipher.is_some()
+            && self.crypto_check.status == CheckStatus::Pass
     }
 
     fn seal_or_plain(&mut self, tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -1183,6 +1186,16 @@ fn bind_session(cfg: &CoopStartConfig, tx: &mpsc::Sender<P2pEvent>) -> Result<(G
     Ok((GameSocket::System(sock), share_addr, nat_type))
 }
 
+fn send_session_departure(socket: &GameSocket, reason: &str, peer: &mut PeerSession) {
+    if !peer.admitted || !peer.crypto_confirmed {
+        return;
+    }
+    if let Ok(payload) = serde_json::to_vec(&HandshakeAdmit { admitted: false, reason: reason.into() }) {
+        let packet = peer.seal_or_plain(PKT_BYE, &payload);
+        let _ = socket.send_to(&packet, peer.addr);
+    }
+}
+
 fn run_coop_worker(
     cfg: CoopStartConfig,
     tx: mpsc::Sender<P2pEvent>,
@@ -1301,9 +1314,19 @@ fn run_coop_worker(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 P2pCommand::AddPeer(addr) => {
+                    if peers.contains_key(&addr) {
+                        continue;
+                    }
                     if !is_host {
-                        peers.clear();
-                    } else if !peers.contains_key(&addr) && peers.len() >= max_guests {
+                        guest_game_client = None;
+                        for (peer, mut session) in peers.drain() {
+                            send_session_departure(&sock, "对方已切换联机房间", &mut session);
+                            let _ = tx.send(P2pEvent::PeerDisconnected {
+                                peer,
+                                reason: "已切换联机房间".into(),
+                            });
+                        }
+                    } else if peers.len() >= max_guests {
                         let _ = tx.send(P2pEvent::Status(format!(
                             "房间人数已达上限（最多 {} 人）",
                             1 + max_guests
@@ -1402,36 +1425,14 @@ fn run_coop_worker(
                         }
                     }
                 }
-                P2pCommand::BroadcastHubPayload(payload) => {
+                P2pCommand::SendHubPayload { peer, payload } => {
                     if payload.len() <= MAX_HUB_FRAME_PAYLOAD {
-                        let mut framed = Vec::with_capacity(HUB_FRAME_MAGIC.len() + payload.len());
-                        framed.extend_from_slice(HUB_FRAME_MAGIC);
-                        framed.extend_from_slice(&payload);
-                        for (&addr, p) in peers.iter_mut() {
-                            if p.admitted && p.crypto_confirmed {
-                                let pkt = p.seal_or_plain(PKT_DATA, &framed);
-                                let _ = sock.send_to(&pkt, addr);
-                            }
-                        }
-                    }
-                }
-                P2pCommand::SendHubPayload { peer_id, payload } => {
-                    if payload.len() <= MAX_HUB_FRAME_PAYLOAD {
-                        let mut framed = Vec::with_capacity(HUB_FRAME_MAGIC.len() + payload.len());
-                        framed.extend_from_slice(HUB_FRAME_MAGIC);
-                        framed.extend_from_slice(&payload);
-                        let target_addr = peer_id.parse::<SocketAddr>().ok();
-                        for (&addr, p) in peers.iter_mut() {
-                            let matched = target_addr.is_some_and(|ta| ta == addr)
-                                || addr.to_string() == peer_id
-                                || p.remote_hello
-                                    .as_ref()
-                                    .is_some_and(|h| h.display_name == peer_id);
-                            if matched && p.admitted && p.crypto_confirmed {
-                                let pkt = p.seal_or_plain(PKT_DATA, &framed);
-                                let _ = sock.send_to(&pkt, addr);
-                                break;
-                            }
+                        if let Some(p) = peers.get_mut(&peer).filter(|p| p.can_share_room()) {
+                            let mut framed = Vec::with_capacity(HUB_FRAME_MAGIC.len() + payload.len());
+                            framed.extend_from_slice(HUB_FRAME_MAGIC);
+                            framed.extend_from_slice(&payload);
+                            let pkt = p.seal_or_plain(PKT_DATA, &framed);
+                            let _ = sock.send_to(&pkt, peer);
                         }
                     }
                 }
@@ -1518,13 +1519,17 @@ fn run_coop_worker(
                 }
             }
 
-            // Timeout check for STUN P2P punch
-            if !p.transport_up && p.started_at.elapsed() > Duration::from_secs(25) {
-                timed_out.push(addr);
+            let stale_session = p.transport_up && p.last_seen.elapsed() > Duration::from_secs(25);
+            if stale_session || (!p.transport_up && p.started_at.elapsed() > Duration::from_secs(25)) {
+                timed_out.push((addr, stale_session));
             }
         }
-        for addr in timed_out {
+        for (addr, stale_session) in timed_out {
             peers.remove(&addr);
+            if stale_session {
+                let _ = tx.send(P2pEvent::PeerDisconnected { peer: addr, reason: "对方连接已超时".into() });
+                continue;
+            }
             let msg = match cfg.transport {
                 CoopTransportMode::StunP2p => {
                     "P2P 打洞超时（存在对称 NAT 或防火墙），建议切换「Tailscale 异地组网」".to_string()
@@ -1921,11 +1926,13 @@ fn run_coop_worker(
                         }
                     } else if tag == PKT_DATA && p.admitted && p.crypto_confirmed {
                         if let Some(payload) = p.open_or_plain(PKT_DATA, &buf[4..n]) {
-                            if payload.starts_with(HUB_FRAME_MAGIC) {
-                                let _ = tx.send(P2pEvent::HubPayload {
-                                    peer_id: from.to_string(),
-                                    payload: payload[HUB_FRAME_MAGIC.len()..].to_vec(),
-                                });
+                            if let Some(hub) = payload.strip_prefix(HUB_FRAME_MAGIC) {
+                                if p.can_share_room() && hub.len() <= MAX_HUB_FRAME_PAYLOAD {
+                                    let _ = tx.send(P2pEvent::HubPayload {
+                                        peer: from,
+                                        payload: hub.to_vec(),
+                                    });
+                                }
                             } else if p.admitted {
                                 if is_host {
                                     if let Some(ls) = &p.host_loopback_sock {
@@ -1971,6 +1978,9 @@ fn run_coop_worker(
         }
     }
 
+    for peer in peers.values_mut() {
+        send_session_departure(&sock, "对方已离开联机房间", peer);
+    }
     Ok(())
 }
 
@@ -2265,3 +2275,79 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod room_payload_tests {
+    use super::*;
+
+    #[test]
+    fn admitted_companions_exchange_hub_updates_through_the_real_loopback_worker() {
+        struct Stop(P2pTunnelHandle);
+        impl Drop for Stop {
+            fn drop(&mut self) { self.0.stop(); }
+        }
+
+        fn connect_worker(role: P2pRole) -> Stop {
+            Stop(start_coop_session(CoopStartConfig {
+                role,
+                // This avoids LAN broadcast and public STUN. Use only a
+                // loopback alias, exercising the real socket and cipher worker.
+                transport: CoopTransportMode::Tailscale,
+                session_mode: CoopSessionMode::Duo,
+                display_name: format!("{role:?}"),
+                room_name: "Synthetic room".into(),
+                smapi_version: "4.3.0".into(),
+                game_version: "1.6".into(),
+                tailscale_ip: Some(Ipv4Addr::LOCALHOST),
+                embedded: None,
+                encrypt_traffic: true,
+                local_mods: Vec::new(),
+            }))
+        }
+
+        fn event<T>(handle: &P2pTunnelHandle, find: impl Fn(P2pEvent) -> Option<T>) -> T {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                let evt = handle.rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("timed out waiting for loopback co-op event");
+                if let P2pEvent::Failed(err) = &evt { panic!("loopback worker failed: {err}"); }
+                if let Some(result) = find(evt) { return result; }
+            }
+        }
+
+        let host = connect_worker(P2pRole::Host);
+        let guest = connect_worker(P2pRole::Guest);
+        let host_addr = event(&host.0, |e| match e {
+            P2pEvent::EndpointReady { bind_addr, .. } => Some(bind_addr),
+            _ => None,
+        });
+        let guest_addr = event(&guest.0, |e| match e {
+            P2pEvent::EndpointReady { bind_addr, .. } => Some(bind_addr),
+            _ => None,
+        });
+
+        guest.0.add_peer(host_addr);
+        for (handle, addr) in [(&host.0, guest_addr), (&guest.0, host_addr)] {
+            event(handle, |e| match e {
+                P2pEvent::PeerUpdated(peer) if peer.peer_addr == addr && peer.can_share_room() => Some(()),
+                _ => None,
+            });
+        }
+
+        let msg = crate::coop_hub::CoopHubMessage::ShoppingCheckSync {
+            item_key: "Tulip seeds".into(), checked: true, by: "Guest".into(), updated_at_ms: 123,
+        };
+        guest.0.send_hub_payload(host_addr, msg.encode().unwrap());
+        let (sender, payload) = event(&host.0, |e| match e {
+            P2pEvent::HubPayload { peer, payload } => Some((peer, payload)),
+            _ => None,
+        });
+        assert_eq!(sender, guest_addr);
+        assert_eq!(crate::coop_hub::CoopHubMessage::decode(&payload).unwrap(), msg);
+        host.0.stop();
+        event(&guest.0, |e| match e {
+            P2pEvent::PeerDisconnected { peer, .. } if peer == host_addr => Some(()),
+            _ => None,
+        });
+    }
+}

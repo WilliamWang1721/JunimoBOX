@@ -3,10 +3,11 @@
 //! favorite online peers, and direct invite signaling state.
 
 use crate::config::{atomic_write, AppConfig};
-use crate::p2p::{CoopInviteEvent, CoopInvitePacket, CoopInvitePacketKind};
+use crate::p2p::{CoopInviteEvent, CoopInvitePacket, CoopInvitePacketKind, P2pRole, PeerHandshakeSnapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -47,6 +48,10 @@ pub enum CoopHubMessage {
         updated_at_ms: u64,
     },
     RequestFullSync,
+    /// Only a room host may relay another authenticated member's updates.
+    RoomRelay { member_id: String, message: Box<CoopHubMessage> },
+    RoomMemberLeft { member_id: String },
+    IntegrityHidden,
 }
 
 impl CoopHubMessage {
@@ -387,10 +392,10 @@ pub struct PeerShareSettings {
 impl Default for PeerShareSettings {
     fn default() -> Self {
         Self {
-            share_player_progress: true,
-            share_junimobox_panel: true,
-            share_shopping_checks: true,
-            share_mod_integrity: true,
+            share_player_progress: false,
+            share_junimobox_panel: false,
+            share_shopping_checks: false,
+            share_mod_integrity: false,
         }
     }
 }
@@ -833,6 +838,34 @@ pub fn save_coop_hub_store(store: &CoopHubStore) -> Result<(), String> {
     save_coop_hub_store_to(&coop_hub_store_path(), store)
 }
 
+fn is_room_member_id(id: &str) -> bool {
+    id.len() <= 64 && id.strip_prefix("room-member-")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'-'))
+}
+
+fn is_room_update(message: &CoopHubMessage) -> bool {
+    !matches!(message, CoopHubMessage::RequestFullSync
+        | CoopHubMessage::RoomRelay { .. } | CoopHubMessage::RoomMemberLeft { .. })
+}
+
+fn stamp_direct_member(member: &RoomMember, message: &mut CoopHubMessage) {
+    match message {
+        CoopHubMessage::PeerPanelUpdate(panel) => {
+            panel.peer_id = member.id.clone();
+            panel.peer_name = member.name.clone();
+            if let Some(data) = &mut panel.panel {
+                data.shopping_checked_keys.clear();
+            }
+        }
+        CoopHubMessage::IntegrityReport(report) => {
+            report.peer_id = member.id.clone();
+            report.peer_name = member.name.clone();
+        }
+        CoopHubMessage::ShoppingCheckSync { by, .. } => by.clone_from(&member.name),
+        _ => (),
+    }
+}
+
 // ============================================================================
 // Runtime Aggregator (consumed by JunimoApp & CoopHubPanel)
 // ============================================================================
@@ -847,6 +880,21 @@ pub struct CoopHubRuntime {
     pub incoming_invites: Vec<CoopInviteRequest>,
     pub outgoing_invites: Vec<CoopInviteRequest>,
     pub store: CoopHubStore,
+    room_members: HashMap<SocketAddr, RoomMember>,
+    room_host: Option<SocketAddr>,
+    departed_room_members: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct RoomMember {
+    id: String,
+    name: String,
+}
+
+#[derive(Default)]
+pub struct RoomActions {
+    pub to_peer: Vec<CoopHubMessage>,
+    pub to_other_peers: Vec<CoopHubMessage>,
 }
 
 impl Default for CoopHubRuntime {
@@ -859,6 +907,9 @@ impl Default for CoopHubRuntime {
             incoming_invites: Vec::new(),
             outgoing_invites: Vec::new(),
             store: CoopHubStore::default(),
+            room_members: HashMap::new(),
+            room_host: None,
+            departed_room_members: HashSet::new(),
         }
     }
 }
@@ -875,17 +926,150 @@ impl CoopHubRuntime {
         save_coop_hub_store(&self.store)
     }
 
-    /// Applies an incoming decrypted `CoopHubMessage` from `from_peer_id`.
-    /// Returns an optional response message (e.g., `TaskBoardSync` on `RequestFullSync`).
-    pub fn apply_message(
+    /// The task board and peer data belong to exactly one connection lifecycle.
+    /// Saved presets, trust settings and invitations are not room data.
+    pub fn reset_room(&mut self) {
+        self.task_board = FarmTaskBoard::new();
+        self.peer_panels.clear();
+        self.integrity_reports.clear();
+        self.shared_shopping_checks.clear();
+        self.room_members.clear();
+        self.room_host = None;
+        self.departed_room_members.clear();
+    }
+
+    pub fn room_ready(&self) -> bool {
+        !self.room_members.is_empty()
+    }
+
+    pub fn room_member_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.room_members.values().map(|member| member.name.clone()).collect();
+        names.sort();
+        names
+    }
+
+    pub fn has_room_peer(&self, peer: SocketAddr) -> bool {
+        self.room_members.contains_key(&peer)
+    }
+
+    pub fn room_peers(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.room_members.keys().copied()
+    }
+
+    pub fn room_peers_except(&self, excluded: SocketAddr) -> Vec<SocketAddr> {
+        self.room_members.keys().copied().filter(|peer| *peer != excluded).collect()
+    }
+
+    /// First authenticated admitted endpoint is the only host a guest trusts.
+    /// Additional handshake attempts do not gain access to its active room.
+    pub fn admit_room_peer(&mut self, role: P2pRole, peer: &PeerHandshakeSnapshot) -> bool {
+        if !peer.can_share_room() || self.room_members.contains_key(&peer.peer_addr) {
+            return false;
+        }
+        if role == P2pRole::Guest {
+            if self.room_host.is_some_and(|host| host != peer.peer_addr) {
+                return false;
+            }
+            self.room_host = Some(peer.peer_addr);
+        }
+        self.room_members.insert(peer.peer_addr, RoomMember {
+            id: make_unique_id("room-member"),
+            name: peer.display_name.clone(),
+        });
+        true
+    }
+
+    /// Guest room state ends when its host goes away. A host retains shared
+    /// work for its still-open room but removes the departed peer's snapshots.
+    pub fn leave_room_peer(&mut self, role: P2pRole, peer: SocketAddr) -> Option<CoopHubMessage> {
+        let member = self.room_members.remove(&peer)?;
+        if role == P2pRole::Guest {
+            self.reset_room();
+            None
+        } else {
+            self.peer_panels.remove(&member.id);
+            self.integrity_reports.remove(&member.id);
+            Some(CoopHubMessage::RoomMemberLeft { member_id: member.id })
+        }
+    }
+
+    pub fn room_snapshot(&self, include_relayed_members: bool) -> Vec<CoopHubMessage> {
+        let mut updates: Vec<_> = self.task_board.tasks.chunks(16)
+            .map(|items| CoopHubMessage::TaskBoardSync(items.to_vec())).collect();
+        updates.extend(self.shared_shopping_checks.iter().map(|(item_key, (checked, by, updated_at_ms))| {
+            CoopHubMessage::ShoppingCheckSync {
+                item_key: item_key.clone(),
+                checked: *checked,
+                by: by.clone(),
+                updated_at_ms: *updated_at_ms,
+            }
+        }));
+        if include_relayed_members {
+            updates.extend(self.peer_panels.iter().map(|(member_id, panel)| CoopHubMessage::RoomRelay {
+                member_id: member_id.clone(),
+                message: Box::new(CoopHubMessage::PeerPanelUpdate(panel.clone())),
+            }));
+            updates.extend(self.integrity_reports.iter().map(|(member_id, report)| CoopHubMessage::RoomRelay {
+                member_id: member_id.clone(),
+                message: Box::new(CoopHubMessage::IntegrityReport(report.clone())),
+            }));
+        }
+        updates
+    }
+
+    /// The host mediates relays. Direct packet identity comes from the admitted
+    /// encrypted endpoint; user-visible peer IDs/names in payloads are not credentials.
+    pub fn receive_room_message(
+        &mut self, role: P2pRole, peer: SocketAddr, message: CoopHubMessage,
+    ) -> RoomActions {
+        let Some(member) = self.room_members.get(&peer).cloned() else {
+            return RoomActions::default();
+        };
+        let mut actions = RoomActions::default();
+        match message {
+            CoopHubMessage::RequestFullSync => {
+                actions.to_peer = self.room_snapshot(role == P2pRole::Host);
+            }
+            CoopHubMessage::RoomRelay { member_id, message } => {
+                if role == P2pRole::Guest && self.room_host == Some(peer)
+                    && is_room_member_id(&member_id) && is_room_update(&message)
+                    && !self.departed_room_members.contains(&member_id)
+                {
+                    self.apply_message(&member_id, *message);
+                }
+            }
+            CoopHubMessage::RoomMemberLeft { member_id } => {
+                if role == P2pRole::Guest && self.room_host == Some(peer)
+                    && is_room_member_id(&member_id)
+                {
+                    self.departed_room_members.insert(member_id.clone());
+                    self.peer_panels.remove(&member_id);
+                    self.integrity_reports.remove(&member_id);
+                }
+            }
+            mut update => {
+                stamp_direct_member(&member, &mut update);
+                self.apply_message(&member.id, update.clone());
+                if role == P2pRole::Host {
+                    actions.to_other_peers.push(CoopHubMessage::RoomRelay {
+                        member_id: member.id,
+                        message: Box::new(update),
+                    });
+                }
+            }
+        }
+        actions
+    }
+
+    /// Applies a room update after the authenticated member has been identified.
+    fn apply_message(
         &mut self,
         from_peer_id: &str,
         msg: CoopHubMessage,
-    ) -> Option<CoopHubMessage> {
+    ) {
         match msg {
             CoopHubMessage::TaskUpsert(item) => {
                 self.task_board.merge_task(item);
-                None
             }
             CoopHubMessage::TaskDelete {
                 id,
@@ -893,36 +1077,30 @@ impl CoopHubRuntime {
                 by,
             } => {
                 self.task_board.apply_delete(&id, updated_at_ms, &by);
-                None
             }
             CoopHubMessage::TaskBoardSync(items) => {
                 self.task_board.merge_board(items);
-                None
             }
             CoopHubMessage::PeerPanelUpdate(mut panel) => {
-                if panel.peer_id.trim().is_empty() {
-                    panel.peer_id = from_peer_id.to_string();
+                panel.peer_id = from_peer_id.to_string();
+                if let Some(data) = &mut panel.panel {
+                    // Older versions mixed personal checklist obscurities into
+                    // panel snapshots. The room list exclusively uses its own edits.
+                    data.shopping_checked_keys.clear();
                 }
-                if let Some(ref pdata) = panel.panel {
-                    for key in &pdata.shopping_checked_keys {
-                        self.merge_shopping_check(
-                            key.clone(),
-                            true,
-                            panel.peer_name.clone(),
-                            panel.updated_at_ms,
-                        );
+                if panel.progress.is_some() || panel.panel.is_some() {
+                    if self.peer_panels.get(from_peer_id)
+                        .is_none_or(|old| old.updated_at_ms <= panel.updated_at_ms)
+                    {
+                        self.peer_panels.insert(from_peer_id.to_string(), panel);
                     }
+                } else {
+                    self.peer_panels.remove(from_peer_id);
                 }
-                self.peer_panels.insert(panel.peer_id.clone(), panel);
-                None
             }
             CoopHubMessage::IntegrityReport(mut report) => {
-                if report.peer_id.trim().is_empty() {
-                    report.peer_id = from_peer_id.to_string();
-                }
-                self.integrity_reports
-                    .insert(report.peer_id.clone(), report);
-                None
+                report.peer_id = from_peer_id.to_string();
+                self.integrity_reports.insert(from_peer_id.to_string(), report);
             }
             CoopHubMessage::ShoppingCheckSync {
                 item_key,
@@ -931,11 +1109,11 @@ impl CoopHubRuntime {
                 updated_at_ms,
             } => {
                 self.merge_shopping_check(item_key, checked, by, updated_at_ms);
-                None
             }
-            CoopHubMessage::RequestFullSync => {
-                Some(CoopHubMessage::TaskBoardSync(self.task_board.tasks.clone()))
-            }
+            CoopHubMessage::IntegrityHidden => { self.integrity_reports.remove(from_peer_id); }
+            CoopHubMessage::RequestFullSync
+            | CoopHubMessage::RoomRelay { .. }
+            | CoopHubMessage::RoomMemberLeft { .. } => (),
         }
     }
 
@@ -1062,6 +1240,100 @@ impl CoopHubRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_member(port: u16, name: &str, admitted: bool, encrypted: bool) -> PeerHandshakeSnapshot {
+        use crate::p2p::{CheckStatus, HandshakeCheckItem};
+        let pass = HandshakeCheckItem { status: CheckStatus::Pass, summary: String::new() };
+        PeerHandshakeSnapshot {
+            peer_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            display_name: name.to_owned(),
+            platform: String::new(),
+            app_version: String::new(),
+            smapi_version: String::new(),
+            rtt_ms: 0,
+            version_check: pass.clone(),
+            crypto_check: pass.clone(),
+            mods_check: pass,
+            safety_fingerprint: String::new(),
+            encrypted,
+            admitted,
+            rejected_reason: None,
+            remote_mods: None,
+        }
+    }
+
+    #[test]
+    fn room_requires_encrypted_admission_and_rejects_claimed_identity() {
+        let guest_a = test_member(43001, "Mina", true, true);
+        let guest_b = test_member(43002, "Sam", true, true);
+        let pending = test_member(43003, "Pending", false, true);
+        let plain = test_member(43004, "Plain", true, false);
+        let mut room = CoopHubRuntime::default();
+        assert!(!room.room_ready());
+        assert!(!room.admit_room_peer(P2pRole::Host, &pending));
+        assert!(!room.admit_room_peer(P2pRole::Host, &plain));
+        assert!(room.admit_room_peer(P2pRole::Host, &guest_a));
+        assert!(room.admit_room_peer(P2pRole::Host, &guest_b));
+        assert!(room.room_ready());
+
+        let victim_id = room.room_members[&guest_b.peer_addr].id.clone();
+        let attempt = CoopHubMessage::PeerPanelUpdate(PeerSharedPanel {
+            peer_id: victim_id.clone(),
+            peer_name: "Sam".into(),
+            panel: Some(SharedJunimoPanelData {
+                shopping_checked_keys: vec!["personal list entry".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(room.receive_room_message(P2pRole::Host, plain.peer_addr, attempt.clone())
+            .to_other_peers.is_empty());
+        assert!(room.peer_panels.is_empty());
+
+        let relay = room.receive_room_message(P2pRole::Host, guest_a.peer_addr, attempt);
+        let canonical_id = room.room_members[&guest_a.peer_addr].id.clone();
+        assert_eq!(room.peer_panels.get(&canonical_id).unwrap().peer_name, "Mina");
+        assert!(!room.peer_panels.contains_key(&victim_id));
+        assert!(room.shared_shopping_checks.is_empty());
+        assert!(room.peer_panels[&canonical_id].panel.as_ref().unwrap().shopping_checked_keys.is_empty());
+
+        let forged = CoopHubMessage::RoomMemberLeft { member_id: canonical_id.clone() };
+        room.receive_room_message(P2pRole::Host, guest_b.peer_addr, forged);
+        assert!(room.peer_panels.contains_key(&canonical_id), "a guest cannot evict another member");
+
+        let host = test_member(43000, "Host", true, true);
+        let mut other_guest = CoopHubRuntime::default();
+        assert!(other_guest.admit_room_peer(P2pRole::Guest, &host));
+        assert!(!other_guest.admit_room_peer(P2pRole::Guest, &guest_a));
+        let relayed = relay.to_other_peers[0].clone();
+        other_guest.receive_room_message(P2pRole::Guest, guest_a.peer_addr, relayed.clone());
+        assert!(other_guest.peer_panels.is_empty());
+        other_guest.receive_room_message(P2pRole::Guest, host.peer_addr, relayed.clone());
+        assert_eq!(other_guest.peer_panels.get(&canonical_id).unwrap().peer_name, "Mina");
+        let gone = room.leave_room_peer(P2pRole::Host, guest_a.peer_addr).unwrap();
+        other_guest.receive_room_message(P2pRole::Guest, host.peer_addr, gone);
+        other_guest.receive_room_message(P2pRole::Guest, host.peer_addr, relayed);
+        assert!(other_guest.peer_panels.is_empty(), "delayed relay must not resurrect departed member");
+    }
+
+    #[test]
+    fn room_checklist_and_tasks_do_not_survive_switching_hosts() {
+        let host = test_member(43003, "Host", true, true);
+        let mut room = CoopHubRuntime::default();
+        room.admit_room_peer(P2pRole::Guest, &host);
+        room.receive_room_message(P2pRole::Guest, host.peer_addr, CoopHubMessage::ShoppingCheckSync {
+            item_key: "Parsnips".into(), checked: true, by: "Host".into(), updated_at_ms: 100,
+        });
+        room.task_board.create_task("Water crops".into(), TaskCategory::DailyChore, None,
+            String::new(), "Guest");
+        assert_eq!(room.room_snapshot(false).len(), 2);
+        room.leave_room_peer(P2pRole::Guest, host.peer_addr);
+        assert!(!room.room_ready());
+        assert!(room.room_snapshot(false).is_empty());
+        assert!(room.peer_panels.is_empty());
+        assert!(room.task_board.tasks.is_empty());
+    }
+
 
     #[test]
     fn crdt_lww_merge_and_tombstone_prevent_resurrection() {

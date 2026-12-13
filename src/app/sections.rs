@@ -211,7 +211,6 @@ impl JunimoApp {
             .map(|r| r.fish_caught_ids.clone())
             .unwrap_or_default();
         let cfg_dir = AppConfig::data_root_dir();
-        let prev_checked = self.advisor.shopping.checked_keys.clone();
         advisor_panel::render_shopping_list_panel(
             ui,
             &mut self.advisor,
@@ -220,33 +219,6 @@ impl JunimoApp {
             &caught_fish_ids,
             &cfg_dir,
         );
-        if self.advisor.shopping.checked_keys != prev_checked {
-            if let Some(handle) = &self.p2p_handle {
-                let now = crate::coop_hub::now_ms();
-                for added in self.advisor.shopping.checked_keys.difference(&prev_checked) {
-                    let msg = crate::coop_hub::CoopHubMessage::ShoppingCheckSync {
-                        item_key: added.clone(),
-                        checked: true,
-                        by: self.coop_display_name.clone(),
-                        updated_at_ms: now,
-                    };
-                    if let Ok(bytes) = msg.encode() {
-                        handle.broadcast_hub_payload(bytes);
-                    }
-                }
-                for removed in prev_checked.difference(&self.advisor.shopping.checked_keys) {
-                    let msg = crate::coop_hub::CoopHubMessage::ShoppingCheckSync {
-                        item_key: removed.clone(),
-                        checked: false,
-                        by: self.coop_display_name.clone(),
-                        updated_at_ms: now,
-                    };
-                    if let Ok(bytes) = msg.encode() {
-                        handle.broadcast_hub_payload(bytes);
-                    }
-                }
-            }
-        }
     }
 
     fn render_predictor_view(&mut self, ui: &mut egui::Ui) {

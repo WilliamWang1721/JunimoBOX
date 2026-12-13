@@ -81,6 +81,162 @@ fn pack(cols: usize, spans: &[(usize, usize)]) -> (Vec<(usize, usize)>, usize) {
     (out, occ.len())
 }
 
+// Edit mode derives each preview from the persisted order, never from the
+// previous preview. Hit targets don't move out from under the pointer when
+// different-sized neighbors are re-packed.
+type HomeTileSpec = (Tile, usize, usize, bool);
+
+#[derive(Clone, Copy)]
+struct HomeGrid {
+    area: Rect,
+    col_w: f32,
+    row_h: f32,
+}
+
+impl HomeGrid {
+    fn apply_draft(
+        self,
+        tiles: &mut [HomeTileSpec],
+        frame: HomeDragFrame,
+    ) -> Option<(Vec<(Tile, Rect)>, f32)> {
+        let (source, target) = frame.draft_swap()?;
+        let from = tiles.iter().position(|tile| tile.0 == source)?;
+        let to = tiles.iter().position(|tile| tile.0 == target)?;
+        tiles.swap(from, to);
+        let spans: Vec<_> = tiles.iter().map(|tile| (tile.1, tile.2)).collect();
+        let (positions, rows) = pack(COLS, &spans);
+        Some((self.slots(tiles, &positions), (grid_height(rows, self.row_h) - self.area.height()).max(0.0)))
+    }
+
+    fn slots(self, tiles: &[HomeTileSpec], positions: &[(usize, usize)]) -> Vec<(Tile, Rect)> {
+        tiles.iter().zip(positions).map(|(&(tile, cols, rows, _), &(col, row))| {
+            let min = Pos2::new(
+                self.area.left() + col as f32 * (self.col_w + GAP),
+                self.area.top() + row as f32 * (self.row_h + GAP),
+            );
+            let width = if col + cols == COLS {
+                self.area.right() - min.x
+            } else {
+                cols as f32 * self.col_w + (cols as f32 - 1.0) * GAP
+            };
+            (tile, Rect::from_min_size(min, Vec2::new(width, grid_height(rows, self.row_h))))
+        }).collect()
+    }
+}
+
+fn grid_height(rows: usize, row_height: f32) -> f32 {
+    rows as f32 * row_height + GAP * rows.saturating_sub(1) as f32
+}
+
+pub(super) struct HomeDrag {
+    tile: Tile,
+    // Fractional grab offset keeps the same point under the pointer even if
+    // an edit spans a monitor/viewport resize.
+    grab: Vec2,
+}
+
+impl HomeDrag {
+    fn new(tile: Tile, rect: Rect, pos: Pos2) -> Self {
+        let off = pos - rect.min;
+        Self {
+            tile,
+            grab: Vec2::new(
+                (off.x / rect.width().max(1.0)).clamp(0.0, 1.0),
+                (off.y / rect.height().max(1.0)).clamp(0.0, 1.0),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum HomeDragFrame {
+    #[default]
+    Idle,
+    Preview { tile: Tile, target: Option<Tile>, floating: Rect },
+    Drop { tile: Tile, target: Tile },
+}
+
+impl HomeDragFrame {
+    fn draft_swap(self) -> Option<(Tile, Tile)> {
+        match self {
+            Self::Preview { tile, target: Some(target), .. } | Self::Drop { tile, target } => Some((tile, target)),
+            _ => None,
+        }
+    }
+
+    fn commit(self) -> Option<(Tile, Tile)> {
+        match self {
+            Self::Drop { tile, target } => Some((tile, target)),
+            _ => None,
+        }
+    }
+
+    fn floating(self) -> Option<(Tile, Rect)> {
+        match self {
+            Self::Preview { tile, floating, .. } => Some((tile, floating)),
+            _ => None,
+        }
+    }
+}
+
+/// Resolve a real egui input frame against the original board, independently
+/// of rendering. Only the release frame can produce a persistent swap.
+fn update_home_drag(
+    drag: &mut Option<HomeDrag>,
+    ui: &egui::Ui,
+    board: Rect,
+    slots: &[(Tile, Rect)],
+    editing: bool,
+) -> HomeDragFrame {
+    let Some(active) = drag.as_ref() else { return HomeDragFrame::Idle };
+    let escape = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+    let (focused, down, released, pos) = ui.input(|i| (
+        i.focused, i.pointer.primary_down(),
+        i.pointer.button_released(egui::PointerButton::Primary), i.pointer.interact_pos(),
+    ));
+    if escape || !focused || !ui.is_enabled() || !editing || (!down && !released) {
+        *drag = None;
+        ui.ctx().stop_dragging();
+        return HomeDragFrame::Idle;
+    }
+
+    let tile = active.tile;
+    let origin = slots.iter().find(|slot| slot.0 == tile).map(|slot| slot.1);
+    let target = pos.filter(|p| board.intersect(ui.clip_rect()).contains(*p))
+        .and_then(|p| slots.iter().find(|(_, slot)| slot.expand(GAP * 0.49).contains(p)))
+        .map(|slot| slot.0)
+        .filter(|&slot| slot != tile);
+
+    if released {
+        *drag = None;
+        return match (origin, target) {
+            (Some(_), Some(target)) => HomeDragFrame::Drop { tile, target },
+            _ => HomeDragFrame::Idle,
+        };
+    }
+    if let (Some(pos), Some(origin)) = (pos, origin) {
+        let size = origin.size();
+        let offset = Vec2::new(active.grab.x * size.x, active.grab.y * size.y);
+        HomeDragFrame::Preview { tile, target, floating: Rect::from_min_size(pos - offset, size) }
+    } else {
+        *drag = None;
+        ui.ctx().stop_dragging();
+        HomeDragFrame::Idle
+    }
+}
+
+fn commit_home_swap(layout: &mut [crate::config::HomeTileConfig], source: Tile, target: Tile) -> bool {
+    let a = layout.iter().position(|item| item.enabled && item.id == source.id());
+    let b = layout.iter().position(|item| item.enabled && item.id == target.id());
+    if let (Some(a), Some(b)) = (a, b) {
+        if a != b {
+            layout.swap(a, b);
+            return true;
+        }
+    }
+    false
+}
+
 fn home_tile_label(id: &str) -> String {
     let (zh, en) = match id {
         "hero" => ("启动控制", "Launch"),
@@ -343,8 +499,8 @@ impl JunimoApp {
         let editing = self.home_edit_mode;
         // Configurable home layout (persisted in AppConfig.home_layout):
         // In edit mode, show all enabled tiles (including in-game-only tiles) so users can arrange and resize with live preview.
-        let mut tiles: Vec<(usize, Tile, usize, usize, bool)> = Vec::new();
-        for (layout_idx, item) in self.config.home_layout.iter().enumerate() {
+        let mut tiles: Vec<HomeTileSpec> = Vec::new();
+        for item in &self.config.home_layout {
             if !item.enabled {
                 continue;
             }
@@ -386,17 +542,17 @@ impl JunimoApp {
                 _ => 1,
             };
             let sh = item.span_h.max(if editing { 1 } else { min_h }).clamp(1, 2);
-            tiles.push((layout_idx, tile, sw, sh, runtime_only));
+            tiles.push((tile, sw, sh, runtime_only));
         }
         if tiles.is_empty() {
-            tiles.push((0, Tile::Hero, 2, 2, false));
+            tiles.push((Tile::Hero, 2, 2, false));
         }
-        let spans: Vec<(usize, usize)> = tiles.iter().map(|t| (t.2, t.3)).collect();
+        let spans: Vec<_> = tiles.iter().map(|t| (t.1, t.2)).collect();
         let (pos, rows) = pack(COLS, &spans);
 
         let view_h = ui.available_height();
         let mut actions = HomeActions::default();
-        let mut swap_ids: Option<(String, String)> = None;
+        let mut committed_swap: Option<(Tile, Tile)> = None;
         let mut resize_change: Option<(String, usize, usize)> = None;
         let mut hide_id: Option<String> = None;
         let mut restore_id: Option<String> = None;
@@ -424,7 +580,7 @@ impl JunimoApp {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if pixel_chip_button(ui, &super::onboarding::t("完成布局", "Done"), PixelBtnStyle::Green).clicked() {
                                     self.home_edit_mode = false;
-                                    self.home_drag_tile = None;
+                                    self.home_drag = None;
                                     self.home_resize_tile = None;
                                 }
                                 if pixel_chip_button(ui, &super::onboarding::t("重置默认布局", "Reset Default"), PixelBtnStyle::Parchment).clicked() {
@@ -455,47 +611,73 @@ impl JunimoApp {
                 let rh = ((view_h - used - FLOW_H - GAP - GAP * (rows as f32 - 1.0) - 4.0) / rows as f32)
                     .clamp(112.0, 148.0)
                     .floor();
-                let grid_h = rows as f32 * rh + GAP * (rows as f32 - 1.0);
-                let (area, _) = ui.allocate_exact_size(Vec2::new(w, grid_h), Sense::hover());
+                let (area, _) = ui.allocate_exact_size(Vec2::new(w, grid_height(rows, rh)), Sense::hover());
+                let grid = HomeGrid { area, col_w: u, row_h: rh };
+                let baseline = grid.slots(&tiles, &pos);
+                let drag_frame = update_home_drag(&mut self.home_drag, ui, area, &baseline, editing && self.home_edit_mode);
+                committed_swap = drag_frame.commit();
+                let floating = drag_frame.floating();
+                if floating.is_some() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    ui.ctx().request_repaint();
+                }
+                let (placed, layout_extra) = grid.apply_draft(&mut tiles, drag_frame).unwrap_or((baseline, 0.0));
 
-                let pointer_pos = ui.input(|i| i.pointer.interact_pos());
-                let pointer_released = ui.input(|i| i.pointer.any_released());
+                let (pointer_pos, pointer_origin, pointer_released) = ui.input(|i| (
+                    i.pointer.interact_pos(), i.pointer.press_origin(),
+                    i.pointer.button_released(egui::PointerButton::Primary),
+                ));
 
-                for (k, &(layout_idx, tile, cw, chh, runtime_only)) in tiles.iter().enumerate() {
-                    let _ = layout_idx;
+                for (&(tile, cw, chh, runtime_only), &(_, rect)) in tiles.iter().zip(&placed) {
                     let tile_id_str = tile.id();
-                    let (col, row) = pos[k];
-                    let min = Pos2::new(area.left() + col as f32 * (u + GAP), area.top() + row as f32 * (rh + GAP));
-                    let tw = if col + cw == COLS { area.right() - min.x } else { cw as f32 * u + (cw as f32 - 1.0) * GAP };
-                    let r = Rect::from_min_size(min, Vec2::new(tw, chh as f32 * rh + (chh as f32 - 1.0) * GAP));
+                    let is_dragging_this = floating.is_some_and(|(dragged, _)| dragged == tile);
+                    let r = if editing && !is_dragging_this && self.home_resize_tile.is_none() {
+                        // Animate only the displacement relative to the board;
+                        // scrolling moves the board immediately.
+                        let offset = rect.min - area.min;
+                        let id = ui.make_persistent_id(("home_tile_displacement", tile_id_str));
+                        let x = ui.ctx().animate_value_with_time(id.with("x"), offset.x, 0.11);
+                        let y = ui.ctx().animate_value_with_time(id.with("y"), offset.y, 0.11);
+                        Rect::from_min_size(area.min + Vec2::new(x, y), rect.size())
+                    } else {
+                        rect
+                    };
                     if !ui.is_rect_visible(r) {
                         continue;
                     }
+                    if editing && is_dragging_this {
+                        let painter = ui.painter();
+                        painter.rect_filled(r.shrink(1.0), 4.0, Color32::from_rgba_unmultiplied(93, 175, 79, 44));
+                        painter.rect_stroke(r.shrink(1.0), 4.0, Stroke::new(2.5_f32, JUNIMO_GREEN), egui::StrokeKind::Inside);
+                        continue;
+                    }
                     if editing {
-                        // Render non-interactive live tile preview underneath edit overlay
+                        // Render the live card without activating its normal controls.
                         ui.scope_builder(UiBuilder::new().max_rect(r), |ui| {
                             ui.add_enabled_ui(false, |ui| {
                                 self.home_tile(ui, tile, r, time, &mut actions);
                             });
                         });
 
-                        let is_dragging_this = self.home_drag_tile.as_deref() == Some(tile_id_str);
                         let is_resizing_this = self.home_resize_tile.as_deref() == Some(tile_id_str);
-                        let is_drop_target = self.home_drag_tile.is_some()
-                            && !is_dragging_this
-                            && pointer_pos.is_some_and(|p| r.contains(p));
 
-                        // Interactive controls in top-right (size badge + hide button) and bottom-right resize handle
+                        // Interactive controls in top-right (size badge + hide button) and bottom-right resize handle.
                         let resize_rect = Rect::from_min_max(Pos2::new(r.right() - 26.0, r.bottom() - 26.0), r.max);
                         let hide_rect = Rect::from_min_size(Pos2::new(r.right() - 26.0, r.top() + 6.0), Vec2::new(20.0, 20.0));
                         let size_rect = Rect::from_min_size(Pos2::new(r.right() - 78.0, r.top() + 6.0), Vec2::new(48.0, 20.0));
 
                         let drag_resp = ui.interact(r, Id::new(("home_tile_drag", tile_id_str)), Sense::drag());
-                        if drag_resp.drag_started() {
-                            if pointer_pos.is_some_and(|p| resize_rect.expand(4.0).contains(p)) {
-                                self.home_resize_tile = Some(tile_id_str.to_string());
-                            } else if !pointer_pos.is_some_and(|p| hide_rect.contains(p) || size_rect.contains(p)) {
-                                self.home_drag_tile = Some(tile_id_str.to_string());
+                        if self.home_edit_mode && floating.is_none()
+                            && self.home_drag.is_none() && self.home_resize_tile.is_none()
+                            && drag_resp.drag_started_by(egui::PointerButton::Primary)
+                        {
+                            if let Some(origin) = pointer_origin.or(pointer_pos) {
+                                if resize_rect.expand(4.0).contains(origin) {
+                                    self.home_resize_tile = Some(tile_id_str.to_string());
+                                } else if !hide_rect.contains(origin) && !size_rect.contains(origin) {
+                                    self.home_drag = Some(HomeDrag::new(tile, r, origin));
+                                    ui.ctx().request_repaint();
+                                }
                             }
                         }
                         if is_resizing_this {
@@ -512,9 +694,7 @@ impl JunimoApp {
                                     resize_change = Some((tile_id_str.to_string(), new_w, new_h));
                                 }
                             }
-                        } else if is_dragging_this {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                        } else if drag_resp.hovered() {
+                        } else if floating.is_none() && drag_resp.hovered() {
                             if pointer_pos.is_some_and(|p| resize_rect.expand(4.0).contains(p)) {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
                             } else {
@@ -522,28 +702,14 @@ impl JunimoApp {
                             }
                         }
 
-                        if is_drop_target && pointer_released {
-                            if let Some(src_id) = self.home_drag_tile.clone() {
-                                swap_ids = Some((src_id, tile_id_str.to_string()));
-                            }
-                        }
-
-                        // Paint edit overlay frame, label badge, resize grip, and hide button
+                        // Paint edit overlay frame, label badge, resize grip, and hide button.
                         let p = ui.painter();
-                        let border_col = if is_drop_target {
-                            JUNIMO_GREEN
-                        } else if is_dragging_this || is_resizing_this {
+                        let border_col = if is_resizing_this {
                             GOLD_COIN
                         } else {
                             Color32::from_rgba_unmultiplied(212, 160, 44, 210)
                         };
-                        let tint = if is_drop_target {
-                            Color32::from_rgba_unmultiplied(110, 196, 90, 52)
-                        } else if is_dragging_this {
-                            Color32::from_rgba_unmultiplied(255, 224, 120, 48)
-                        } else {
-                            Color32::from_rgba_unmultiplied(40, 24, 12, 22)
-                        };
+                        let tint = Color32::from_rgba_unmultiplied(40, 24, 12, 22);
                         p.rect_filled(r, 3.0, tint);
                         p.rect_stroke(r.shrink(1.0), 3.0, egui::Stroke::new(2.5_f32, border_col), egui::StrokeKind::Inside);
 
@@ -570,7 +736,7 @@ impl JunimoApp {
                             true,
                             None,
                         );
-                        if size_resp.clicked() {
+                        if floating.is_none() && size_resp.clicked() {
                             let (nw, nh) = match (cw, chh) {
                                 (1, 1) => (2, 1),
                                 (2, 1) => (3, 1),
@@ -587,7 +753,7 @@ impl JunimoApp {
                             let hide_resp = ui.interact(hide_rect, Id::new(("home_tile_hide", tile_id_str)), Sense::click());
                             p.rect_filled(hide_rect, 3.0, if hide_resp.hovered() { BERRY_WARN } else { Color32::from_rgba_unmultiplied(120, 42, 34, 220) });
                             text(p, hide_rect.center(), Align2::CENTER_CENTER, "×", 13.0, Color32::WHITE, true, None);
-                            if hide_resp.clicked() {
+                            if floating.is_none() && hide_resp.clicked() {
                                 hide_id = Some(tile_id_str.to_string());
                             }
                         }
@@ -608,11 +774,13 @@ impl JunimoApp {
                 }
 
                 if editing && pointer_released {
-                    self.home_drag_tile = None;
                     self.home_resize_tile = None;
                 }
+                if let Some((tile, rect)) = floating {
+                    self.paint_floating_home_tile(ui, tile, rect, time);
+                }
 
-                ui.add_space(GAP);
+                ui.add_space(layout_extra + GAP);
                 self.home_scenario_shortcuts_bar(ui, &mut actions, editing);
                 ui.add_space(GAP);
                 stardew_stage_flowchart(ui, w, stage, is_running, active_cnt, skipped_cnt, err_cnt);
@@ -623,14 +791,8 @@ impl JunimoApp {
             self.config.save();
         } else {
             let mut dirty = false;
-            if let Some((a_id, b_id)) = swap_ids {
-                if let (Some(ia), Some(ib)) = (
-                    self.config.home_layout.iter().position(|x| x.id == a_id),
-                    self.config.home_layout.iter().position(|x| x.id == b_id),
-                ) {
-                    self.config.home_layout.swap(ia, ib);
-                    dirty = true;
-                }
+            if let Some((source, target)) = committed_swap {
+                dirty |= commit_home_swap(&mut self.config.home_layout, source, target);
             }
             if let Some((rid, nw, nh)) = resize_change {
                 if let Some(item) = self.config.home_layout.iter_mut().find(|x| x.id == rid) {
@@ -657,6 +819,18 @@ impl JunimoApp {
         }
 
         self.apply_home_actions(actions);
+    }
+
+    fn paint_floating_home_tile(&mut self, ui: &mut egui::Ui, tile: Tile, rect: Rect, time: f32) {
+        let layer = egui::LayerId::new(egui::Order::Foreground, Id::new("home_floating_tile"));
+        let ctx = ui.ctx();
+        let clip = ctx.screen_rect();
+        let p = ctx.layer_painter(layer).with_clip_rect(clip);
+        p.rect_filled(rect.translate(Vec2::new(2.0, 6.0)).expand(1.0), 5.0, TILE_SHADOW);
+        let mut floating = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(rect).disabled());
+        floating.set_clip_rect(clip.intersect(rect));
+        self.home_tile(&mut floating, tile, rect, time, &mut HomeActions::default());
+        p.rect_stroke(rect.shrink(0.5), 3.0, Stroke::new(2.5_f32, GOLD_COIN), egui::StrokeKind::Inside);
     }
 
     fn apply_home_actions(&mut self, a: HomeActions) {
@@ -791,7 +965,7 @@ impl JunimoApp {
         {
             self.home_edit_mode = !self.home_edit_mode;
             if !self.home_edit_mode {
-                self.home_drag_tile = None;
+                self.home_drag = None;
                 self.home_resize_tile = None;
             }
         }
@@ -2467,4 +2641,248 @@ mod digest_tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod home_drag_tests {
+    use super::*;
+    use crate::config::HomeTileConfig;
+
+    struct Editor {
+        ctx: egui::Context,
+        layout: Vec<HomeTileConfig>,
+        drag: Option<HomeDrag>,
+        commits: usize,
+    }
+
+    struct EditFrame {
+        plan: HomeDragFrame,
+        baseline: Vec<(Tile, Rect)>,
+        preview: Vec<(Tile, Rect)>,
+    }
+
+    impl Editor {
+        fn new() -> Self {
+            let item = |id: &str, enabled, span_w, span_h| HomeTileConfig {
+                id: id.to_owned(),
+                enabled,
+                span_w,
+                span_h,
+            };
+            Self {
+                ctx: egui::Context::default(),
+                layout: vec![
+                    item("hero", true, 2, 1),
+                    item("terminal", false, 1, 1),
+                    item("rest", true, 1, 1),
+                    item("digest", true, 1, 2),
+                ],
+                drag: None,
+                commits: 0,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>, width: f32, focused: bool) -> EditFrame {
+            let ctx = self.ctx.clone();
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width + 100.0, 480.0));
+            let mut result = None;
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(screen), events, focused, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut tiles: Vec<_> = self.layout.iter().filter(|item| item.enabled).map(|item| {
+                        let tile = match item.id.as_str() {
+                            "hero" => Tile::Hero,
+                            "rest" => Tile::Rest,
+                            "digest" => Tile::Digest,
+                            _ => unreachable!(),
+                        };
+                        (tile, item.span_w, item.span_h, false)
+                    }).collect();
+                    let spans: Vec<_> = tiles.iter().map(|tile| (tile.1, tile.2)).collect();
+                    let (positions, rows) = pack(COLS, &spans);
+                    let row_h = 120.0;
+                    let col_w = ((width - GAP * (COLS as f32 - 1.0)) / COLS as f32).floor();
+                    let (area, _) = ui.allocate_exact_size(Vec2::new(width, grid_height(rows, row_h)), Sense::hover());
+                    let grid = HomeGrid { area, col_w, row_h };
+                    let baseline = grid.slots(&tiles, &positions);
+                    let plan = update_home_drag(&mut self.drag, ui, area, &baseline, true);
+                    let preview = grid.apply_draft(&mut tiles, plan).map(|(slots, _)| slots)
+                        .unwrap_or_else(|| baseline.clone());
+                    // Real egui primary drag widgets, using the same capture
+                    // predicate and original press position as the home board.
+                    for &(tile, rect) in &preview {
+                        let response = ui.interact(rect, Id::new(("home_tile_drag", tile.id())), Sense::drag());
+                        if self.drag.is_none() && response.drag_started_by(egui::PointerButton::Primary) {
+                            if let Some(pos) = ui.input(|input| input.pointer.press_origin()) {
+                                self.drag = Some(HomeDrag::new(tile, rect, pos));
+                            }
+                        }
+                    }
+                    if let Some((source, target)) = plan.commit() {
+                        self.commits += usize::from(commit_home_swap(&mut self.layout, source, target));
+                    }
+                    result = Some(EditFrame { plan, baseline, preview });
+                });
+            });
+            result.unwrap()
+        }
+    }
+
+    fn pointer(pos: Pos2, button: egui::PointerButton, pressed: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE },
+        ]
+    }
+
+    fn rect(slots: &[(Tile, Rect)], tile: Tile) -> Rect {
+        slots.iter().find(|entry| entry.0 == tile).unwrap().1
+    }
+
+    #[test]
+    fn mouse_moves_live_card_and_displaces_neighbor_before_one_release_commit() {
+        let mut app = Editor::new();
+        let initial = app.frame(vec![], 510.0, true);
+        let hero = rect(&initial.baseline, Tile::Hero);
+        let grab = hero.min + Vec2::new(44.0, 30.0);
+        let target = rect(&initial.baseline, Tile::Rest).center();
+        app.frame(pointer(grab, egui::PointerButton::Primary, true), 510.0, true);
+        assert!(app.drag.is_some(), "the actual egui card captures the press");
+
+        let draft = app.frame(vec![egui::Event::PointerMoved(target)], 510.0, true);
+        let (tile, floating) = draft.plan.floating().expect("card lifted before release");
+        assert_eq!(tile, Tile::Hero);
+        assert!((floating.min.distance(target - Vec2::new(44.0, 30.0))) < 0.1);
+        assert_eq!(draft.plan.draft_swap(), Some((Tile::Hero, Tile::Rest)));
+        assert_eq!(rect(&draft.preview, Tile::Rest).min, hero.min, "neighbor reflows immediately");
+        assert_eq!(app.commits, 0);
+        assert_eq!(app.layout[0].id, "hero");
+        assert_eq!(app.layout[1].id, "terminal");
+        assert!(!app.layout[1].enabled);
+
+        // Reflow doesn't change hit testing: the original target still wins.
+        let stayed = app.frame(vec![egui::Event::PointerMoved(target)], 510.0, true);
+        assert_eq!(stayed.plan.draft_swap(), Some((Tile::Hero, Tile::Rest)));
+        let dropped = app.frame(pointer(target, egui::PointerButton::Primary, false), 510.0, true);
+        assert_eq!(dropped.plan.commit(), Some((Tile::Hero, Tile::Rest)));
+        assert!(dropped.plan.floating().is_none());
+        assert_eq!(app.layout.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["rest", "terminal", "hero", "digest"]);
+        assert_eq!(app.layout[2].span_w, 2);
+        assert_eq!(app.commits, 1);
+        assert!(app.drag.is_none());
+        app.frame(vec![], 510.0, true);
+        assert_eq!(app.commits, 1);
+    }
+
+    #[test]
+    fn escape_focus_loss_and_drop_outside_never_save_a_draft() {
+        for exit in ["escape", "focus", "outside"] {
+            let mut app = Editor::new();
+            let initial = app.frame(vec![], 510.0, true);
+            let grab = rect(&initial.baseline, Tile::Hero).center();
+            let target = rect(&initial.baseline, Tile::Rest).center();
+            app.frame(pointer(grab, egui::PointerButton::Primary, true), 510.0, true);
+            app.frame(vec![egui::Event::PointerMoved(target)], 510.0, true);
+            match exit {
+                "escape" => {
+                    let key = egui::Event::Key {
+                        key: Key::Escape, physical_key: None, pressed: true, repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    let cancelled = app.frame(vec![key], 510.0, true);
+                    assert_eq!(cancelled.plan, HomeDragFrame::Idle);
+                    assert_eq!(cancelled.preview, initial.baseline);
+                    app.frame(pointer(target, egui::PointerButton::Primary, false), 510.0, true);
+                }
+                "focus" => {
+                    assert_eq!(app.frame(vec![], 510.0, false).plan, HomeDragFrame::Idle);
+                }
+                _ => {
+                    let outside = Pos2::new(550.0, 400.0);
+                    assert_eq!(app.frame(pointer(outside, egui::PointerButton::Primary, false), 510.0, true).plan,
+                        HomeDragFrame::Idle);
+                }
+            }
+            assert_eq!(app.commits, 0, "{exit}");
+            assert_eq!(app.layout[0].id, "hero");
+            assert!(app.drag.is_none());
+        }
+    }
+
+    #[test]
+    fn grabbing_point_tracks_window_resize_and_right_button_cannot_commit() {
+        let mut app = Editor::new();
+        let initial = app.frame(vec![], 610.0, true);
+        let hero = rect(&initial.baseline, Tile::Hero);
+        let grab = hero.min + Vec2::new(hero.width() * 0.75, hero.height() * 0.25);
+        app.frame(pointer(grab, egui::PointerButton::Secondary, true), 610.0, true);
+        assert!(app.drag.is_none());
+        app.frame(pointer(grab, egui::PointerButton::Secondary, false), 610.0, true);
+        app.frame(pointer(grab, egui::PointerButton::Primary, true), 610.0, true);
+        let cursor = Pos2::new(290.0, 90.0);
+        let resized = app.frame(vec![egui::Event::PointerMoved(cursor)], 420.0, true);
+        let (_, floating) = resized.plan.floating().unwrap();
+        assert_eq!(floating.width(), rect(&resized.baseline, Tile::Hero).width());
+        let still_on_cursor = floating.min + Vec2::new(floating.width() * 0.75, floating.height() * 0.25);
+        assert!(still_on_cursor.distance(cursor) < 0.1);
+        app.frame(pointer(cursor, egui::PointerButton::Secondary, true), 420.0, true);
+        let released_secondary = app.frame(pointer(cursor, egui::PointerButton::Secondary, false), 420.0, true);
+        assert!(released_secondary.plan.floating().is_some());
+        assert_eq!(app.commits, 0);
+    }
+    #[test]
+    fn home_editor_paints_the_real_floating_card_before_releasing() {
+        fn edit_label_pos(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| edit_label_pos(shape, label)),
+                _ => None,
+            }
+        }
+
+        fn floating_outline(shape: &egui::Shape) -> Option<Rect> {
+            match shape {
+                egui::Shape::Rect(rect) if rect.stroke.color == GOLD_COIN
+                    && (rect.stroke.width - 2.5).abs() < 0.01 => Some(rect.rect),
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(floating_outline),
+                _ => None,
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        i18n::set_active_lang(i18n::AppLang::En);
+        app.config.home_layout = crate::config::default_home_layout();
+        app.home_edit_mode = true;
+        let original = serde_json::to_value(&app.config.home_layout).unwrap();
+        let board = Rect::from_min_size(Pos2::ZERO, Vec2::new(950.0, 700.0));
+        let mut draw = |events| {
+            ctx.run(egui::RawInput { screen_rect: Some(board), focused: true, events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.render_home_bento_view(ui));
+            })
+        };
+        let first = draw(vec![]);
+        let title = format!("⠿ {}", home_tile_label(Tile::Hero.id()));
+        let label = first.shapes.iter().find_map(|shape| edit_label_pos(&shape.shape, &title)).expect("edit tile title");
+        let grab = label + Vec2::new(30.0, 32.0);
+        draw(pointer(grab, egui::PointerButton::Primary, true));
+        let still_held = draw(vec![]);
+        let raised = still_held.shapes.iter().find_map(|shape| floating_outline(&shape.shape)).expect("raised live card");
+        let movement = Vec2::new(100.0, 22.0);
+        let moved = draw(vec![egui::Event::PointerMoved(grab + movement)]);
+        let followed = moved.shapes.iter().find_map(|shape| floating_outline(&shape.shape)).expect("floating outline while mouse held");
+        assert!((followed.min - raised.min - movement).length() < 0.1, "the rendered outline must move with the cursor");
+        assert_eq!(raised.size(), followed.size());
+
+        let escape = egui::Event::Key {
+            key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        let cancelled = draw(vec![escape]);
+        assert!(cancelled.shapes.iter().all(|shape| floating_outline(&shape.shape).is_none()));
+        draw(pointer(grab + movement, egui::PointerButton::Primary, false));
+        assert_eq!(serde_json::to_value(&app.config.home_layout).unwrap(), original);
+    }
+
 }

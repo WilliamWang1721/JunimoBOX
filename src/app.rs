@@ -416,7 +416,7 @@ pub struct JunimoApp {
     selected_alert_modal: Option<usize>,
     home_layout_drag_idx: Option<usize>,
     home_edit_mode: bool,
-    home_drag_tile: Option<String>,
+    home_drag: Option<home::HomeDrag>,
     home_resize_tile: Option<String>,
     mod_details_archived_cache: Option<(String, usize)>,
     dep_board_mod_dir: Option<String>,
@@ -606,7 +606,7 @@ pub struct JunimoApp {
     coop_hub: crate::coop_hub::CoopHubRuntime,
     coop_hub_panel: coop_hub_panel::CoopHubPanelState,
     coop_invite_service: Option<crate::p2p::CoopInviteService>,
-    coop_view_tab: usize,
+    pending_coop_preset_tasks: Vec<(String, crate::coop_hub::TaskCategory)>,
     local_coop_integrity: Option<crate::coop_hub::PeerIntegrityReport>,
     coop_local_peer_id: String,
     coop_last_panel_broadcast: Instant,
@@ -1044,7 +1044,7 @@ impl JunimoApp {
             selected_alert_modal: None,
             home_layout_drag_idx: None,
             home_edit_mode: false,
-            home_drag_tile: None,
+            home_drag: None,
             home_resize_tile: None,
             mod_details_archived_cache: None,
             dep_board_mod_dir: None,
@@ -1199,7 +1199,7 @@ impl JunimoApp {
             coop_hub: crate::coop_hub::CoopHubRuntime::load(),
             coop_hub_panel: coop_hub_panel::CoopHubPanelState::default(),
             coop_invite_service: None,
-            coop_view_tab: 0,
+            pending_coop_preset_tasks: Vec::new(),
             local_coop_integrity: None,
             coop_local_peer_id,
             coop_last_panel_broadcast: Instant::now() - Duration::from_secs(10),
@@ -2443,6 +2443,9 @@ impl eframe::App for JunimoApp {
         if self.exit_gate.pending.is_none() {
             self.poll_theme_bridge(ctx);
             self.handle_shortcuts(ctx);
+        }
+        if self.view != ActiveView::Home && self.home_drag.take().is_some() {
+            ctx.stop_dragging();
         }
 
         let dropped: Vec<PathBuf> = ctx.input(|i| {

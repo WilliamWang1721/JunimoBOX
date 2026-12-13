@@ -717,17 +717,15 @@ impl JunimoApp {
         }
 
         if self.view == ActiveView::P2p || self.p2p_handle.is_some() {
-            let active_save_name = self.companion.live_state.as_ref()
-                .map(|r| r.farm_name.clone()).unwrap_or_default();
             let peer_name = self.coop_display_name.clone();
             let room_active = self.p2p_handle.is_some();
             let room_name = self.coop_room_name.clone();
             let service = self.coop_invites();
-            service.update_local_status(peer_name, room_active, room_name, active_save_name);
+            service.update_local_status(peer_name, room_active, room_name, String::new());
             for inv_ev in service.poll() {
                 if let crate::p2p::CoopInviteEvent::InviteReceived { packet: ref pkt, .. } = inv_ev {
                     self.set_status(
-                        format!("收到来自 {}（{}）的联机请求（{}），请前往「联机 · 协作中心」查看", pkt.from_peer_name, pkt.from_endpoint, pkt.room_name),
+                        format!("收到来自 {}（{}）的联机请求（{}），请前往「联机」查看", pkt.from_peer_name, pkt.from_endpoint, pkt.room_name),
                         false,
                     );
                 }
@@ -742,8 +740,8 @@ impl JunimoApp {
                 .as_ref()
                 .map(|h| std::iter::from_fn(|| h.rx.try_recv().ok()).collect())
                 .unwrap_or_default();
-            let mut hub_broadcasts: Vec<Vec<u8>> = Vec::new();
-            let mut hub_sends: Vec<(String, Vec<u8>)> = Vec::new();
+            use crate::coop_hub::CoopHubMessage;
+            let mut hub_sends = Vec::<(std::net::SocketAddr, CoopHubMessage)>::new();
             let mut failed = false;
             for ev in events {
                 match ev {
@@ -777,6 +775,21 @@ impl JunimoApp {
                     P2pEvent::PeerUpdated(snap) => {
                         let snap = *snap;
                         let addr = snap.peer_addr;
+                        if let Some(role) = self.p2p_role {
+                            if self.coop_hub.admit_room_peer(role, &snap) {
+                                if role == P2pRole::Host {
+                                    hub_sends.extend(self.coop_hub.room_snapshot(true).into_iter().map(|msg| (addr, msg)));
+                                } else {
+                                    hub_sends.push((addr, CoopHubMessage::RequestFullSync));
+                                }
+                                self.coop_last_panel_broadcast = Instant::now() - Duration::from_secs(10);
+                                self.coop_last_broadcast_seq = 0;
+                            } else if !snap.can_share_room() {
+                                if let Some(msg) = self.coop_hub.leave_room_peer(role, addr) {
+                                    hub_sends.extend(self.coop_hub.room_peers().map(|peer| (peer, msg.clone())));
+                                }
+                            }
+                        }
                         if let Some(existing) = self.coop_peers.iter_mut().find(|p| p.peer_addr == addr) {
                             *existing = snap;
                         } else {
@@ -787,6 +800,15 @@ impl JunimoApp {
                         }
                     }
                     P2pEvent::PeerDisconnected { peer, reason } => {
+                        if let Some(role) = self.p2p_role {
+                            if let Some(msg) = self.coop_hub.leave_room_peer(role, peer) {
+                                hub_sends.extend(self.coop_hub.room_peers().map(|addr| (addr, msg.clone())));
+                            }
+                        }
+                        if !self.coop_hub.room_ready() {
+                            self.p2p_connected_hint = None;
+                            self.coop_hub_panel.reset_room();
+                        }
                         self.coop_peers.retain(|p| p.peer_addr != peer);
                         if self.coop_selected_peer == Some(peer) {
                             let next = self.coop_peers.first();
@@ -806,11 +828,6 @@ impl JunimoApp {
                         play_sfx(Sfx::CoopConnect);
                         self.p2p_status = format!("✓ 握手通过，加密隧道已放行 · {peer} ({rtt_ms} ms)");
                         self.p2p_connected_hint = Some(local_join_hint);
-                        if let Ok(bytes) = crate::coop_hub::CoopHubMessage::RequestFullSync.encode() {
-                            hub_broadcasts.push(bytes);
-                        }
-                        self.coop_last_panel_broadcast = Instant::now() - Duration::from_secs(10);
-                        self.coop_last_broadcast_seq = 0;
                     }
                     P2pEvent::PeerModsReceived { peer, mods } => {
                         let cnt = mods.len();
@@ -858,28 +875,12 @@ impl JunimoApp {
                             let _ = fs::remove_file(&tmp_zip);
                         }
                     }
-                    P2pEvent::HubPayload { peer_id, payload } => {
-                        if let Ok(msg) = crate::coop_hub::CoopHubMessage::decode(&payload) {
-                            if let crate::coop_hub::CoopHubMessage::ShoppingCheckSync {
-                                ref item_key,
-                                checked,
-                                ..
-                            } = msg
-                            {
-                                if checked {
-                                    self.advisor.shopping.checked_keys.insert(item_key.clone());
-                                } else {
-                                    self.advisor.shopping.checked_keys.remove(item_key);
-                                }
-                                crate::shopping_list::save_checked_keys(
-                                    &AppConfig::data_root_dir(),
-                                    &self.advisor.shopping.checked_keys,
-                                );
-                            }
-                            if let Some(reply) = self.coop_hub.apply_message(&peer_id, msg) {
-                                if let Ok(bytes) = reply.encode() {
-                                    hub_sends.push((peer_id, bytes));
-                                }
+                    P2pEvent::HubPayload { peer, payload } => {
+                        if let (Some(role), Ok(msg)) = (self.p2p_role, CoopHubMessage::decode(&payload)) {
+                            let routed = self.coop_hub.receive_room_message(role, peer, msg);
+                            hub_sends.extend(routed.to_peer.into_iter().map(|msg| (peer, msg)));
+                            for msg in routed.to_other_peers {
+                                hub_sends.extend(self.coop_hub.room_peers_except(peer).into_iter().map(|addr| (addr, msg.clone())));
                             }
                         }
                     }
@@ -890,24 +891,25 @@ impl JunimoApp {
                     }
                 }
             }
-            if let Some(h) = &self.p2p_handle {
-                for b in hub_broadcasts {
-                    h.broadcast_hub_payload(b);
-                }
-                for (p, b) in hub_sends {
-                    h.send_hub_payload(p, b);
-                }
-            }
             if failed {
-                self.p2p_handle = None;
+                self.clear_coop_room();
             } else {
+                if let Some(handle) = &self.p2p_handle {
+                    for (peer, msg) in hub_sends {
+                        if self.coop_hub.has_room_peer(peer) {
+                            if let Ok(bytes) = msg.encode() {
+                                handle.send_hub_payload(peer, bytes);
+                            }
+                        }
+                    }
+                }
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
 
         // Unified Single-Channel Companion Gateway: state telemetry, push receiver, GMCM, screenshots & live commands
         self.companion.poll_if_due(self.smapi_proc.is_some());
-        if self.p2p_handle.is_some() && !self.coop_peers.is_empty() {
+        if self.p2p_handle.is_some() && self.coop_hub.room_ready() {
             let cur_seq = self
                 .companion
                 .live_state
@@ -923,22 +925,12 @@ impl JunimoApp {
                     || self.coop_hub.store.share_settings.share_junimobox_panel
                 {
                     let panel = self.build_local_coop_panel();
-                    if let (Some(handle), Ok(bytes)) = (
-                        &self.p2p_handle,
-                        crate::coop_hub::CoopHubMessage::PeerPanelUpdate(panel).encode(),
-                    ) {
-                        handle.broadcast_hub_payload(bytes);
-                    }
+                    self.send_coop_update(crate::coop_hub::CoopHubMessage::PeerPanelUpdate(panel));
                 }
                 if self.coop_hub.store.share_settings.share_mod_integrity {
                     self.refresh_local_coop_integrity();
-                    if let Some(rep) = &self.local_coop_integrity {
-                        if let (Some(handle), Ok(bytes)) = (
-                            &self.p2p_handle,
-                            crate::coop_hub::CoopHubMessage::IntegrityReport(rep.clone()).encode(),
-                        ) {
-                            handle.broadcast_hub_payload(bytes);
-                        }
+                    if let Some(report) = self.local_coop_integrity.clone() {
+                        self.send_coop_update(crate::coop_hub::CoopHubMessage::IntegrityReport(report));
                     }
                 }
             }

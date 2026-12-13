@@ -24,7 +24,6 @@ pub enum CoopHubTab {
     TasksAndBundles,
     SharedProgressAndPanel,
     AntiCheatAudit,
-    PresetsAndInvites,
 }
 
 impl CoopHubTab {
@@ -33,7 +32,6 @@ impl CoopHubTab {
             Self::TasksAndBundles => "今日分工与献祭",
             Self::SharedProgressAndPanel => "共享进度与面板",
             Self::AntiCheatAudit => "上帝模式与防作弊审计",
-            Self::PresetsAndInvites => "固定联机档案与在线请求",
         }
     }
 
@@ -42,7 +40,6 @@ impl CoopHubTab {
             Self::TasksAndBundles,
             Self::SharedProgressAndPanel,
             Self::AntiCheatAudit,
-            Self::PresetsAndInvites,
         ]
     }
 }
@@ -104,12 +101,29 @@ impl Default for CoopHubPanelState {
             preset_target_addr: String::new(),
             preset_mod_profile: String::new(),
             preset_strict_anti_cheat: false,
-            preset_auto_share_panel: true,
+            preset_auto_share_panel: false,
             new_peer_nickname: String::new(),
             new_peer_endpoint: String::new(),
             new_peer_note: String::new(),
             invite_message: "来联机星露谷啦！".into(),
         }
+    }
+}
+
+impl CoopHubPanelState {
+    pub fn reset_room(&mut self) {
+        self.active_tab = CoopHubTab::TasksAndBundles;
+        self.new_task_title.clear();
+        self.new_task_assignee.clear();
+        self.new_task_note.clear();
+        self.task_category_filter = None;
+        self.hide_done_tasks = false;
+        self.selected_peer_id = None;
+        self.shopping_quick_input.clear();
+    }
+
+    pub fn is_audit_tab(&self) -> bool {
+        self.active_tab == CoopHubTab::AntiCheatAudit
     }
 }
 
@@ -139,7 +153,6 @@ pub enum CoopHubUiAction {
     AcceptInvite(CoopInviteRequest),
     DeclineInvite(String),
     LaunchPreset(SavedCoopPreset),
-    ToggleSharedShoppingKey(String, bool),
     PingLanPeers,
     PingPeerEndpoint(String),
     SaveStore,
@@ -155,16 +168,13 @@ pub fn render_coop_hub_panel(
     ctx: &CoopHubRenderCtx<'_>,
 ) -> Vec<CoopHubUiAction> {
     let mut actions = Vec::new();
+    if !ctx.is_tunnel_connected { return actions; }
 
-    // Always surface pending incoming online invites at the top so the player never misses a request.
-    render_pending_invites_banner(ui, runtime, &mut actions);
-
-    // Sub-tab navigation bar
     stardew_panel(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             let (done_cnt, total_cnt) = runtime.task_board.active_counts();
-            let pending_inv = runtime.pending_incoming_count();
+            pixel_bold_label(ui, "房间协作", 15.5, INK_PRIMARY);
 
             for &tab in CoopHubTab::all() {
                 let active = state.active_tab == tab;
@@ -177,9 +187,6 @@ pub fn render_coop_hub_panel(
                     CoopHubTab::TasksAndBundles if total_cnt > 0 => {
                         format!("{} ({done_cnt}/{total_cnt})", tab.label())
                     }
-                    CoopHubTab::PresetsAndInvites if pending_inv > 0 => {
-                        if crate::i18n::active_lang().is_chinese() { format!("{} ({pending_inv} 新请求)", tab.label()) } else { format!("{} ({pending_inv} new)", crate::i18n::localize_str(tab.label())) }
-                    }
                     _ => tab.label().to_string(),
                 };
                 if pixel_chip_button(ui, &label, style).clicked() {
@@ -188,11 +195,7 @@ pub fn render_coop_hub_panel(
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ctx.is_tunnel_connected {
-                    pixel_badge(ui, "✓ 加密同步通道已就绪", JUNIMO_SOFT, JUNIMO_LO);
-                } else {
-                    pixel_badge(ui, "离线本地编辑模式", HONEY_SOFT, INK_PRIMARY);
-                }
+                pixel_badge(ui, "✓ 加密同步通道已就绪", JUNIMO_SOFT, JUNIMO_LO);
             });
         });
     });
@@ -209,11 +212,28 @@ pub fn render_coop_hub_panel(
         CoopHubTab::AntiCheatAudit => {
             render_anti_cheat_tab(ui, runtime, ctx, &mut actions);
         }
-        CoopHubTab::PresetsAndInvites => {
-            render_presets_and_invites_tab(ui, state, runtime, ctx, &mut actions);
-        }
     }
 
+    actions
+}
+
+/// Keep optional local presets and invitations on the same page before
+/// connecting, without rendering a second workspace or a dormant task board.
+pub fn render_coop_setup(
+    ui: &mut Ui,
+    state: &mut CoopHubPanelState,
+    runtime: &mut CoopHubRuntime,
+    ctx: &CoopHubRenderCtx<'_>,
+) -> Vec<CoopHubUiAction> {
+    let mut actions = Vec::new();
+    if runtime.pending_incoming_count() > 0 {
+        render_pending_invites_banner(ui, runtime, &mut actions);
+    }
+    egui::CollapsingHeader::new(i18n::localize_str("固定联机档案与在线请求").as_ref())
+        .id_salt("coop_optional_setup")
+        .show_unindented(ui, |ui| {
+            render_presets_and_invites_tab(ui, state, runtime, ctx, &mut actions);
+        });
     actions
 }
 
@@ -611,11 +631,6 @@ fn render_shared_panel_tab(
             );
             store_changed |= labeled_toggle(
                 ui,
-                "同步采购清单勾选",
-                &mut runtime.store.share_settings.share_shopping_checks,
-            );
-            store_changed |= labeled_toggle(
-                ui,
                 "共享 Mod 防作弊审计",
                 &mut runtime.store.share_settings.share_mod_integrity,
             );
@@ -884,7 +899,6 @@ fn render_shared_panel_tab(
                     ctx.local_peer_name.to_string(),
                     ts,
                 );
-                actions.push(CoopHubUiAction::ToggleSharedShoppingKey(key.clone(), false));
                 actions.push(CoopHubUiAction::BroadcastMessage(
                     CoopHubMessage::ShoppingCheckSync {
                         item_key: key,
@@ -919,10 +933,6 @@ fn render_shared_panel_tab(
                                 ctx.local_peer_name.to_string(),
                                 ts,
                             );
-                            actions.push(CoopHubUiAction::ToggleSharedShoppingKey(
-                                key.clone(),
-                                next_checked,
-                            ));
                             actions.push(CoopHubUiAction::BroadcastMessage(
                                 CoopHubMessage::ShoppingCheckSync {
                                     item_key: key.clone(),
@@ -1440,7 +1450,7 @@ fn render_presets_and_invites_tab(
                                     } else {
                                         ctx.current_room_name.to_string()
                                     },
-                                    save_name: ctx.current_save_name.to_string(),
+                                    save_name: String::new(),
                                     transport_mode: if ctx.current_transport_mode.is_empty() {
                                         "tailscale".into()
                                     } else {
