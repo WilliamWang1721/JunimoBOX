@@ -21,6 +21,7 @@ pub struct NxmLink {
 pub enum NexusEvent {
     Progress { label: String, ratio: f32 },
     Installed { mod_name: String },
+    AlreadyCurrent { mod_name: String, version: String },
     OpenBrowserFallback { url: String, reason: String },
     Failed(String),
 }
@@ -55,6 +56,9 @@ struct ApiFilesResp {
 struct ApiFileEntry {
     file_id: u64,
     category_name: Option<String>,
+    // Only the selected file's version counts. A project-wide mod_version may
+    // describe a different release; tolerate unversioned/non-string entries.
+    version: Option<serde_json::Value>,
     is_primary: Option<bool>,
     uploaded_timestamp: Option<u64>,
 }
@@ -346,9 +350,19 @@ fn resolve_latest_file_id_via_cookie(mod_id: u64, session_cookie: &str) -> Optio
 }
 
 
+fn main_file_is_current(files: &[ApiFileEntry], installed: &str) -> bool {
+    let [file] = files else { return false };
+    if !file.category_name.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("MAIN")) {
+        return false;
+    }
+    let Some(latest) = file.version.as_ref().and_then(|v| v.as_str()) else { return false };
+    crate::updates::compare_mod_versions(latest, installed).is_some_and(|ord| !ord.is_gt())
+}
+
 pub fn spawn_mod_update_by_id_with_cookie(
     mod_id: u64,
     mod_name: String,
+    installed_version: Option<String>,
     api_key: String,
     session_cookie: String,
     mods_dir: PathBuf,
@@ -412,6 +426,13 @@ pub fn spawn_mod_update_by_id_with_cookie(
             });
             return;
         };
+
+        // Stop before requesting a download link (or opening a browser for it).
+        // A specific nxm:// file or GitHub/ZIP import never takes this path.
+        if let Some(version) = installed_version.filter(|v| main_file_is_current(&files_resp.files, v)) {
+            let _ = tx.send(NexusEvent::AlreadyCurrent { mod_name, version });
+            return;
+        }
 
         let latest_file = files_resp
             .files
@@ -1076,6 +1097,25 @@ fn download_github_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nexus_update_requires_a_unique_main_file_to_skip_download() {
+        let file = |v: &str, category: &str| serde_json::from_value(serde_json::json!({
+            "file_id": 123, "version": v, "category_name": category, "mod_version":"2.6.1"
+        })).unwrap();
+        let installed = "2.6.1";
+        assert!(main_file_is_current(&[file("v2.6.1+build", "MAIN")], installed));
+        assert!(main_file_is_current(&[file("2.6.0", "MAIN")], installed));
+        assert!(!main_file_is_current(&[file("2.6.2", "MAIN")], installed));
+        assert!(!main_file_is_current(&[file("2.6.1", "OPTIONAL")], installed));
+        assert!(!main_file_is_current(&[file("unknown", "MAIN")], installed));
+        assert!(!main_file_is_current(&[file("2.6.1", "MAIN")], "unknown"));
+        assert!(!main_file_is_current(&[file("2.6.1", "MAIN"), file("2.6.2", "MAIN")], installed));
+        let project_only = serde_json::from_value(serde_json::json!({
+            "file_id": 123, "mod_version":"2.6.1", "category_name":"MAIN"
+        })).unwrap();
+        assert!(!main_file_is_current(&[project_only], installed));
+    }
 
     #[test]
     fn parses_nexus_nxm_url_with_key_and_expires() {

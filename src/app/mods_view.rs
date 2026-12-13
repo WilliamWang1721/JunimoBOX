@@ -1,6 +1,236 @@
 //! Extracted view/controller submodule `mods_view` from `src/app.rs`.
 
 use super::*;
+use crate::config::ClassicModActionDisplay;
+
+const MOD_ACTION_GAP: f32 = 5.0;
+const MOD_ACTION_HEIGHT: f32 = 28.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModCardAction {
+    Preview,
+    Update,
+    Tag,
+    Delete,
+    ConfirmDelete,
+    CancelDelete,
+}
+
+impl ModCardAction {
+    const ALL: [Self; 6] = [
+        Self::Preview, Self::Update, Self::Tag, Self::Delete, Self::ConfirmDelete, Self::CancelDelete,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Preview => "预览",
+            Self::Update => "更新",
+            Self::Tag => "标签",
+            Self::Delete => "删除",
+            Self::ConfirmDelete => "确认删",
+            Self::CancelDelete => "取消",
+        }
+    }
+
+    fn appearance(self) -> (PixelIcon, PixelBtnStyle, &'static str) {
+        match self {
+            Self::Preview => (PixelIcon::Palette, PixelBtnStyle::Gold, "预览皮肤"),
+            Self::Update => (PixelIcon::Update, PixelBtnStyle::Green, "检查 / 更新 Mod"),
+            Self::Tag => (PixelIcon::Tag, PixelBtnStyle::Gold, "打标签 / 分类 / 图标"),
+            Self::Delete => (PixelIcon::Trash, PixelBtnStyle::Red, "删除 Mod"),
+            Self::ConfirmDelete => (PixelIcon::Trash, PixelBtnStyle::Red, "确认删"),
+            Self::CancelDelete => (PixelIcon::Trash, PixelBtnStyle::Parchment, "取消"),
+        }
+    }
+}
+
+struct ModCardControls {
+    mode: ClassicModActionDisplay,
+    widths: [f32; 6],
+}
+
+impl ModCardControls {
+    fn new(ui: &egui::Ui, mode: ClassicModActionDisplay) -> Self {
+        let widths = ModCardAction::ALL.map(|action| {
+            if mode == ClassicModActionDisplay::IconOnly
+                && !matches!(action, ModCardAction::ConfirmDelete | ModCardAction::CancelDelete)
+            {
+                return 26.0;
+            }
+            let text = i18n::localize_str(action.label());
+            let w = ui.painter().layout_no_wrap(text.into_owned(), egui::FontId::proportional(14.0), Color32::WHITE).size().x;
+            let icon = if mode == ClassicModActionDisplay::IconAndText
+                && !matches!(action, ModCardAction::ConfirmDelete | ModCardAction::CancelDelete)
+            { 21.0 } else { 0.0 };
+            (w + icon + 16.0).clamp(38.0, 102.0)
+        });
+        Self { mode, widths }
+    }
+
+    fn actions(mod_entry: &ModEntry, confirm: bool) -> impl Iterator<Item = ModCardAction> {
+        let actions = if confirm {
+            [Some(ModCardAction::ConfirmDelete), Some(ModCardAction::CancelDelete), None, None]
+        } else {
+            [
+                mod_entry.has_previewable_skins.then_some(ModCardAction::Preview),
+                mod_entry.nexus_id.is_some().then_some(ModCardAction::Update),
+                Some(ModCardAction::Tag),
+                Some(ModCardAction::Delete),
+            ]
+        };
+        actions.into_iter().flatten()
+    }
+
+    fn strip_width(&self, actions: impl IntoIterator<Item = ModCardAction>) -> f32 {
+        (actions.into_iter().map(|action| self.widths[action as usize] + MOD_ACTION_GAP).sum::<f32>() - MOD_ACTION_GAP).max(0.0)
+    }
+
+    fn rows(&self, width: f32, actions: impl IntoIterator<Item = ModCardAction>) -> usize {
+        let mut lines = 1;
+        let mut used = 0.0;
+        for action in actions {
+            let size = self.widths[action as usize].min(width);
+            if used > 0.0 && used + MOD_ACTION_GAP + size > width {
+                lines += 1;
+                used = 0.0;
+            }
+            used += size + if used > 0.0 { MOD_ACTION_GAP } else { 0.0 };
+        }
+        lines
+    }
+
+    fn button(&self, ui: &mut egui::Ui, action: ModCardAction, width: f32) -> egui::Response {
+        let (icon, style, hint) = action.appearance();
+        let confirmation = matches!(action, ModCardAction::ConfirmDelete | ModCardAction::CancelDelete);
+        let width = self.widths[action as usize].min(width).max(1.0);
+        let response = match (self.mode, confirmation) {
+            (ClassicModActionDisplay::IconOnly, false) if width >= 26.0 => pixel_icon_chip_button(ui, icon, style),
+            (ClassicModActionDisplay::IconAndText, false) => {
+                crate::theme::pixel_icon_text_chip_button(ui, icon, action.label(), style, width)
+            }
+            _ => pixel_button_sized(ui, action.label(), style, Vec2::new(width, MOD_ACTION_HEIGHT)),
+        };
+        let hint = i18n::localize_str(hint);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), hint.as_ref()));
+        response.on_hover_text(hint)
+    }
+
+    fn render(&self, ui: &mut egui::Ui, mod_entry: &ModEntry, confirm: bool) -> Option<ModCardAction> {
+        let width = ui.available_width();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.spacing_mut().item_spacing = Vec2::new(MOD_ACTION_GAP, 3.0);
+            let mut clicked = None;
+            for action in Self::actions(mod_entry, confirm) {
+                if self.button(ui, action, width).clicked() {
+                    clicked = Some(action);
+                }
+            }
+            clicked
+        }).inner
+    }
+}
+
+fn installed_mod_version(version: &str) -> std::borrow::Cow<'_, str> {
+    let version = version.trim();
+    if version.is_empty() {
+        return "—".into();
+    }
+    if version.as_bytes().first().is_some_and(|c| matches!(c, b'v' | b'V')) {
+        return version.into();
+    }
+    format!("v{version}").into()
+}
+
+fn render_mod_card_meta(ui: &mut egui::Ui, version: &str, context: &str, context_color: Color32) {
+    let version = installed_mod_version(version);
+    ui.horizontal(|ui| {
+        let (width, height) = (ui.available_width(), 15.0);
+        let font = egui::FontId::proportional(11.5);
+        let rendered_size = ui.painter().layout_no_wrap(version.to_string(), font, INK_PRIMARY).size().x;
+        let version_width = rendered_size.min(if context.is_empty() { width } else { width * 0.55 });
+        ui.add_sized([version_width, height], egui::Label::new(
+            RichText::new(version.as_ref()).size(11.5).strong().color(INK_PRIMARY)
+        ).truncate()).on_hover_text(version.as_ref());
+        if !context.is_empty() {
+            ui.add(egui::Label::new(RichText::new(context).size(11.5).color(context_color)).truncate())
+                .on_hover_text(context);
+        }
+    });
+}
+
+
+#[cfg(test)]
+mod compact_card_tests {
+    use super::*;
+
+    #[test]
+    fn installed_version_stays_visible_for_translated_cards() {
+        assert_eq!(installed_mod_version(" 2.6.1 "), "v2.6.1");
+        assert_eq!(installed_mod_version("v2.6.1"), "v2.6.1");
+        assert_eq!(installed_mod_version(""), "—");
+    }
+
+    #[test]
+    fn all_action_modes_fit_within_their_compact_grid_height() {
+        let entry = ModEntry {
+            dir_name: "Fixture".into(),
+            path: PathBuf::new(),
+            enabled: true,
+            name: "A rather long translated Mod name".into(),
+            author: "Author".into(),
+            version: "2.6.1".into(),
+            description: String::new(),
+            unique_ids: vec!["Fixture.Automate".into()],
+            required_deps: Vec::new(),
+            missing_deps: Vec::new(),
+            nexus_id: Some(1),
+            category: ModCategory::Other,
+            translations: Vec::new(),
+            attached_translations: Vec::new(),
+            is_unmatched_translation: false,
+            search_haystack: String::new(),
+            has_config_json: true,
+            has_previewable_skins: true,
+            modified_unix: 0,
+        };
+        for mode in ClassicModActionDisplay::OPTIONS {
+            for width in [180.0, 230.0, 280.0] {
+                let ctx = egui::Context::default();
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let controls = ModCardControls::new(ui, mode);
+                        let rows = controls.rows(width - 25.0, ModCardControls::actions(&entry, false));
+                        let height = compact_mod_grid_row_height(false, false)
+                            + (rows.saturating_sub(1) as f32) * (MOD_ACTION_HEIGHT + 3.0);
+                        metro_tile_interactive(
+                            ui, egui::Id::new("compact-card-fixture"), width, height, PARCHMENT_BG, false, Some(JUNIMO_LO),
+                            |ui| {
+                                ui.spacing_mut().interact_size.y = 0.0;
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                let bounds = ui.clip_rect();
+                                ui.horizontal(|ui| { toggle_switch(ui, true); pixel_badge(ui, "Other", CREAM_CARD, INK_PRIMARY); });
+                                ui.add(egui::Label::new(RichText::new(&entry.name).size(14.5).strong()).truncate());
+                                render_mod_card_meta(ui, &entry.version, &entry.author, INK_MUTED);
+                                controls.render(ui, &entry, false);
+                                let content = ui.min_rect();
+                                assert!(content.right() <= bounds.right() + 1.0,
+                                    "{mode:?}/{width}: content {content:?} exceeds {bounds:?}");
+                                assert!(content.bottom() <= bounds.bottom() + 1.0,
+                                    "{mode:?}/{width}: content {content:?} exceeds {bounds:?}");
+                            },
+                        );
+                    });
+                });
+            }
+        }
+    }
+}
+
+// Baseline card: switch row, two identity lines, and a 24–28 pt action row.
+fn compact_mod_grid_row_height(cover: bool, tags: bool) -> f32 {
+    112.0 + if cover { 79.0 } else { 0.0 } + if tags { 23.0 } else { 0.0 }
+}
 
 fn mod_detail_section<T>(
     ui: &mut egui::Ui,
@@ -107,6 +337,212 @@ mod detail_section_tests {
             }
         }
         assert_eq!(expanded, [true, false]);
+    }
+}
+
+const MOD_TOOLBAR_GAP: f32 = 6.0;
+
+#[derive(Clone, Copy, Default)]
+struct ModLibraryCounts {
+    total: usize,
+    enabled: usize,
+    issues: usize,
+    updates: usize,
+}
+
+#[derive(Default)]
+struct ModToolbarResponses {
+    search: Option<egui::Response>,
+    filters: Option<egui::Response>,
+    select: Option<egui::Response>,
+    more: Option<egui::Response>,
+}
+
+fn mod_toolbar_button_width(ui: &egui::Ui, label: &str) -> f32 {
+    (ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(14.0), INK_PRIMARY).size().x + 19.0)
+        .ceil()
+        .clamp(48.0, 162.0)
+}
+
+fn mod_toolbar_group(ui: &mut egui::Ui, title: &str, add_choices: impl FnOnce(&mut egui::Ui)) {
+    ui.separator();
+    pixel_bold_label(ui, title, 12.5, INK_PRIMARY);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+        add_choices(ui);
+    });
+}
+
+fn mod_toolbar_menu_action(ui: &mut egui::Ui, label: &str) -> bool {
+    let activated = ui.button(i18n::localize_str(label).as_ref()).clicked();
+    if activated {
+        ui.memory_mut(|m| m.close_popup());
+    }
+    activated
+}
+
+fn mod_toolbar_focus_outline(ui: &egui::Ui, button: &egui::Response) {
+    if button.has_focus() {
+        ui.painter().rect_stroke(
+            button.rect.shrink(1.0),
+            1.0,
+            egui::Stroke::new(1.5_f32, WOOD_BORDER),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+fn mod_toolbar_popup(
+    ui: &mut egui::Ui,
+    id_salt: &'static str,
+    label: &str,
+    style: PixelBtnStyle,
+    width: Option<f32>,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let width = width.unwrap_or_else(|| mod_toolbar_button_width(ui, label));
+    let button = pixel_button_sized(ui, label, style, Vec2::new(width, 28.0));
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    mod_toolbar_focus_outline(ui, &button);
+    let popup_id = ui.make_persistent_id(id_salt);
+    if button.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+    let screen = ui.ctx().screen_rect();
+    let below = screen.bottom() - button.rect.bottom();
+    let above = button.rect.top() - screen.top();
+    let placement = if below < 270.0 && above > below {
+        egui::AboveOrBelow::Above
+    } else {
+        egui::AboveOrBelow::Below
+    };
+    egui::popup::popup_above_or_below_widget(
+        ui,
+        popup_id,
+        &button,
+        placement,
+        egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            ui.set_width((screen.width() - 24.0).clamp(60.0, 290.0));
+            let available = match placement {
+                egui::AboveOrBelow::Above => above,
+                egui::AboveOrBelow::Below => below,
+            };
+            let height = (available - 18.0).clamp(48.0, 330.0);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .max_height(height)
+                .show(ui, contents);
+        },
+    );
+    button
+}
+
+#[cfg(test)]
+mod library_toolbar_tests {
+    use super::*;
+
+    fn click(pos: egui::Pos2) -> Vec<egui::Event> {
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), press(true), press(false)]
+    }
+
+    fn draw_toolbar(
+        ctx: &egui::Context,
+        app: &mut JunimoApp,
+        width: f32,
+        events: Vec<egui::Event>,
+    ) -> (ModToolbarResponses, f32, egui::FullOutput) {
+        let mut responses = ModToolbarResponses::default();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 520.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    responses = app.render_mod_library_toolbar(
+                        ui, ModLibraryCounts { total: 13, enabled: 8, issues: 1, updates: 2 },
+                    );
+
+                });
+            },
+        );
+        let bounds = [&responses.search, &responses.filters, &responses.select, &responses.more]
+            .into_iter()
+            .flatten()
+            .fold(egui::Rect::NOTHING, |bounds, response| bounds.union(response.rect));
+        (responses, bounds.height(), output)
+    }
+
+    fn visible_text_position(output: &egui::FullOutput, value: &str) -> Option<egui::Pos2> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(label) if label.galley.text() == value => {
+                let bounds = label.visual_bounding_rect().intersect(shape.clip_rect);
+                bounds.is_positive().then(|| bounds.center())
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn library_toolbar_search_is_first_and_controls_fit_at_wide_and_narrow_widths() {
+        let ctx = egui::Context::default();
+        let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        for (width, max_height) in [(1080.0, 34.0), (560.0, 34.0), (250.0, 68.0)] {
+            let (buttons, height, _) = draw_toolbar(&ctx, &mut app, width, Vec::new());
+            let search = buttons.search.unwrap().rect;
+            eprintln!("MOD Library: {height}pt toolbar at {width}pt viewport");
+            assert!(height <= max_height, "toolbar grew to {height}pt at width {width}pt");
+            for button in [buttons.filters, buttons.select, buttons.more] {
+                let button = button.unwrap().rect;
+                assert!(button.left() >= 0.0 && button.right() <= width, "{button:?} vs {width}pt");
+                assert!(button.top() >= search.top() - 8.0 && !button.intersects(search));
+            }
+            if width >= 560.0 {
+                assert!(search.width() >= 140.0);
+            }
+        }
+    }
+
+    #[test]
+    fn library_toolbar_filter_reset_and_more_menu_work_through_pointer_input() {
+        let ctx = egui::Context::default();
+        let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.search = "tractor".to_owned();
+        app.filter = FilterTab::Issues;
+        app.category_filter = Some(ModCategory::Visual);
+        app.custom_cat_filter = Some("custom".to_owned());
+        app.tag_filter = Some("tag".to_owned());
+        app.mod_sort = ModSortMode::RecentModified;
+
+        let (buttons, _, _) = draw_toolbar(&ctx, &mut app, 390.0, Vec::new());
+        draw_toolbar(&ctx, &mut app, 390.0, click(buttons.filters.unwrap().rect.center()));
+        let (_, _, opened) = draw_toolbar(&ctx, &mut app, 390.0, Vec::new());
+        let reset = i18n::localize_str("清除筛选");
+        let reset_pos = visible_text_position(&opened, reset.as_ref()).expect("filter reset visible");
+        draw_toolbar(&ctx, &mut app, 390.0, click(reset_pos));
+        assert_eq!(app.mod_library_filter_count(), 0);
+        assert_eq!(app.search, "tractor");
+        assert!(app.mod_sort == ModSortMode::RecentModified);
+
+        let (buttons, _, _) = draw_toolbar(&ctx, &mut app, 390.0, Vec::new());
+        draw_toolbar(&ctx, &mut app, 390.0, click(buttons.more.unwrap().rect.center()));
+        let (_, _, opened) = draw_toolbar(&ctx, &mut app, 390.0, Vec::new());
+        for name in app.mod_library_destinations(13) {
+            assert!(visible_text_position(&opened, &name).is_some(), "missing navigation to {name}");
+        }
+        let presets = app.mod_library_destinations(13)[1].clone();
+        let pos = visible_text_position(&opened, &presets).unwrap();
+        draw_toolbar(&ctx, &mut app, 390.0, click(pos));
+        assert_eq!(app.mods_sub_tab, 1);
+        assert!(draw_toolbar(&ctx, &mut app, 390.0, Vec::new()).0.more.is_some());
     }
 }
 
@@ -643,21 +1079,54 @@ impl JunimoApp {
                             });
                             ui.add_space(6.0);
                         }
-                        egui::ScrollArea::vertical()
-                            .id_salt("modal_cfg_sc")
-                            .max_height(pane_h)
-                            .show(ui, |ui| {
-                                render_json_visual_fields_translated(ui, &mut val, "", Some(&mut self.translator), auto_tr);
-                            });
-                        self.mod_settings_cfg_val = Some(val);
+                        let raw_view = self.mod_settings_json_text.is_some();
+                        if let Some(text) = &mut self.mod_settings_json_text {
+                            let changed = egui::ScrollArea::both()
+                                .id_salt("modal_cfg_json_text")
+                                .max_height(pane_h)
+                                .show(ui, |ui| {
+                                    ui.add(egui::TextEdit::multiline(text).code_editor()
+                                        .desired_width(ui.available_width()).desired_rows(10)).changed()
+                                }).inner;
+                            if changed {
+                                self.mod_settings_json_error = false;
+                            }
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("modal_cfg_sc")
+                                .max_height(pane_h)
+                                .show(ui, |ui| {
+                                    render_json_visual_fields_translated(ui, &mut val, "", Some(&mut self.translator), auto_tr);
+                                });
+                            self.mod_settings_cfg_val = Some(val.clone());
+                        }
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
-                            if pixel_button(ui, "保存设置", PixelBtnStyle::Green).clicked() {
+                            let save = pixel_button(ui, "保存设置", PixelBtnStyle::Green).clicked();
+                            let switch_to_visual = raw_view
+                                && pixel_chip_button(ui, "可视化编辑", PixelBtnStyle::Parchment).clicked();
+                            if (save || switch_to_visual) && raw_view {
+                                let parsed = self.mod_settings_json_text.as_deref().and_then(|text| {
+                                    json5::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok()
+                                });
+                                if let Some(parsed) = parsed {
+                                    self.mod_settings_cfg_val = Some(parsed);
+                                    self.mod_settings_json_error = false;
+                                    save_cfg_now = save;
+                                    if switch_to_visual {
+                                        self.mod_settings_json_text = None;
+                                    }
+                                } else {
+                                    self.mod_settings_json_error = true;
+                                }
+                            } else if save {
                                 save_cfg_now = true;
                             }
-                            if pixel_chip_button(ui, "代码视图编辑", PixelBtnStyle::Parchment).clicked() {
-                                close_modal = true;
-                                self.open_mod_in_editor(target_dir);
+                            if !raw_view && pixel_chip_button(ui, "编辑 JSON", PixelBtnStyle::Parchment).clicked() {
+                                self.mod_settings_json_text = serde_json::to_string_pretty(&val).ok();
+                            }
+                            if self.mod_settings_json_error {
+                                pixel_badge(ui, "JSON 格式无效", BERRY_SOFT, BERRY_LO);
                             }
                             if live_gmcm_idx.is_some() && has_interactive_gmcm {
                                 if pixel_chip_button(ui, "返回实时 GMCM", PixelBtnStyle::Gold).clicked() {
@@ -699,7 +1168,243 @@ impl JunimoApp {
         }
         if close_modal {
             self.mod_settings_dir = None;
+            self.mod_settings_json_text = None;
+            self.mod_settings_json_error = false;
         }
+    }
+
+    fn mod_library_filter_count(&self) -> usize {
+        usize::from(self.filter != FilterTab::All)
+            + usize::from(self.category_filter.is_some())
+            + usize::from(self.custom_cat_filter.is_some())
+            + usize::from(self.tag_filter.is_some())
+    }
+
+    fn clear_mod_library_filters(&mut self) {
+        self.filter = FilterTab::All;
+        self.category_filter = None;
+        self.custom_cat_filter = None;
+        self.tag_filter = None;
+    }
+
+    fn render_mod_library_filter_menu(&mut self, ui: &mut egui::Ui, counts: ModLibraryCounts) {
+        ui.horizontal_wrapped(|ui| {
+            pixel_bold_label(ui, "筛选", 15.0, INK_PRIMARY);
+            if self.mod_library_filter_count() > 0
+                && ui.button(i18n::localize_str("清除筛选").as_ref()).clicked()
+            {
+                self.clear_mod_library_filters();
+            }
+        });
+
+        mod_toolbar_group(ui, "状态筛选", |ui| {
+            for (mode, label, count) in [
+                (FilterTab::All, "全部", counts.total),
+                (FilterTab::Enabled, "已开启", counts.enabled),
+                (FilterTab::Issues, "异常/冲突", counts.issues),
+                (FilterTab::Updatable, "可更新", counts.updates),
+            ] {
+                let text = format!("{} ({count})", i18n::localize_str(label));
+                if ui.selectable_label(self.filter == mode, text).clicked() {
+                    self.filter = mode;
+                }
+            }
+        });
+
+        mod_toolbar_group(ui, "按类型筛选", |ui| {
+            if ui.selectable_label(self.category_filter.is_none(), i18n::localize_str("全部").as_ref()).clicked() {
+                self.category_filter = None;
+            }
+            for cat in [ModCategory::Expansion, ModCategory::Visual, ModCategory::Utility, ModCategory::Other] {
+                if ui.selectable_label(self.category_filter == Some(cat), i18n::localize_str(cat.label()).as_ref()).clicked() {
+                    self.category_filter = Some(cat);
+                }
+            }
+        });
+
+        if !self.mod_org.custom_categories.is_empty() {
+            mod_toolbar_group(ui, "自定义分类", |ui| {
+                for cat in &self.mod_org.custom_categories {
+                    let active = self.custom_cat_filter.as_ref() == Some(cat);
+                    if ui.selectable_label(active, crate::mod_org::display_category(cat)).clicked() {
+                        self.custom_cat_filter = (!active).then(|| cat.clone());
+                    }
+                }
+            });
+        }
+        if !self.mod_org.tags.is_empty() {
+            mod_toolbar_group(ui, "标签", |ui| {
+                for tag in &self.mod_org.tags {
+                    let active = self.tag_filter.as_deref() == Some(tag.id.as_str());
+                    if ui.selectable_label(active, &tag.name).clicked() {
+                        self.tag_filter = (!active).then(|| tag.id.clone());
+                    }
+                }
+            });
+        }
+
+        mod_toolbar_group(ui, "排序:", |ui| {
+            for mode in [ModSortMode::NameAsc, ModSortMode::RecentModified, ModSortMode::EnabledFirst] {
+                if ui.selectable_label(self.mod_sort == mode, i18n::localize_str(mode.label()).as_ref()).clicked() {
+                    self.mod_sort = mode;
+                }
+            }
+        });
+    }
+
+    fn mod_library_destinations(&self, total: usize) -> [String; 5] {
+        [
+            i18n::localize_str(&format!("MOD 列表 ({total})")).into_owned(),
+            i18n::localize_str(&format!("MOD 预设方案 ({})", self.preset_store.presets.len())).into_owned(),
+            i18n::localize_str("多语言校验 (I18N)").into_owned(),
+            if let Some(session) = &self.bisect_session {
+                i18n::localize_str(&format!("二分排错 (第{}轮)", session.round)).into_owned()
+            } else {
+                i18n::localize_str("二分排错向导").into_owned()
+            },
+            format!("{} ({})", i18n::localize_str("N 网合集"), self.collections.sessions.len()),
+        ]
+    }
+
+    fn render_mod_library_more_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        counts: ModLibraryCounts,
+        running: usize,
+    ) {
+        pixel_bold_label(ui, "MOD 库", 15.0, INK_PRIMARY);
+        for (index, name) in self.mod_library_destinations(counts.total).into_iter().enumerate() {
+            if ui.selectable_label(self.mods_sub_tab == index, name).clicked() {
+                self.mods_sub_tab = index;
+                if index == 2 && !self.i18n_audit_scanned {
+                    self.start_i18n_audit_scan();
+                }
+                ui.memory_mut(|m| m.close_popup());
+            }
+        }
+        ui.separator();
+
+        let tasks_label = i18n::localize_str("后台任务");
+        let tasks_label = if running > 0 { format!("{tasks_label} ({running})") } else { tasks_label.into_owned() };
+        if ui.button(tasks_label).clicked() {
+            self.show_bg_tasks_modal = true;
+            ui.memory_mut(|m| m.close_popup());
+        }
+        if mod_toolbar_menu_action(ui, "刷新目录") {
+            self.reload_mods();
+            if self.library_dir.is_dir() {
+                self.mods_dir_fingerprint = crate::mods::compute_mods_dir_fingerprint(&self.library_dir);
+            }
+            self.set_status("已手动刷新 MOD 目录并重新校验前置依赖", false);
+        }
+        if self.mods_sub_tab != 0 {
+            return;
+        }
+        if mod_toolbar_menu_action(ui, if self.grid_mode { "列表视图" } else { "磁贴视图" }) {
+            self.grid_mode = !self.grid_mode;
+        }
+        if ui.selectable_label(self.show_lib_profile_drawer, i18n::localize_str("库与方案").as_ref()).clicked() {
+            self.show_lib_profile_drawer = !self.show_lib_profile_drawer;
+            ui.memory_mut(|m| m.close_popup());
+        }
+        if mod_toolbar_menu_action(ui, "管理标签与分类") {
+            self.show_tag_manager_modal = true;
+        }
+        if counts.updates > 0 && mod_toolbar_menu_action(ui, "批量更新") {
+            self.start_batch_auto_update();
+        }
+        if !self.conflicts.is_empty() && mod_toolbar_menu_action(ui, "冲突画廊") {
+            self.open_conflict_gallery(0, ui.ctx());
+        }
+    }
+
+    fn render_mod_library_toolbar(&mut self, ui: &mut egui::Ui, counts: ModLibraryCounts) -> ModToolbarResponses {
+        let running = self.bg_tasks.iter().filter(|t| t.status == BgTaskStatus::Running).count();
+        let tools = i18n::localize_str("更多操作");
+        let more_label = if running > 0 { format!("{tools} ({running}) ▾") } else { format!("{tools} ▾") };
+
+        if self.mods_sub_tab != 0 {
+            let mut result = ModToolbarResponses::default();
+            let names = self.mod_library_destinations(counts.total);
+            ui.horizontal_wrapped(|ui| {
+                if pixel_chip_button(ui, &names[0], PixelBtnStyle::Parchment).clicked() {
+                    self.mods_sub_tab = 0;
+                }
+                ui.add(
+                    egui::Label::new(RichText::new(names.get(self.mods_sub_tab).unwrap_or(&names[0])).size(13.0).strong().color(INK_PRIMARY))
+                        .truncate(),
+                );
+                result.more = Some(mod_toolbar_popup(ui, "mod_library_more", &more_label, PixelBtnStyle::Parchment, None, |ui| {
+                    self.render_mod_library_more_menu(ui, counts, running);
+                }));
+            });
+            return result;
+        }
+
+        let active = self.mod_library_filter_count();
+        let filter_text = i18n::localize_str("筛选");
+        let filter_label = if active > 0 { format!("{filter_text} ({active}) ▾") } else { format!("{filter_text} ▾") };
+        let select_label = i18n::localize_str(if self.multi_select_mode { "退出多选" } else { "多选" });
+        let filter_style = if active > 0 { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment };
+        let select_style = if self.multi_select_mode { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment };
+        let width = ui.available_width().max(1.0);
+        let [filter_w, select_w, mut more_w] = [&*filter_label, select_label.as_ref(), &*more_label]
+            .map(|label| mod_toolbar_button_width(ui, label));
+        // At very narrow widths, keep the first two text labels readable and
+        // use a conventional overflow affordance, with its full tooltip.
+        let compact_more = filter_w + select_w + more_w + MOD_TOOLBAR_GAP * 2.0 + 1.0 > width;
+        if compact_more {
+            more_w = 39.0;
+        }
+        let spare = width - filter_w - select_w - more_w - MOD_TOOLBAR_GAP * 3.0;
+        let split = spare < 142.0;
+        let mut result = ModToolbarResponses::default();
+
+        // Prefer a generous search field on one row with actions. On small
+        // panes, give search its own full-width row instead of making it tiny.
+        if split {
+            result.search = Some(pixel_search_box(ui, &mut self.search, "搜索 Mod / 作者…", width));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(MOD_TOOLBAR_GAP, 4.0);
+            if !split {
+                result.search = Some(pixel_search_box(ui, &mut self.search, "搜索 Mod / 作者…", spare.min(440.0)));
+            }
+            result.filters = Some(mod_toolbar_popup(ui, "mod_library_filters", &filter_label, filter_style, Some(filter_w), |ui| {
+                self.render_mod_library_filter_menu(ui, counts);
+            }));
+            let select = pixel_button_sized(ui, select_label.as_ref(), select_style, Vec2::new(select_w, 28.0));
+            select.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, select_label.as_ref()));
+            mod_toolbar_focus_outline(ui, &select);
+            if select.clicked() {
+                self.multi_select_mode = !self.multi_select_mode;
+                if !self.multi_select_mode {
+                    self.selected_mod_dirs.clear();
+                }
+            }
+            result.select = Some(select);
+            let more = mod_toolbar_popup(
+                ui, "mod_library_more", if compact_more { "···" } else { &more_label },
+                PixelBtnStyle::Parchment, Some(more_w), |ui| {
+                    self.render_mod_library_more_menu(ui, counts, running);
+                },
+            );
+            result.more = Some(if compact_more {
+                more.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &more_label));
+                more.on_hover_text(&more_label)
+            } else {
+                more
+            });
+        });
+
+        if self.waiting_for_nxm_before_next_batch && !self.batch_update_queue.is_empty() {
+            let label = format!("{} ({})", i18n::localize_str("打开下一个"), self.batch_update_queue.len());
+            if pixel_chip_button(ui, &label, PixelBtnStyle::Green).clicked() {
+                self.waiting_for_nxm_before_next_batch = false;
+                self.pump_batch_update_queue();
+            }
+        }
+        result
     }
 
     /// Compressed, high-density-content MOD Library with Grid/List mode, Nexus thumbnails, categories,
@@ -742,8 +1447,6 @@ impl JunimoApp {
         }
         let issue_cnt = issue_mod_dirs.len();
 
-        let _gap = 8.0;
-
         // ROW 1: Unified Page Header Banner (1:1 identical title style across all views!)
         let mut do_check_upd = false;
         let mut do_open_add = false;
@@ -770,104 +1473,8 @@ impl JunimoApp {
             self.open_add_mod_entry();
         }
 
-        // Integrated Sub-Tab Switcher: MOD Library & MOD Presets merged cleanly!
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if pixel_chip_button(
-                ui,
-                &format!("MOD 列表 ({total})"),
-                if self.mods_sub_tab == 0 { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-            )
-            .clicked()
-            {
-                self.mods_sub_tab = 0;
-            }
-            if pixel_chip_button(
-                ui,
-                &format!("MOD 预设方案 ({})", self.preset_store.presets.len()),
-                if self.mods_sub_tab == 1 { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-            )
-            .clicked()
-            {
-                self.mods_sub_tab = 1;
-            }
-            if pixel_chip_button(
-                ui,
-                "多语言校验 (I18N)",
-                if self.mods_sub_tab == 2 { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-            )
-            .clicked()
-            {
-                self.mods_sub_tab = 2;
-                if !self.i18n_audit_scanned {
-                    self.start_i18n_audit_scan();
-                }
-            }
-            let bisect_lbl = if let Some(s) = &self.bisect_session {
-                format!("二分排错 (第{}轮)", s.round)
-            } else {
-                "二分排错向导".to_string()
-            };
-            let bisect_btn_style = if self.mods_sub_tab == 3 {
-                PixelBtnStyle::Green
-            } else if self.bisect_session.is_some() {
-                PixelBtnStyle::Red
-            } else {
-                PixelBtnStyle::Parchment
-            };
-            if pixel_chip_button(ui, &bisect_lbl, bisect_btn_style).clicked() {
-                self.mods_sub_tab = 3;
-            }
-            if pixel_chip_button(
-                ui,
-                &format!("{} ({})", i18n::localize_str("N 网合集"), self.collections.sessions.len()),
-                if self.mods_sub_tab == 4 { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-            )
-            .clicked()
-            {
-                self.mods_sub_tab = 4;
-            }
-            let running_cnt = self.bg_tasks.iter().filter(|t| t.status == BgTaskStatus::Running).count();
-            let tasks = i18n::localize_str("后台任务");
-            let task_lbl = if running_cnt > 0 {
-                format!("{tasks} ({running_cnt})")
-            } else {
-                tasks.into_owned()
-            };
-            // Right-aligned actions need a full group of space. Right-to-left
-            // layout alone can place them on top of the tabs already in this row.
-            let action_width = |label| {
-                ui.painter()
-                    .layout_no_wrap(
-                        i18n::localize_str(label).into_owned(),
-                        egui::FontId::proportional(13.5),
-                        Color32::WHITE,
-                    )
-                    .size()
-                    .x + 18.0
-            };
-            let actions_w = action_width(&task_lbl) + action_width("刷新目录") + ui.spacing().item_spacing.x;
-            if actions_w + 1.0 > ui.available_size_before_wrap().x {
-                ui.end_row();
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if pixel_chip_button(
-                    ui,
-                    &task_lbl,
-                    if running_cnt > 0 { PixelBtnStyle::Green } else { PixelBtnStyle::Gold },
-                )
-                .clicked()
-                {
-                    self.show_bg_tasks_modal = true;
-                }
-                if pixel_chip_button(ui, "刷新目录", PixelBtnStyle::Parchment).clicked() {
-                    self.reload_mods();
-                    if self.library_dir.is_dir() {
-                        self.mods_dir_fingerprint = crate::mods::compute_mods_dir_fingerprint(&self.library_dir);
-                    }
-                    self.set_status("已手动刷新 MOD 目录并重新校验前置依赖", false);
-                }
-            });
+        self.render_mod_library_toolbar(ui, ModLibraryCounts {
+            total, enabled: enabled_cnt, issues: issue_cnt, updates: upd_cnt,
         });
         ui.add_space(6.0);
         if self.mods_sub_tab == 1 {
@@ -1047,45 +1654,6 @@ impl JunimoApp {
             }
         }
 
-        // ROW 2: Category Chips + Custom Search Box + View Toggle + Library/Profile Drawer in ONE clean row!
-        ui.horizontal_wrapped(|ui| {
-            let all_sel = self.category_filter.is_none();
-            if pixel_chip_button(ui, "全部", if all_sel { PixelBtnStyle::Wood } else { PixelBtnStyle::Parchment }).clicked() {
-                self.category_filter = None;
-            }
-            for cat in [
-                ModCategory::Expansion,
-                ModCategory::Visual,
-                ModCategory::Utility,
-                ModCategory::Other,
-            ] {
-                let sel = self.category_filter == Some(cat);
-                if pixel_chip_button(ui, cat.label(), if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment }).clicked() {
-                    self.category_filter = Some(cat);
-                }
-            }
-            pixel_search_box(ui, &mut self.search, "搜索 Mod / 作者…", 185.0);
-            if pixel_chip_button(ui, if self.grid_mode { "列表视图" } else { "磁贴视图" }, PixelBtnStyle::Parchment).clicked() {
-                self.grid_mode = !self.grid_mode;
-            }
-            if pixel_chip_button(ui, if self.show_lib_profile_drawer { "收起方案 ▴" } else { "库与方案 ▾" }, PixelBtnStyle::Parchment).clicked() {
-                self.show_lib_profile_drawer = !self.show_lib_profile_drawer;
-            }
-            if upd_cnt > 0 && pixel_chip_button(ui, "批量更新", PixelBtnStyle::Green).clicked() {
-                self.start_batch_auto_update();
-            }
-            if !self.conflicts.is_empty()
-                && pixel_chip_button(
-                    ui,
-                    &format!("可视化冲突画廊 ({})", self.conflicts.len()),
-                    PixelBtnStyle::Red,
-                )
-                .clicked()
-            {
-                self.open_conflict_gallery(0, ui.ctx());
-            }
-        });
-
         // Hidden-by-default Library & Profile Switcher Drawer
         let mut need_reload = false;
         if self.show_lib_profile_drawer {
@@ -1236,172 +1804,6 @@ impl JunimoApp {
             }
         }
 
-        ui.add_space(5.0);
-
-        // Compact stat filter capsules (replaces 4 tall KPI cards to maximize first-screen list height)
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-            if pixel_chip_button(
-                ui,
-                &format!("{} {total}", i18n::localize_str("全部")),
-                if self.filter == FilterTab::All { PixelBtnStyle::Wood } else { PixelBtnStyle::Parchment },
-            )
-            .clicked()
-            {
-                self.filter = FilterTab::All;
-            }
-            if pixel_chip_button(
-                ui,
-                &format!("{} {enabled_cnt}", i18n::localize_str("已开启")),
-                if self.filter == FilterTab::Enabled { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-            )
-            .clicked()
-            {
-                self.filter = FilterTab::Enabled;
-            }
-            if pixel_chip_button(
-                ui,
-                &format!("{} {issue_cnt}", i18n::localize_str("异常/冲突")),
-                if self.filter == FilterTab::Issues {
-                    PixelBtnStyle::Red
-                } else if issue_cnt > 0 {
-                    PixelBtnStyle::Gold
-                } else {
-                    PixelBtnStyle::Parchment
-                },
-            )
-            .clicked()
-            {
-                self.filter = FilterTab::Issues;
-            }
-            if pixel_chip_button(
-                ui,
-                &format!("{} {upd_cnt}", i18n::localize_str("可更新")),
-                if self.filter == FilterTab::Updatable {
-                    PixelBtnStyle::Gold
-                } else {
-                    PixelBtnStyle::Parchment
-                },
-            )
-            .clicked()
-            {
-                self.filter = FilterTab::Updatable;
-            }
-            ui.add_space(8.0);
-            ui.label(RichText::new(i18n::localize_str("排序:").as_ref()).size(12.0).color(INK_MUTED));
-            for mode in [ModSortMode::NameAsc, ModSortMode::RecentModified, ModSortMode::EnabledFirst] {
-                if pixel_chip_button(
-                    ui,
-                    mode.label(),
-                    if self.mod_sort == mode { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
-                )
-                .clicked()
-                {
-                    self.mod_sort = mode;
-                }
-            }
-        });
-
-        ui.add_space(6.0);
-
-        // Structured Category & Tag Filter Panel (cleanly separated from Management & Multi-Select controls)
-        stardew_card(ui, PARCHMENT_INPUT, WOOD_BORDER, |ui| {
-            // Row 1: Custom Categories on the left (width-bounded to prevent overlap), Management / Multi-Select pinned right
-            let row_avail = ui.available_width();
-            let right_reserve = if self.waiting_for_nxm_before_next_batch && !self.batch_update_queue.is_empty() {
-                390.0
-            } else {
-                290.0
-            };
-            let left_max_w = (row_avail - right_reserve).max(160.0);
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if !self.mod_org.custom_categories.is_empty() {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(left_max_w, 0.0),
-                        Layout::left_to_right(Align::Center).with_main_wrap(true),
-                        |ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                            pixel_badge(ui, &onboarding::t("分类", "Categories"), WOOD_DARK, PARCHMENT_HI);
-                            let cats = self.mod_org.custom_categories.clone();
-                            for cat in cats {
-                                let active = self.custom_cat_filter.as_deref() == Some(cat.as_str());
-                                let disp_cat = crate::mod_org::display_category(&cat);
-                                if pixel_chip_button(
-                                    ui,
-                                    &disp_cat,
-                                    if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                                )
-                                .clicked()
-                                {
-                                    self.custom_cat_filter = if active { None } else { Some(cat) };
-                                }
-                            }
-                        },
-                    );
-                }
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if pixel_chip_button(
-                        ui,
-                        if self.multi_select_mode { "退出多选" } else { "多选" },
-                        if self.multi_select_mode { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                    )
-                    .clicked()
-                    {
-                        self.multi_select_mode = !self.multi_select_mode;
-                        if !self.multi_select_mode {
-                            self.selected_mod_dirs.clear();
-                        }
-                    }
-                    if pixel_chip_button(ui, "管理标签与分类", PixelBtnStyle::Gold).clicked() {
-                        self.show_tag_manager_modal = true;
-                    }
-                    if self.waiting_for_nxm_before_next_batch && !self.batch_update_queue.is_empty() {
-                        let lbl = format!("{} ({})", crate::i18n::localize_str("打开下一个"), self.batch_update_queue.len());
-                        if pixel_chip_button(ui, &lbl, PixelBtnStyle::Green).clicked() {
-                            self.waiting_for_nxm_before_next_batch = false;
-                            self.pump_batch_update_queue();
-                        }
-                    }
-                });
-            });
-
-            // Row 2: Dedicated Tag Row (only shown when the user has created tags)
-            if !self.mod_org.tags.is_empty() {
-                ui.add_space(5.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    pixel_badge(ui, &onboarding::t("标签", "Tags"), HONEY_SOFT, WOOD_DARK);
-                    let mut next_tag: Option<Option<String>> = None;
-                    for tag in &self.mod_org.tags {
-                        let active = self.tag_filter.as_deref() == Some(tag.id.as_str());
-                        let bg = Color32::from_rgb(tag.color[0], tag.color[1], tag.color[2]);
-                        let lbl: std::borrow::Cow<'_, str> = if active {
-                            std::borrow::Cow::Owned(format!("✓ {}", tag.name))
-                        } else {
-                            std::borrow::Cow::Borrowed(tag.name.as_str())
-                        };
-                        let resp = pixel_badge(
-                            ui,
-                            &lbl,
-                            if active { bg } else { bg.gamma_multiply(0.85) },
-                            Color32::WHITE,
-                        )
-                        .interact(egui::Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                        if resp.clicked() {
-                            next_tag = Some(if active { None } else { Some(tag.id.clone()) });
-                        }
-                    }
-                    if let Some(nt) = next_tag {
-                        self.tag_filter = nt;
-                    }
-                });
-            }
-        });
-        ui.add_space(6.0);
-
         // Filtered Indices: Main Gameplay / Functional / CP Visual Mods (hiding SMAPI built-ins & separating System Frameworks)
         let query = self.search.trim().to_lowercase();
         let filtered: Vec<usize> = self
@@ -1490,7 +1892,8 @@ impl JunimoApp {
             let mut batch_disable = false;
             let mut batch_delete = false;
             stardew_card(ui, HONEY_SOFT, JUNIMO_GREEN, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(MOD_TOOLBAR_GAP, 4.0);
                     let sel_cnt = self.selected_mod_dirs.len();
                     pixel_badge(ui, &format!("已选 {sel_cnt} 个 Mod"), JUNIMO_SOFT, JUNIMO_LO);
                     if pixel_chip_button(ui, "全选", PixelBtnStyle::Parchment).clicked() {
@@ -1508,11 +1911,9 @@ impl JunimoApp {
                         if pixel_chip_button(ui, "批量禁用", PixelBtnStyle::Gold).clicked() {
                             batch_disable = true;
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if pixel_chip_button(ui, "批量删除", PixelBtnStyle::Red).clicked() {
-                                batch_delete = true;
-                            }
-                        });
+                        if pixel_chip_button(ui, "批量删除", PixelBtnStyle::Red).clicked() {
+                            batch_delete = true;
+                        }
                     }
                 });
             });
@@ -1555,6 +1956,8 @@ impl JunimoApp {
             }
         }
 
+        let controls = ModCardControls::new(ui, self.config.classic_mod_action_display);
+        let mut card_actions = Vec::new();
         let total_filtered = filtered.len();
         egui::ScrollArea::vertical()
             .id_salt("mods_scroll")
@@ -1576,10 +1979,10 @@ impl JunimoApp {
                 let clip_max_y = ui.clip_rect().bottom() + 320.0;
 
                 if self.grid_mode {
-                    // Strict Windows-Metro Tile Grid: flush 100% width, identical tile_h per row, zero overflow!
-                    let avail_w = ui.available_width().max(480.0);
-                    let tgap = 8.0;
-                    let cols: usize = if avail_w >= 860.0 { 3 } else { 2 };
+                    // Keep the grid within its pane even when the user zooms in.
+                    let avail_w = ui.available_width();
+                    let tgap = 7.0;
+                    let cols: usize = if avail_w >= 860.0 { 3 } else if avail_w >= 480.0 { 2 } else { 1 };
                     let tile_w = (avail_w - tgap * (cols as f32 - 1.0)) / cols as f32;
                     let orig_col = Color32::from_rgb(138, 96, 56);
 
@@ -1591,7 +1994,14 @@ impl JunimoApp {
                             let mk = self.mods[i].unique_ids.first().cloned().unwrap_or_else(|| self.mods[i].dir_name.clone());
                             self.mod_org.get_meta(&mk).map(|um| um.custom_category.is_some() || !um.tags.is_empty()).unwrap_or(false)
                         });
-                        let est_row_h = (if any_thumb_in_row { 226.0 } else { 150.0 }) + if any_tags_in_row { 22.0 } else { 0.0 };
+                        // One budget for painted and culled rows, so large libraries
+                        // don't jump when a compact card enters the viewport.
+                        let control_rows = row_chunk.iter().map(|&idx| {
+                            controls.rows(tile_w - 25.0, ModCardControls::actions(&self.mods[idx], false))
+                                .max(controls.rows(tile_w - 25.0, ModCardControls::actions(&self.mods[idx], true)))
+                        }).max().unwrap_or(1);
+                        let est_row_h = compact_mod_grid_row_height(any_thumb_in_row, any_tags_in_row)
+                            + (control_rows.saturating_sub(1) as f32) * (MOD_ACTION_HEIGHT + 3.0);
                         let row_has_expanded = row_chunk.iter().any(|&i| {
                             self.expanded_chain_dir.as_deref() == Some(self.mods[i].dir_name.as_str())
                         });
@@ -1626,6 +2036,11 @@ impl JunimoApp {
                                     is_card_sel,
                                     Some(cat_color),
                                     |ui| {
+                                    // Pixel action icons keep their 26×24 hit area. Reduce
+                                    // only vertical gaps and the now-unused padding below.
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    ui.spacing_mut().interact_size.y = 0.0;
+
                                     // Optional Nexus Cover Art Banner
                                     if let Some(tex) = m.nexus_id.and_then(|id| self.thumb_textures.get(&id)) {
                                         let img_w = ui.available_width();
@@ -1633,12 +2048,7 @@ impl JunimoApp {
                                         ui.add_space(4.0);
                                     }
 
-                                    let mkey_top = m
-                                        .unique_ids
-                                        .first()
-                                        .cloned()
-                                        .unwrap_or_else(|| m.dir_name.clone());
-                                    // Zone 1: Multi-select / Toggle + Category + Status Badges + top-right compact Tag button
+                                    // Zone 1: Toggle, category, and status.
                                     ui.horizontal(|ui| {
                                         if self.multi_select_mode {
                                             let mut is_sel = self.selected_mod_dirs.contains(&m.dir_name);
@@ -1681,17 +2091,7 @@ impl JunimoApp {
                                                 .on_hover_text(format!("{}
 {}", ce.name, ce.summary));
                                         }
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if pixel_icon_chip_button(ui, PixelIcon::Tag, PixelBtnStyle::Gold)
-                                                .on_hover_text(crate::i18n::localize_str("打标签 / 分类 / 图标"))
-                                                .clicked()
-                                            {
-                                                action_edit_org = Some((mkey_top.clone(), m.name.clone()));
-                                            }
-                                        });
                                     });
-
-                                    ui.add_space(4.0);
 
                                     // Zone 2: Preset Pixel Icon + Bold Title + Custom Category & Colored Tags
                                     let mkey = m
@@ -1712,7 +2112,7 @@ impl JunimoApp {
                                                     .color(if m.enabled { INK_PRIMARY } else { INK_MUTED }),
                                             )
                                             .truncate(),
-                                        );
+                                        ).on_hover_text(&disp_name);
                                     });
                                     if let Some(ref um) = umeta {
                                         if um.custom_category.is_some() || !um.tags.is_empty() {
@@ -1735,53 +2135,17 @@ impl JunimoApp {
                                         }
                                     }
 
-                                    if let Some(orig) = orig_name {
-                                        ui.add(egui::Label::new(RichText::new(orig).size(11.0).color(orig_col)).truncate());
-                                    } else {
-                                        let meta = match (m.version.is_empty(), m.author.is_empty()) {
-                                            (false, false) => format!("v{} · {}", m.version, m.author),
-                                            (false, true) => format!("v{}", m.version),
-                                            (true, false) => m.author.clone(),
-                                            (true, true) => m.dir_name.clone(),
-                                        };
-                                        ui.add(egui::Label::new(RichText::new(meta).size(11.5).color(INK_MUTED)).truncate());
+                                    let (context, color) = match orig_name.as_deref() {
+                                        Some(orig) => (orig, orig_col),
+                                        None if !m.author.is_empty() => (m.author.as_str(), INK_MUTED),
+                                        None => ("", INK_MUTED),
+                                    };
+                                    render_mod_card_meta(ui, &m.version, context, color);
+                                    let confirm = self.confirm_delete.as_ref()
+                                        .is_some_and(|(dir, _)| dir == &m.dir_name);
+                                    if let Some(action) = controls.render(ui, m, confirm) {
+                                        card_actions.push((idx, action));
                                     }
-
-                                    // Zone 3: Essential quick action buttons only (whole card click opens Details!)
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        if m.has_previewable_skins
-                                            && pixel_icon_chip_button(ui, PixelIcon::Palette, PixelBtnStyle::Gold)
-                                                .on_hover_text(crate::i18n::localize_str("预览皮肤"))
-                                                .clicked()
-                                        {
-                                            action_skin = Some((m.name.clone(), m.path.clone()));
-                                        }
-                                        if let Some(nid) = m.nexus_id {
-                                            if pixel_icon_chip_button(ui, PixelIcon::Update, PixelBtnStyle::Green)
-                                                .on_hover_text(crate::i18n::localize_str("检查 / 更新 Mod"))
-                                                .clicked()
-                                            {
-                                                action_update = Some((m.name.clone(), Some(nid)));
-                                            }
-                                        }
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if self.confirm_delete.as_ref().map(|(d, _)| d.as_str()) == Some(m.dir_name.as_str()) {
-                                                if pixel_chip_button(ui, "×", PixelBtnStyle::Parchment).clicked() {
-                                                    self.confirm_delete = None;
-                                                }
-                                                if pixel_chip_button(ui, "确认", PixelBtnStyle::Red).clicked() {
-                                                    action_delete = Some(idx);
-                                                }
-                                            } else if pixel_icon_chip_button(ui, PixelIcon::Trash, PixelBtnStyle::Red)
-                                                .on_hover_text(crate::i18n::localize_str("删除 Mod"))
-                                                .clicked()
-                                            {
-                                                self.confirm_delete = Some((m.dir_name.clone(), Instant::now()));
-                                            }
-                                        });
-                                    });
                                 });
                                 if card_clicked {
                                     if self.multi_select_mode {
@@ -1813,13 +2177,14 @@ impl JunimoApp {
                     }
                 } else {
                     // List Mode with viewport culling (O(1) per-frame cost on 1000+ mod collections)
-                    let list_avail_w = ui.available_width().max(480.0);
+                    let list_avail_w = ui.available_width();
+                    let estimated_list_row_h = 62.0;
                     for &idx in &filtered {
                         let m = &self.mods[idx];
                         let is_expanded = self.expanded_chain_dir.as_deref() == Some(m.dir_name.as_str());
                         let cur_y = ui.cursor().top();
-                        if !is_expanded && total_filtered > 45 && (cur_y + 68.0 < clip_min_y || cur_y > clip_max_y) {
-                            ui.allocate_space(Vec2::new(list_avail_w, 68.0));
+                        if !is_expanded && total_filtered > 45 && (cur_y + estimated_list_row_h < clip_min_y || cur_y > clip_max_y) {
+                            ui.allocate_space(Vec2::new(list_avail_w, estimated_list_row_h));
                             continue;
                         }
                         let cat_color = category_color(m.category);
@@ -1833,7 +2198,10 @@ impl JunimoApp {
                             is_card_sel,
                             cat_color,
                             |ui| {
-                            ui.horizontal(|ui| {
+                            let confirm = self.confirm_delete.as_ref().is_some_and(|(dir, _)| dir == &m.dir_name);
+                            let control_width = controls.strip_width(ModCardControls::actions(m, confirm));
+                            let side_by_side = ui.available_width() >= 210.0 + control_width;
+                            ui.horizontal_top(|ui| {
                                 if self.multi_select_mode {
                                     let mut is_sel = self.selected_mod_dirs.contains(&m.dir_name);
                                     if pixel_checkbox(ui, &mut is_sel, "").clicked() {
@@ -1847,7 +2215,9 @@ impl JunimoApp {
                                     action_toggle = Some(idx);
                                 }
                                 ui.add_space(4.0);
-                                ui.vertical(|ui| {
+                                let entry_width = (ui.available_width() - if side_by_side { control_width + 8.0 } else { 0.0 }).max(1.0);
+                                ui.allocate_ui_with_layout(Vec2::new(entry_width, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                                    ui.set_width(entry_width);
                                     ui.horizontal_wrapped(|ui| {
                                         let mkey = m
                                             .unique_ids
@@ -1892,46 +2262,19 @@ impl JunimoApp {
                                             pixel_badge(ui, "缺前置", BERRY_SOFT, BERRY_LO);
                                         }
                                     });
-                                    ui.label(RichText::new(format!("v{} · {}", m.version, m.author)).size(12.0).color(INK_MUTED));
+                                    render_mod_card_meta(ui, &m.version, &m.author, INK_MUTED);
                                 });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if self.confirm_delete.as_ref().map(|(d, _)| d.as_str()) == Some(m.dir_name.as_str()) {
-                                        if pixel_chip_button(ui, "×", PixelBtnStyle::Parchment).clicked() {
-                                            self.confirm_delete = None;
-                                        }
-                                        if pixel_chip_button(ui, "确认删", PixelBtnStyle::Red).clicked() {
-                                            action_delete = Some(idx);
-                                        }
-                                    } else if pixel_icon_chip_button(ui, PixelIcon::Trash, PixelBtnStyle::Red)
-                                        .on_hover_text(crate::i18n::localize_str("删除 Mod"))
-                                        .clicked()
-                                    {
-                                        self.confirm_delete = Some((m.dir_name.clone(), Instant::now()));
+                                if side_by_side {
+                                    if let Some(action) = controls.render(ui, m, confirm) {
+                                        card_actions.push((idx, action));
                                     }
-                                    if let Some(nid) = m.nexus_id {
-                                        if pixel_icon_chip_button(ui, PixelIcon::Update, PixelBtnStyle::Green)
-                                            .on_hover_text(crate::i18n::localize_str("检查 / 更新 Mod"))
-                                            .clicked()
-                                        {
-                                            action_update = Some((m.name.clone(), Some(nid)));
-                                        }
-                                    }
-                                    if pixel_icon_chip_button(ui, PixelIcon::Tag, PixelBtnStyle::Gold)
-                                        .on_hover_text(crate::i18n::localize_str("打标签 / 分类 / 图标"))
-                                        .clicked()
-                                    {
-                                        let mkey = m.unique_ids.first().cloned().unwrap_or_else(|| m.dir_name.clone());
-                                        action_edit_org = Some((mkey, m.name.clone()));
-                                    }
-                                    if m.has_previewable_skins
-                                        && pixel_icon_chip_button(ui, PixelIcon::Palette, PixelBtnStyle::Gold)
-                                            .on_hover_text(crate::i18n::localize_str("预览皮肤"))
-                                            .clicked()
-                                    {
-                                        action_skin = Some((m.name.clone(), m.path.clone()));
-                                    }
-                                });
+                                }
                             });
+                            if !side_by_side {
+                                if let Some(action) = controls.render(ui, m, confirm) {
+                                    card_actions.push((idx, action));
+                                }
+                            }
                         });
                         if list_card_clicked {
                             if self.multi_select_mode {
@@ -2021,7 +2364,7 @@ impl JunimoApp {
                                                 if m.enabled { INK_PRIMARY } else { INK_MUTED },
                                             );
                                             ui.label(
-                                                RichText::new(format!("v{}", m.version))
+                                                RichText::new(installed_mod_version(&m.version).as_ref())
                                                     .size(11.5)
                                                     .color(INK_MUTED),
                                             );
@@ -2036,14 +2379,14 @@ impl JunimoApp {
                                                     if pixel_chip_button(ui, "确认删", PixelBtnStyle::Red).clicked() {
                                                         action_delete = Some(idx);
                                                     }
-                                                } else if pixel_chip_button(ui, "删除", PixelBtnStyle::Red).clicked() {
+                                                } else if controls.button(ui, ModCardAction::Delete, ui.available_width()).clicked() {
                                                     self.confirm_delete = Some((m.dir_name.clone(), Instant::now()));
                                                 }
                                                 if pixel_chip_button(ui, "设置", PixelBtnStyle::Wood).clicked() {
                                                     action_mod_settings = Some(m.dir_name.clone());
                                                 }
                                                 if let Some(nid) = m.nexus_id {
-                                                    if pixel_chip_button(ui, "更新", PixelBtnStyle::Green).clicked() {
+                                                    if controls.button(ui, ModCardAction::Update, ui.available_width()).clicked() {
                                                         action_update = Some((m.name.clone(), Some(nid)));
                                                     }
                                                 }
@@ -2056,6 +2399,21 @@ impl JunimoApp {
                         }
                     });
             });
+
+        for (idx, action) in card_actions {
+            let m = &self.mods[idx];
+            match action {
+                ModCardAction::Preview => action_skin = Some((m.name.clone(), m.path.clone())),
+                ModCardAction::Update => action_update = Some((m.name.clone(), m.nexus_id)),
+                ModCardAction::Tag => {
+                    let key = m.unique_ids.first().cloned().unwrap_or_else(|| m.dir_name.clone());
+                    action_edit_org = Some((key, m.name.clone()));
+                }
+                ModCardAction::Delete => self.confirm_delete = Some((m.dir_name.clone(), Instant::now())),
+                ModCardAction::ConfirmDelete => action_delete = Some(idx),
+                ModCardAction::CancelDelete => self.confirm_delete = None,
+            }
+        }
 
         if let Some(d) = chain_enable_dir {
             self.profiles.set_enabled_in_active(&d, true);

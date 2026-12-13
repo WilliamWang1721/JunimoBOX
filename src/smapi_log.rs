@@ -1,4 +1,5 @@
 use crate::nexus::lookup_known_prereq_nexus_id;
+use crate::updates::{compare_mod_versions, is_newer_mod_version};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {
@@ -56,6 +57,26 @@ pub struct SmartAlert {
     pub raw: String,
 }
 impl SmartAlert {
+    // The running game may report its old version after the user updated the
+    // library. Resolve only update notices, never actual compatibility errors.
+    pub(crate) fn resolve_installed_update(&mut self, mods: &[crate::mods::ModEntry]) {
+        if self.resolved || self.severity != AlertSeverity::Warning {
+            return;
+        }
+        let AutoFix::UpdateMod { mod_name, .. } = &self.fix else { return };
+        let Some((_, _, latest)) = mod_update_line(&self.raw) else { return };
+        let nexus_id = extract_nexus_id_from_url(&self.raw);
+        let mut matching = mods.iter().filter(|m| {
+            m.name.eq_ignore_ascii_case(mod_name)
+                && !m.nexus_id.zip(nexus_id).is_some_and(|(a, b)| a != b)
+        });
+        if let Some(m) = matching.next() {
+            if matching.next().is_none() && compare_mod_versions(latest, &m.version).is_some_and(|ord| !ord.is_gt()) {
+                self.resolved = true;
+            }
+        }
+    }
+
     /// Returns (category_badge, plain_explanation, step_by_step_fix) for the interactive error modal.
     pub fn plain_diagnosis(&self) -> (&'static str, String, Vec<String>) {
         let en = !crate::i18n::active_lang().is_chinese();
@@ -331,28 +352,22 @@ impl RuntimeModStatus {
                     return translate_alert(line);
                 }
                 ParseSection::Updates => {
-                    // Format: "ModName 1.0 -> 1.2: https://www.nexusmods.com/stardewvalley/mods/1234"
-                    if msg.contains("->") {
-                        let name = msg
-                            .split("->")
-                            .next()
-                            .map(strip_trailing_version)
-                            .unwrap_or_else(|| "模组".into());
-                        let nexus_id = extract_nexus_id_from_url(msg);
-                        return Some(SmartAlert {
-                            severity: AlertSeverity::Warning,
-                            mod_name: name.clone(),
-                            title: format!("「{name}」有新版本可更新"),
-                            suggestion: "点击右侧按钮即可通过 Nexus 一键更新。".into(),
-                            fix: AutoFix::UpdateMod {
-                                mod_name: name,
-                                nexus_id,
-                            },
-                            resolved: false,
-                            raw: line.raw.clone(),
-                        });
+                    let (name, installed, latest) = mod_update_line(msg)?;
+                    if !is_newer_mod_version(latest, installed) {
+                        return None;
                     }
-                    return None;
+                    return Some(SmartAlert {
+                        severity: AlertSeverity::Warning,
+                        mod_name: name.to_owned(),
+                        title: format!("「{name}」有新版本可更新"),
+                        suggestion: "点击右侧按钮即可通过 Nexus 一键更新。".into(),
+                        fix: AutoFix::UpdateMod {
+                            mod_name: name.to_owned(),
+                            nexus_id: extract_nexus_id_from_url(msg),
+                        },
+                        resolved: false,
+                        raw: line.raw.clone(),
+                    });
                 }
                 ParseSection::None => {}
             }
@@ -594,6 +609,15 @@ pub fn translate_alert(line: &LogLine) -> Option<SmartAlert> {
     }
 
     None
+}
+
+// "Mod Name 1.0 -> 1.2: https://..." (including GitHub and Nexus links).
+fn mod_update_line(msg: &str) -> Option<(&str, &str, &str)> {
+    let (left, right) = msg.split_once("->")?;
+    let (name, installed) = left.trim().rsplit_once(char::is_whitespace)?;
+    let latest = right.split_once(':').map_or(right, |(v, _)| v).trim();
+    let name = name.trim();
+    (!name.is_empty()).then_some((name, installed, latest))
 }
 
 fn split_loaded_mod_line(msg: &str) -> (String, String) {

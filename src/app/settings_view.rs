@@ -458,6 +458,34 @@ impl JunimoApp {
 
                     // Category 2: Appearance & Themes
                     2 => {
+                        uniform_card(ui, &mut |ui| {
+                            use crate::config::ClassicModActionDisplay;
+                            pixel_bold_label(
+                                ui,
+                                i18n::tr(
+                                    "经典主题 Mod 卡片按钮显示方式",
+                                    "經典主題 Mod 卡片按鈕顯示方式",
+                                    "Classic theme: Mod card buttons",
+                                ),
+                                15.5,
+                                INK_PRIMARY,
+                            );
+                            ui.add_space(4.0);
+                            let previous = self.config.classic_mod_action_display;
+                            ui.horizontal_wrapped(|ui| {
+                                for mode in ClassicModActionDisplay::OPTIONS {
+                                    ui.radio_value(
+                                        &mut self.config.classic_mod_action_display,
+                                        mode,
+                                        i18n::localize_str(mode.label()).as_ref(),
+                                    );
+                                }
+                            });
+                            if self.config.classic_mod_action_display != previous {
+                                self.config.save();
+                            }
+                        });
+                        ui.add_space(gap);
                         ui.allocate_ui_with_layout(Vec2::new(full_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
                             ui.set_min_width(full_w);
                             self.render_home_layout_settings_panel(ui);

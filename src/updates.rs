@@ -1,4 +1,4 @@
-use crate::mods::ModEntry;
+use crate::mods::{is_smapi_builtin_mod, ModEntry};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};
@@ -7,6 +7,8 @@ use std::thread;
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ModUpdateInfo {
+    unique_id: String,
+    nexus_id: Option<u64>,
     pub latest_version: String,
     pub url: String,
 }
@@ -51,31 +53,132 @@ pub fn spawn_batch_update_check(
     rx
 }
 
+// Numeric SMAPI versions may omit trailing zeros or include a fourth revision.
+// Ignore build metadata, not prereleases. Never discard a malformed component:
+// e.g. parsing 2.6.1+local as 2.6 would invent an update to 2.6.1.
+fn mod_version(raw: &str) -> Option<([u64; 4], semver::Prerelease)> {
+    let raw = raw.trim();
+    let raw = raw.strip_prefix(['v', 'V']).unwrap_or(raw);
+    let version = match raw.split_once('+') {
+        Some((version, build)) => {
+            if build.is_empty() { return None; }
+            semver::BuildMetadata::new(build).ok()?;
+            version
+        }
+        None => raw,
+    };
+    let (core, pre) = match version.split_once('-') {
+        Some((_, "")) => return None,
+        Some((core, pre)) => (core, semver::Prerelease::new(&pre.to_ascii_lowercase()).ok()?),
+        None => (version, semver::Prerelease::EMPTY),
+    };
+    let mut nums = [0; 4];
+    for (i, part) in core.split('.').enumerate() {
+        if !part.bytes().all(|c| c.is_ascii_digit()) { return None; }
+        *nums.get_mut(i)? = part.parse().ok()?;
+    }
+    Some((nums, pre))
+}
+
+pub(crate) fn compare_mod_versions(latest: &str, installed: &str) -> Option<std::cmp::Ordering> {
+    Some(mod_version(latest)?.cmp(&mod_version(installed)?))
+}
+
+pub(crate) fn is_newer_mod_version(latest: &str, installed: &str) -> bool {
+    compare_mod_versions(latest, installed) == Some(std::cmp::Ordering::Greater)
+}
+
+// The Nexus project ID by itself doesn't identify a Mod or a file variant.
+// Never suppress an install on the basis of a fuzzy name or a multi-Mod pack.
+pub(crate) fn installed_main_version<'a>(
+    mods: &'a [ModEntry],
+    name: &str,
+    nexus_id: u64,
+) -> Option<&'a str> {
+    let mut candidates = mods.iter().filter(|m| m.nexus_id == Some(nexus_id));
+    let entry = candidates.next()?;
+    if candidates.next().is_some()
+        || !entry.name.eq_ignore_ascii_case(name)
+        || !matches!(entry.unique_ids.as_slice(), [id] if !id.trim().is_empty())
+    {
+        return None;
+    }
+    Some(&entry.version)
+}
+
+// An update check runs on a snapshot. Recheck its identity and version both
+// when a response arrives and whenever the live library is rescanned.
+pub(crate) fn retain_applicable_updates(
+    updates: &mut HashMap<String, ModUpdateInfo>,
+    mods: &[ModEntry],
+) {
+    if updates.is_empty() {
+        return;
+    }
+    let by_dir: HashMap<_, _> = mods.iter().map(|m| (m.dir_name.as_str(), m)).collect();
+    updates.retain(|dir, suggestion| {
+        by_dir.get(dir.as_str()).is_some_and(|m| {
+            m.unique_ids.first().is_some_and(|id| id.trim().eq_ignore_ascii_case(&suggestion.unique_id))
+                && m.nexus_id == suggestion.nexus_id
+                && is_newer_mod_version(&suggestion.latest_version, &m.version)
+        })
+    });
+}
+
+fn collect_updates(
+    mods: &[ModEntry],
+    items: Vec<SmapiCheckResponseItem>,
+) -> HashMap<String, ModUpdateInfo> {
+    // A UniqueID can occur in multiple directories. A last-writer-wins
+    // ID -> directory map can assign the old copy's update to the current one.
+    let mut suggestions = HashMap::new();
+    for item in items {
+        if let Some(update) = item.suggested_update {
+            suggestions.entry(item.id.trim().to_ascii_lowercase())
+                .and_modify(|stored: &mut Option<SmapiSuggestedUpdate>| {
+                    if stored.as_ref().is_some_and(|s| s.version != update.version || s.url != update.url) {
+                        *stored = None; // conflicting suggestions for one ID
+                    }
+                })
+                .or_insert(Some(update));
+        }
+    }
+    let mut out = HashMap::new();
+    for m in mods {
+        let Some(id) = m.unique_ids.first().map(|s| s.trim()).filter(|id| !id.is_empty()) else { continue };
+        let Some(Some(update)) = suggestions.get(&id.to_ascii_lowercase()) else { continue };
+        if !is_smapi_builtin_mod(m) && is_newer_mod_version(&update.version, &m.version) {
+            out.insert(m.dir_name.clone(), ModUpdateInfo {
+                unique_id: id.to_owned(),
+                nexus_id: m.nexus_id,
+                latest_version: update.version.clone(),
+                url: update.url.clone(),
+            });
+        }
+    }
+    out
+}
+
 fn check_updates_blocking(mods: &[ModEntry]) -> Result<HashMap<String, ModUpdateInfo>, String> {
     let mut payload_mods = Vec::new();
-    let mut id_to_dir: HashMap<String, String> = HashMap::new();
-
     for m in mods {
-        if m.unique_ids.is_empty() || m.version.is_empty() {
+        let Some(id) = m.unique_ids.first().map(|s| s.trim()).filter(|id| !id.is_empty()) else { continue };
+        if mod_version(&m.version).is_none() || is_smapi_builtin_mod(m) {
             continue;
         }
-        let primary_id = m.unique_ids[0].clone();
         let mut keys = Vec::new();
         if let Some(nid) = m.nexus_id {
             keys.push(format!("Nexus:{nid}"));
         }
-        id_to_dir.insert(primary_id.to_lowercase(), m.dir_name.clone());
         payload_mods.push(SmapiCheckMod {
-            id: primary_id,
-            installed_version: m.version.clone(),
+            id: id.to_owned(),
+            installed_version: m.version.trim().to_owned(),
             update_keys: keys,
         });
     }
-
     if payload_mods.is_empty() {
         return Ok(HashMap::new());
     }
-
     let req = SmapiCheckRequest {
         mods: payload_mods,
         include_extended_metadata: false,
@@ -95,19 +198,154 @@ fn check_updates_blocking(mods: &[ModEntry]) -> Result<HashMap<String, ModUpdate
         .into_json()
         .map_err(|e| format!("解析 SMAPI 更新结果失败: {e}"))?;
 
-    let mut out = HashMap::new();
-    for item in items {
-        if let Some(upd) = item.suggested_update {
-            if let Some(dir_name) = id_to_dir.get(&item.id.to_lowercase()) {
-                out.insert(
-                    dir_name.clone(),
-                    ModUpdateInfo {
-                        latest_version: upd.version,
-                        url: upd.url,
-                    },
-                );
-            }
+    Ok(collect_updates(mods, items))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mods::scan_mods;
+    use crate::util::{unique_temp_path, TempPathGuard};
+    use std::fs;
+
+    fn library() -> TempPathGuard {
+        let root = TempPathGuard::new(unique_temp_path("junimo_mod_update", ""));
+        fs::create_dir(root.path()).unwrap();
+        root
+    }
+
+    fn write_mod(root: &TempPathGuard, dir: &str, version: &str, id: &str) {
+        let dest = root.path().join(dir);
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("manifest.json"), serde_json::json!({
+            "Name":"Automate", "Version":version, "UniqueID":id,
+            "UpdateKeys":["Nexus:1063"],
+        }).to_string()).unwrap();
+    }
+
+    fn offers(version: &str) -> Vec<SmapiCheckResponseItem> {
+        serde_json::from_value(serde_json::json!([
+            {"id":"pathoschild.automate","suggestedUpdate":{
+                "version":version,"url":"https://www.nexusmods.com/stardewvalley/mods/1063"
+            }}
+        ])).unwrap()
+    }
+
+    #[test]
+    fn equivalent_older_and_unparseable_versions_are_not_updates() {
+        for (latest, installed) in [
+            ("2.6.1", "2.6.1"),
+            (" v2.6.1 ", "V2.6.1.0"),
+            ("2.6", "2.6.0"),
+            ("2.6.1", "2.6.1+local.4"),
+            ("2.6.1+ci.11", "2.6.1+ci.7"),
+            ("2.6.1-RC.1", "2.6.1-rc.1+ci.12"),
+            ("2.6.1-beta.3", "2.6.1"),
+            ("2.6.1", "2.6.2"),
+            ("2.6.1", "2.6.dev"),
+            ("2.6.1", ""),
+            ("3.bad.1", "2.6.1"),
+            ("3.0+", "2.6.1"),
+            ("3.0-", "2.6.1"),
+            ("3..1", "2.6.1"),
+        ] {
+            assert!(!is_newer_mod_version(latest, installed), "{installed} -> {latest}");
         }
     }
-    Ok(out)
+
+    #[test]
+    fn strictly_newer_mod_versions_use_numeric_and_prerelease_order() {
+        for (latest, installed) in [
+            ("v2.10.0", "2.9.9"),
+            ("2.6.1.1", "2.6.1"),
+            ("2.6.1", "2.6.1-beta.3"),
+            ("2.6.1-beta.10", "2.6.1-beta.2"),
+            ("2.6.2-alpha.1", "2.6.1+local"),
+        ] {
+            assert!(is_newer_mod_version(latest, installed), "{installed} -> {latest}");
+        }
+    }
+
+    #[test]
+    fn update_target_must_match_a_single_nexus_install() {
+        let root = library();
+        write_mod(&root, "Current", "2.6.1", "Pathoschild.Automate");
+        let mut mods = scan_mods(root.path());
+        assert_eq!(installed_main_version(&mods, "Automate", 1063), Some("2.6.1"));
+        assert_eq!(installed_main_version(&mods, "NexusMod #1063", 1063), None);
+        assert_eq!(installed_main_version(&mods, "Another mod", 1063), None);
+        assert_eq!(installed_main_version(&mods, "Automate", 123), None);
+        assert_eq!(installed_main_version(&[], "Missing dependency", 1063), None);
+        mods.push(mods[0].clone());
+        assert_eq!(installed_main_version(&mods, "Automate", 1063), None);
+        mods.pop();
+        mods[0].unique_ids.push("Another.Pack".into());
+        assert_eq!(installed_main_version(&mods, "Automate", 1063), None);
+    }
+
+    #[test]
+    fn only_the_outdated_copy_of_a_duplicate_id_gets_a_badge() {
+        let root = library();
+        write_mod(&root, "Current", "2.6.1", "Pathoschild.Automate");
+        let mods = scan_mods(root.path());
+        assert!(collect_updates(&mods, offers("2.6.1")).is_empty());
+        assert!(collect_updates(&mods, offers("2.6.0")).is_empty());
+        write_mod(&root, "Older", "2.5.0", "Pathoschild.Automate");
+        let mods = scan_mods(root.path());
+        let updates = collect_updates(&mods, offers("2.6.1"));
+        assert_eq!(updates.len(), 1);
+        assert!(updates.contains_key("Older"));
+        let mut conflicting = offers("2.6.1");
+        conflicting.extend(offers("2.7.0"));
+        assert!(collect_updates(&mods, conflicting).is_empty());
+    }
+
+    #[test]
+    fn library_rescan_and_late_responses_drop_stale_badges() {
+        let root = library();
+        let uid = "Pathoschild.Automate";
+        write_mod(&root, "Custom folder", "2.5.0", uid);
+        let old_snapshot = scan_mods(root.path());
+        for (installed, id, expected) in [
+            ("2.6.0", uid, true),
+            ("v2.6.1+linux", uid, false),
+            ("2.7.0", uid, false),
+            ("1.0.0", "Other.Mod", false),
+        ] {
+            let mut updates = collect_updates(&old_snapshot, offers("2.6.1"));
+            write_mod(&root, "Custom folder", installed, id);
+            retain_applicable_updates(&mut updates, &scan_mods(root.path()));
+            assert_eq!(updates.contains_key("Custom folder"), expected);
+        }
+        let mut removed = collect_updates(&old_snapshot, offers("2.6.1"));
+        retain_applicable_updates(&mut removed, &[]);
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn runtime_log_alert_expires_when_library_is_updated_but_errors_do_not() {
+        use crate::smapi_log::{parse_log_line, RuntimeModStatus};
+        let root = library();
+        let mut status = RuntimeModStatus::default();
+        status.ingest(&parse_log_line("[22:10:14 ALERT SMAPI] You can update 1 mod:"));
+        for v in ["2.6.1", "v2.6.1+build", "2.6.0", "invalid"] {
+            assert!(status.ingest(&parse_log_line(&format!(
+                "[22:10:14 ALERT SMAPI]    Automate 2.6.1 -> {v}: https://example.org"
+            ))).is_none());
+        }
+        let mut alert = status.ingest(&parse_log_line(
+            "[22:10:14 ALERT SMAPI]    Automate v2.6.0 -> 2.6.1: https://www.nexusmods.com/stardewvalley/mods/1063"
+        )).unwrap();
+        write_mod(&root, "Custom", "2.6.0", "Pathoschild.Automate");
+        alert.resolve_installed_update(&scan_mods(root.path()));
+        assert!(!alert.resolved);
+        write_mod(&root, "Custom", "2.6.1", "Pathoschild.Automate");
+        alert.resolve_installed_update(&scan_mods(root.path()));
+        assert!(alert.resolved);
+        let mut error = status.ingest(&parse_log_line(
+            "[22:10:15 ERROR SMAPI] Automate 2.6.1 because it's no longer compatible."
+        )).unwrap();
+        error.resolve_installed_update(&scan_mods(root.path()));
+        assert!(!error.resolved);
+    }
 }

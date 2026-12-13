@@ -514,12 +514,37 @@ pub fn page_header_banner(
     subtitle: &str,
     right_slot: impl FnOnce(&mut Ui),
 ) {
+    page_header_banner_impl(ui, icon, title, subtitle, None::<(f32, fn(&mut Ui))>, right_slot);
+}
+
+/// Header with a primary action kept visible even when secondary actions move into the menu.
+pub fn page_header_banner_with_primary(
+    ui: &mut Ui,
+    icon: PixelIcon,
+    title: &str,
+    subtitle: &str,
+    primary: (f32, impl FnOnce(&mut Ui)),
+    right_slot: impl FnOnce(&mut Ui),
+) {
+    page_header_banner_impl(ui, icon, title, subtitle, Some(primary), right_slot);
+}
+
+fn page_header_banner_impl(
+    ui: &mut Ui,
+    icon: PixelIcon,
+    title: &str,
+    subtitle: &str,
+    primary: Option<(f32, impl FnOnce(&mut Ui))>,
+    right_slot: impl FnOnce(&mut Ui),
+) {
     let bg_idx = ui.painter().add(egui::Shape::Noop);
     let resp = Frame::new()
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             let avail_w = ui.available_width();
             let ultra_narrow = avail_w < 640.0;
+            let has_primary = primary.is_some();
+            let primary_width = primary.as_ref().map_or(0.0, |(width, _)| *width);
             ui.horizontal(|ui| {
                 draw_pixel_icon(ui, icon, 2.8);
                 ui.add_space(6.0);
@@ -530,6 +555,12 @@ pub fn page_header_banner(
                     } else {
                         (avail_w * 0.56).max(180.0)
                     };
+                    let max_title_w = if has_primary {
+                        // Leave room for the icon, the primary action and the overflow menu.
+                        max_title_w.min((avail_w - primary_width - 96.0).max(0.0))
+                    } else {
+                        max_title_w
+                    };
                     ui.set_max_width(max_title_w);
                     let loc_title = crate::i18n::localize_str(title);
                     ui.add(egui::Label::new(egui::RichText::new(loc_title.as_ref()).size(19.0).color(INK_PRIMARY)).truncate());
@@ -539,7 +570,10 @@ pub fn page_header_banner(
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ultra_narrow {
+                    if let Some((_, primary)) = primary {
+                        primary(ui);
+                    }
+                    if ultra_narrow || (has_primary && ui.available_width() < 330.0) {
                         ui.menu_button(
                             egui::RichText::new("···").size(16.0).strong().color(INK_PRIMARY),
                             |ui| {
@@ -582,6 +616,236 @@ pub fn stardew_panel(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     notched_fill(&mut sh, r.translate(Vec2::new(3.0, 3.0)), DROP_SHADOW, 4.0);
     wood_frame(&mut sh, r, PARCHMENT_BG);
     ui.painter().set(bg_idx, sh.into_shape());
+}
+
+/// Common shell for scrollable Classic-theme dialogs. The caller owns only
+/// dialog content and state; the screen bounds, header and dismissal are shared.
+pub struct ClassicModalSpec<'a> {
+    /// Already localized, so dynamic user-provided text is not translated.
+    pub title: &'a str,
+    pub subtitle: Option<&'a str>,
+    pub icon: PixelIcon,
+    pub width: f32,
+    pub body_height: f32,
+}
+
+/// Returns true on the close button, backdrop click, or unhandled Escape.
+pub fn classic_modal(
+    ctx: &egui::Context,
+    id: egui::Id,
+    spec: ClassicModalSpec<'_>,
+    add_contents: impl FnOnce(&mut Ui),
+) -> bool {
+    const SCREEN_GUTTER: f32 = 12.0;
+    // Matches stardew_panel's wood-frame padding. Reserve the gutter outside
+    // the entire frame, not just outside its content.
+    const WOOD_MARGIN: Vec2 = Vec2::new(32.0, 26.0);
+    let screen = ctx.screen_rect();
+    let frame_width = spec.width.min((screen.width() - SCREEN_GUTTER * 2.0).max(1.0));
+    let content_width = (frame_width - WOOD_MARGIN.x).max(1.0);
+    let area = egui::Modal::default_area(id).default_width(frame_width);
+    let first_frame = ctx.memory(|m| !m.areas().visible_last_frame(&area.layer()));
+    let mut dismiss = false;
+    let modal = egui::Modal::new(id)
+        .area(area)
+        .frame(Frame::new())
+        .backdrop_color(Color32::from_rgba_unmultiplied(30, 12, 6, 182))
+        .show(ctx, |ui| {
+            stardew_panel(ui, |ui| {
+                ui.set_width(content_width);
+                let start_y = ui.cursor().top();
+                let header_bg = ui.painter().add(egui::Shape::Noop);
+                let header = Frame::new()
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let available = ui.available_width();
+                            let close_width = available.min(32.0).max(1.0);
+                            let gap = if available >= 48.0 { 8.0 } else { 0.0 };
+                            let icon_width = if available >= 140.0 { 24.0 + gap } else { 0.0 };
+                            ui.spacing_mut().item_spacing.x = gap;
+                            if icon_width > 0.0 {
+                                draw_pixel_icon(ui, spec.icon, 2.4);
+                            }
+                            let text_width = (available - close_width - gap - icon_width).max(0.0);
+                            if text_width >= 8.0 {
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(text_width, 32.0),
+                                    egui::Layout::top_down(egui::Align::LEFT),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(spec.title)
+                                                    .size(17.0)
+                                                    .strong()
+                                                    .color(INK_PRIMARY),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if let Some(subtitle) = spec.subtitle {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(subtitle)
+                                                        .size(11.5)
+                                                        .color(INK_MUTED),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    },
+                                );
+                            }
+                            let close = pixel_button_sized(
+                                ui, "×", PixelBtnStyle::Parchment, Vec2::new(close_width, 28.0),
+                            );
+                            let label = crate::i18n::localize_str("关闭窗口");
+                            close.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.as_ref())
+                            });
+                            if first_frame {
+                                close.request_focus();
+                            }
+                            if close.has_focus() {
+                                ui.painter().rect_stroke(
+                                    close.rect.expand(1.0),
+                                    0.0,
+                                    Stroke::new(1.5_f32, WOOD_OUTLINE),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                            dismiss = close.on_hover_text(label).clicked();
+                        });
+                    });
+                let mut header_shapes = PixelShapes::new();
+                pixel_box(
+                    &mut header_shapes,
+                    header.response.rect,
+                    PARCHMENT_CARD,
+                    WOOD_OUTLINE,
+                    2.0,
+                    2.0,
+                );
+                let r = header.response.rect;
+                header_shapes.xywh(r.left() + 4.0, r.top() + 3.0, r.width() - 8.0, 2.0, GOLD_COIN);
+                ui.painter().set(header_bg, header_shapes.into_shape());
+
+                ui.add_space(8.0);
+                let body_height = (screen.height() - SCREEN_GUTTER * 2.0 - WOOD_MARGIN.y
+                    - (ui.cursor().top() - start_y))
+                    .min(spec.body_height)
+                    .max(1.0);
+                let body_clip = Rect::from_min_size(
+                    ui.cursor().min,
+                    Vec2::new(content_width, body_height),
+                );
+                ui.scope(|ui| {
+                    // Egui's vertical ScrollArea inherits its parent's horizontal
+                    // clip; restrict it here so overflowing children cannot draw
+                    // past the wooden frame or over the fixed header.
+                    ui.set_clip_rect(ui.clip_rect().intersect(body_clip));
+                    let scroll = egui::ScrollArea::vertical()
+                        .id_salt("classic_modal_body")
+                        .auto_shrink([false, true])
+                        .max_height(body_height);
+                    let scroll = if first_frame {
+                        scroll.vertical_scroll_offset(0.0)
+                    } else {
+                        scroll
+                    };
+                    scroll.show(ui, add_contents);
+                });
+            });
+        });
+    dismiss || modal.should_close()
+}
+
+#[cfg(test)]
+mod classic_modal_tests {
+    use super::*;
+
+    const MODAL_ID: &str = "classic_shell_test";
+    const WIDTH: f32 = 252.0;
+    const HEIGHT: f32 = 208.0;
+
+    fn event_key(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn click(pos: Pos2) -> Vec<egui::Event> {
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), press(true), press(false)]
+    }
+
+    fn frame(ctx: &egui::Context, events: Vec<egui::Event>) -> (bool, Rect, usize) {
+        let mut dismiss = false;
+        let mut body_clip = Rect::NOTHING;
+        let mut desk_clicks = 0;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(WIDTH, HEIGHT))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    desk_clicks += usize::from(ui.button("Underlying desk action").clicked());
+                });
+                dismiss = classic_modal(
+                    ctx,
+                    egui::Id::new(MODAL_ID),
+                    ClassicModalSpec {
+                        title: &"Long modal title ".repeat(8),
+                        subtitle: Some(&"UnbrokenFileName".repeat(15)),
+                        icon: PixelIcon::Palette,
+                        width: 600.0,
+                        body_height: 420.0,
+                    },
+                    |ui| {
+                        body_clip = ui.clip_rect();
+                        for _ in 0..24 {
+                            ui.label("Texture preview");
+                        }
+                    },
+                );
+            },
+        );
+        (dismiss, body_clip, desk_clicks)
+    }
+
+    #[test]
+    fn classic_modal_stays_bounded_and_dismisses_on_keyboard_or_backdrop() {
+        let ctx = egui::Context::default();
+        frame(&ctx, vec![]);
+        let (_, body, _) = frame(&ctx, vec![]);
+        let focused = ctx.memory(|m| m.focused()).expect("close button receives focus");
+        let close = ctx.read_response(focused).expect("visible close button");
+        assert!(close.rect.left() >= 12.0 && close.rect.right() <= WIDTH - 12.0);
+        assert!(close.rect.bottom() < body.top(), "header overlaps body: {:?}", close.rect);
+        assert!(body.left() >= 12.0 && body.right() <= WIDTH - 12.0, "body {body:?}, close {:?}", close.rect);
+        assert!(body.height() > 30.0 && body.bottom() <= HEIGHT - 12.0, "{body:?}");
+        assert!(!frame(&ctx, click(body.center())).0, "inside click dismisses the dialog");
+        assert!(frame(&ctx, vec![event_key(egui::Key::Escape)]).0);
+
+        let ctx = egui::Context::default();
+        frame(&ctx, vec![]);
+        frame(&ctx, vec![]);
+        assert!(frame(&ctx, vec![event_key(egui::Key::Enter)]).0);
+        let (_, _, background_clicks) = frame(&ctx, click(Pos2::new(9.0, 12.0)));
+        assert_eq!(background_clicks, 0, "click leaked through modal backdrop");
+        assert!(frame(&ctx, click(Pos2::new(3.0, 3.0))).0);
+    }
 }
 
 /// Crisp Stardew pixel card (Layer 3 elevated slot for Mod rows & alerts).
@@ -689,6 +953,27 @@ pub fn pixel_button_sized(
     style: PixelBtnStyle,
     desired: Vec2,
 ) -> Response {
+    pixel_button_with_optional_icon(ui, text, style, desired, None)
+}
+
+/// Compact Classic action with a real pixel sprite and an independent text label.
+pub fn pixel_icon_text_chip_button(
+    ui: &mut Ui,
+    icon: PixelIcon,
+    text: &str,
+    style: PixelBtnStyle,
+    width: f32,
+) -> Response {
+    pixel_button_with_optional_icon(ui, text, style, Vec2::new(width, 28.0), Some(icon))
+}
+
+fn pixel_button_with_optional_icon(
+    ui: &mut Ui,
+    text: &str,
+    style: PixelBtnStyle,
+    desired: Vec2,
+    icon: Option<PixelIcon>,
+) -> Response {
     let loc = crate::i18n::localize_str(text);
     let text = loc.as_ref();
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
@@ -733,7 +1018,15 @@ pub fn pixel_button_sized(
         let p = ui.painter();
         sh.paint(p);
 
-        let max_text_w = (body.width() - 8.0).max(12.0);
+        let icon_reserve = if let Some(icon) = icon {
+            crate::pixel_icons::paint_pixel_icon_at(
+                p, icon, Pos2::new(body.left() + 6.0, (body.center().y - 7.5).round()), 1.5,
+            );
+            21.0
+        } else {
+            0.0
+        };
+        let max_text_w = (body.width() - 8.0 - icon_reserve).max(12.0);
         let mut font_size = 14.0_f32;
         let mut display_text = text.to_string();
         let measured = p.layout_no_wrap(display_text.clone(), FontId::new(font_size, FontFamily::Proportional), fg);
@@ -747,7 +1040,7 @@ pub fn pixel_button_sized(
             }
         }
         let font = FontId::new(font_size, FontFamily::Proportional);
-        let pos = Pos2::new(body.center().x, body.center().y);
+        let pos = Pos2::new(body.center().x + icon_reserve / 2.0, body.center().y);
         if fg == Color32::WHITE || fg == PARCHMENT_HI {
             shadow_text(p, pos, Align2::CENTER_CENTER, &display_text, font, fg, mix(lo, WOOD_OUTLINE, 0.5));
         } else {
@@ -1999,8 +2292,8 @@ pub fn stardew_mod_card_interactive(
         .inner_margin(Margin {
             left: 17,
             right: 12,
-            top: 9,
-            bottom: 9,
+            top: 6,
+            bottom: 6,
         })
         .show(ui, add_contents);
 

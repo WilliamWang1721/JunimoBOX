@@ -442,7 +442,7 @@ fn stage_timelapse_frames(
 pub fn export_timelapse_media_to(library: &TimelapseLibrary, ext: &'static str) -> Result<PathBuf, String> {
     let frames = library.frames();
     if frames.is_empty() {
-        return Err("尚无农场快照，请先点击「立即解析并拍摄当前农场」".into());
+        return Err("还没有农场快照，请先拍摄农场全景".into());
     }
     if !matches!(ext, "mp4" | "mov" | "gif") {
         return Err("不支持的延迟摄影导出格式".into());

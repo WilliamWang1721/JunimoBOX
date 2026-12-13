@@ -222,6 +222,28 @@ pub struct CustomWikiSource {
     pub enabled: bool,
 }
 
+/// Choose how action buttons on Classic Mod cards are labeled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassicModActionDisplay {
+    #[default]
+    IconOnly,
+    TextOnly,
+    IconAndText,
+}
+
+impl ClassicModActionDisplay {
+    pub const OPTIONS: [Self; 3] = [Self::IconOnly, Self::TextOnly, Self::IconAndText];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IconOnly => "仅图标",
+            Self::TextOnly => "仅文字",
+            Self::IconAndText => "图标和文字",
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     pub game_dir: Option<PathBuf>,
@@ -265,6 +287,8 @@ pub struct AppConfig {
     pub auto_switch_english_ime: bool,
     #[serde(default = "default_theme_id")]
     pub active_theme_id: String,
+    #[serde(default)]
+    pub classic_mod_action_display: ClassicModActionDisplay,
     #[serde(default = "default_wiki_lang")]
     pub wiki_lang: String,
     #[serde(default = "default_true", alias = "enable_vfs_beta")]
@@ -917,6 +941,26 @@ mod atomic_write_tests {
 #[cfg(test)]
 mod opt_in_defaults_tests {
     use super::*;
+
+    #[test]
+    fn classic_mod_action_display_defaults_and_round_trips() {
+        use ClassicModActionDisplay::*;
+
+        let old: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.classic_mod_action_display, IconOnly);
+        assert_eq!(AppConfig::default().classic_mod_action_display, IconOnly);
+
+        for (mode, serialized) in [(IconOnly, "icon_only"), (TextOnly, "text_only"), (IconAndText, "icon_and_text")] {
+            let config = AppConfig {
+                classic_mod_action_display: mode,
+                ..AppConfig::default()
+            };
+            let json = serde_json::to_value(&config).unwrap();
+            assert_eq!(json["classic_mod_action_display"], serialized);
+            let restored: AppConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.classic_mod_action_display, mode);
+        }
+    }
 
     #[test]
     fn live_photo_reveal_is_opt_in_and_round_trips() {

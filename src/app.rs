@@ -38,7 +38,7 @@ use crate::sfx::{play_sfx, set_sfx_enabled, Sfx};
 use crate::self_update::{apply_overwrite_update, spawn_check_github_release, spawn_download_release_asset, ReleaseInfo, UpdateCheckEvent};
 use crate::translate::TranslateManager;
 use crate::editor::{
-    list_editable_code_files, load_mod_config_json, load_save_god_fields, save_god_fields,
+    load_mod_config_json, load_save_god_fields, save_god_fields, SaveConfigEditor,
     save_mod_config_json, scan_save_previews, SaveGodFields, SavePreviewCard,
 };
 use crate::mods::{
@@ -105,7 +105,7 @@ use crate::theme_registry::{
     find_theme, install_theme_from_path, list_all_themes, uninstall_user_theme, user_themes_dir,
     InstalledTheme, ThemeEngine, DEFAULT_THEME_ID,
 };
-use crate::updates::{spawn_batch_update_check, ModUpdateInfo};
+use crate::updates::{retain_applicable_updates, spawn_batch_update_check, ModUpdateInfo};
 use crate::config::{CustomWikiSource, WikiDisplayMode, WikiNetworkMode};
 use crate::wiki::{
     active_cf_sessions, clear_cf_sessions, clear_wiki_cache,
@@ -248,13 +248,6 @@ impl ModSortMode {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum EditorSubTab {
-    SaveGod,
-    ModConfig,
-    CodeFiles,
-}
-
 #[derive(Clone)]
 struct ExternalImportDialog {
     source_label: String,
@@ -352,16 +345,10 @@ pub struct JunimoApp {
     last_periodic_backup: Instant,
 
     // God Editor & hidden Advanced Editor
-    editor_tab: EditorSubTab,
     show_advanced_editor: bool,
     show_save_picker_modal: bool,
-    selected_save_for_god: Option<String>,
+    save_config_editor: SaveConfigEditor,
     god_fields: Option<SaveGodFields>,
-    selected_mod_for_editor: Option<String>,
-    mod_config_path: Option<PathBuf>,
-    mod_config_val: Option<Value>,
-    selected_code_file: Option<PathBuf>,
-    code_file_content: String,
 
     // Nexus / GitHub / Thumbnails
     nexus_user: Option<NexusUser>,
@@ -475,6 +462,8 @@ pub struct JunimoApp {
     mod_settings_dir: Option<String>,
     mod_settings_section_idx: usize,
     mod_settings_force_json: bool,
+    mod_settings_json_text: Option<String>,
+    mod_settings_json_error: bool,
     mod_detail_tab: usize,
     multi_select_mode: bool,
     selected_mod_dirs: HashSet<String>,
@@ -986,16 +975,10 @@ impl JunimoApp {
             backups,
             saves_size_bytes,
             last_periodic_backup: Instant::now(),
-            editor_tab: EditorSubTab::SaveGod,
             show_advanced_editor: false,
             show_save_picker_modal: false,
-            selected_save_for_god: None,
+            save_config_editor: SaveConfigEditor::default(),
             god_fields: None,
-            selected_mod_for_editor: None,
-            mod_config_path: None,
-            mod_config_val: None,
-            selected_code_file: None,
-            code_file_content: String::new(),
             nexus_user: None,
             nexus_rx: None,
             nexus_progress: 0.0,
@@ -1090,6 +1073,8 @@ impl JunimoApp {
             mod_settings_dir: None,
             mod_settings_section_idx: 0,
             mod_settings_force_json: false,
+            mod_settings_json_text: None,
+            mod_settings_json_error: false,
             mod_detail_tab: 0,
             multi_select_mode: false,
             selected_mod_dirs: HashSet::new(),
@@ -1361,6 +1346,10 @@ impl JunimoApp {
         self.paths.refresh();
         self.library_dir = self.config.active_library_path();
         self.mods = scan_library_mods(&self.library_dir, &self.profiles.active().enabled_mods);
+        retain_applicable_updates(&mut self.available_updates, &self.mods);
+        for alert in &mut self.smart_alerts {
+            alert.resolve_installed_update(&self.mods);
+        }
         self.cached_mod_load_weights = estimate_mod_load_weights(&self.mods, 8);
         self.conflicts = detect_mod_conflicts(&self.mods);
         self.confirm_delete = None;
@@ -1703,6 +1692,7 @@ impl JunimoApp {
         self.profiler_data.ingest_log_line(raw);
         let parsed = parse_log_line(raw);
         if let Some(mut alert) = self.runtime_status.ingest(&parsed) {
+            alert.resolve_installed_update(&self.mods);
             if let AutoFix::UpdateMod {
                 ref mod_name,
                 ref mut nexus_id,
@@ -1716,7 +1706,7 @@ impl JunimoApp {
                 .smart_alerts
                 .iter()
                 .any(|a| a.title == alert.title && a.mod_name == alert.mod_name);
-            if !duplicate && self.smart_alerts.len() < 300 {
+            if !alert.resolved && !duplicate && self.smart_alerts.len() < 300 {
                 self.smart_alerts.push(alert);
             }
         }
@@ -1807,9 +1797,12 @@ impl JunimoApp {
             format!("下载 Mod：{mod_name}"),
             self.nexus_stage.clone(),
         );
+        let installed_version = crate::updates::installed_main_version(&self.mods, &mod_name, id)
+            .map(str::to_owned);
         self.nexus_rx = Some(spawn_mod_update_by_id_with_cookie(
             id,
             mod_name,
+            installed_version,
             self.config.nexus_api_key.clone(),
             self.config.nexus_session_cookie.clone(),
             self.library_dir.clone(),
@@ -2242,6 +2235,8 @@ impl JunimoApp {
         self.mod_detail_tab = 0;
         self.mod_settings_section_idx = 0;
         self.mod_settings_force_json = false;
+        self.mod_settings_json_text = None;
+        self.mod_settings_json_error = false;
         if let Some(m) = self.mods.iter().find(|m| m.dir_name == dir_name) {
             if let Some((path, val)) = load_mod_config_json(&m.path) {
                 self.mod_settings_cfg_path = Some(path);
@@ -2274,25 +2269,6 @@ impl JunimoApp {
         }
     }
 
-
-    fn open_mod_in_editor(&mut self, dir_name: &str) {
-        self.selected_mod_for_editor = Some(dir_name.to_string());
-        self.show_advanced_editor = true;
-        if let Some(m) = self.mods.iter().find(|m| m.dir_name == dir_name) {
-            if let Some((path, val)) = load_mod_config_json(&m.path) {
-                self.mod_config_path = Some(path);
-                self.mod_config_val = Some(val);
-                self.editor_tab = EditorSubTab::ModConfig;
-            } else {
-                self.mod_config_path = None;
-                self.mod_config_val = None;
-                self.editor_tab = EditorSubTab::CodeFiles;
-            }
-            self.selected_code_file = None;
-            self.code_file_content.clear();
-        }
-        self.view = ActiveView::Editor;
-    }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if self.has_blocking_dialog() {
@@ -3121,7 +3097,7 @@ impl eframe::App for JunimoApp {
                                         let click_rect = egui::Rect::from_min_size(tile_rect_before, Vec2::new(row_w, 86.0));
                                         let resp = ui.interact(
                                             click_rect,
-                                            egui::Id::new(("save_card_pick", &card.save_folder)),
+                                            egui::Id::new(("save_card_pick", &card.saves_root, &card.save_folder)),
                                             egui::Sense::click(),
                                         ).on_hover_cursor(CursorIcon::PointingHand);
                                         if resp.clicked() {
@@ -3136,10 +3112,25 @@ impl eframe::App for JunimoApp {
 
             if let Some(card) = picked {
                 self.show_save_picker_modal = false;
-                self.selected_save_for_god = Some(card.save_folder.clone());
-                match load_save_god_fields(&card.saves_root, &card.save_folder) {
-                    Ok(fields) => self.god_fields = Some(fields),
-                    Err(err) => self.set_status(err, true),
+                if self.save_config_editor.is_dirty()
+                    && !self.save_config_editor.selection_matches(&card.saves_root, &card.save_folder)
+                {
+                    self.set_status("请先保存或放弃未保存的配置修改", true);
+                } else {
+                    match load_save_god_fields(&card.saves_root, &card.save_folder) {
+                        Ok(fields) => {
+                            self.save_config_editor.select(card.saves_root, card.save_folder);
+                            if self.show_advanced_editor {
+                                self.save_config_editor.load_if_needed();
+                            }
+                            // Picker selection is an on-disk save. Never put its values
+                            // into the controls that are editing the currently loaded game.
+                            if !self.companion.is_live_save_loaded() {
+                                self.god_fields = Some(fields);
+                            }
+                        }
+                        Err(err) => self.set_status(err, true),
+                    }
                 }
             }
         }
@@ -3572,10 +3563,7 @@ impl JunimoApp {
                 category: format!("{:?}", m.category),
                 enabled: m.enabled,
                 has_conflict: !m.missing_deps.is_empty() || conflict_names.contains(&m.name),
-                has_update: m
-                    .unique_ids
-                    .iter()
-                    .any(|uid| self.available_updates.contains_key(&uid.to_lowercase())),
+                has_update: self.available_updates.contains_key(&m.dir_name),
                 description: m.description.clone(),
             })
             .collect();

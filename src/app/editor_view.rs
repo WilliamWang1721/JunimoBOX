@@ -2,27 +2,80 @@
 
 use super::*;
 
+const GOD_EDITOR_PICKER_STATUS_WIDTH: f32 = 14.0;
+
+fn god_editor_picker_width(ui: &egui::Ui, mode: Option<bool>) -> f32 {
+    let label = i18n::localize_str("选择存档");
+    let text = ui.painter().layout_no_wrap(
+        label.into_owned(),
+        egui::FontId::proportional(13.5),
+        Color32::WHITE,
+    );
+    text.size().x + 18.0 + mode.map_or(0.0, |_| GOD_EDITOR_PICKER_STATUS_WIDTH + ui.spacing().item_spacing.x)
+}
+
+fn god_editor_save_picker(ui: &mut egui::Ui, mode: Option<bool>) -> egui::Response {
+    // The page header lays out actions right-to-left. Keep the indicator on the left
+    // of its own button and reserve space for the pair as one action.
+    let mode_label = i18n::localize_str(if mode == Some(true) {
+        "实时模式"
+    } else {
+        "离线存档模式"
+    });
+    let size = Vec2::new(god_editor_picker_width(ui, mode), 28.0);
+    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        if let Some(is_live) = mode {
+            let (rect, response) = ui.allocate_exact_size(
+                Vec2::splat(GOD_EDITOR_PICKER_STATUS_WIDTH),
+                egui::Sense::hover(),
+            );
+            let painter = ui.painter();
+            if is_live {
+                painter.circle_filled(rect.center(), 5.0, JUNIMO_LO);
+            } else {
+                painter.circle_stroke(rect.center(), 4.25, egui::Stroke::new(1.5_f32, INK_MUTED));
+            }
+            response.on_hover_text(mode_label.as_ref());
+        }
+        let picker = pixel_chip_button(ui, "选择存档", PixelBtnStyle::Gold);
+        if mode.is_some() {
+            picker.widget_info(|| egui::WidgetInfo::labeled(
+                egui::WidgetType::Button, ui.is_enabled(),
+                format!("{} · {mode_label}", i18n::localize_str("选择存档")),
+            ));
+            picker.on_hover_text(mode_label.as_ref())
+        } else {
+            picker
+        }
+    }).inner
+}
+
 impl JunimoApp {
     /// Skeuomorphic In-Game God Editor + Official-Style Save Picker Modal + Hidden Advanced Editor!
     pub(super) fn render_editor_view(&mut self, ui: &mut egui::Ui) {
-        page_header_banner(
+        let mode = (!self.show_advanced_editor && self.config.god_mode_enabled)
+            .then(|| self.companion.is_live_save_loaded());
+        let mut open_save_picker = false;
+        let picker_width = god_editor_picker_width(ui, mode);
+        crate::theme::page_header_banner_with_primary(
             ui,
             PixelIcon::Coin,
             "上帝编辑器",
-            "仿游戏内界面可视化调节 · 自动保护存档",
+            "编辑金币、技能和农场存档",
+            (picker_width, |ui: &mut egui::Ui| {
+                open_save_picker = god_editor_save_picker(ui, mode).clicked();
+            }),
             |ui| {
                 if pixel_button(
                     ui,
-                    if self.show_advanced_editor { "返回傻瓜编辑" } else { "高级编辑 ▸" },
+                    if self.show_advanced_editor { "返回存档编辑" } else { "高级编辑 ▸" },
                     PixelBtnStyle::Parchment,
                 )
                 .clicked()
                 {
                     self.show_advanced_editor = !self.show_advanced_editor;
-                    if !self.show_advanced_editor {
-                        self.editor_tab = EditorSubTab::SaveGod;
-                    } else {
-                        self.editor_tab = EditorSubTab::ModConfig;
+                    if self.show_advanced_editor {
+                        self.save_config_editor.load_if_needed();
                     }
                 }
                 if self.config.god_mode_enabled
@@ -31,40 +84,15 @@ impl JunimoApp {
                         self.config.save();
                         self.set_status("已关闭上帝模式", false);
                     }
-                if pixel_button(ui, "选择存档", PixelBtnStyle::Gold).clicked() {
-                    self.refresh_backups();
-                    self.show_save_picker_modal = true;
-                }
             },
         );
+        if open_save_picker {
+            self.refresh_backups();
+            self.show_save_picker_modal = true;
+        }
 
         if self.show_advanced_editor {
-            ui.horizontal(|ui| {
-                if pixel_button(
-                    ui,
-                    "Mod config.json",
-                    if self.editor_tab == EditorSubTab::ModConfig { PixelBtnStyle::Wood } else { PixelBtnStyle::Parchment },
-                )
-                .clicked()
-                {
-                    self.editor_tab = EditorSubTab::ModConfig;
-                }
-                if pixel_button(
-                    ui,
-                    "文本 / 代码文件",
-                    if self.editor_tab == EditorSubTab::CodeFiles { PixelBtnStyle::Wood } else { PixelBtnStyle::Parchment },
-                )
-                .clicked()
-                {
-                    self.editor_tab = EditorSubTab::CodeFiles;
-                }
-            });
-            ui.add_space(8.0);
-            match self.editor_tab {
-                EditorSubTab::ModConfig => self.render_mod_config_editor(ui),
-                EditorSubTab::CodeFiles => self.render_code_file_editor(ui),
-                EditorSubTab::SaveGod => self.render_save_god_bento(ui),
-            }
+            self.render_save_config_editor(ui);
         } else {
             self.render_save_god_bento(ui);
         }
@@ -80,7 +108,7 @@ impl JunimoApp {
                     pixel_bold_label(ui, "上帝模式（作弊模式）当前未开启", 18.0, INK_PRIMARY);
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(i18n::localize_str("为保护原版探索与农场养成乐趣，上帝模式默认关闭。开启后可实时修改金币、技能、时间，并通过伴生 MOD 直接向游戏背包发放任意物品。").as_ref())
+                        RichText::new(i18n::localize_str("开启后可修改金币、技能和时间，并发放物品。").as_ref())
                             .size(13.0)
                             .color(INK_MUTED),
                     );
@@ -100,41 +128,6 @@ impl JunimoApp {
                 self.sync_god_fields_from_live(&st);
             }
         }
-
-        // Mode status bar: Live UpdateTicked vs Offline XML
-        stardew_card(
-            ui,
-            if is_live { JUNIMO_SOFT } else { HONEY_SOFT },
-            if is_live { JUNIMO_GREEN } else { WOOD_BORDER },
-            |ui| {
-                ui.horizontal(|ui| {
-                    if is_live {
-                        pixel_badge(ui, "● 实时模式 · UpdateTicked 即时生效", JUNIMO_GREEN, Color32::WHITE);
-                        ui.label(
-                            RichText::new(i18n::localize_str("无需关闭游戏，修改通过统一网关在下一帧游戏循环直接生效。").as_ref())
-                                .size(12.5)
-                                .color(INK_PRIMARY),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if pixel_chip_button(ui, "从游戏同步最新值", PixelBtnStyle::Gold).clicked() {
-                                if let Some(st) = self.companion.live_state.clone() {
-                                    self.sync_god_fields_from_live(&st);
-                                    self.set_status("已同步游戏内当前实时数值", false);
-                                }
-                            }
-                        });
-                    } else {
-                        pixel_badge(ui, "离线存档模式", WOOD_SHADOW, PARCHMENT_HI);
-                        ui.label(
-                            RichText::new(i18n::localize_str("游戏未载入存档，当前编辑将写入本地存档 XML；启动游戏进入存档后将自动切换为实时修改。").as_ref())
-                                .size(12.5)
-                                .color(INK_MUTED),
-                        );
-                    }
-                });
-            },
-        );
-        ui.add_space(8.0);
 
         let Some(mut fields) = self.god_fields.clone() else {
             stardew_panel(ui, |ui| {
@@ -156,6 +149,7 @@ impl JunimoApp {
 
         let mut do_save_offline = false;
         let mut do_apply_live = false;
+        let mut refresh_live = false;
         let mut quick_live_payload: Option<GodEditPayload> = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -344,8 +338,11 @@ impl JunimoApp {
                         ui.add_space(12.0);
                         ui.horizontal_wrapped(|ui| {
                             if is_live {
-                                if pixel_button(ui, "立即实时生效", PixelBtnStyle::Green).clicked() {
+                                if pixel_button(ui, "应用到游戏", PixelBtnStyle::Green).clicked() {
                                     do_apply_live = true;
+                                }
+                                if pixel_chip_button(ui, "从游戏同步最新值", PixelBtnStyle::Parchment).clicked() {
+                                    refresh_live = true;
                                 }
                                 if pixel_chip_button(ui, "回满体力与生命", PixelBtnStyle::Gold).clicked() {
                                     quick_live_payload = Some(GodEditPayload {
@@ -365,7 +362,7 @@ impl JunimoApp {
                     if is_live {
                         ui.add_space(10.0);
                         stardew_panel(ui, |ui| {
-                            pixel_bold_label(ui, "实时世界控制（UpdateTicked）", 15.0, INK_PRIMARY);
+                            pixel_bold_label(ui, "世界控制", 15.0, INK_PRIMARY);
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 ui.label(i18n::localize_str("冻结时间:").as_ref());
@@ -424,6 +421,13 @@ impl JunimoApp {
             self.render_live_item_spawner_panel(ui, is_live);
         });
 
+        if refresh_live {
+            if let Some(state) = self.companion.live_state.clone() {
+                self.sync_god_fields_from_live(&state);
+                self.set_status("已同步游戏内当前实时数值", false);
+                return;
+            }
+        }
         self.god_fields = Some(fields.clone());
         if let Some(payload) = quick_live_payload {
             self.companion.send_god_edit(payload);
@@ -468,77 +472,66 @@ impl JunimoApp {
         }
     }
 
-    pub(super) fn render_mod_config_editor(&mut self, ui: &mut egui::Ui) {
+    fn render_save_config_editor(&mut self, ui: &mut egui::Ui) {
+        // Avoid invoking process discovery every frame (it spawns a process on macOS).
+        let running = self.smapi_proc.is_some()
+            || self.smapi_proc_second.is_some()
+            || self.companion.is_live_save_loaded();
         stardew_panel(ui, |ui| {
-            let mut picked_dir: Option<String> = None;
-            ui.horizontal(|ui| {
-                ui.label(i18n::localize_str("选择 Mod:").as_ref());
-                let cur = self.selected_mod_for_editor.as_deref().unwrap_or("请选择");
-                egui::ComboBox::from_id_salt("cfg_mod_picker")
-                    .selected_text(cur)
-                    .width(240.0)
-                    .show_ui(ui, |ui| {
-                        for m in &self.mods {
-                            if ui.selectable_label(self.selected_mod_for_editor.as_deref() == Some(&m.dir_name), &m.name).clicked() {
-                                picked_dir = Some(m.dir_name.clone());
-                            }
-                        }
-                    });
-            });
-            if let Some(d) = picked_dir {
-                self.selected_mod_for_editor = Some(d.clone());
-                if let Some(m) = self.mods.iter().find(|m| m.dir_name == d) {
-                    if let Some((path, val)) = load_mod_config_json(&m.path) {
-                        self.mod_config_path = Some(path);
-                        self.mod_config_val = Some(val);
-                    } else {
-                        self.mod_config_path = None;
-                        self.mod_config_val = None;
-                    }
+            ui.horizontal_wrapped(|ui| {
+                pixel_bold_label(ui, "存档配置", 16.0, INK_PRIMARY);
+                if let Some(folder) = self.save_config_editor.selected_folder() {
+                    ui.label(RichText::new(folder).color(INK_MUTED));
                 }
+            });
+            ui.add_space(6.0);
+            if let Some(reason) = self.save_config_editor.unavailable_reason() {
+                ui.label(i18n::localize_str(reason).as_ref());
+            }
+            if let Some(draft) = self.save_config_editor.draft_mut() {
+                let height = (ui.available_height() - 100.0).clamp(120.0, 480.0);
+                egui::ScrollArea::both()
+                    .id_salt("game_save_config_text")
+                    .max_height(height)
+                    .show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(draft).code_editor()
+                            .desired_width(ui.available_width()).desired_rows(12));
+                    });
             }
             ui.add_space(8.0);
-            if let (Some(path), Some(mut val)) = (self.mod_config_path.clone(), self.mod_config_val.clone()) {
-                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                    render_json_visual_fields_translated(ui, &mut val, "", None, false);
-                });
-                ui.add_space(8.0);
-                if pixel_button(ui, "保存配置", PixelBtnStyle::Green).clicked()
-                    && save_mod_config_json(&path, &val).is_ok() {
-                        self.set_status("config.json 已保存", false);
+            ui.horizontal_wrapped(|ui| {
+                if self.save_config_editor.selected_folder().is_none() {
+                    if pixel_chip_button(ui, "选择存档", PixelBtnStyle::Gold).clicked() {
+                        self.refresh_backups();
+                        self.show_save_picker_modal = true;
                     }
-                self.mod_config_val = Some(val);
-            }
-        });
-    }
-
-    pub(super) fn render_code_file_editor(&mut self, ui: &mut egui::Ui) {
-        stardew_panel(ui, |ui| {
-            if let Some(dir_name) = &self.selected_mod_for_editor {
-                if let Some(m) = self.mods.iter().find(|m| &m.dir_name == dir_name) {
-                    ui.horizontal_wrapped(|ui| {
-                        for f in list_editable_code_files(&m.path) {
-                            let fname = f.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string();
-                            if pixel_chip_button(ui, &fname, PixelBtnStyle::Parchment).clicked() {
-                                if let Ok(txt) = fs::read_to_string(&f) {
-                                    self.code_file_content = txt;
-                                    self.selected_code_file = Some(f);
-                                }
-                            }
+                    return;
+                }
+                let has_draft = self.save_config_editor.draft_mut().is_some();
+                if has_draft && ui.add_enabled_ui(!running, |ui| {
+                    pixel_button(ui, "保存配置", PixelBtnStyle::Green)
+                }).inner.clicked() {
+                    if self.is_game_running_any() {
+                        self.set_status("关闭游戏后才能保存配置", true);
+                    } else {
+                        match self.save_config_editor.save() {
+                            Ok(()) => self.set_status("存档配置已保存", false),
+                            Err(reason) => self.set_status(reason, true),
                         }
-                    });
+                    }
                 }
-            }
-            if let Some(fp) = self.selected_code_file.clone() {
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                    ui.add_sized(Vec2::new(ui.available_width(), 290.0), egui::TextEdit::multiline(&mut self.code_file_content).code_editor());
-                });
-                ui.add_space(8.0);
-                if pixel_button(ui, "保存文件", PixelBtnStyle::Green).clicked() && fs::write(&fp, &self.code_file_content).is_ok() {
-                    self.set_status("文件已保存", false);
+                let reload = if self.save_config_editor.is_dirty() {
+                    "放弃修改并重新读取"
+                } else {
+                    "重新读取配置"
+                };
+                if pixel_chip_button(ui, reload, PixelBtnStyle::Parchment).clicked() {
+                    self.save_config_editor.load();
                 }
-            }
+                if has_draft && running {
+                    ui.label(i18n::localize_str("关闭游戏后才能保存配置").as_ref());
+                }
+            });
         });
     }
 
@@ -561,7 +554,7 @@ impl JunimoApp {
                     ui.add_space(10.0);
                     stardew_card(ui, BERRY_SOFT, BERRY_WARN, |ui| {
                         ui.label(
-                            RichText::new(i18n::localize_str("上帝模式属于作弊模式：开启后可通过内置伴生 MOD 在游戏中实时修改金币、技能、时间，并向玩家背包直接发放任意原版或 Mod 物品。\n\n这可能会明显降低原版农场经营与收集乐趣，是否确认开启？").as_ref())
+                            RichText::new(i18n::localize_str("开启后可修改金币、技能和时间，并发放物品。这会改变原版游戏体验。确认开启？").as_ref())
                                 .size(13.5)
                                 .color(INK_PRIMARY),
                         );
@@ -590,12 +583,7 @@ impl JunimoApp {
     pub(super) fn render_live_item_spawner_panel(&mut self, ui: &mut egui::Ui, is_live: bool) {
         stardew_panel(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                pixel_bold_label(ui, "实时物品发放器（伴生 MOD 直发背包）", 15.5, INK_PRIMARY);
-                if is_live {
-                    pixel_badge(ui, "● 游戏在线 · 点击即得", JUNIMO_GREEN, Color32::WHITE);
-                } else {
-                    pixel_badge(ui, "需启动游戏并进入存档", PARCHMENT_DIM, INK_MUTED);
-                }
+                pixel_bold_label(ui, "物品发放器", 15.5, INK_PRIMARY);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if is_live && pixel_chip_button(ui, "同步游戏全物品(含Mod)", PixelBtnStyle::Gold).clicked() {
                         self.companion.request_game_items();
@@ -669,7 +657,7 @@ impl JunimoApp {
                                 quality: self.god_item_quality,
                             });
                         } else {
-                            self.set_status("请先进入游戏存档后再实时发放物品", true);
+                            self.set_status("请先进入游戏存档，再发放物品", true);
                         }
                     }
                 }
@@ -725,9 +713,49 @@ impl JunimoApp {
                         quality: self.god_item_quality,
                     });
                 } else {
-                    self.set_status("请先启动游戏并进入存档，伴生 MOD 将立刻把物品发放到你的背包", true);
+                    self.set_status("请先进入游戏存档，再发放物品", true);
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod editor_header_tests {
+    use super::*;
+
+    #[test]
+    fn picker_stays_visible_with_a_single_status_dot_on_its_left() {
+        for width in [330.0, 560.0, 860.0] {
+            let ctx = egui::Context::default();
+            let mut picker_rect = egui::Rect::NOTHING;
+            let mut title_band = egui::Rect::NOTHING;
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 200.0))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    title_band = ui.clip_rect();
+                    crate::theme::page_header_banner_with_primary(
+                        ui, PixelIcon::Coin, "God Editor", "Edit gold, skills, and farm saves",
+                        (god_editor_picker_width(ui, Some(true)), |ui: &mut egui::Ui| {
+                            picker_rect = god_editor_save_picker(ui, Some(true)).rect;
+                        }),
+                        |ui| { pixel_chip_button(ui, "Advanced", PixelBtnStyle::Parchment); },
+                    );
+                });
+            });
+            assert!(title_band.contains_rect(picker_rect), "save picker clipped at {width}: {picker_rect:?}");
+            let dots: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) if circle.radius == 5.0 && circle.fill == JUNIMO_LO => {
+                    Some(circle.center)
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(dots.len(), 1, "expected a single live indication at {width}");
+            let dot = dots[0];
+            assert!(dot.x < picker_rect.left() && picker_rect.left() - dot.x <= 20.0);
+            assert!((dot.y - picker_rect.center().y).abs() < 1.0);
+        }
     }
 }

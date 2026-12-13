@@ -1,6 +1,70 @@
 //! Extracted view/controller submodule `modals` from `src/app.rs`.
 
 use super::*;
+use crate::theme::{classic_modal, ClassicModalSpec};
+
+fn render_skin_preview_tiles(ui: &mut egui::Ui, textures: &[(String, String, egui::TextureHandle)]) {
+    if textures.is_empty() {
+        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+            ui.label(
+                RichText::new(i18n::localize_str("该 Mod 中未找到可解码的 PNG/XNB 贴图。").as_ref())
+                    .color(INK_MUTED),
+            );
+        });
+        return;
+    }
+
+    const GAP: f32 = 8.0;
+    let grid_width = (ui.available_width() - 4.0).max(1.0); // room for the tile shadow
+    let columns = (((grid_width + GAP) / (154.0 + GAP)).floor() as usize).clamp(1, 4);
+    let tile_width = ((grid_width - GAP * (columns - 1) as f32) / columns as f32).floor();
+    for row in textures.chunks(columns) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(GAP, 4.0);
+            for (label, target, texture) in row {
+                metro_tile(ui, tile_width, 188.0, CREAM_CARD, None, |ui| {
+                    let (stage, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 126.0), egui::Sense::hover());
+                    if ui.is_rect_visible(stage) {
+                        let mut sh = PixelShapes::new();
+                        crate::theme::pixel_box(
+                            &mut sh, stage, crate::theme::PARCHMENT_OUTER, WOOD_BORDER, 1.0, 2.0,
+                        );
+                        sh.paint(ui.painter());
+
+                        // Center each image on the stage and preserve the native
+                        // pixel aspect ratio, rather than stretching to a square.
+                        let texture_size = texture.size_vec2();
+                        let inner_size = stage.shrink(6.0).size();
+                        let scale = (inner_size.x / texture_size.x.max(1.0))
+                            .min(inner_size.y / texture_size.y.max(1.0))
+                            .min(2.0)
+                            .max(0.0);
+                        if scale > 0.0 {
+                            let image = egui::Rect::from_center_size(stage.center(), texture_size * scale);
+                            ui.painter().image(
+                                texture.id(),
+                                image,
+                                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                    }
+                    ui.add(
+                        egui::Label::new(RichText::new(label).size(12.0).strong().color(INK_PRIMARY))
+                            .truncate(),
+                    );
+                    if !target.is_empty() {
+                        ui.add(
+                            egui::Label::new(RichText::new(target).size(10.5).color(INK_MUTED))
+                                .truncate(),
+                        );
+                    }
+                });
+            }
+        });
+        ui.add_space(GAP);
+    }
+}
 
 impl JunimoApp {
     pub(super) fn render_destructive_confirm_modals(&mut self, ctx: &egui::Context) {
@@ -1569,57 +1633,42 @@ impl JunimoApp {
     }
 
     pub(super) fn render_licenses_modal(&mut self, ctx: &egui::Context) {
-        if stardew_modal_backdrop(ctx, "licenses_dim", 175) {
+        let title = i18n::localize_str("开源协议与第三方组件");
+        if classic_modal(
+            ctx, egui::Id::new("licenses_dialog"),
+            ClassicModalSpec {
+                title: &title,
+                subtitle: None,
+                icon: PixelIcon::Scroll,
+                width: 580.0,
+                body_height: 360.0,
+            },
+            |ui| {
+                let items = [
+                    ("Generic Mod Config Menu (GMCM API)", "MIT License", "spacechase0 · 游戏内模组参数控制桥接接口"),
+                    ("Profiler (SinZ.Profiler)", "MIT License", "SinZ163 · 游戏运行期 Mod 性能耗时采样与分析"),
+                    ("Debug Mode (Pathoschild.DebugMode)", "MIT License", "Pathoschild · 游戏内调试信息与 SMAPI 终端技术报告联动"),
+                    ("Fusion Pixel Font (缝合像素字体 12px)", "SIL OFL 1.1", "TakWolf · 内置中英文像素字体"),
+                    ("SMAPI (Stardew Modding API)", "LGPL-3.0", "Pathoschild · 星露谷物语 Mod 加载器"),
+                    ("eframe / egui", "MIT / Apache-2.0", "emilk · 跨平台即时模式 GUI 引擎"),
+                    ("serde / serde_json / json5", "MIT / Apache-2.0", "配置文件与 JSON5 manifest 解析"),
+                    ("ureq / flate2 / tar / zip / sevenz-rust / unrar", "MIT / Apache-2.0 / BSD", "网络请求与多格式压缩包解压"),
+                    ("image / rfd / dirs / chrono / base64", "MIT / Apache-2.0", "图像解码、原生文件框与本地路径管理"),
+                ];
+                for (name, lic, desc) in items {
+                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            pixel_bold_label(ui, name, 13.5, INK_PRIMARY);
+                            pixel_badge(ui, lic, JUNIMO_SOFT, JUNIMO_LO);
+                        });
+                        ui.label(RichText::new(desc).size(12.0).color(INK_MUTED));
+                    });
+                    ui.add_space(6.0);
+                }
+            },
+        ) {
             self.show_licenses_modal = false;
         }
-
-        egui::Area::new(egui::Id::new("licenses_modal_card"))
-            .sense(modal_pointer_sense())
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.set_width(580.0);
-                stardew_panel(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        draw_pixel_icon(ui, PixelIcon::Scroll, 2.4);
-                        pixel_bold_label(ui, "开源协议与第三方组件", 18.0, INK_PRIMARY);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
-                                self.show_licenses_modal = false;
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("licenses_scroll")
-                        .max_height(360.0)
-                        .show(ui, |ui| {
-                            let items = [
-                                ("Generic Mod Config Menu (GMCM API)", "MIT License", "spacechase0 · 游戏内模组参数控制桥接接口"),
-                                ("Profiler (SinZ.Profiler)", "MIT License", "SinZ163 · 游戏运行期 Mod 性能耗时采样与分析"),
-                                ("Debug Mode (Pathoschild.DebugMode)", "MIT License", "Pathoschild · 游戏内调试信息与 SMAPI 终端技术报告联动"),
-                                ("Fusion Pixel Font (缝合像素字体 12px)", "SIL OFL 1.1", "TakWolf · 内置中英文像素字体"),
-                                ("SMAPI (Stardew Modding API)", "LGPL-3.0", "Pathoschild · 星露谷物语 Mod 加载器"),
-                                ("eframe / egui", "MIT / Apache-2.0", "emilk · 跨平台即时模式 GUI 引擎"),
-                                ("serde / serde_json / json5", "MIT / Apache-2.0", "配置文件与 JSON5 manifest 解析"),
-                                ("ureq / flate2 / tar / zip / sevenz-rust / unrar", "MIT / Apache-2.0 / BSD", "网络请求与多格式压缩包解压"),
-                                ("image / rfd / dirs / chrono / base64", "MIT / Apache-2.0", "图像解码、原生文件框与本地路径管理"),
-                            ];
-                            for (name, lic, desc) in items {
-                                stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                                    ui.horizontal(|ui| {
-                                        pixel_bold_label(ui, name, 13.5, INK_PRIMARY);
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            pixel_badge(ui, lic, JUNIMO_SOFT, JUNIMO_LO);
-                                        });
-                                    });
-                                    ui.label(RichText::new(desc).size(12.0).color(INK_MUTED));
-                                });
-                                ui.add_space(6.0);
-                            }
-                        });
-                });
-            });
     }
 
     pub(super) fn render_essentials_checklist_ui(&mut self, ui: &mut egui::Ui, max_h: f32) {
@@ -2322,61 +2371,26 @@ impl JunimoApp {
     }
 
     pub(super) fn render_skin_preview_modal(&mut self, ctx: &egui::Context) {
-        let Some(title) = self.skin_preview_title.clone() else {
+        let Some(mod_name) = self.skin_preview_title.as_deref() else {
             return;
         };
-        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
-        egui::Area::new(egui::Id::new("skin_preview_backdrop"))
-            .sense(modal_pointer_sense())
-            .order(egui::Order::Foreground)
-            .fixed_pos(egui::Pos2::ZERO)
-            .show(ctx, |ui| {
-                let screen = ctx.screen_rect();
-                let resp = ui.allocate_rect(screen, modal_pointer_sense());
-                ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(150));
-                if resp.clicked() {
-                    close = true;
-                }
-            });
-        egui::Window::new(format!("皮肤预览 · {title}"))
-            .collapsible(false)
-            .resizable(true)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .default_width(640.0)
-            .max_height(520.0)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    pixel_bold_label(ui, &format!("{title}（共 {} 张贴图）", self.skin_preview_textures.len()), 15.0, INK_PRIMARY);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
-                            close = true;
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-                if self.skin_preview_textures.is_empty() {
-                    ui.label(RichText::new(crate::i18n::localize_str("该 Mod 中未找到可解码的 PNG/XNB 贴图。").as_ref()).color(INK_MUTED));
-                } else {
-                    egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
-                            for (label, target, tex) in &self.skin_preview_textures {
-                                stardew_panel(ui, |ui| {
-                                    ui.set_max_width(180.0);
-                                    let sz = tex.size_vec2();
-                                    let scale = (160.0 / sz.x.max(1.0)).min(160.0 / sz.y.max(1.0)).min(2.0);
-                                    ui.image(egui::load::SizedTexture::new(tex.id(), sz * scale));
-                                    ui.label(RichText::new(crate::theme::truncate_ellipsis(label, 24)).size(11.5).color(INK_PRIMARY));
-                                    if !target.is_empty() {
-                                        ui.label(RichText::new(crate::theme::truncate_ellipsis(target, 24)).size(10.5).color(INK_MUTED));
-                                    }
-                                });
-                            }
-                        });
-                    });
-                }
-            });
+        let title = format!(
+            "{} ({})",
+            i18n::localize_str("预览皮肤"),
+            self.skin_preview_textures.len(),
+        );
+        let close = classic_modal(
+            ctx,
+            egui::Id::new("skin_preview_dialog"),
+            ClassicModalSpec {
+                title: &title,
+                subtitle: Some(mod_name),
+                icon: PixelIcon::Palette,
+                width: 688.0,
+                body_height: 464.0,
+            },
+            |ui| render_skin_preview_tiles(ui, &self.skin_preview_textures),
+        );
         if close {
             self.skin_preview_title = None;
             self.skin_preview_textures.clear();
@@ -2587,5 +2601,57 @@ impl JunimoApp {
             });
             self.apply_autofix(idx);
         }
+    }
+}
+
+#[cfg(test)]
+mod skin_preview_dialog_tests {
+    use super::*;
+
+    #[test]
+    fn classic_modal_skin_preview_preserves_texture_shape_and_releases_on_escape() {
+        let ctx = egui::Context::default();
+        let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        let texture = ctx.load_texture(
+            "preview_test",
+            egui::ColorImage::new([48, 16], Color32::GREEN),
+            egui::TextureOptions::NEAREST,
+        );
+        let texture_id = texture.id();
+        app.skin_preview_title = Some("Long Mod Title ".repeat(14));
+        app.skin_preview_textures = (0..12)
+            .map(|_| ("Long texture filename ".repeat(12), "Characters/Portraits".repeat(8), texture.clone()))
+            .collect();
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(294.0, 290.0));
+        let mut frame = |events| {
+            ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                app.render_skin_preview_modal(ctx);
+            })
+        };
+        frame(vec![]);
+        let rendered = frame(vec![]);
+        let meshes: Vec<_> = rendered.shapes.iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == texture_id => Some((mesh, shape.clip_rect)),
+                _ => None,
+            })
+            .collect();
+        assert!(!meshes.is_empty(), "no skin preview was drawn on the production path");
+        for (mesh, clip) in meshes {
+            let r = mesh.calc_bounds();
+            assert!((r.width() / r.height() - 3.0).abs() < 0.01);
+            assert!(clip.right() <= screen.right() - 10.0);
+            assert!(clip.bottom() <= screen.bottom() - 10.0);
+        }
+        frame(vec![egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(app.skin_preview_title.is_none());
+        assert!(app.skin_preview_textures.is_empty());
     }
 }

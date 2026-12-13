@@ -334,7 +334,8 @@ impl JunimoApp {
             match rx.try_recv() {
                 Ok(res) => {
                     match res {
-                        Ok(map) => {
+                        Ok(mut map) => {
+                            retain_applicable_updates(&mut map, &self.mods);
                             let cnt = map.len();
                             self.available_updates = map;
                             self.finish_bg_task_by_kind("update_check", BgTaskStatus::Completed, format!("发现 {cnt} 个 Mod 可更新"));
@@ -414,6 +415,15 @@ impl JunimoApp {
                             self.register_bg_task("nexus_dl", title, label);
                         }
                     }
+                    NexusEvent::AlreadyCurrent { mod_name, version } => {
+                        self.nexus_progress = 1.0;
+                        self.nexus_stage.clear();
+                        self.waiting_for_nxm_before_next_batch = false;
+                        let msg = format!("{mod_name} {version} · {}", i18n::localize_str("已是最新版本"));
+                        self.finish_bg_task_by_kind("nexus_dl", BgTaskStatus::Completed, msg.clone());
+                        self.set_status(msg, false);
+                        finished = true;
+                    }
                     NexusEvent::Installed { mod_name } => {
                         self.nexus_progress = 1.0;
                         self.nexus_stage.clear();
@@ -422,7 +432,6 @@ impl JunimoApp {
                         if !self.mods.iter().any(|m| m.dir_name.eq_ignore_ascii_case(&mod_name)) {
                             self.profiles.set_enabled_in_active(&mod_name, true);
                         }
-                        self.available_updates.remove(&mod_name);
                         let msg = format!("已安装「{mod_name}」");
                         self.finish_bg_task_by_kind("nexus_dl", BgTaskStatus::Completed, msg.clone());
                         self.set_status(msg, false);

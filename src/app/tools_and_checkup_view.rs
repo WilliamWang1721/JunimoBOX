@@ -693,8 +693,8 @@ impl JunimoApp {
         page_header_banner(
             ui,
             PixelIcon::Sparkle,
-            "农场全景工坊 · 布局规划与延迟摄影",
-            "交互式农场布局规划与洒水/稻草人覆盖预览 · 农场延迟摄影 GIF/MP4/MOV · 品牌相框截图",
+            "农场工坊",
+            "规划农场、制作延迟摄影、截取游戏画面。",
             |ui| {
                 if pixel_button(
                     ui,
@@ -785,11 +785,11 @@ impl JunimoApp {
                     ui.horizontal_wrapped(|ui| {
                         pixel_badge(ui, &format!("{}: {frame_count}", i18n::localize_str("历史快照")), JUNIMO_SOFT, JUNIMO_LO);
                         ui.add_enabled_ui(!busy, |ui| {
-                            if pixel_button(ui, "📷 立即解析并拍摄当前农场", PixelBtnStyle::Green).clicked() {
+                            if pixel_button(ui, "拍摄农场全景", PixelBtnStyle::Green).clicked() {
                                 let library = library.clone();
                                 self.start_timelapse_job(ui.ctx(), move || {
                                     library.capture(&root, &folder)?;
-                                    Ok("已拍摄当前农场俯视全景图".to_string())
+                                    Ok("农场全景已保存".to_string())
                                 });
                             }
                         });
@@ -829,33 +829,33 @@ impl JunimoApp {
             // Branded UI-Free In-Game Screenshot Panel
             stardew_panel(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    pixel_bold_label(ui, "2. 纯净游戏截图（无 UI 组件 · 自动加 JunimoBox 边框）", 15.0, INK_PRIMARY);
+                    pixel_bold_label(ui, "2. 游戏截图（不含界面）", 15.0, INK_PRIMARY);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if toggle_switch(ui, self.timelapse_auto_frame_border).clicked() {
                             self.timelapse_auto_frame_border = !self.timelapse_auto_frame_border;
                         }
-                        ui.label(RichText::new(i18n::localize_str("自动添加 JunimoBox 品牌边框:").as_ref()).size(12.0).color(INK_MUTED));
+                        ui.label(RichText::new(i18n::localize_str("自动加边框").as_ref()).size(12.0).color(INK_MUTED));
                     });
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    if pixel_button(ui, "📸 立即通过伴生 MOD 截取纯净地图画面", PixelBtnStyle::Gold).clicked() {
+                    if pixel_button(ui, "立即截取地图画面", PixelBtnStyle::Gold).clicked() {
                         if self.companion.is_live_save_loaded() {
                             self.trigger_save_action(PendingSaveAction::CompanionScreenshot);
                         } else {
-                            self.set_status("请先启动游戏并进入存档，伴生 MOD 将自动屏蔽 UI 截取纯净画面", true);
+                            self.set_status("请先进入游戏存档，再截图", true);
                         }
                     }
-                    if pixel_chip_button(ui, "给本地图片加 JunimoBox 边框", PixelBtnStyle::Parchment).clicked() {
+                    if pixel_chip_button(ui, "给图片加边框", PixelBtnStyle::Parchment).clicked() {
                         if let Some(file) = rfd::FileDialog::new()
-                            .set_title(crate::i18n::localize_str("选择要添加 JunimoBox 边框的图片").as_ref())
+                            .set_title(crate::i18n::localize_str("选择图片").as_ref())
                             .add_filter(crate::i18n::localize_str("图片").as_ref(), &["png", "jpg", "jpeg"])
                             .pick_file()
                         {
                             match frame_existing_screenshot_to(&file, "STARDEW SNAP", self.config.default_save_dir.as_deref()) {
                                 Ok(out) => {
                                     Self::open_in_finder(&out);
-                                    self.set_status("已生成带 JunimoBox Logo 边框的图片", false);
+                                    self.set_status("带边框的图片已保存", false);
                                 }
                                 Err(e) => self.set_status(e, true),
                             }

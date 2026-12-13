@@ -220,28 +220,203 @@ pub fn save_mod_config_json(path: &Path, val: &Value) -> Result<(), String> {
     crate::config::atomic_write(path, pretty).map_err(|e| format!("写入 config.json 失败: {e}"))
 }
 
-pub fn list_editable_code_files(mod_dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(mod_dir) else {
-        return Vec::new();
-    };
-    let mut files = Vec::new();
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_file() {
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if matches!(ext.as_str(), "json" | "txt" | "cfg" | "ini" | "yaml" | "yml") {
-                files.push(p);
-            }
-        }
-    }
-    files.sort();
-    files
+const MAX_SAVE_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// The advanced editor only targets an existing config.json in the save explicitly picked
+/// by the player. Never guess a path from the live game, a Mod, or the app's own settings.
+#[derive(Default)]
+pub struct SaveConfigEditor {
+    selection: Option<(PathBuf, String)>,
+    document: Option<SaveConfigDocument>,
+    error: Option<&'static str>,
+    loaded: bool,
 }
 
+struct SaveConfigDocument {
+    path: PathBuf,
+    baseline: String,
+    draft: String,
+}
+
+impl SaveConfigEditor {
+    pub fn selection_matches(&self, root: &Path, folder: &str) -> bool {
+        self.selection.as_ref().is_some_and(|(r, f)| r == root && f == folder)
+    }
+
+    pub fn select(&mut self, root: PathBuf, folder: String) {
+        if self.selection_matches(&root, &folder) {
+            return;
+        }
+        self.selection = Some((root, folder));
+        self.document = None;
+        self.error = None;
+        self.loaded = false;
+    }
+
+    pub fn selected_folder(&self) -> Option<&str> {
+        self.selection.as_ref().map(|(_, folder)| folder.as_str())
+    }
+
+    pub fn unavailable_reason(&self) -> Option<&'static str> {
+        if self.selection.is_none() {
+            Some("请先选择要编辑的存档")
+        } else {
+            self.error
+        }
+    }
+
+    pub fn draft_mut(&mut self) -> Option<&mut String> {
+        self.document.as_mut().map(|doc| &mut doc.draft)
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.document.as_ref().is_some_and(|doc| doc.draft != doc.baseline)
+    }
+
+    pub fn load_if_needed(&mut self) {
+        if !self.loaded {
+            self.load();
+        }
+    }
+
+    pub fn load(&mut self) {
+        self.loaded = true;
+        self.document = None;
+        self.error = None;
+        let Some((root, folder)) = &self.selection else { return };
+        match resolve_save_config_path(root, folder).and_then(|path| {
+            let baseline = read_save_config_text(&path)?;
+            let draft = baseline.clone();
+            Ok(SaveConfigDocument { path, baseline, draft })
+        }) {
+            Ok(doc) => self.document = Some(doc),
+            Err(reason) => self.error = Some(reason),
+        }
+    }
+
+    pub fn save(&mut self) -> Result<(), &'static str> {
+        let Some((root, folder)) = &self.selection else { return Err("请先选择要编辑的存档") };
+        let Some(doc) = &mut self.document else { return Err("无法读取存档配置") };
+        let payload = doc.draft.trim_start_matches('\u{feff}');
+        if doc.draft.len() as u64 > MAX_SAVE_CONFIG_BYTES
+            || !serde_json::from_str::<Value>(payload).is_ok_and(|value| value.is_object())
+        {
+            return Err("存档配置必须是有效的 JSON 对象（不超过 1 MB）");
+        }
+        let path = resolve_save_config_path(root, folder)?;
+        if path != doc.path || read_save_config_text(&path)? != doc.baseline {
+            return Err("配置已在外部改动，重新读取后再保存");
+        }
+        crate::config::atomic_write_private(&path, &doc.draft)
+            .map_err(|_| "无法保存存档配置")?;
+        doc.baseline.clone_from(&doc.draft);
+        Ok(())
+    }
+}
+
+fn resolve_save_config_path(root: &Path, folder: &str) -> Result<PathBuf, &'static str> {
+    let mut parts = Path::new(folder).components();
+    if !matches!(parts.next(), Some(std::path::Component::Normal(_))) || parts.next().is_some() {
+        return Err("无法读取存档配置");
+    }
+    let root = root.canonicalize().map_err(|_| "无法读取存档配置")?;
+    let dir = root.join(folder);
+    let dir_meta = fs::symlink_metadata(&dir).map_err(|_| "无法读取存档配置")?;
+    if !dir_meta.is_dir() || crate::util::is_symlink_or_reparse_point(&dir_meta) {
+        return Err("无法读取存档配置");
+    }
+    let path = dir.join("config.json");
+    let meta = fs::symlink_metadata(&path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            "这个存档没有 config.json"
+        } else {
+            "无法读取存档配置"
+        }
+    })?;
+    if !meta.is_file() || crate::util::is_symlink_or_reparse_point(&meta) {
+        return Err("无法读取存档配置");
+    }
+    Ok(path)
+}
+
+fn read_save_config_text(path: &Path) -> Result<String, &'static str> {
+    use std::io::Read;
+    let mut content = String::new();
+    let file = fs::File::open(path).map_err(|_| "无法读取存档配置")?;
+    file.take(MAX_SAVE_CONFIG_BYTES + 1).read_to_string(&mut content)
+        .map_err(|_| "无法读取存档配置")?;
+    if content.len() as u64 > MAX_SAVE_CONFIG_BYTES {
+        return Err("存档配置超过 1 MB，无法在这里编辑");
+    }
+    Ok(content)
+}
+
+#[cfg(test)]
+mod save_config_tests {
+    use super::*;
+
+    fn config_fixture() -> crate::util::TempPathGuard {
+        let path = crate::util::unique_temp_path("junimobox_save_config", "");
+        fs::create_dir(&path).unwrap();
+        crate::util::TempPathGuard::new(path)
+    }
+
+    #[test]
+    fn missing_config_does_not_create_file_or_use_mod_config() {
+        let tmp = config_fixture();
+        let farm = tmp.path().join("Farm_100");
+        fs::create_dir(&farm).unwrap();
+        fs::write(tmp.path().join("config.json"), "{}").unwrap();
+        let mut editor = SaveConfigEditor::default();
+        assert_eq!(editor.unavailable_reason(), Some("请先选择要编辑的存档"));
+        editor.select(tmp.path().to_path_buf(), "Farm_100".to_owned());
+        editor.load_if_needed();
+        assert_eq!(editor.unavailable_reason(), Some("这个存档没有 config.json"));
+        assert!(editor.save().is_err());
+        assert!(!farm.join("config.json").exists());
+    }
+
+    #[test]
+    fn validates_json_and_refuses_to_overwrite_external_edits() {
+        let tmp = config_fixture();
+        let farm = tmp.path().join("Farm_100");
+        fs::create_dir(&farm).unwrap();
+        let config = farm.join("config.json");
+        fs::write(&config, "{\"brightness\": 1}").unwrap();
+        let mut editor = SaveConfigEditor::default();
+        editor.select(tmp.path().to_path_buf(), "Farm_100".to_owned());
+        editor.load();
+        *editor.draft_mut().unwrap() = "[".into();
+        assert!(editor.save().is_err());
+        assert_eq!(fs::read_to_string(&config).unwrap(), "{\"brightness\": 1}");
+        *editor.draft_mut().unwrap() = "{\"brightness\": 2}".into();
+        editor.save().unwrap();
+        assert!(!editor.is_dirty());
+        assert_eq!(fs::read_to_string(&config).unwrap(), "{\"brightness\": 2}");
+        fs::write(&config, "{}").unwrap();
+        *editor.draft_mut().unwrap() = "{\"brightness\": 3}".into();
+        assert!(editor.save().is_err());
+        assert_eq!(fs::read_to_string(&config).unwrap(), "{}");
+        editor.load();
+        assert_eq!(editor.draft_mut().unwrap(), "{}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_linked_configs_and_save_directories() {
+        let tmp = config_fixture();
+        let farm = tmp.path().join("Farm_100");
+        let other = tmp.path().join("Other");
+        fs::create_dir(&farm).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("config.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(other.join("config.json"), farm.join("config.json")).unwrap();
+        std::os::unix::fs::symlink(&other, tmp.path().join("Linked_100")).unwrap();
+        for folder in ["Farm_100", "Linked_100", "../Other"] {
+            assert!(resolve_save_config_path(tmp.path(), folder).is_err(), "{folder}");
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SavePreviewCard {

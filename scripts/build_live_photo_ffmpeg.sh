@@ -16,6 +16,7 @@ zlib_sha=bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 cd "$work"
+host_os="$(uname -s)"
 
 download() {
   local name="$1" url="$2" digest="$3"
@@ -24,10 +25,13 @@ download() {
   else
     curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' --retry 3 -o "$name" "$url"
   fi
-  if command -v sha256sum > /dev/null; then
-    printf '%s  %s\n' "$digest" "$name" | sha256sum -c
+  printf '%s  %s\n' "$digest" "$name" > "$name.sha256"
+  # The macOS runner's BSD sha256sum does not accept a piped manifest
+  # like GNU coreutils. Use the native Perl shasum with an explicit file.
+  if [[ "$host_os" == Darwin ]] || ! command -v sha256sum >/dev/null; then
+    shasum -a 256 -c "$name.sha256"
   else
-    printf '%s  %s\n' "$digest" "$name" | shasum -a 256 -c
+    sha256sum -c "$name.sha256"
   fi
 }
 download "$ffmpeg_src" "https://ffmpeg.org/releases/$ffmpeg_src" "$ffmpeg_sha"
@@ -41,7 +45,7 @@ suffix=''
 prefix="$work/prefix"
 ff_opts=()
 x264_opts=()
-case "$(uname -s)" in
+case "$host_os" in
   Linux) ff_opts+=(--extra-ldflags=-static) ;;
   Darwin) ;;
   MSYS*|MINGW*|UCRT*)
@@ -50,7 +54,7 @@ case "$(uname -s)" in
     prefix="$(cygpath -m "$prefix")"
     ff_opts+=(--extra-ldflags=-static)
     ;;
-  *) echo "Unsupported build host: $(uname -s)" >&2; exit 1 ;;
+  *) echo "Unsupported build host: $host_os" >&2; exit 1 ;;
 esac
 case "$(uname -m)" in
   x86_64|i686)
