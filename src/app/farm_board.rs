@@ -68,22 +68,11 @@ fn orphan_source_label(mods: &[ModEntry], o: &OrphanModItem) -> (String, &'stati
 
 impl JunimoApp {
     pub(super) fn render_dashboard_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let is_live = self.companion.is_live_save_loaded();
-        let (state, freshness): (Option<RawGameState>, CacheFreshness) = if is_live {
-            (self.companion.live_state.clone(), CacheFreshness::Live)
-        } else {
-            let pick = self
-                .selected_dashboard_save
-                .as_ref()
-                .and_then(|sel| self.cached_dashboards.iter().find(|(r, _)| &r.save_folder == sel))
-                .or_else(|| self.cached_dashboards.first());
-            match pick {
-                Some((rec, fresh)) => (Some(rec.state.clone()), *fresh),
-                None => (None, CacheFreshness::SaveMissing),
-            }
-        };
+        let (freshness, state) = self.page_telemetry();
+        let is_live = freshness == CacheFreshness::Live;
+        let state = state.cloned();
 
-        self.farm_board_header(ui, ctx, is_live, freshness, state.as_ref());
+        self.farm_board_header(ui, ctx, is_live, freshness);
 
         let Some(raw) = state else {
             stardew_panel(ui, |ui| {
@@ -148,7 +137,6 @@ impl JunimoApp {
         ctx: &egui::Context,
         is_live: bool,
         freshness: CacheFreshness,
-        state: Option<&RawGameState>,
     ) {
         page_header_banner(ui, PixelIcon::Sparkle, "游戏实时看板", |ui| {
             let alerts_on = self.config.notify_desktop_enabled || self.config.notify_ingame_enabled;
@@ -271,18 +259,8 @@ impl JunimoApp {
                 if pixel_chip_button(ui, "游戏截图", PixelBtnStyle::Parchment).clicked() {
                     self.companion.request_screenshot();
                 }
-            } else if self.cached_dashboards.len() > 1 {
-                let cur = state.map(|s| s.farm_name.clone()).unwrap_or_default();
-                ui.menu_button(format!("{} {cur} ▾", i18n::localize_str("存档")), |ui| {
-                    ui.visuals_mut().override_text_color = Some(INK_PRIMARY);
-                    for (rec, _) in self.cached_dashboards.clone() {
-                        let lbl = format!("{} ({})", rec.state.farm_name, rec.state.player_name);
-                        if ui.selectable_label(self.selected_dashboard_save.as_deref() == Some(&rec.save_folder), lbl).clicked() {
-                            self.selected_dashboard_save = Some(rec.save_folder);
-                            ui.close_menu();
-                        }
-                    }
-                });
+            } else {
+                self.page_selector(ui);
             }
             // Sync status doubles as the refresh button.
             let (lbl, style) = if is_live {

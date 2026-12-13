@@ -698,6 +698,8 @@ pub fn classic_modal_with_footer(
                                     Vec2::new(text_width, 32.0),
                                     egui::Layout::top_down(egui::Align::LEFT),
                                     |ui| {
+                                        // Short titles must reserve the same space as truncated titles.
+                                        ui.set_min_width(text_width);
                                         ui.spacing_mut().item_spacing.y = 1.0;
                                         ui.add(
                                             egui::Label::new(
@@ -771,6 +773,9 @@ pub fn classic_modal_with_footer(
                     // Egui's vertical ScrollArea inherits its parent's horizontal
                     // clip; restrict it here so overflowing children cannot draw
                     // past the wooden frame or over the fixed header.
+                    // A previous loading/empty state may have shrunk the egui
+                    // Area. Let the scroll viewport grow when results arrive.
+                    ui.set_max_height(body_height);
                     ui.set_clip_rect(ui.clip_rect().intersect(body_clip));
                     let scroll = egui::ScrollArea::vertical()
                         .id_salt("classic_modal_body")

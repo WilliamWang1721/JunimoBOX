@@ -271,78 +271,24 @@ impl JunimoApp {
 
     /// Stardew Checkup View: Auto-watches local save XMLs + 100% Perfection Tracker + Grandpa Evaluation + Charging/Profit Calculators!
     pub(super) fn render_checkup_view(&mut self, ui: &mut egui::Ui) {
-        // Auto-watch local save directory every 2s
-        if self.checkup_last_watch.elapsed() >= Duration::from_secs(2) {
-            self.checkup_last_watch = Instant::now();
-            if self.save_previews.is_empty() {
-                self.save_previews = crate::editor::scan_save_previews(&self.config.all_save_roots());
-            }
-            if self.checkup_selected_save.is_none() {
-                if let Some(first) = self.save_previews.first() {
-                    self.checkup_selected_save = Some((first.saves_root.clone(), first.save_folder.clone()));
-                }
-            }
-            if let Some((root, folder)) = self.checkup_selected_save.clone() {
-                let xml_path = root.join(&folder).join(&folder);
-                let live_mtime = save_file_mtime(&xml_path);
-                let need_reload = match &self.checkup_report {
-                    None => true,
-                    Some(rep) => rep.save_folder != folder || rep.file_mtime_secs != live_mtime,
-                };
-                if need_reload {
-                    if let Ok(rep) = parse_save_checkup(&root, &folder) {
-                        self.checkup_report = Some(rep);
-                    }
-                    if let Ok(pred) = predict_from_save_xml(&root, &folder, 14) {
-                        self.predictor_report = Some(pred);
-                    }
-                }
-            }
-        }
-
         let mut do_refresh = false;
         page_header_banner(
             ui,
             PixelIcon::Stardrop,
             "祝尼魔进度中心",
             |ui| {
+                self.page_selector(ui);
                 if pixel_button(ui, "重新扫描存档", PixelBtnStyle::Gold).clicked() {
                     do_refresh = true;
                 }
             },
         );
         if do_refresh {
-            self.save_previews = crate::editor::scan_save_previews(&self.config.all_save_roots());
+            self.refresh_primary_saves();
             self.checkup_report = None;
+            self.predictor_report = None;
             self.checkup_last_watch = Instant::now() - Duration::from_secs(10);
         }
-
-        // Save selector + Auto-watch indicator
-        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                pixel_badge(ui, "● 自动监听本地存档", JUNIMO_SOFT, JUNIMO_LO);
-                for card in self.save_previews.clone() {
-                    let sel = self
-                        .checkup_selected_save
-                        .as_ref()
-                        .map(|(_, f)| f == &card.save_folder)
-                        .unwrap_or(false);
-                    let lbl = format!("{} ({})", truncate_ellipsis(&card.farm_name, 10), truncate_ellipsis(&card.player_name, 8));
-                    if pixel_chip_button(
-                        ui,
-                        &lbl,
-                        if sel { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                    )
-                    .clicked()
-                    {
-                        self.checkup_selected_save = Some((card.saves_root, card.save_folder));
-                        self.checkup_report = None;
-                        self.checkup_last_watch = Instant::now() - Duration::from_secs(10);
-                    }
-                }
-            });
-        });
-        ui.add_space(8.0);
 
         let Some(rep) = self.checkup_report.clone() else {
             stardew_panel(ui, |ui| {

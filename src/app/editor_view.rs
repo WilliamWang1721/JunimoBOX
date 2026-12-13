@@ -53,7 +53,10 @@ fn god_editor_save_picker(ui: &mut egui::Ui, mode: Option<bool>) -> egui::Respon
 impl JunimoApp {
     /// Skeuomorphic In-Game God Editor + Official-Style Save Picker Modal + Hidden Advanced Editor!
     pub(super) fn render_editor_view(&mut self, ui: &mut egui::Ui) {
-        let mode = (!self.show_advanced_editor && self.config.god_mode_enabled)
+        if !self.config.god_mode_enabled {
+            return;
+        }
+        let mode = (!self.show_advanced_editor)
             .then(|| self.companion.is_live_save_loaded());
         let mut open_save_picker = false;
         let picker_width = god_editor_picker_width(ui, mode);
@@ -77,19 +80,13 @@ impl JunimoApp {
                         self.save_config_editor.load_if_needed();
                     }
                 }
-                if self.config.god_mode_enabled
-                    && pixel_button(ui, "关闭上帝模式", PixelBtnStyle::Red).clicked() {
-                        self.config.god_mode_enabled = false;
-                        self.config.save();
-                        self.set_status("已关闭上帝模式", false);
-                    }
             },
         );
         if open_save_picker {
-            self.refresh_backups();
-            self.show_save_picker_modal = true;
+            self.open_page_picker();
         }
 
+        self.prepare_editor_default();
         if self.show_advanced_editor {
             self.render_save_config_editor(ui);
         } else {
@@ -99,25 +96,6 @@ impl JunimoApp {
 
     pub(super) fn render_save_god_bento(&mut self, ui: &mut egui::Ui) {
         if !self.config.god_mode_enabled {
-            stardew_panel(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(32.0);
-                    draw_pixel_icon(ui, PixelIcon::Coin, 4.2);
-                    ui.add_space(10.0);
-                    pixel_bold_label(ui, "上帝模式（作弊模式）当前未开启", 18.0, INK_PRIMARY);
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(i18n::localize_str("开启后可修改金币、技能和时间，并发放物品。").as_ref())
-                            .size(13.0)
-                            .color(INK_MUTED),
-                    );
-                    ui.add_space(14.0);
-                    if pixel_button(ui, "开启上帝模式（作弊模式）", PixelBtnStyle::Gold).clicked() {
-                        self.show_god_mode_confirm_modal = true;
-                    }
-                    ui.add_space(28.0);
-                });
-            });
             return;
         }
 
@@ -137,8 +115,7 @@ impl JunimoApp {
                     pixel_bold_label(ui, "尚未选择农场存档", 16.0, INK_PRIMARY);
                     ui.add_space(10.0);
                     if pixel_button(ui, "打开星露谷读档面板", PixelBtnStyle::Gold).clicked() {
-                        self.refresh_backups();
-                        self.show_save_picker_modal = true;
+                        self.open_page_picker();
                     }
                     ui.add_space(24.0);
                 });
@@ -147,6 +124,7 @@ impl JunimoApp {
         };
 
         let mut do_save_offline = false;
+        let mut reload_disk = false;
         let mut do_apply_live = false;
         let mut refresh_live = false;
         let mut quick_live_payload: Option<GodEditPayload> = None;
@@ -353,6 +331,7 @@ impl JunimoApp {
                                 if pixel_button(ui, "保存修改到存档", PixelBtnStyle::Green).clicked() {
                                     do_save_offline = true;
                                 }
+                                reload_disk = pixel_chip_button(ui, "放弃修改并重新读取", PixelBtnStyle::Parchment).clicked();
                                 pixel_badge(ui, "自动备份", JUNIMO_SOFT, JUNIMO_LO);
                             }
                         });
@@ -420,6 +399,10 @@ impl JunimoApp {
             self.render_live_item_spawner_panel(ui, is_live);
         });
 
+        if reload_disk {
+            self.reload_disk_fields();
+            return;
+        }
         if refresh_live {
             if let Some(state) = self.companion.live_state.clone() {
                 self.sync_god_fields_from_live(&state);
@@ -454,6 +437,10 @@ impl JunimoApp {
                 self.set_status("Close the game before editing the save on disk.", true);
                 return;
             }
+            if !self.disk_fields_current(&fields) {
+                self.set_status(i18n::localize_str("主存档不可用"), true);
+                return;
+            }
             let Some(save_root) = fields.xml_path.parent().and_then(|farm| farm.parent()) else {
                 self.set_status("Cannot identify the save root.", true);
                 return;
@@ -465,7 +452,18 @@ impl JunimoApp {
                 return;
             }
             match save_god_fields(&fields) {
-                Ok(_) => self.set_status("存档修改已保存", false),
+                Ok(_) => {
+                    // The writer may normalize levels and lifetime earnings.
+                    // Reload its actual disk values rather than retaining stale inputs.
+                    if let Some(folder) = fields.xml_path.file_name().and_then(|n| n.to_str()) {
+                        if let Ok(written) = load_save_god_fields(save_root, folder) {
+                            self.saved_disk_fields(&written);
+                            self.god_fields = Some(written);
+                        }
+                    }
+                    self.refresh_primary_saves();
+                    self.set_status("存档修改已保存", false);
+                }
                 Err(e) => self.set_status(e, true),
             }
         }
@@ -501,8 +499,7 @@ impl JunimoApp {
             ui.horizontal_wrapped(|ui| {
                 if self.save_config_editor.selected_folder().is_none() {
                     if pixel_chip_button(ui, "选择存档", PixelBtnStyle::Gold).clicked() {
-                        self.refresh_backups();
-                        self.show_save_picker_modal = true;
+                        self.open_page_picker();
                     }
                     return;
                 }
@@ -512,6 +509,8 @@ impl JunimoApp {
                 }).inner.clicked() {
                     if self.is_game_running_any() {
                         self.set_status("关闭游戏后才能保存配置", true);
+                    } else if !self.editor_target_current() {
+                        self.set_status(i18n::localize_str("主存档不可用"), true);
                     } else {
                         match self.save_config_editor.save() {
                             Ok(()) => self.set_status("存档配置已保存", false),
@@ -567,7 +566,7 @@ impl JunimoApp {
                             if self.companion.is_live_save_loaded() {
                                 self.companion.request_game_items();
                             }
-                            self.set_status("已开启上帝模式（可随时在右上角或系统设置关闭）", false);
+                            self.set_status("已开启上帝模式", false);
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if pixel_button(ui, "取消，保持关闭", PixelBtnStyle::Parchment).clicked() {

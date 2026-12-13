@@ -40,7 +40,7 @@ def game_state(long_text=False):
     token = "StardewNoWrap" * 16
     mod_name = token if long_text else "Testing Tools"
     return {
-        "app_version": "4.3.2", "active_theme_id": "minimal-shadcn", "wiki_lang": "zh",
+        "god_mode_enabled": True, "app_version": "4.3.2", "active_theme_id": "minimal-shadcn", "wiki_lang": "zh",
         "active_profile_name": token if long_text else "日常方案", "game_running": False,
         "smapi_installed": True, "game_dir": f"/game/steamapps/common/{token}/Stardew Valley",
         "portable_mode": False, "auto_switch_english_ime": False, "show_mod_profiler": False,
@@ -179,6 +179,19 @@ def main():
     assert (args.dist / "index.html").is_file(), "Build the production theme before running."
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.getenv("CHROMIUM_EXECUTABLE"))
+        fixture = Fixture(args.dist)
+        fixture.state["god_mode_enabled"] = False
+        page = open_page(browser, fixture)
+        nav = page.get_by_role("navigation", name="主导航")
+        editor = nav.get_by_role("button", name="上帝编辑")
+        expect(editor).to_have_count(0)
+        fixture.state["god_mode_enabled"] = True
+        editor.click(timeout=10000)
+        expect(editor).to_have_attribute("aria-current", "page")
+        fixture.state["god_mode_enabled"] = False
+        expect(editor).to_have_count(0, timeout=10000)
+        expect(nav.get_by_role("button", name="首页")).to_have_attribute("aria-current", "page")
+        page.close()
         count = check_layout(browser, args.dist)
         check_toggle(browser, args.dist)
         print(f"PASS: {count} layout cases, full Wiki table, wheel scroll, and confirmed Mod toggles.")

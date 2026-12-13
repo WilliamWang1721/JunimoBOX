@@ -452,6 +452,14 @@ impl SmapiProcess {
         Self::spawn_piped(Command::new("/bin/cat"))
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn spawn_bisect_fixture() -> Result<Self, String> {
+        // Exercise both real reader pipes and the exit/EOF race, with no game files.
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "echo '[Fixture] startup'; echo '[SMAPI] The game has crashed: fixture' >&2; exit 1"]);
+        Self::spawn_piped(command)
+    }
+
     fn spawn_piped(mut cmd: Command) -> Result<Self, String> {
         let mut child = cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())

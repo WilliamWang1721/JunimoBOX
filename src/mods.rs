@@ -159,7 +159,7 @@ impl GamePaths {
         }
     }
 
-    pub fn detect() -> Self {
+    pub(crate) fn known_game_candidates() -> Vec<PathBuf> {
         let mut game_dirs: Vec<PathBuf> = Vec::new();
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             #[cfg(target_os = "macos")]
@@ -247,7 +247,11 @@ impl GamePaths {
             }
         }
 
-        for dir in game_dirs {
+        game_dirs
+    }
+
+    pub fn detect() -> Self {
+        for dir in Self::known_game_candidates() {
             if detect_smapi_binary(&dir).is_some()
                 || dir.join("Stardew Valley.exe").is_file()
                 || dir.join("Stardew Valley").is_file()

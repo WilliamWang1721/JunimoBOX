@@ -4,7 +4,7 @@
 use super::*;
 use crate::pixel_icons::PixelIcon;
 use crate::theme::{mix, PARCHMENT_CARD};
-use crate::wiki::{search_local_cache_index, WikiLang};
+use crate::wiki::WikiLang;
 use egui::{Align, Color32, CursorIcon, Key, Layout, Margin, RichText, Sense, Stroke, Vec2};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -210,6 +210,9 @@ impl JunimoApp {
             let sc_or_empty = |k: &str| if k.is_empty() { String::new() } else { super::shortcut_hint(k) };
             let is_en = !i18n::active_lang().is_chinese();
             for feature in &PALETTE_FEATURES {
+                if matches!(feature.action, PaletteAction::GoView(ActiveView::Editor)) && !self.config.god_mode_enabled {
+                    continue;
+                }
                 let title = feature_title(feature, i18n::active_lang());
                 if let Some(score) = feature_score(feature, &q, &title) {
                     out.push(PaletteEntry {
@@ -360,8 +363,7 @@ impl JunimoApp {
                 }
             }
             if !q.is_empty() {
-                let sources = self.wiki.active_sources();
-                for hit in search_local_cache_index(&crate::wiki::wiki_cache_root(), &q, sources).into_iter().take(6) {
+                for hit in self.wiki.local_matches(&q).into_iter().take(6) {
                     if seen_titles.insert(hit.title.to_lowercase()) {
                         out.push(PaletteEntry {
                             kind: PaletteKind::Wiki,
@@ -397,6 +399,7 @@ impl JunimoApp {
 
     fn execute_palette_action(&mut self, action: PaletteAction) {
         match action {
+            PaletteAction::GoView(ActiveView::Editor) if !self.config.god_mode_enabled => return,
             PaletteAction::GoView(v) => {
                 if matches!(v, ActiveView::Backup | ActiveView::Editor) {
                     self.refresh_backups();
@@ -677,6 +680,20 @@ impl JunimoApp {
 #[cfg(test)]
 mod feature_tests {
     use super::*;
+
+    #[test]
+    fn editor_search_and_cached_actions_require_opt_in() {
+        let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(egui::Context::default()));
+        for enabled in [true, false] {
+            app.config.god_mode_enabled = enabled;
+            let items = app.build_palette_entries("Save Editor", PaletteKind::Feature);
+            assert_eq!(items.iter().any(|item| matches!(item.action, PaletteAction::GoView(ActiveView::Editor))), enabled);
+        }
+        app.view = ActiveView::Home;
+        app.execute_palette_action(PaletteAction::GoView(ActiveView::Editor));
+        assert_eq!(app.view, ActiveView::Home);
+        assert!(!app.show_god_mode_confirm_modal);
+    }
 
     #[test]
     fn every_feature_has_a_specific_searchable_english_title() {

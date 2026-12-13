@@ -121,6 +121,16 @@ impl JunimoApp {
                 );
             });
         });
+        self.watch_page_mount();
+        if matches!(self.view, ActiveView::RightNow | ActiveView::Predictor | ActiveView::Checkup) {
+            let live = self.companion.is_live_save_loaded() && self.view != ActiveView::Checkup;
+            if !live && self.view != ActiveView::Checkup {
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.page_selector(ui));
+                });
+            }
+            self.refresh_page_reports(live);
+        }
         match self.view {
             ActiveView::RightNow | ActiveView::ShoppingList => self.render_today_assistant_view(ui),
             ActiveView::Checkup => self.render_checkup_view(ui),
@@ -130,18 +140,8 @@ impl JunimoApp {
     }
 
     fn current_companion_raw(&self) -> (bool, Option<&crate::companion::RawGameState>) {
-        let is_live = self.companion.is_live_save_loaded();
-        if is_live {
-            (true, self.companion.live_state.as_ref())
-        } else {
-            let pick = self
-                .selected_dashboard_save
-                .as_ref()
-                .and_then(|sel| self.cached_dashboards.iter().find(|(r, _)| &r.save_folder == sel))
-                .or_else(|| self.cached_dashboards.first())
-                .map(|(rec, _)| &rec.state);
-            (false, pick)
-        }
+        let (freshness, state) = self.page_telemetry();
+        (freshness == CacheFreshness::Live, state)
     }
 
     fn render_today_assistant_view(&mut self, ui: &mut egui::Ui) {
@@ -163,6 +163,12 @@ impl JunimoApp {
             }
         });
         ui.add_space(6.0);
+        self.seed_today_from_disk();
+        if !self.companion.is_live_save_loaded() && self.has_page_target(self.view)
+            && self.checkup_report.is_none() && self.page_cache().is_none() {
+            ui.label(i18n::localize_str("主存档不可用").as_ref());
+            return;
+        }
         if self.advisor.right_now_sub_tab == 2 {
             self.render_shopping_list_view(ui);
         } else {
@@ -233,7 +239,12 @@ impl JunimoApp {
                     .as_ref()
                     .map(|p| p.current_days_played.max(0) as u32)
             });
-        let live_geodes = raw_opt.map(|r| r.geodes.total_cracked.max(0) as u32);
+        let live_geodes = raw_opt.map(|r| r.geodes.total_cracked.max(0) as u32)
+            .or_else(|| self.predictor_report.as_ref().map(|_| 0));
+        if self.has_page_target(self.view) && self.predictor_panel.follow_live && live_seed.is_none() {
+            ui.label(i18n::localize_str("主存档不可用").as_ref());
+            return;
+        }
         predictor_panel::render_predictor_panel(
             ui,
             &mut self.predictor_panel,

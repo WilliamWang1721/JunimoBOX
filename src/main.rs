@@ -51,6 +51,7 @@ mod sfx;
 mod pixel_icons;
 mod presets;
 mod seasons;
+mod primary_save;
 mod profiles;
 mod smapi;
 mod smapi_log;

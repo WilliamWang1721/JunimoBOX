@@ -1043,6 +1043,11 @@ impl JunimoApp {
                                     )
                                     .on_hover_cursor(CursorIcon::PointingHand);
                                 if resp.clicked() {
+                                    if self.show_onboarding {
+                                        // Reselecting the detected default is also a choice.
+                                        self.onboarding_language = Some(lang);
+                                        ctx.request_repaint();
+                                    }
                                     if i18n::active_lang() != lang && !self.show_onboarding {
                                         self.request_guarded_exit(ctx, ExitIntent::ChangeLanguage(lang));
                                     } else {
@@ -1953,9 +1958,9 @@ impl JunimoApp {
                     self.paths.game_dir.clone(),
                     self.library_dir.clone(),
                 ));
-                self.onboarding_step = 2;
+                self.open_onboarding();
+                self.ob_go(onboarding::CHECKUP);
                 self.onboarding_more = true;
-                self.show_onboarding = true;
             }
         }
     }

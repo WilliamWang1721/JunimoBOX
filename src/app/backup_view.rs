@@ -10,8 +10,21 @@ impl JunimoApp {
             PixelIcon::SaveBox,
             "存档备份与回滚",
             |ui| {
+                self.page_selector(ui);
                 if pixel_button(ui, "立即备份", PixelBtnStyle::Green).clicked() {
-                    self.run_save_backup("手动备份");
+                    if let Some(entry) = self.page_entry(ActiveView::Backup) {
+                        // Backup/restore operates on the complete root, never a partial snapshot.
+                        let root = entry.saves_root.clone();
+                        if super::page_saves::current_entry(entry) {
+                            self.backup_save_root(&root, "手动备份", false);
+                        } else {
+                            self.set_status(i18n::localize_str("主存档不可用"), true);
+                        }
+                    } else if self.has_page_target(ActiveView::Backup) {
+                        self.set_status(i18n::localize_str("主存档不可用"), true);
+                    } else {
+                        self.run_save_backup("手动备份");
+                    }
                 }
             },
         );

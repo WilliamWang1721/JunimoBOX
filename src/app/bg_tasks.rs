@@ -119,7 +119,16 @@ impl JunimoApp {
                 MenuAction::SwitchPresets => { self.view = ActiveView::Mods; self.mods_sub_tab = 1; self.view_switched_at = Instant::now(); }
                 MenuAction::SwitchCoop => { self.view = ActiveView::P2p; self.view_switched_at = Instant::now(); }
                 MenuAction::SwitchBackup => { self.refresh_backups(); self.view = ActiveView::Backup; self.view_switched_at = Instant::now(); }
-                MenuAction::SwitchEditor => { self.refresh_backups(); self.view = ActiveView::Editor; self.view_switched_at = Instant::now(); }
+                MenuAction::SwitchEditor => {
+                    if self.config.god_mode_enabled {
+                        self.refresh_backups();
+                        self.view = ActiveView::Editor;
+                    } else {
+                        // The native menu is installed once; do not bypass the Settings opt-in.
+                        self.view = ActiveView::Guide;
+                    }
+                    self.view_switched_at = Instant::now();
+                }
                 MenuAction::SwitchSettings => { self.view = ActiveView::Guide; self.view_switched_at = Instant::now(); }
                 MenuAction::OpenOnboarding => self.open_onboarding(),
                 MenuAction::OpenFeatureTour => self.start_feature_tour(),
@@ -536,12 +545,7 @@ impl JunimoApp {
         let mut pending_lines = Vec::new();
         let mut exited_code: Option<Option<i32>> = None;
         if let Some(proc) = self.smapi_proc.as_mut() {
-            while let Ok(ev) = proc.rx.try_recv() {
-                match ev {
-                    RunnerEvent::Line(line) => pending_lines.push(line),
-                }
-            }
-            exited_code = proc.try_poll_exit();
+            exited_code = self.bisect_monitor.poll(proc, &mut pending_lines);
             ctx.request_repaint_after(Duration::from_millis(60));
         }
         for line in pending_lines {
@@ -550,7 +554,14 @@ impl JunimoApp {
         if let Some(code) = exited_code {
             self.smapi_proc = None;
             self.reset_game_controls();
-            self.smapi_launched_for_bisect = false;
+            let profile = self.profiles.active();
+            let same_session = self.bisect_session.as_ref().filter(|s| {
+                s.profile_id == profile.id && s.original_enabled_mods == profile.enabled_mods
+            });
+            if self.bisect_monitor.take_failure(same_session) {
+                self.record_bisect_result(true);
+                self.set_status(i18n::localize_str("游戏意外退出，已记录本轮结果。"), true);
+            }
             self.pending_second_launch_at = None;
             let note = match code {
                 Some(0) | None => "[JunimoBox] 主游戏进程已退出".to_string(),
@@ -1054,6 +1065,7 @@ impl JunimoApp {
                             }
                         }
                         if self.live_god_synced_save.as_deref() != Some(state.save_folder.as_str()) {
+                            self.suspend_disk_draft();
                             self.pending_backpack_shrink = None;
                             self.sync_god_fields_from_live(&state);
                             self.live_god_synced_save = Some(state.save_folder.clone());

@@ -118,6 +118,10 @@ export default function App() {
     return () => clearInterval(timer)
   }, [])
 
+  useLayoutEffect(() => {
+    if (view === "editor" && state.god_mode_enabled !== true) setView("home")
+  }, [view, state.god_mode_enabled])
+
   const openWikiPage = async (
     lang: "zh" | "en",
     title: string,
@@ -243,7 +247,7 @@ export default function App() {
     { id: "presets", label: "MOD 预设", icon: <Layers className="h-4 w-4" /> },
     { id: "coop", label: "联机", icon: <Users className="h-4 w-4" /> },
     { id: "backup", label: "存档备份", icon: <Archive className="h-4 w-4" /> },
-    { id: "editor", label: "上帝编辑", icon: <Sliders className="h-4 w-4" /> },
+    ...(state.god_mode_enabled === true ? [{ id: "editor" as const, label: "上帝编辑", icon: <Sliders className="h-4 w-4" /> }] : []),
     { id: "wiki", label: "百科", icon: <BookOpen className="h-4 w-4" /> },
     { id: "settings", label: "系统设置", icon: <Settings className="h-4 w-4" /> },
   ]

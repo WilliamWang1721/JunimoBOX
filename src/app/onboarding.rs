@@ -17,14 +17,23 @@ use std::f32::consts::{PI, TAU};
 
 #[cfg(target_os = "linux")]
 mod linux_desktop;
+mod welcome;
 
-const OB_LAST: usize = 3;
+const WEB: usize = 3;
+const NEXUS_KEY: usize = 4;
+const FRAMEWORKS: usize = 5;
+pub(super) const CHECKUP: usize = 6;
+pub(super) const OB_LAST: usize = 7;
 /// Backdrop time of day per page: dawn → noon → sunset → starry night with fireworks.
-const OB_PHASE: [f32; OB_LAST + 1] = [0.0, 0.34, 0.68, 1.0];
+const OB_PHASE: [f32; OB_LAST + 1] = [0.0, 0.17, 0.32, 0.44, 0.56, 0.68, 0.80, 1.0];
 const OB_HERO: [PixelIcon; OB_LAST + 1] = [
     PixelIcon::Junimo,
     PixelIcon::Home,
     PixelIcon::Sparkle,
+    PixelIcon::Update,
+    PixelIcon::Scroll,
+    PixelIcon::Chest,
+    PixelIcon::Search,
     PixelIcon::Stardrop,
 ];
 /// Typewriter speed (characters per second).
@@ -133,8 +142,8 @@ const TOUR_STOPS: [TourStop; 11] = [
         icon: PixelIcon::Coin,
         title: ("上帝编辑", "Save Editor"),
         body: (
-            "修改金钱、体力、好感等数值。默认关闭，第一次打开会先提醒你。",
-            "Edit money, energy, friendship and more. Off by default, with a warning the first time.",
+            "开启后可修改金币、技能和时间，并发放物品。",
+            "Enable to edit gold, skills, and time, and add items.",
         ),
     },
     TourStop {
@@ -188,9 +197,11 @@ enum TourNav {
 
 impl JunimoApp {
     pub(super) fn open_onboarding(&mut self) {
+        self.onboarding_language = None;
         self.tour = None;
         self.show_onboarding = true;
         self.onboarding_step = 0;
+        self.onboarding_god_mode = None;
         self.onboarding_update_channel = None;
         self.update_channel_confirmation = None;
         self.onboarding_furthest = 0;
@@ -199,12 +210,13 @@ impl JunimoApp {
         self.onboarding_step_at = Instant::now();
     }
 
-    fn ob_go(&mut self, step: usize) {
+    pub(super) fn ob_go(&mut self, step: usize) {
         let step = step.min(OB_LAST);
         if step == self.onboarding_step {
             return;
         }
         if self.onboarding_step == OB_LAST && step < OB_LAST {
+            self.onboarding_god_mode = None;
             self.onboarding_update_channel = None;
             self.update_channel_confirmation = None;
         }
@@ -213,16 +225,21 @@ impl JunimoApp {
         self.onboarding_furthest = self.onboarding_furthest.max(step);
         self.onboarding_more = false;
         self.onboarding_step_at = Instant::now();
-        if step == 7 && self.env_report.is_none() && self.env_check_rx.is_none() {
-            self.env_check_rx = Some(spawn_silent_env_check(
-                self.paths.game_dir.clone(),
-                self.library_dir.clone(),
-            ));
+    }
+
+    fn ob_commit_editor_choice(&mut self) {
+        if let Some(enabled) = self.onboarding_god_mode.take() {
+            if !self.config.onboarding_dismissed && self.onboarding_step == OB_LAST {
+                self.config.god_mode_enabled = enabled;
+            }
         }
     }
 
     fn ob_finish(&mut self, start_tour: bool) {
         let first_run = !self.config.onboarding_dismissed;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let previous_editor = self.config.god_mode_enabled;
+        self.ob_commit_editor_choice();
         self.config.onboarding_dismissed = true;
         self.update_channel_confirmation = None;
         let check = self.config.auto_check_updates;
@@ -238,6 +255,7 @@ impl JunimoApp {
         if first_run {
             if let Err(error) = self.config.finish_portable_setup() {
                 self.config.onboarding_dismissed = false;
+                self.config.god_mode_enabled = previous_editor;
                 self.config.save();
                 self.set_status(error.to_string(), true);
                 return;
@@ -266,6 +284,7 @@ impl JunimoApp {
                 }
                 self.reload_mods();
                 self.refresh_backups();
+                self.onboarding_god_mode = None;
                 self.onboarding_update_channel = None;
                 self.update_channel_confirmation = None;
                 self.show_onboarding = false;
@@ -282,10 +301,7 @@ impl JunimoApp {
         match step {
             0 => (
                 t("嗨，欢迎来到祝尼魔盒子！", "Hi, welcome to JunimoBOX!"),
-                t(
-                    "我是祝尼魔，以后由我来帮你打理星露谷的 Mod。只需 3 步就能搞定～",
-                    "I'm a Junimo, and I'll look after your Stardew mods. Just 3 quick steps~",
-                ),
+                t("先确认游戏位置，再按需选择功能。", "Locate your game, then choose the features you need."),
             ),
             1 if self.paths.game_dir.is_some() => (
                 t("确认游戏目录与 SMAPI", "Confirm Game & SMAPI"),
@@ -303,10 +319,23 @@ impl JunimoApp {
             ),
             2 => (
                 t("小帮手与存档保护", "Companion & Save Backups"),
-                t(
-                    "按需开启伴生小帮手和自动备份；常用框架、Nexus 一键下载和电脑体检也可随时展开配置。",
-                    "Configure the Companion Mod and auto-backups; frameworks, Nexus one-click, and PC checkup are optional below.",
-                ),
+                t("选择游戏内功能和备份频率。", "Choose in-game tools and backup frequency."),
+            ),
+            WEB => (
+                t("网页一键安装", "One-click web installs"),
+                t("可选。让 JunimoBOX 接收 Nexus 的下载链接。", "Optional. Open Nexus download links with JunimoBOX."),
+            ),
+            NEXUS_KEY => (
+                "Nexus API Key".into(),
+                t("可选。仅导入本地文件可跳过。", "Optional. Skip if you only import local files."),
+            ),
+            FRAMEWORKS => (
+                t("安装前置模组", "Install prerequisites"),
+                t("可选。只需安装你的模组要求的框架。", "Optional. Install only the frameworks your mods require."),
+            ),
+            CHECKUP => (
+                t("性能检测", "Performance check"),
+                t("可选。在本机检查处理器、内存和磁盘。", "Optional. Check CPU, memory and storage locally."),
             ),
             _ => (
                 t("一切就绪！", "All set!"),
@@ -356,15 +385,9 @@ impl JunimoApp {
                 ui.allocate_rect(screen, modal_pointer_sense());
                 paint_farm_scene(ui.painter(), screen, phase, time, season, step == OB_LAST);
 
-                // Hero sprite drops in with a bounce, then floats. On short windows an expanded
-                // list (e.g. picking frameworks by hand) pushes the hero off-screen to make room.
-                let compact = self.onboarding_more && step == 2 && screen.height() < 860.0;
+                // Only viewport size affects the anchor. Expanding a list scrolls inside the card.
                 let hero_px = if screen.height() < 680.0 { 7.0 } else { 9.0 };
-                let hero_cy = if compact {
-                    screen.top() - hero_px * 10.0
-                } else {
-                    screen.top() + (screen.height() * 0.2).clamp(84.0, 170.0)
-                };
+                let hero_cy = screen.top() + (screen.height() * 0.2).clamp(84.0, 170.0);
                 let drop = ease_out_bounce((since / 0.75).clamp(0.0, 1.0));
                 let bob = (time * 2.3).sin() * 4.0;
                 let hy = hero_cy - (1.0 - drop) * 100.0 + bob * drop;
@@ -374,7 +397,7 @@ impl JunimoApp {
                 let card_w = (screen.width() - 32.0).clamp(300.0, 660.0);
                 let pad_x = if card_w < 440.0 { 14 } else { 26 };
                 let inner_w = (card_w - (pad_x * 2) as f32).max(260.0);
-                let card_top = (hero_cy + hero_px * 5.0 + hero_px * 4.0 + 14.0).min(screen.top() + 185.0);
+                let card_top = (hero_cy + hero_px * 5.0 + hero_px * 4.0 + 14.0).min(screen.top() + (screen.height() - 450.0).clamp(38.0, 185.0));
                 let max_card_h = (screen.bottom() - card_top - 14.0).max(220.0);
                 let enter = ease_out_cubic((since / 0.35).clamp(0.0, 1.0));
                 let slide = (1.0 - enter) * 40.0 * self.onboarding_dir;
@@ -493,25 +516,18 @@ impl JunimoApp {
                             self.ob_step_companion(ui, time);
                             ui.add_space(10.0);
                             self.ob_backup_cards(ui, time);
-                            ui.add_space(8.0);
-                            let more_lbl = if self.onboarding_more {
-                                t("收起可选增强项 ▴", "Hide optional extras ▴")
-                            } else {
-                                t("展开可选增强（常用框架 / Nexus 一键下载 / 电脑体检）▾", "Optional extras (Frameworks / Nexus / PC Check) ▾")
-                            };
-                            if pixel_chip_button(ui, &more_lbl, PixelBtnStyle::Parchment).clicked() {
-                                self.onboarding_more = !self.onboarding_more;
-                            }
-                            if self.onboarding_more {
-                                ui.add_space(8.0);
-                                self.ob_step_essentials(ui);
-                                ui.add_space(8.0);
-                                self.ob_step_nexus(ui);
-                                ui.add_space(8.0);
-                                self.ob_step_env(ui, time);
-                            }
                         });
                 }
+                WEB => self.ob_step_web(ui),
+                NEXUS_KEY => self.ob_step_nexus(ui),
+                FRAMEWORKS => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("ob_frameworks_scroll")
+                        .max_height((ui.ctx().screen_rect().height() - 405.0).clamp(160.0, 335.0))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| self.ob_step_essentials(ui));
+                }
+                CHECKUP => self.ob_step_env(ui, time),
                 _ => self.ob_step_done(ui),
             }
         });
@@ -529,10 +545,10 @@ impl JunimoApp {
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
-            if ui.available_width() >= if step == OB_LAST { 510.0 } else { 430.0 } {
+            if ui.available_width() >= if step == OB_LAST { 610.0 } else { 570.0 } {
                 self.ob_progress_crops(ui, step, time);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
                 if step == OB_LAST {
                     if pixel_button_sized(ui, &t("带我逛逛 ★", "Show me around ★"), PixelBtnStyle::Green, Vec2::new(156.0, 36.0))
                         .clicked()
@@ -617,39 +633,9 @@ impl JunimoApp {
     }
 
     fn ob_step_welcome(&mut self, ui: &mut egui::Ui, time: f32) {
-        let langs = AppLang::all();
-        let cur = i18n::active_lang();
-        let rot_idx = ((time / 2.2) as usize) % langs.len();
-        let rot_lang = langs[rot_idx];
-        let rot_hello = match rot_lang {
-            AppLang::ZhHans => "简体中文 · 欢迎使用祝尼魔盒子",
-            AppLang::ZhHant => "繁體中文 · 歡迎使用祝尼魔盒子",
-            AppLang::En => "English · Welcome to JunimoBOX",
-            AppLang::Fr => "Français · Bienvenue sur JunimoBOX",
-            AppLang::Ru => "Русский · Добро пожаловать в JunimoBOX",
-            AppLang::Es => "Español · Bienvenido a JunimoBOX",
-            AppLang::Ja => "日本語 · JunimoBOX へようこそ",
-            AppLang::Ko => "한국어 · JunimoBOX에 오신 것을 환영합니다",
-            AppLang::De => "Deutsch · Willkommen bei JunimoBOX",
-            AppLang::PtBr => "Português · Bem-vindo ao JunimoBOX",
-        };
-
-        // Compact auto-rotating multilingual banner + picker button (never overflows horizontally)
-        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let (fr, _) = ui.allocate_exact_size(Vec2::new(24.0, 16.0), Sense::hover());
-                paint_pixel_flag(ui.painter(), fr, rot_lang);
-                ui.add_space(4.0);
-                ui.label(RichText::new(rot_hello).size(13.0).color(INK_PRIMARY));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let pick_lbl = format!("{} ({})", t("选择语言", "Language"), cur.label());
-                    if pixel_chip_button(ui, &pick_lbl, PixelBtnStyle::Gold).clicked() {
-                        self.show_lang_modal = true;
-                    }
-                });
-            });
-        });
-
+        if welcome::banner(ui, time, self.onboarding_language) {
+            self.show_lang_modal = true;
+        }
         ui.add_space(10.0);
 
         // Styled pixel-art secondary action card for importing a backup config
@@ -946,21 +932,15 @@ impl JunimoApp {
         }
     }
 
-    fn ob_step_companion(&mut self, ui: &mut egui::Ui, time: f32) {
-        ui.horizontal(|ui| {
+    fn ob_step_companion(&mut self, ui: &mut egui::Ui, _time: f32) {
+        ui.horizontal_wrapped(|ui| {
             if toggle_switch(ui, self.config.enable_companion_mod).clicked() {
                 self.config.enable_companion_mod = !self.config.enable_companion_mod;
                 self.config.save();
                 self.apply_companion_install_toggle();
             }
-            ui.add_space(4.0);
-            let lbl = if self.config.enable_companion_mod {
-                t("带上小帮手（推荐）", "Bring the helper (recommended)")
-            } else {
-                t("暂时不用", "Not now")
-            };
-            pixel_bold_label(ui, &lbl, 15.0, INK_PRIMARY);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| match &self.companion_install_status {
+            pixel_bold_label(ui, &t("小帮手", "Helper"), 15.0, INK_PRIMARY);
+            match &self.companion_install_status {
                 CompanionInstallStatus::Installed { .. } => {
                     check_chip(ui, &t("已安装", "Installed"), true);
                 }
@@ -973,24 +953,20 @@ impl JunimoApp {
                     }
                 }
                 CompanionInstallStatus::NoGameDir => {
-                    pixel_badge(ui, &t("需要先找到游戏", "Needs the game folder"), PARCHMENT_DIM, INK_MUTED);
+                    let hint = t("需要先找到游戏", "Needs the game folder");
+                    ui.add(egui::Label::new(RichText::new(hint).size(12.0).color(INK_MUTED)).wrap());
                 }
-            });
+            }
         });
-        ui.add_space(12.0);
-        icon_tiles(
-            ui,
-            &[
-                (PixelIcon::Calendar, t("实时看板", "Live data")),
-                (PixelIcon::Camera, t("游戏截图", "Screenshots")),
-                (PixelIcon::Gear, t("模组设置", "Mod settings")),
-            ],
-            time,
-            !self.config.enable_companion_mod,
-        );
+        helper_summary(ui);
     }
 
     fn ob_step_essentials(&mut self, ui: &mut egui::Ui) {
+        // At phone widths there isn't room for both the tiles and the name banner.
+        if ui.available_width() < 490.0 {
+            self.render_essentials_checklist_ui(ui, 150.0);
+            return;
+        }
         let flags: Vec<bool> = ESSENTIAL_BASE_MODS
             .iter()
             .map(|e| self.is_essential_installed(e.unique_id, e.nexus_id, e.name))
@@ -1228,25 +1204,67 @@ impl JunimoApp {
         }
     }
 
-    /// Three picture cards for the backup frequency (more stacked save boxes = more often).
     fn ob_backup_cards(&mut self, ui: &mut egui::Ui, time: f32) {
+        if let Some(tier) = Self::backup_choices(ui, self.config.backup.tier, time) {
+            self.config.backup.apply_tier(tier);
+            self.config.save();
+        }
+    }
+
+    fn backup_choices(ui: &mut egui::Ui, selected: BackupTier, time: f32) -> Option<BackupTier> {
+        ui.separator();
+        pixel_bold_label(ui, &t("自动备份", "Auto-Backup"), 15.0, INK_PRIMARY);
+        let mut picked = None;
         let tiers = [
             (BackupTier::Breeze, t("轻量", "Light"), t("改 Mod 前备份", "Before mod changes"), 1),
             (BackupTier::Harvest, t("标准", "Standard"), t("再加上启动游戏时", "+ on game launch"), 2),
             (BackupTier::Iridium, t("高频", "Frequent"), t("再加上每 15 分钟", "+ every 15 minutes"), 3),
         ];
+        // If captions would run outside their cards, make full-width
+        // radio rows instead. Both views return the same explicit choice.
+        let minimum = tiers.iter().map(|(_,name,desc,_)| {
+            let measure = |text: &str, size| ui.painter()
+                .layout_no_wrap(text.to_owned(), FontId::proportional(size), INK_PRIMARY).size().x;
+            measure(name,16.0).max(measure(desc,12.0)) + 22.0
+        }).fold(136.0_f32, f32::max);
+        if ui.available_width() < minimum * 3.0 + 20.0 {
+            for (tier, name, desc, _) in tiers {
+                let label = format!("{name} · {desc}");
+                let galley = ui.painter().layout(label.clone(), FontId::proportional(13.0), INK_PRIMARY,
+                    (ui.available_width() - 38.0).max(1.0));
+                let (r, row) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), (galley.size().y + 12.0).max(32.0)), Sense::click());
+                let checked = tier == selected;
+                row.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, checked, &label));
+                let mut ink = PixelShapes::new();
+                let fill = if checked { HONEY_SOFT } else { PARCHMENT_CARD };
+                let edge = if row.hovered() || row.has_focus() { WOOD_OUTLINE } else { GOLD_LO };
+                slot_frame(&mut ink, r, fill, edge, if row.has_focus() { 3.0 } else { 1.0 });
+                let center = Pos2::new(r.left()+15.0, r.center().y);
+                let marker = Rect::from_center_size(center, Vec2::splat(14.0));
+                pixel_box(&mut ink, marker, PARCHMENT_HI, WOOD_OUTLINE, 1.0, 2.0);
+                ink.paint(ui.painter());
+                if checked { paint_pixel_check(ui.painter(), center, 11.0, JUNIMO_LO); }
+                ui.painter().galley(Pos2::new(r.left()+28.0, r.center().y-galley.size().y/2.0), galley, INK_PRIMARY);
+                if row.on_hover_cursor(CursorIcon::PointingHand).clicked() { picked = Some(tier); }
+            }
+            return picked;
+        }
+        ui.add_space(4.0);
         let gap = 10.0;
         let cw = ((ui.available_width() - gap * 2.0) / 3.0).floor();
         let ch = 104.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for (tier, name, desc, stacks) in tiers {
-                let sel = self.config.backup.tier == tier;
+                let sel = selected == tier;
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(cw, ch), Sense::click());
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                resp.widget_info(|| egui::WidgetInfo::selected(
+                    egui::WidgetType::RadioButton, true, sel, format!("{name} · {desc}"),
+                ));
                 if resp.clicked() {
-                    self.config.backup.apply_tier(tier);
-                    self.config.save();
+                    picked = Some(tier);
                 }
                 let lift = if sel { -3.0 } else if resp.hovered() { -1.0 } else { 0.0 };
                 let body = r.translate(Vec2::new(0.0, lift));
@@ -1300,13 +1318,13 @@ impl JunimoApp {
                 );
             }
         });
+        picked
     }
 
-    fn ob_step_nexus(&mut self, ui: &mut egui::Ui) {
+    fn ob_step_web(&mut self, ui: &mut egui::Ui) {
         let mut do_register = false;
         if self.nxm_registered {
-            // Clearly different from the green call-to-action, so it reads as "done".
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 check_chip(ui, &t("网页一键下载已开启", "One-click downloads are on"), true);
                 ui.add_space(6.0);
                 if pixel_chip_button(ui, &t("重新注册", "Register again"), PixelBtnStyle::Parchment)
@@ -1337,7 +1355,9 @@ impl JunimoApp {
                 Err(err) => self.set_status(err, true),
             }
         }
-        ui.add_space(10.0);
+    }
+
+    fn ob_step_nexus(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(t(
@@ -1411,11 +1431,17 @@ impl JunimoApp {
 
     fn ob_step_env(&mut self, ui: &mut egui::Ui, time: f32) {
         let Some(rep) = self.env_report.clone() else {
+            if self.env_check_rx.is_none() {
+                if pixel_button(ui, &t("检查电脑性能", "Check performance"), PixelBtnStyle::Green).clicked() {
+                    self.env_check_rx = Some(spawn_silent_env_check(self.paths.game_dir.clone(), self.library_dir.clone()));
+                }
+                return;
+            }
             let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
             paint_scan_anim(ui.painter(), r, time);
             return;
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if rep.is_healthy() {
                 check_chip(ui, &t("检测通过", "Passed"), true);
             } else {
@@ -1472,6 +1498,20 @@ impl JunimoApp {
         }
     }
 
+    fn ob_editor_choice(&mut self, ui: &mut egui::Ui) {
+        let enabled = self.onboarding_god_mode.unwrap_or(self.config.god_mode_enabled);
+        ui.horizontal(|ui| {
+            let toggle = toggle_switch(ui, enabled);
+            let label = ui.add(egui::Label::new(
+                RichText::new(i18n::localize_str("开启上帝模式（可修改存档和发放物品）").as_ref())
+                    .size(14.0).color(INK_PRIMARY)
+            ).wrap().sense(Sense::click()));
+            if toggle.clicked() || label.clicked() {
+                self.onboarding_god_mode = Some(!enabled);
+            }
+        });
+    }
+
     fn ob_step_done(&mut self, ui: &mut egui::Ui) {
         let smapi_ok = self.paths.smapi_bin.is_some();
         let companion_installed = self.config.enable_companion_mod
@@ -1495,6 +1535,10 @@ impl JunimoApp {
             }
         });
         ui.add_space(12.0);
+        if !self.config.onboarding_dismissed {
+            self.ob_editor_choice(ui);
+            ui.add_space(6.0);
+        }
         self.render_update_channel_picker(ui, update_channel_view::UpdateChannelSurface::Onboarding);
         ui.add_space(6.0);
         ui.label(
@@ -1930,34 +1974,63 @@ pub(super) fn check_chip(ui: &mut egui::Ui, label: &str, ok: bool) {
     ui.painter().galley(Pos2::new(r.left() + 25.0, r.center().y - galley.size().y * 0.5), galley, fg);
 }
 
-/// Row of equal picture tiles (icon + short caption).
-fn icon_tiles(ui: &mut egui::Ui, items: &[(PixelIcon, std::borrow::Cow<'static, str>)], time: f32, faded: bool) {
-    let n = items.len().max(1);
-    let gap = 10.0;
-    let cw = ((ui.available_width() - gap * (n - 1) as f32) / n as f32).floor();
-    let ch = 70.0;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
-        for (i, (icon, label)) in items.iter().enumerate() {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(cw, ch), Sense::hover());
-            let mut p = ui.painter().clone();
-            if faded {
-                p.multiply_opacity(0.45);
+/// Informational only: no card outlines, raised states or independent hit targets.
+fn helper_summary(ui: &mut egui::Ui) -> egui::Response {
+    let caption = [t("实时看板", "Live data"), t("游戏截图", "Screenshots"), t("模组设置", "Mod settings")].join("  ·  ");
+    ui.add(egui::Label::new(RichText::new(caption).size(13.0).color(INK_MUTED))
+        .wrap().selectable(false).sense(Sense::hover()))
+}
+
+#[cfg(test)]
+mod helper_scope_tests {
+    use super::*;
+
+    #[test]
+    fn read_only_helper_and_only_explicit_backup_choice_in_both_layouts() {
+        let previous = i18n::active_lang();
+        for lang in [AppLang::ZhHans, AppLang::En] {
+            i18n::set_active_lang(lang);
+            for width in [260.0, 700.0] {
+                let ctx = egui::Context::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 360.0));
+                let frame = |click: Option<Pos2>| {
+                    let mut events = Vec::new();
+                    if let Some(pos) = click {
+                        events.push(egui::Event::PointerMoved(pos));
+                        for pressed in [true, false] {
+                            events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                        }
+                    }
+                    let mut picked = None;
+                    let mut info = Rect::NOTHING;
+                    let out = ctx.run(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let summary = helper_summary(ui);
+                            assert!(!summary.sense.senses_click());
+                            info = summary.rect;
+                            picked = JunimoApp::backup_choices(ui, BackupTier::Custom, 0.0);
+                            assert!(screen.contains_rect(ui.min_rect()));
+                        });
+                    });
+                    (info, picked, out)
+                };
+                let (info, picked, out) = frame(None);
+                assert_eq!(picked,None);
+                let frequent = t("高频", "Frequent");
+                let position = out.shapes.iter().find_map(|shape| {
+                    if let Shape::Text(text) = &shape.shape {
+                        if text.galley.text().starts_with(frequent.as_ref()) {
+                            return Some(text.visual_bounding_rect().center());
+                        }
+                    }
+                    None
+                }).unwrap();
+                assert_eq!(frame(Some(info.center())).1,None);
+                assert_eq!(frame(Some(position)).1,Some(BackupTier::Iridium));
             }
-            let mut sh = PixelShapes::new();
-            slot_frame(&mut sh, r, PARCHMENT_CARD, WOOD_OUTLINE, 2.0);
-            sh.paint(&p);
-            let b = if faded { 0.0 } else { ((time * 2.5 + i as f32 * 1.3).sin() * 2.0).round() };
-            paint_pixel_icon_at(&p, *icon, Pos2::new(r.center().x - 12.0, r.top() + 10.0 + b), 2.4);
-            p.text(
-                Pos2::new(r.center().x, r.bottom() - 15.0),
-                Align2::CENTER_CENTER,
-                label,
-                FontId::new(13.0, FontFamily::Proportional),
-                INK_PRIMARY,
-            );
         }
-    });
+        i18n::set_active_lang(previous);
+    }
 }
 
 /// Little computer being swept by a magnifying glass while the hardware check runs.
@@ -2554,6 +2627,169 @@ fn paint_farm_scene(p: &egui::Painter, s: Rect, phase: f32, time: f32, season: S
             paint_pixel_icon_at(p, icon, Pos2::new(x + sway, plot.top() - 10.0), 2.0);
             x += 26.0;
             k += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod editor_consent_tests {
+    use super::*;
+
+    #[test]
+    fn editor_is_opt_in_only_on_first_setup_and_back_discards_it() {
+        let ctx = egui::Context::default();
+        let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.config = AppConfig::default();
+        app.open_onboarding();
+        app.ob_go(OB_LAST);
+        assert!(!app.config.god_mode_enabled);
+        assert!(app.onboarding_god_mode.is_none());
+        app.config.enable_companion_mod = true;
+
+        let paint = |app: &mut JunimoApp, click: bool| {
+            let mut input = egui::RawInput::default();
+            if click {
+                let pos = Pos2::new(25.0, 20.0);
+                input.events.push(egui::Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+            }
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.ob_editor_choice(ui));
+            })
+        };
+        let _ = paint(&mut app, false);
+        let _ = paint(&mut app, true);
+        assert_eq!(app.onboarding_god_mode, Some(true));
+        assert!(!app.config.god_mode_enabled);
+        app.ob_go(OB_LAST - 1);
+        assert!(app.onboarding_god_mode.is_none());
+        app.ob_commit_editor_choice();
+        assert!(!app.config.god_mode_enabled);
+
+        app.ob_go(OB_LAST);
+        let _ = paint(&mut app, true);
+        app.ob_commit_editor_choice();
+        assert!(app.config.god_mode_enabled);
+        assert!(app.config.enable_companion_mod);
+
+        app.config.onboarding_dismissed = true;
+        app.open_onboarding();
+        app.ob_go(OB_LAST);
+        app.onboarding_god_mode = Some(false); // stale choice must not override restored preferences
+        app.ob_commit_editor_choice();
+        assert!(app.config.god_mode_enabled);
+    }
+
+    #[test]
+    fn editor_navigation_and_stale_picker_follow_the_setting() {
+        let ctx = egui::Context::default();
+        let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        for enabled in [true, false] {
+            app.view = ActiveView::Editor;
+            app.show_save_picker_modal = true;
+            app.config.god_mode_enabled = enabled;
+            app.config.enable_companion_mod = false;
+            app.enforce_editor_access();
+            assert_eq!(app.view, if enabled { ActiveView::Editor } else { ActiveView::Home });
+            assert_eq!(app.show_save_picker_modal, enabled);
+            assert!(!app.config.enable_companion_mod);
+            let menus = visible_navigation(enabled).collect::<Vec<_>>();
+            assert_eq!(menus.iter().filter(|s| s.view == ActiveView::Editor).count(), usize::from(enabled));
+            assert_eq!(menus.iter().filter(|s| s.key == Key::Num7).count(), usize::from(enabled));
+            assert!(menus.iter().any(|s| s.view == ActiveView::Guide && s.key == Key::Num9));
+            assert_eq!(app.build_bridge_snapshot().god_mode_enabled, enabled);
+        }
+        app.view = ActiveView::Guide;
+        app.enforce_editor_access();
+        assert_eq!(app.view, ActiveView::Guide);
+    }
+}
+
+#[cfg(test)]
+mod enhancement_pages {
+    use super::*;
+
+    fn visible(scene: &egui::FullOutput, label: &str) -> Option<Pos2> {
+        scene.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == label => {
+                let r = t.visual_bounding_rect().intersect(s.clip_rect);
+                r.is_positive().then(|| r.center())
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn separate_optional_pages_preserve_anchor_consent_and_masked_key() {
+        for size in [Vec2::new(460., 610.), Vec2::new(1050., 780.)] {
+            let ctx = egui::Context::default();
+            let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+            app.open_onboarding();
+            app.nxm_registered = false;
+            app.config.nexus_api_key = "MASK_ME_TEST_ONLY".into();
+            let frame = |app: &mut JunimoApp, click: Option<Pos2>| {
+                app.onboarding_step_at = Instant::now() - Duration::from_secs(12);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                if let Some(pos) = click {
+                    input.events.push(egui::Event::PointerMoved(pos));
+                    for pressed in [true, false] {
+                        input.events.push(egui::Event::PointerButton {
+                            pos, button: egui::PointerButton::Primary, pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                }
+                ctx.run(input, |ctx| app.render_onboarding_overlay(ctx))
+            };
+            app.ob_go(WEB);
+            let _ = frame(&mut app, None);
+            for page in WEB..=CHECKUP {
+                assert_eq!(app.onboarding_step, page);
+                let scene = frame(&mut app, None);
+                for i in WEB..=CHECKUP {
+                    let title = app.ob_texts(i).0;
+                    assert_eq!(visible(&scene, &title).is_some(), i == page, "{title} on {page}");
+                }
+                assert!(!scene.shapes.iter().any(|s| matches!(&s.shape,
+                    Shape::Text(t) if t.galley.text().contains("MASK_ME_TEST_ONLY"))));
+                let next = visible(&scene, &t("下一步 →", "Next →"))
+                    .unwrap_or_else(|| panic!("Next missing on {page} at {size:?}: {:?}", scene.shapes.iter().filter_map(|s| match &s.shape {
+                        Shape::Text(t) => Some((t.galley.text(),t.pos)), _ => None
+                    }).collect::<Vec<_>>()));
+                let _ = frame(&mut app, Some(next));
+            }
+            assert_eq!(app.onboarding_step, OB_LAST);
+            assert!(app.env_check_rx.is_none() && app.batch_update_queue.is_empty());
+            assert!(!app.nxm_registered);
+            app.ob_go(CHECKUP);
+            app.env_report = Some(EnvCheckReport {
+                cpu_cores: 4,
+                total_ram_gb: Some(8.),
+                storage: None,
+                bottlenecks: vec![crate::env_check::EnvBottleneck {
+                    severity: IssueSeverity::Warning,
+                    title: "fixture".into(), detail: "details".into(), suggestion: "test".into(),
+                }],
+            });
+            let before = frame(&mut app, None);
+            let details = visible(&before, &t("看看是什么", "Show details")).unwrap();
+            let _ = frame(&mut app, Some(details));
+            let after = frame(&mut app, None);
+            assert!(app.onboarding_more);
+            let title = app.ob_texts(CHECKUP).0;
+            assert_eq!(visible(&before, &title).unwrap().y, visible(&after, &title).unwrap().y);
+            assert!(visible(&after, "fixture").is_some());
+            app.open_onboarding();
+            assert_eq!((app.onboarding_step, app.onboarding_furthest), (0, 0));
+            assert!(!app.onboarding_more);
         }
     }
 }

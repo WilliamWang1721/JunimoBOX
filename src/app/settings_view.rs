@@ -544,6 +544,7 @@ impl JunimoApp {
                                     if toggle_switch(ui, self.config.god_mode_enabled).clicked() {
                                         if self.config.god_mode_enabled {
                                             self.config.god_mode_enabled = false;
+                                            self.enforce_editor_access();
                                             self.config.save();
                                             self.set_status("已关闭上帝模式", false);
                                         } else {
@@ -1249,7 +1250,7 @@ impl JunimoApp {
                                         };
                                         let row_w: f32 = btn_labels.iter().map(|t| measure_chip(ui, t)).sum::<f32>()
                                             + spacing_x * (btn_labels.len() as f32 - 1.0);
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             let pad = ((ui.available_width() - row_w) * 0.5).max(0.0);
                                             ui.add_space(pad);
                                             if pixel_chip_button(ui, btn_labels[0], PixelBtnStyle::Green).clicked() {
@@ -1301,11 +1302,13 @@ impl JunimoApp {
                 );
                 if pixel_button(
                     ui,
-                    &onboarding::t("前往首页拖拽编辑 →", "Edit Directly on Home →"),
+                    &onboarding::t("自定义布局", "Edit Layout"),
                     PixelBtnStyle::Green,
                 )
                 .clicked()
                 {
+                    self.home_drag = None;
+                    self.home_resize_tile = None;
                     self.home_edit_mode = true;
                     self.view = ActiveView::Home;
                     self.view_switched_at = Instant::now();

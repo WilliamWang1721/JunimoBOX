@@ -1608,7 +1608,7 @@ impl JunimoApp {
                 return;
             }
             if abort_bisect {
-                self.finish_bisect_and_restore(None);
+                self.finish_bisect_and_restore();
             }
         }
 
@@ -2676,42 +2676,43 @@ impl JunimoApp {
         });
     }
 
+    pub(super) fn begin_bisect(&mut self) {
+        if self.bisect_session.is_some() || self.is_game_running_any() || self.pending_second_launch_at.is_some() {
+            return;
+        }
+        let profile = self.profiles.active();
+        match crate::bisect::BisectSession::start(
+            profile.id.clone(), profile.name.clone(), profile.enabled_mods.clone(),
+            &self.mods, self.bisect_auto_pin_deps,
+        ) {
+            Ok(session) => {
+                self.bisect_monitor = Default::default();
+                self.bisect_session = Some(session);
+            }
+            Err(err) => self.set_status(err, true),
+        }
+    }
+
+    pub(super) fn record_bisect_result(&mut self, crashed: bool) {
+        self.bisect_monitor = Default::default();
+        if let Some(s) = self.bisect_session.as_mut() {
+            s.report_verdict(crashed);
+        }
+    }
+
     pub(super) fn render_bisect_subview(&mut self, ui: &mut egui::Ui) {
-        let profile = self.profiles.active().clone();
-        let game_running = self.smapi_proc.is_some();
-        let smapi_ready = self.paths.game_dir.is_some() && self.paths.smapi_bin.is_some();
+        let profile = self.profiles.active();
+        let busy = self.smapi_proc.is_some() || self.smapi_proc_second.is_some()
+            || self.pending_second_launch_at.is_some();
         let action = bisect_panel::render_bisect_wizard_panel(
-            ui,
-            self.bisect_session.as_ref(),
-            &profile.name,
-            &profile.enabled_mods,
-            &self.mods,
-            &mut self.bisect_auto_pin_deps,
-            game_running,
-            smapi_ready,
+            ui, self.bisect_session.as_ref(), &profile.name, &profile.enabled_mods,
+            &self.mods, &mut self.bisect_auto_pin_deps, busy,
+            self.paths.game_dir.is_some() && self.paths.smapi_bin.is_some(),
+            &self.bisect_monitor,
         );
         match action {
             bisect_panel::BisectPanelAction::None => {}
-            bisect_panel::BisectPanelAction::StartSession => {
-                match crate::bisect::BisectSession::start(
-                    profile.id.clone(),
-                    profile.name.clone(),
-                    profile.enabled_mods.clone(),
-                    &self.mods,
-                    self.bisect_auto_pin_deps,
-                ) {
-                    Ok(session) => {
-                        let est = session.estimated_total_rounds();
-                        let cnt = session.initial_suspect_count;
-                        self.bisect_session = Some(session);
-                        self.set_status(
-                            format!("已开启二分排错：共 {cnt} 个嫌疑 Mod，预计约 {est} 轮锁定（原配置已安全备份）"),
-                            false,
-                        );
-                    }
-                    Err(err) => self.set_status(err, true),
-                }
-            }
+            bisect_panel::BisectPanelAction::StartSession => self.begin_bisect(),
             bisect_panel::BisectPanelAction::LaunchCurrentRound => {
                 if let Some(sess) = self.bisect_session.as_ref() {
                     let active_mods = sess.active_mods_for_current_round(&self.mods);
@@ -2720,40 +2721,16 @@ impl JunimoApp {
                 }
             }
             bisect_panel::BisectPanelAction::StopRunningGame => {
-                if let Some(mut proc) = self.smapi_proc.take() {
-                    proc.stop();
-                }
-                self.smapi_launched_for_bisect = false;
-                self.set_status("已停止本轮测试游戏，请根据表现点击「正常」或「仍崩溃」", false);
+                if self.bisect_monitor.is_test() { self.stop_embedded_smapi(); }
             }
             bisect_panel::BisectPanelAction::ReportVerdict { crashed } => {
-                if self.smapi_launched_for_bisect {
-                    if let Some(mut proc) = self.smapi_proc.take() {
-                        proc.stop();
-                    }
-                    self.smapi_launched_for_bisect = false;
-                }
-                let status_msg = self.bisect_session.as_mut().map(|sess| {
-                    sess.report_verdict(crashed);
-                    match &sess.status {
-                        crate::bisect::BisectStatus::CulpritFound { culprit } => {
-                            format!("已精准锁定肇事 Mod：{culprit}")
-                        }
-                        crate::bisect::BisectStatus::Testing => format!(
-                            "已进入第 {} 轮，剩余 {} 个嫌疑 Mod，点击「一键启动本轮测试」继续",
-                            sess.round,
-                            sess.suspects.len()
-                        ),
-                        crate::bisect::BisectStatus::ConflictOrIntermittent => {
-                            "未锁定单一肇事 Mod，可撤销上一轮或将前置框架纳入排查".to_string()
-                        }
-                    }
-                });
-                if let Some(msg) = status_msg {
-                    self.set_status(msg, false);
+                if !busy && self.bisect_session.as_ref().zip(self.bisect_monitor.feedback.as_ref())
+                    .is_some_and(|(s, r)| r.matches(s)) {
+                    self.record_bisect_result(crashed);
                 }
             }
             bisect_panel::BisectPanelAction::UndoLastRound => {
+                self.bisect_monitor.feedback = None;
                 let undo_msg = self.bisect_session.as_mut().and_then(|sess| {
                     if sess.undo_last_round() {
                         Some(format!("已撤销上一轮，回到第 {} 轮", sess.round))
@@ -2766,12 +2743,14 @@ impl JunimoApp {
                 }
             }
             bisect_panel::BisectPanelAction::SwapTestHalf => {
+                self.bisect_monitor.feedback = None;
                 if let Some(sess) = self.bisect_session.as_mut() {
                     sess.swap_test_half();
                     self.set_status("已切换本轮启用与禁用的半区 Mod", false);
                 }
             }
             bisect_panel::BisectPanelAction::IncludePinnedInBisect => {
+                self.bisect_monitor.feedback = None;
                 if let Some(sess) = self.bisect_session.as_mut() {
                     sess.include_pinned_in_bisect();
                     self.set_status("已将前置框架一并纳入二分嫌疑池", false);
@@ -2784,8 +2763,8 @@ impl JunimoApp {
                     self.launch_bisect_test(active_mods, &label);
                 }
             }
-            bisect_panel::BisectPanelAction::FinishAndRestore { disable_culprit } => {
-                self.finish_bisect_and_restore(disable_culprit);
+            bisect_panel::BisectPanelAction::FinishAndRestore => {
+                self.finish_bisect_and_restore();
             }
             bisect_panel::BisectPanelAction::OpenModFolder { dir_name } => {
                 let target = self.library_dir.join(&dir_name);
@@ -2800,8 +2779,8 @@ impl JunimoApp {
         if self.block_game_start_during_cloud_pull() {
             return;
         }
-        if self.smapi_proc.is_some() {
-            self.set_status("游戏已在运行中，请先停止当前游戏后再启动本轮测试", true);
+        if self.is_game_running_any() || self.pending_second_launch_at.is_some() {
+            self.set_status(i18n::localize_str("请先退出游戏"), true);
             return;
         }
         let Some(game_dir) = self.paths.game_dir.clone() else {
@@ -2812,10 +2791,17 @@ impl JunimoApp {
             self.set_status("尚未安装 SMAPI，请在首页一键安装", true);
             return;
         }
-        let Some(prof_id) = self.bisect_session.as_ref().map(|s| s.profile_id.clone()) else {
+        let Some(session) = self.bisect_session.as_ref() else { return; };
+        let profile = self.profiles.active();
+        if profile.id != session.profile_id || profile.enabled_mods != session.original_enabled_mods
+            || active_mods.is_empty() || active_mods.iter().any(|dir| !self.library_dir.join(dir).is_dir()) {
+            self.set_status(i18n::localize_str("方案或 Mod 已变更，请重新排查。"), true);
             return;
-        };
-        let bisect_mods_dir = ProfileStore::profile_bisect_mods_dir(&prof_id);
+        }
+        let purpose = if session.status == crate::bisect::BisectStatus::Testing {
+            bisect_run::Purpose::Trial(bisect_run::Round::new(session, active_mods.clone()))
+        } else { bisect_run::Purpose::Verify };
+        let bisect_mods_dir = ProfileStore::profile_bisect_mods_dir(&session.profile_id);
         let summary = match crate::vfs::materialize_vfs_with_options(
             &self.library_dir,
             &bisect_mods_dir,
@@ -2840,91 +2826,32 @@ impl JunimoApp {
                 if self.config.auto_switch_english_ime {
                     switch_to_english_ime();
                 }
+                self.bisect_monitor.begin(proc.pid(), purpose);
                 self.smapi_proc = Some(proc);
-                self.smapi_launched_for_bisect = true;
+                self.sync_native_game_exit_guard();
                 self.game_launched_at = Some(Instant::now());
-                self.set_status(
-                    format!(
-                        "VFS 秒切完成（{}ms，复用 {} / 更新 {} / 移除 {}），已启动「{}」（共 {} 个 Mod）",
-                        summary.elapsed_ms,
-                        summary.reused_files,
-                        summary.added_or_updated_files,
-                        summary.removed_files,
-                        label,
-                        active_mods.len()
-                    ),
-                    false,
-                );
+                self.set_status(label, false);
             }
             Err(err) => self.set_status(err, true),
         }
     }
 
-    pub(super) fn finish_bisect_and_restore(&mut self, disable_culprit: Option<String>) {
-        if self.smapi_launched_for_bisect {
-            if let Some(mut proc) = self.smapi_proc.take() {
-                proc.stop();
-            }
-            self.smapi_launched_for_bisect = false;
-        }
-        let Some(sess) = self.bisect_session.take() else {
+    fn finish_bisect_and_restore(&mut self) {
+        // Testing uses a separate projection. Never write an old snapshot
+        // over a profile the user may have edited, switched or removed.
+        if self.smapi_proc.is_some() || self.smapi_proc_second.is_some() || self.pending_second_launch_at.is_some()
+            || crate::process_ctrl::is_stardew_process_running() {
+            self.set_status(i18n::localize_str("请先退出游戏"), true);
             return;
-        };
-        let restored = sess.restored_enabled_mods(disable_culprit.as_deref());
-        let target_is_protected = self
-            .profiles
-            .profiles
-            .iter()
-            .find(|p| p.id == sess.profile_id)
-            .map(|p| p.protected)
-            .unwrap_or_else(|| self.profiles.is_active_protected());
-        let mut cloned_protected = false;
-        if target_is_protected && disable_culprit.is_some() {
-            let src_id = if self.profiles.profiles.iter().any(|p| p.id == sess.profile_id) {
-                sess.profile_id.clone()
-            } else {
-                self.profiles.active().id.clone()
-            };
-            if let Some(new_id) = self.profiles.clone_profile(&src_id, None) {
-                if let Some(p) = self.profiles.profiles.iter_mut().find(|p| p.id == new_id) {
-                    p.enabled_mods = restored;
-                }
-                self.profiles.active_profile_id = new_id;
-                cloned_protected = true;
-            }
-        } else if !target_is_protected {
-            if let Some(prof) = self
-                .profiles
-                .profiles
-                .iter_mut()
-                .find(|p| p.id == sess.profile_id)
-            {
-                prof.enabled_mods = restored;
-            } else {
-                self.profiles.active_mut().enabled_mods = restored;
-            }
         }
-        self.profiles.save();
-
-        let bisect_mods_dir = ProfileStore::profile_bisect_mods_dir(&sess.profile_id);
-        if bisect_mods_dir.is_dir() {
-            let _ = crate::vfs::clean_dir_entries_safely(&bisect_mods_dir);
-            let _ = fs::remove_dir(&bisect_mods_dir);
+        let Some(sess) = self.bisect_session.take() else { return; };
+        self.bisect_monitor = Default::default();
+        let dir = ProfileStore::profile_bisect_mods_dir(&sess.profile_id);
+        if dir.is_dir() {
+            let _ = crate::vfs::clean_dir_entries_safely(&dir);
+            let _ = fs::remove_dir(&dir);
         }
         crate::bisect::BisectSession::clear_saved();
-        self.reload_mods();
-        if let Some(bad) = disable_culprit {
-            if cloned_protected {
-                self.set_status(
-                    format!("原合集方案受保护：已自动克隆为自定义方案并禁用肇事 Mod「{bad}」"),
-                    false,
-                );
-            } else {
-                self.set_status(format!("已自动恢复原配置，并禁用肇事 Mod「{bad}」"), false);
-            }
-        } else {
-            self.set_status("已结束二分排错，并完整恢复原方案的 Mod 配置", false);
-        }
     }
 
     pub(super) fn render_vfs_and_shortlink_panel(&mut self, ui: &mut egui::Ui) {

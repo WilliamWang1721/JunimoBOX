@@ -29,6 +29,8 @@ pub struct BridgeModSummary {
 pub struct BridgeStateSnapshot {
     pub app_version: String,
     pub active_theme_id: String,
+    #[serde(default)]
+    pub god_mode_enabled: bool,
     pub wiki_lang: String,
     pub active_profile_name: String,
     pub game_running: bool,
@@ -332,7 +334,7 @@ fn handle_connection(
                 return write_response(&mut stream, 403, "text/plain", b"Forbidden image host");
             }
             match fetch_or_load_cached_image(url) {
-                Ok((bytes, _)) => {
+                Ok(bytes) => {
                     let mime = if url.to_ascii_lowercase().ends_with(".jpg")
                         || url.to_ascii_lowercase().ends_with(".jpeg")
                     {

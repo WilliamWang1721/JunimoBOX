@@ -6,6 +6,7 @@ const WIKI_HEADER_TITLE: &str = "百科";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WikiHeaderAction {
+    Sources,
     Back,
     Forward,
     SwitchLanguage,
@@ -51,7 +52,7 @@ fn render_wiki_header(
                 INK_PRIMARY,
             ).size().x.ceil()
         };
-        let title_width = measure(WIKI_HEADER_TITLE, TITLE_SIZE) + ICON + GAP + 4.0;
+        let title_width = measure(WIKI_HEADER_TITLE, TITLE_SIZE) + ICON + GAP * 2.0 + 20.0;
         let action_widths: Vec<f32> = actions.iter().map(|(_, text, _)| {
             (measure(text, 14.0) + 18.0).min(width)
         }).collect();
@@ -60,13 +61,17 @@ fn render_wiki_header(
         // Measure the translated labels, not the English widths. When the
         // two groups no longer fit together, wrap only the action row.
         let inline = title_width + GAP * 2.0 + toolbar_width <= width;
-        let render_title = |ui: &mut egui::Ui| {
+        let mut sources_clicked = false;
+        let mut render_title = |ui: &mut egui::Ui| {
             ui.horizontal(|ui| {
                 if width >= ICON * 2.0 {
                     draw_pixel_icon(ui, PixelIcon::Scroll, ICON / 10.0);
                 }
-                ui.add(egui::Label::new(RichText::new(i18n::localize_str(WIKI_HEADER_TITLE).as_ref())
-                    .size(TITLE_SIZE).color(INK_PRIMARY)).truncate());
+                let title = ui.add(egui::Label::new(RichText::new(i18n::localize_str(WIKI_HEADER_TITLE).as_ref())
+                    .size(TITLE_SIZE).color(INK_PRIMARY)).truncate().sense(egui::Sense::click()));
+                let arrow = ui.add(egui::Label::new("▾").sense(egui::Sense::click()));
+                sources_clicked = title.union(arrow).on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(i18n::localize_str("百科来源").as_ref()).clicked();
             });
         };
         let mut render_button = |ui: &mut egui::Ui, index: usize| {
@@ -96,6 +101,7 @@ fn render_wiki_header(
                 }
             });
         }
+        if sources_clicked {clicked = Some(WikiHeaderAction::Sources);}
     });
     ui.add_space(6.0);
     clicked
@@ -162,43 +168,61 @@ fn render_wiki_search(
     result
 }
 
-impl JunimoApp {
-    fn submit_wiki_search(&mut self, ctx: &egui::Context) {
-        let query = self.wiki.query.trim().to_owned();
-        if query.is_empty() { return; }
-        self.config.wiki_recent_searches.retain(|old| old != &query);
-        self.config.wiki_recent_searches.insert(0, query.clone());
-        self.config.wiki_recent_searches.truncate(10);
-        self.config.save();
-        if self.config.wiki_display_mode != WikiDisplayMode::Selected
-            || !self.wiki.open_cached_search_result(&query)
-        {
-            self.wiki.trigger_search();
-        }
-        ctx.request_repaint();
+fn source_label(source: &crate::wiki::WikiSource) -> &str {
+    match source.id.as_str() {
+        "stardew_zh" => "Stardew Valley · 中文",
+        "stardew_en" => "Stardew Valley · English",
+        "bwiki_zh" => "BWIKI · 中文",
+        "stardew_modding" => "Stardew Modding",
+        "stardew_fandom" => "Stardew Valley · Fandom",
+        "sve_wiki_gg" => "Stardew Valley Expanded",
+        "ridgeside_wiki_gg" => "Ridgeside Village",
+        _ => &source.name,
     }
+}
 
-    /// Built-in lightweight Stardew Valley Wiki reader powered purely by MediaWiki API + local cache.
+fn wiki_home(
+    ui: &mut egui::Ui,
+    wiki: &mut WikiManager,
+    mut observe: impl FnMut(Option<&str>, egui::Rect),
+) {
+    let mut picked = None;
+    egui::ScrollArea::vertical().id_salt("wiki_source_home").show(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            let width = ui.available_width().min(390.0).max(1.0);
+            ui.add_space((ui.clip_rect().height() * 0.07).min(44.0));
+            draw_pixel_icon(ui, PixelIcon::Book, 3.0);
+            ui.add_space(8.0);
+            ui.label(RichText::new(i18n::localize_str("百科来源").as_ref())
+                .size(20.0).strong().color(INK_PRIMARY));
+            ui.add_space(12.0);
+            for source in wiki.active_sources() {
+                let button = pixel_button_sized(ui, source_label(source), PixelBtnStyle::Parchment,
+                    Vec2::new(width, 40.0)).on_hover_text(&source.name);
+                observe(Some(&source.id), button.rect);
+                if button.clicked() {picked = Some(Some(source.id.clone()));}
+                ui.add_space(6.0);
+            }
+            if wiki.active_sources().len() > 1 {
+                let all = pixel_button_sized(ui, "全部来源", PixelBtnStyle::Gold, Vec2::new(width, 36.0));
+                observe(None, all.rect);
+                if all.clicked() {picked = Some(None);}
+            }
+        });
+    });
+    if let Some(id) = picked {
+        wiki.choose_source(id.as_deref());
+        ui.ctx().request_repaint();
+    }
+}
+
+impl JunimoApp {
     pub(super) fn render_wiki_view(&mut self, ui: &mut egui::Ui) {
-        // Lazy-load default landing page on first visit to Wiki tab
-        if self.wiki.current_page.is_none()
-            && !self.wiki.loading_page
-            && !self.wiki.webview_verifying
-            && self.wiki.last_error.is_none()
-        {
-            let lang = self.wiki.lang;
-            let source = self.wiki.current_source();
-            let initial_title = if source.is_expansion_source() {
-                source.home_title().to_owned()
-            } else if lang == WikiLang::Zh {
-                "铱锭".to_string()
-            } else {
-                "Iridium Bar".to_string()
-            };
-            self.wiki.open_page(lang, initial_title, false, true);
+        if self.wiki.at_home {
+            wiki_home(ui, &mut self.wiki, |_,_| {});
+            return;
         }
-
-        let selected = self.config.wiki_display_mode == WikiDisplayMode::Selected;
+        let selected = self.wiki.single_source();
         let current_source = self.wiki.current_source();
         let opposite_source = self.wiki.lang.opposite().default_source_id();
         let can_switch_lang = !selected || (!current_source.is_expansion_source()
@@ -210,10 +234,15 @@ impl JunimoApp {
             can_switch_lang,
         );
         match render_wiki_header(ui, &actions, |_, _| {}) {
+            Some(WikiHeaderAction::Sources) => {
+                self.wiki.show_sources();
+                self.wiki_scroll_target = None;
+                return;
+            }
             Some(WikiHeaderAction::SwitchLanguage) => {
                 self.wiki.switch_language();
                 self.config.wiki_lang = self.wiki.lang.code().to_string();
-                if selected {
+                if selected && self.config.wiki_display_mode == WikiDisplayMode::Selected {
                     self.config.wiki_selected_source_id = Some(self.wiki.active_source_id.clone());
                 }
                 self.config.save();
@@ -235,18 +264,23 @@ impl JunimoApp {
         }
 
         stardew_panel(ui, |ui| {
+            if self.wiki.current_page.is_none() {
+                let label = if selected {source_label(&current_source)} else {"全部来源"};
+                pixel_bold_label(ui, label, 14.0, INK_PRIMARY);
+                ui.add_space(5.0);
+            }
             let busy = self.wiki.searching || self.wiki.webview_verifying;
-            let intent = render_wiki_search(ui, &mut self.wiki.query, &self.config.wiki_recent_searches, busy);
+            let intent = render_wiki_search(ui, &mut self.wiki.query, &self.wiki.recent_searches, busy);
             if intent.clear {
-                self.config.wiki_recent_searches.clear();
-                self.config.save();
+                self.wiki.recent_searches.clear();
             }
             let picked = intent.pick.is_some();
             if let Some(term) = intent.pick {
                 self.wiki.query = term;
             }
             if intent.submit || picked {
-                self.submit_wiki_search(ui.ctx());
+                self.wiki.submit_query();
+                ui.ctx().request_repaint();
             }
 
             // Aggregated Search Results (merged by title, with per-source version chips)
@@ -1143,6 +1177,47 @@ mod wiki_header_tests {
                 }
             }
             _ => {}
+        }
+    }
+
+    #[test]
+    fn source_picker_is_clickable_after_restart_without_opening_an_article() {
+        let config: AppConfig = serde_json::from_value(serde_json::json!({
+            "wiki_enabled_sources":["stardew_en","sve_wiki_gg","ridgeside_wiki_gg"]
+        })).unwrap();
+        for locale in i18n::AppLang::all() {
+            i18n::set_active_lang(locale);
+            for width in [256.0, 780.0] {
+                let mut wiki = WikiManager::new(WikiLang::En);
+                wiki.sync_config(&config);
+                let ctx = egui::Context::default();
+                crate::theme::apply_stardew_theme(&ctx);
+                let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 580.0));
+                let frame = |wiki:&mut WikiManager, events| {
+                    let mut buttons = Vec::new();
+                    let _ = ctx.run(egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            wiki_home(ui, wiki, |id, rect| buttons.push((id.map(str::to_owned),rect)));
+                        });
+                    });
+                    buttons
+                };
+                let buttons = frame(&mut wiki, Vec::new());
+                assert!(wiki.at_home && wiki.current_page.is_none() && !wiki.loading_page);
+                assert_eq!(buttons.len(),4);
+                for (i, (_, rect)) in buttons.iter().enumerate() {
+                    assert!(bounds.contains_rect(*rect));
+                    assert!(buttons.iter().skip(i+1).all(|(_,other)| !rect.intersects(*other)));
+                }
+                let pos = buttons.iter().find(|(id,_)|id.as_deref()==Some("sve_wiki_gg")).unwrap().1.center();
+                let button = |pressed| egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                };
+                frame(&mut wiki,vec![egui::Event::PointerMoved(pos), button(true), button(false)]);
+                assert!(!wiki.at_home && wiki.single_source());
+                assert_eq!(wiki.current_source().id, "sve_wiki_gg");
+                assert!(!wiki.searching && !wiki.loading_page && wiki.current_page.is_none());
+            }
         }
     }
 

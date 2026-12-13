@@ -524,6 +524,9 @@ impl JunimoApp {
                 self.tailscale.refresh_status();
             }
         }
+        if self.selected_coop_preset().is_none_or(|p| p.save_name.is_empty()) {
+            self.page_selector(ui);
+        }
         if let Some(preset) = self.selected_coop_preset() {
             if !preset.room_name.is_empty() && !contains_coop_endpoint(&preset.room_name) {
                 ui.weak(format!("{} · {}", i18n::localize_str("房间名称"), preset.room_name));
@@ -582,7 +585,10 @@ impl JunimoApp {
             self.set_status(i18n::localize_str(self.coop_preflight.explanation()), true);
             return;
         }
-        let mut local_save = None;
+        // Room templates persist only a folder, so ambiguous names cannot be bound.
+        let mut local_save = self.page_entry(ActiveView::P2p)
+            .filter(|entry| self.primary_folder_unique(&entry.save_folder))
+            .map(|entry| entry.save_folder.clone());
         if route == CoopTransportMode::Tailscale
             && self.tailscale.snapshot.backend == TailscaleBackend::EmbeddedTsnet
             && self.tailscale.game_pipe().is_none()
@@ -618,8 +624,8 @@ impl JunimoApp {
             // Selecting a template never opens a save or replays tasks copied
             // from a former room; show the existing local binding as a hint.
             if !preset.save_name.is_empty() {
-                local_save = crate::profiles::detect_stardew_saves().into_iter()
-                    .find(|name| name == &preset.save_name);
+                local_save = self.primary_folder_unique(&preset.save_name)
+                    .then(|| preset.save_name.clone());
             }
         }
         self.coop_transport = route;
@@ -704,7 +710,9 @@ impl JunimoApp {
                 if ui.add_enabled_ui(valid, |ui| pixel_chip_button(ui, "保存固定联机档案", PixelBtnStyle::Green)).inner.clicked()
                     || (valid && enter)
                 {
-                    let local_saves = crate::profiles::detect_stardew_saves();
+                    let local_saves: Vec<_> = self.primary_save_candidates().iter()
+                        .filter(|s| self.primary_folder_unique(&s.save_folder))
+                        .map(|s| s.save_folder.clone()).collect();
                     if let Some(preset) = self.current_coop_preset(&self.coop_hub_panel.preset_name, &local_saves) {
                         self.coop_hub.store.presets.push(preset);
                         match self.coop_hub.save_store() {

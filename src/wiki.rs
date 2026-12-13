@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -365,6 +365,7 @@ pub fn is_allowed_wiki_image_url(url: &str, custom: &[CustomWikiSource]) -> bool
 /// Network configuration for Wiki HTTP requests.
 #[derive(Debug, Clone)]
 pub struct WikiFetchConfig {
+    session: Arc<Mutex<WikiSession>>,
     pub network_mode: WikiNetworkMode,
     pub proxy_url: String,
 }
@@ -372,6 +373,7 @@ pub struct WikiFetchConfig {
 impl Default for WikiFetchConfig {
     fn default() -> Self {
         Self {
+            session: Default::default(),
             network_mode: WikiNetworkMode::Auto,
             proxy_url: String::new(),
         }
@@ -381,6 +383,7 @@ impl Default for WikiFetchConfig {
 impl WikiFetchConfig {
     pub fn from_app_config(cfg: &AppConfig) -> Self {
         Self {
+            session: Default::default(),
             network_mode: cfg.wiki_network_mode,
             proxy_url: cfg.wiki_proxy_url.trim().to_string(),
         }
@@ -1099,61 +1102,41 @@ pub fn normalize_title_key(title: &str) -> String {
         .to_lowercase()
 }
 
-fn page_cache_path(root: &Path, lang: WikiLang, title: &str) -> PathBuf {
-    let key = format!("{}_{}", lang.code(), fnv1a_hex(&normalize_title_key(title)));
-    root.join("pages").join(format!("{key}.json"))
+// Every manager owns its browsing data. Worker clones share only this session;
+// no app launch scans or removes the previous on-disk offline archive.
+#[derive(Debug, Default)]
+struct WikiSession {
+    pages: VecDeque<(String, Arc<WikiPage>)>,
+    searches: VecDeque<(String, Vec<WikiSearchHit>)>,
+    index: Vec<LocalIndexEntry>,
 }
 
-fn source_page_cache_path(root: &Path, source: &WikiSource, title: &str) -> PathBuf {
-    let key = format!("{}_{}", source.id, fnv1a_hex(&normalize_title_key(title)));
-    root.join("pages").join(format!("{key}.json"))
-}
-
-fn read_cached_page(path: &Path) -> Option<WikiPage> {
-    let raw = fs::read_to_string(path).ok()?;
-    let mut page = serde_json::from_str::<WikiPage>(&raw).ok()?;
-    page.from_cache = true;
-    Some(page)
-}
-
-fn read_cached_page_for_source(root: &Path, source: &WikiSource, title: &str) -> Option<WikiPage> {
-    let primary = source_page_cache_path(root, source, title);
-    if let Some(mut p) = read_cached_page(&primary) {
-        p.source_id = source.id.clone();
-        p.source_tag = source.short_tag.clone();
-        return Some(p);
+impl WikiFetchConfig {
+    fn page(&self, source: &str, title: &str) -> Option<WikiPage> {
+        let key = mem_key(source, title);
+        let cached = self.session.lock().ok()?.pages.iter()
+            .find(|(k, _)| k == &key)?.1.clone();
+        let mut page = (*cached).clone();
+        page.from_cache = true;
+        Some(page)
     }
-    // Backwards compatibility with legacy `zh_<hash>.json` / `en_<hash>.json` cache files
-    if source.id == "stardew_zh" || source.id == "stardew_en" {
-        let legacy = page_cache_path(root, source.lang, title);
-        if let Some(mut p) = read_cached_page(&legacy) {
-            p.source_id = source.id.clone();
-            p.source_tag = source.short_tag.clone();
-            return Some(p);
+
+    fn remember(&self, requested: &str, page: &WikiPage) {
+        let Ok(mut cache) = self.session.lock() else { return };
+        let shared = Arc::new(page.clone());
+        for title in [requested, &page.title] {
+            let key = mem_key(&page.source_id, title);
+            cache.pages.retain(|(k,_)| *k != key);
+            cache.pages.push_front((key, shared.clone()));
         }
+        cache.pages.truncate(MEM_PAGE_CAP);
+        update_local_index(&mut cache.index, page);
+        let WikiSession { pages, index, .. } = &mut *cache;
+        index.retain(|item| pages.iter().any(|(_, p)| p.source_id == item.source_id && p.title == item.title));
     }
-    None
 }
 
-#[cfg(test)]
-fn search_cache_path(root: &Path, lang: WikiLang, query: &str) -> PathBuf {
-    let key = format!("{}_{}", lang.code(), fnv1a_hex(&normalize_title_key(query)));
-    root.join("searches").join(format!("{key}.json"))
-}
-
-fn source_search_cache_path(root: &Path, source: &WikiSource, query: &str) -> PathBuf {
-    let key = format!("{}_{}", source.id, fnv1a_hex(&normalize_title_key(query)));
-    root.join("searches").join(format!("{key}.json"))
-}
-
-fn update_local_index(root: &Path, page: &WikiPage) {
-    static LOCAL_INDEX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCAL_INDEX_LOCK.lock().ok();
-    let path = root.join("local_index.json");
-    let mut entries: Vec<LocalIndexEntry> = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+fn update_local_index(entries: &mut Vec<LocalIndexEntry>, page: &WikiPage) {
     let norm = normalize_title_key(&page.title);
     entries.retain(|e| !(e.source_id == page.source_id && normalize_title_key(&e.title) == norm));
     let snippet = page
@@ -1193,14 +1176,10 @@ fn update_local_index(root: &Path, page: &WikiPage) {
             snippet,
         },
     );
-    entries.truncate(500);
-    if let Ok(raw) = serde_json::to_string(&entries) {
-        let _ = crate::config::atomic_write(&path, raw);
-    }
 }
 
-pub fn search_local_cache_index(
-    root: &Path,
+fn search_local_cache_index(
+    cfg: &WikiFetchConfig,
     query: &str,
     allowed_sources: &[WikiSource],
 ) -> Vec<WikiSearchHit> {
@@ -1209,12 +1188,8 @@ pub fn search_local_cache_index(
         return Vec::new();
     }
     let allowed: HashSet<&str> = allowed_sources.iter().map(|s| s.id.as_str()).collect();
-    let entries: Vec<LocalIndexEntry> = fs::read_to_string(root.join("local_index.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    entries
-        .into_iter()
+    let Ok(cache) = cfg.session.lock() else {return Vec::new()};
+    cache.index.iter()
         .filter(|e| {
             (allowed.is_empty() || allowed.contains(e.source_id.as_str()))
                 && (normalize_title_key(&e.title).contains(&q)
@@ -1222,6 +1197,7 @@ pub fn search_local_cache_index(
                     || e.snippet.to_lowercase().contains(&q))
         })
         .take(16)
+        .cloned()
         .map(|e| WikiSearchHit {
             source_id: e.source_id,
             source_tag: e.source_tag,
@@ -1271,20 +1247,24 @@ pub fn search_wiki_source_cached(
     if q.is_empty() {
         return Ok(Vec::new());
     }
-    let root = wiki_cache_root();
-    let path = source_search_cache_path(&root, source, q);
-    if let Some(hits) = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<WikiSearchHit>>(&raw).ok())
-        .filter(|h| !h.is_empty())
-    {
-        return Ok(hits);
+    search_wiki_cached_with(cfg, source, q, |query| search_wiki_source(source, query, cfg))
+}
+
+fn search_wiki_cached_with(
+    cfg: &WikiFetchConfig, source: &WikiSource, query: &str,
+    search: impl Fn(&str) -> Result<Vec<WikiSearchHit>, String>,
+) -> Result<Vec<WikiSearchHit>, String> {
+    let key = mem_key(&source.id, query);
+    if let Ok(cache) = cfg.session.lock() {
+        if let Some((_, hits)) = cache.searches.iter().find(|(k,_)| *k == key) {
+            return Ok(hits.clone());
+        }
     }
-    let hits = search_wiki_source(source, q, cfg)?;
+    let hits = search(query.trim())?;
     if !hits.is_empty() {
-        if let Ok(raw) = serde_json::to_string(&hits) {
-            let _ = fs::create_dir_all(root.join("searches"));
-            let _ = fs::write(&path, raw);
+        if let Ok(mut cache) = cfg.session.lock() {
+            cache.searches.push_front((key, hits.clone()));
+            cache.searches.truncate(64);
         }
     }
     Ok(hits)
@@ -1348,7 +1328,7 @@ pub fn search_sources_aggregated(
     }
 
     // Offline / all-blocked fallback: check local cached page index
-    let local_hits = search_local_cache_index(&wiki_cache_root(), q, sources);
+    let local_hits = search_local_cache_index(cfg, q, sources);
     if !local_hits.is_empty() {
         return AggregatedSearchOutcome {
             groups: merge_search_hits(local_hits),
@@ -1380,39 +1360,6 @@ pub fn search_sources_aggregated(
     }
 }
 
-#[cfg(test)]
-fn search_wiki_cached_with(
-    root: &Path,
-    lang: WikiLang,
-    query: &str,
-    search: impl Fn(&str) -> Result<Vec<WikiSearchHit>, String>,
-) -> Result<Vec<WikiSearchHit>, String> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Ok(Vec::new());
-    }
-    let path = search_cache_path(root, lang, q);
-    let cached = fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<WikiSearchHit>>(&raw).ok())
-        .filter(|hits| !hits.is_empty());
-    if let Some(hits) = cached {
-        return Ok(hits);
-    }
-    match search(q) {
-        Ok(hits) => {
-            if !hits.is_empty() {
-                if let Ok(raw) = serde_json::to_string(&hits) {
-                    let _ = fs::create_dir_all(root.join("searches"));
-                    let _ = fs::write(&path, raw);
-                }
-            }
-            Ok(hits)
-        }
-        Err(e) => Err(e),
-    }
-}
-
 /// Backwards-compatible page fetch for official Zh/En wiki.
 pub fn fetch_wiki_page(
     lang: WikiLang,
@@ -1429,7 +1376,15 @@ pub fn fetch_wiki_page_for_source(
     force_refresh: bool,
     cfg: &WikiFetchConfig,
 ) -> Result<WikiPage, String> {
-    let root = wiki_cache_root();
+    fetch_wiki_page_with(cfg, source, title, force_refresh, |clean_title| {
+        fetch_json_with_source(&source.page_api_url(clean_title), &source.article_url(clean_title), source, cfg)
+    })
+}
+
+fn fetch_wiki_page_with(
+    cfg: &WikiFetchConfig, source: &WikiSource, title: &str, force_refresh: bool,
+    fetch_json: impl Fn(&str) -> Result<Value, String>,
+) -> Result<WikiPage, String> {
     let clean_title = title.split('#').next().unwrap_or_default().trim().replace('_', " ");
     let clean_title = if clean_title.is_empty() {
         source.home_title().replace('_', " ")
@@ -1438,27 +1393,25 @@ pub fn fetch_wiki_page_for_source(
     };
 
     if !force_refresh {
-        if let Some(cached) = read_cached_page_for_source(&root, source, &clean_title) {
+        if let Some(cached) = cfg.page(&source.id, &clean_title) {
             return Ok(cached);
         }
     }
 
-    let api_url = source.page_api_url(&clean_title);
-    let page_url = source.article_url(&clean_title);
-    let fetched = fetch_json_with_source(&api_url, &page_url, source, cfg)
+    let fetched = fetch_json(&clean_title)
         .and_then(|resp| parse_page_response_for_source(&resp, source, &clean_title, false));
 
     let page = match fetched {
         Ok(page) => page,
         Err(e) => {
-            if let Some(cached) = read_cached_page_for_source(&root, source, &clean_title) {
+            if let Some(cached) = cfg.page(&source.id, &clean_title) {
                 return Ok(cached);
             }
             return Err(e);
         }
     };
 
-    save_page_to_disk_cache(&root, source, &clean_title, &page);
+    cfg.remember(&clean_title, &page);
     Ok(page)
 }
 
@@ -1485,68 +1438,6 @@ pub fn fetch_wiki_raw_html_for_source(
         return Err("empty wiki html".to_string());
     }
     Ok(html.to_string())
-}
-
-fn save_page_to_disk_cache(root: &Path, source: &WikiSource, requested_title: &str, page: &WikiPage) {
-    if let Ok(serialized) = serde_json::to_string(page) {
-        let _ = fs::create_dir_all(root.join("pages"));
-        let cache_path = source_page_cache_path(root, source, requested_title);
-        let _ = fs::write(&cache_path, &serialized);
-        let canonical_path = source_page_cache_path(root, source, &page.title);
-        if canonical_path != cache_path {
-            let _ = fs::write(&canonical_path, &serialized);
-        }
-        update_local_index(root, page);
-    }
-}
-
-#[allow(dead_code)]
-fn fetch_wiki_page_with(
-    root: &Path,
-    lang: WikiLang,
-    title: &str,
-    force_refresh: bool,
-    fetch_json: impl Fn(&str) -> Result<Value, String>,
-) -> Result<WikiPage, String> {
-    let source = find_wiki_source(lang.default_source_id(), &[]);
-    let clean_title = title.split('#').next().unwrap_or_default().trim().replace('_', " ");
-    let clean_title = if clean_title.is_empty() {
-        lang.default_home_page().replace('_', " ")
-    } else {
-        clean_title
-    };
-
-    let cache_path = page_cache_path(root, lang, &clean_title);
-
-    if !force_refresh {
-        if let Some(cached) = read_cached_page(&cache_path) {
-            return Ok(cached);
-        }
-    }
-
-    let url = source.page_api_url(&clean_title);
-    let fetched = fetch_json(&url)
-        .and_then(|resp| parse_page_response_for_source(&resp, &source, &clean_title, false));
-    let page = match fetched {
-        Ok(page) => page,
-        Err(e) => {
-            if let Some(cached) = read_cached_page(&cache_path) {
-                return Ok(cached);
-            }
-            return Err(e);
-        }
-    };
-
-    if let Ok(serialized) = serde_json::to_string(&page) {
-        let _ = fs::create_dir_all(root.join("pages"));
-        let _ = fs::write(&cache_path, &serialized);
-        let canonical_path = page_cache_path(root, lang, &page.title);
-        if canonical_path != cache_path {
-            let _ = fs::write(&canonical_path, &serialized);
-        }
-    }
-
-    Ok(page)
 }
 
 pub fn parse_page_response_for_source(
@@ -1657,36 +1548,15 @@ pub fn parse_page_response_for_source(
     Ok(page)
 }
 
-/// Download & locally cache a Wiki image by URL (supports direct/proxy, curl + CF cookies).
-pub fn fetch_or_load_cached_image(url: &str) -> Result<(Vec<u8>, PathBuf), String> {
+/// Download image bytes for the session texture cache; never reuse or persist a file.
+pub fn fetch_or_load_cached_image(url: &str) -> Result<Vec<u8>, String> {
     fetch_or_load_cached_image_with_cfg(url, &WikiFetchConfig::default())
 }
 
 pub fn fetch_or_load_cached_image_with_cfg(
     url: &str,
     cfg: &WikiFetchConfig,
-) -> Result<(Vec<u8>, PathBuf), String> {
-    let key = fnv1a_hex(url);
-    let low = url.to_ascii_lowercase();
-    let ext = if low.ends_with(".jpg") || low.ends_with(".jpeg") {
-        "jpg"
-    } else if low.ends_with(".gif") {
-        "gif"
-    } else {
-        "png"
-    };
-    let path = wiki_cache_root()
-        .join("images")
-        .join(format!("{key}.{ext}"));
-
-    if path.is_file() {
-        if let Ok(bytes) = fs::read(&path) {
-            if !bytes.is_empty() {
-                return Ok((bytes, path));
-            }
-        }
-    }
-
+) -> Result<Vec<u8>, String> {
     let host = url_host(url);
     pace_host_request(&host);
     let referer = format!("https://{host}/");
@@ -1706,8 +1576,7 @@ pub fn fetch_or_load_cached_image_with_cfg(
             &cfg.proxy_url,
         ) {
             if status == 200 && !bytes.is_empty() && bytes.len() <= 8 * 1024 * 1024 {
-                let _ = fs::write(&path, &bytes);
-                return Ok((bytes, path));
+                return Ok(bytes);
             }
         }
     }
@@ -1724,8 +1593,7 @@ pub fn fetch_or_load_cached_image_with_cfg(
                 .is_ok()
                 && !bytes.is_empty()
             {
-                let _ = fs::write(&path, &bytes);
-                return Ok((bytes, path));
+                return Ok(bytes);
             }
         }
     }
@@ -2377,10 +2245,11 @@ pub struct WikiManager {
     in_flight_images: HashSet<String>,
     pending_images: VecDeque<String>,
     failed_images: HashSet<String>,
-    mem_pages: HashMap<String, WikiPage>,
-    mem_order: Vec<String>,
+    pub at_home: bool,
+    pub recent_searches: Vec<String>,
     fetch_cfg: WikiFetchConfig,
     display_mode: WikiDisplayMode,
+    preferences: Option<(WikiDisplayMode, Option<String>)>,
     configured_search_source_id: Option<String>,
     active_sources: Vec<WikiSource>,
     all_custom_sources: Vec<CustomWikiSource>,
@@ -2424,10 +2293,11 @@ impl WikiManager {
             in_flight_images: HashSet::new(),
             pending_images: VecDeque::new(),
             failed_images: HashSet::new(),
-            mem_pages: HashMap::new(),
-            mem_order: Vec::new(),
+            at_home: true,
+            recent_searches: Vec::new(),
             fetch_cfg: WikiFetchConfig::default(),
             display_mode: WikiDisplayMode::Aggregate,
+            preferences: None,
             configured_search_source_id: None,
             active_sources,
             all_custom_sources: Vec::new(),
@@ -2441,8 +2311,22 @@ impl WikiManager {
 
     /// Synchronizes runtime Wiki network/source settings from `AppConfig`.
     pub fn sync_config(&mut self, cfg: &AppConfig) {
-        self.fetch_cfg = WikiFetchConfig::from_app_config(cfg);
+        self.fetch_cfg.network_mode = cfg.wiki_network_mode;
+        self.fetch_cfg.proxy_url = cfg.wiki_proxy_url.trim().to_owned();
         let active_sources = active_wiki_sources(cfg);
+        let preferences = (cfg.wiki_display_mode, cfg.wiki_selected_source_id.clone());
+        // A network/font setting change must not silently broaden a single-site query.
+        if self.preferences.as_ref() == Some(&preferences) && self.active_sources == active_sources
+            && self.all_custom_sources == cfg.wiki_custom_sources {
+            return;
+        }
+        self.preferences = Some(preferences);
+        if self.active_sources != active_sources {
+            self.clear_memory_cache();
+            self.history.clear();
+            self.history_idx = None;
+            if !self.at_home { self.show_sources(); }
+        }
         let selected = if cfg.wiki_display_mode == WikiDisplayMode::Selected {
             cfg.wiki_selected_source_id.as_deref()
                 .map(canonical_wiki_builtin_source_id)
@@ -2483,8 +2367,9 @@ impl WikiManager {
     }
 
     pub fn clear_memory_cache(&mut self) {
-        self.mem_pages.clear();
-        self.mem_order.clear();
+        self.fetch_cfg.session = Default::default();
+        self.textures.clear();
+        self.texture_last_used.clear();
         self.failed_images.clear();
         self.pending_images.clear();
     }
@@ -2510,12 +2395,61 @@ impl WikiManager {
         }
     }
 
+    pub fn single_source(&self) -> bool {
+        self.display_mode == WikiDisplayMode::Selected
+    }
+
+    pub fn show_sources(&mut self) {
+        self.at_home = true;
+        self.page_rx = None;
+        self.webview_rx = None;
+        self.webview_verifying = false;
+        self.loading_page = false;
+        self.pending_images.clear();
+        self.clear_search_results();
+        self.query.clear();
+        self.current_page = None;
+        self.current_variants.clear();
+        self.last_error = None;
+        self.notice = None;
+        self.pending_cf = None;
+    }
+
+    /// Home choices apply only to this session. Never subscribe to a source
+    /// or issue a network request merely by displaying the picker.
+    pub fn choose_source(&mut self, id: Option<&str>) -> bool {
+        if let Some(id) = id {
+            let Some(source) = self.active_sources.iter().find(|s| s.id == id) else {return false};
+            self.active_source_id = source.id.clone();
+            self.lang = source.lang;
+            self.display_mode = WikiDisplayMode::Selected;
+        } else {
+            self.display_mode = WikiDisplayMode::Aggregate;
+        }
+        self.configured_search_source_id = id.map(str::to_owned);
+        self.at_home = false;
+        true
+    }
+
+    pub fn submit_query(&mut self) {
+        let q = self.query.trim().to_owned();
+        if q.is_empty() {return}
+        self.at_home = false;
+        self.recent_searches.retain(|old| old != &q);
+        self.recent_searches.insert(0, q.clone());
+        self.recent_searches.truncate(10);
+        if !self.single_source() || !self.open_cached_search_result(&q) {
+            self.trigger_search();
+        }
+    }
+
     pub fn trigger_search(&mut self) {
         let q = self.query.trim().to_string();
         if q.is_empty() {
             self.clear_search_results();
             return;
         }
+        self.at_home = false;
         let sources = self.sources_for_search();
         let cfg = self.fetch_cfg.clone();
         let (tx, rx) = mpsc::channel();
@@ -2528,17 +2462,19 @@ impl WikiManager {
         });
     }
 
-    fn has_cached_page_in(&self, root: &Path, source: &WikiSource, title: &str) -> bool {
-        self.mem_pages.contains_key(&mem_key(&source.id, title))
-            || source_page_cache_path(root, source, title).is_file()
-            || (source.id == source.lang.default_source_id()
-                && page_cache_path(root, source.lang, title).is_file())
+    pub fn local_matches(&self, query: &str) -> Vec<WikiSearchHit> {
+        search_local_cache_index(&self.fetch_cfg, query, &self.sources_for_search())
+    }
+
+    fn has_cached_page_in(&self, source: &WikiSource, title: &str) -> bool {
+        let key = mem_key(&source.id, title);
+        self.fetch_cfg.session.lock().is_ok_and(|cache| cache.pages.iter().any(|(k,_)| *k == key))
     }
 
     #[allow(dead_code)]
     pub fn has_cached_page(&self, _lang: WikiLang, title: &str) -> bool {
         self.selected_search_source()
-            .is_some_and(|source| self.has_cached_page_in(&wiki_cache_root(), source, title))
+            .is_some_and(|source| self.has_cached_page_in(source, title))
     }
 
     /// Open an exact cached search hit in the configured wiki, not the last
@@ -2547,26 +2483,12 @@ impl WikiManager {
         let Some(source) = self.selected_search_source().cloned() else {
             return false;
         };
-        if !self.has_cached_page_in(&wiki_cache_root(), &source, title) {
+        if !self.has_cached_page_in(&source, title) {
             return false;
         }
         self.clear_search_results();
         self.open_page_in_source(&source.id, title.to_owned(), false, true, None);
         true
-    }
-
-    fn remember_page(&mut self, requested_title: &str, page: &WikiPage) {
-        for title in [requested_title, page.title.as_str()] {
-            let key = mem_key(&page.source_id, title);
-            if !self.mem_pages.contains_key(&key) {
-                self.mem_order.push(key.clone());
-            }
-            self.mem_pages.insert(key, page.clone());
-        }
-        while self.mem_order.len() > MEM_PAGE_CAP {
-            let oldest = self.mem_order.remove(0);
-            self.mem_pages.remove(&oldest);
-        }
     }
 
     fn show_page(&mut self, page: WikiPage) {
@@ -2596,6 +2518,7 @@ impl WikiManager {
         push_history: bool,
         variants: Option<Vec<WikiPageVariant>>,
     ) {
+        self.at_home = false;
         let source = find_wiki_source(source_id, &self.all_custom_sources);
         if self.active_source_id != source.id {
             if self.display_mode == WikiDisplayMode::Selected {
@@ -2619,7 +2542,7 @@ impl WikiManager {
             self.history_idx = Some(self.history.len() - 1);
         }
         if !force_refresh {
-            if let Some(page) = self.mem_pages.get(&mem_key(&source.id, &title)).cloned() {
+            if let Some(page) = self.fetch_cfg.page(&source.id, &title) {
                 self.page_rx = None;
                 self.loading_page = false;
                 self.show_page(page);
@@ -2698,6 +2621,10 @@ impl WikiManager {
             .unwrap_or_else(|| target_lang.default_home_page().to_string());
         self.search_groups.clear();
         self.current_variants.clear();
+        self.clear_search_results();
+        if self.single_source() && !self.choose_source(Some(target_lang.default_source_id())) {
+            return;
+        }
         self.open_page_in_source(target_lang.default_source_id(), target_title, false, true, None);
     }
 
@@ -2717,6 +2644,7 @@ impl WikiManager {
                 let new_idx = idx - 1;
                 self.history_idx = Some(new_idx);
                 let (source_id, title) = self.history[new_idx].clone();
+                if self.single_source() {self.choose_source(Some(&source_id));}
                 self.open_page_in_source(&source_id, title, false, false, None);
             }
         }
@@ -2728,6 +2656,7 @@ impl WikiManager {
                 let new_idx = idx + 1;
                 self.history_idx = Some(new_idx);
                 let (source_id, title) = self.history[new_idx].clone();
+                if self.single_source() {self.choose_source(Some(&source_id));}
                 self.open_page_in_source(&source_id, title, false, false, None);
             }
         }
@@ -2750,19 +2679,13 @@ impl WikiManager {
             thread::spawn(move || {
                 let decoded = fetch_or_load_cached_image_with_cfg(&url_owned, &cfg)
                     .ok()
-                    .and_then(|(bytes, path)| match image::load_from_memory(&bytes) {
+                    .and_then(|bytes| match image::load_from_memory(&bytes) {
                         Ok(img) => {
                             let rgba = img.to_rgba8();
                             let size = [rgba.width() as usize, rgba.height() as usize];
                             Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
                         }
-                        Err(_) => {
-                            let low = url_owned.to_ascii_lowercase();
-                            if !low.ends_with(".gif") && !low.ends_with(".svg") {
-                                let _ = fs::remove_file(&path);
-                            }
-                            None
-                        }
+                        Err(_) => None,
                     });
                 let _ = tx.send((url_owned, decoded));
             });
@@ -2872,7 +2795,6 @@ impl WikiManager {
                         if !failover_note.is_empty() {
                             self.notice = Some(failover_note);
                         }
-                        self.remember_page(&requested, &page);
                         self.show_page(page);
                     }
                     Err(e) if e.starts_with(MISSING_TITLE_MARKER) => {
@@ -2907,8 +2829,7 @@ impl WikiManager {
                                     .unwrap_or_else(|| wv_task.source.lang.default_home_page().to_string());
                                 match parse_page_response_for_source(&val, &wv_task.source, &req_title, true) {
                                     Ok(page) => {
-                                        save_page_to_disk_cache(&wiki_cache_root(), &wv_task.source, &req_title, &page);
-                                        self.remember_page(&req_title, &page);
+                                        self.fetch_cfg.remember(&req_title, &page);
                                         self.show_page(page);
                                         self.notice = Some(format!(
                                             "原生 WebView 验证通过，已从「{}」回传渲染并缓存会话凭证",
@@ -3013,6 +2934,58 @@ mod tests {
     }
 
     #[test]
+    fn restart_drops_browsing_data_but_keeps_enabled_sites_and_user_preferences() {
+        let cfg: AppConfig = serde_json::from_value(serde_json::json!({
+            "wiki_recent_searches":["Past query"],
+            "wiki_font_size":19.0,
+            "wiki_enabled_sources":["stardew_en","sve_wiki_gg"],
+            "wiki_selected_source_id":"stardew_en"
+        })).unwrap();
+        let mut first = WikiManager::new(WikiLang::En);
+        first.sync_config(&cfg);
+        assert!(first.at_home && first.recent_searches.is_empty());
+        assert!(!first.choose_source(Some("ridgeside_wiki_gg")));
+        assert!(first.choose_source(Some("sve_wiki_gg")));
+        first.sync_config(&cfg);
+        let site = first.current_source();
+        assert_eq!(first.sources_for_search(), [site.clone()]);
+        assert!(first.page_rx.is_none() && first.search_rx.is_none());
+        let hits = search_wiki_cached_with(&first.fetch_cfg, &site, "Sophia", |_| {
+            Ok(vec![WikiSearchHit { source_id: site.id.clone(), source_tag:site.short_tag.clone(),
+                title:"Sophia".into(), snippet:String::new() }])
+        }).unwrap();
+        for title in ["Sophia","Festival"] {
+            fetch_wiki_page_with(&first.fetch_cfg, &site, title, false, |_| Ok(parse_json(title,"<p>test</p>"))).unwrap();
+            first.query = title.into();
+            first.submit_query();
+        }
+        first.go_back();
+        assert_eq!(first.current_page.as_ref().unwrap().title, "Sophia");
+        first.go_forward();
+        assert_eq!(first.current_page.as_ref().unwrap().title, "Festival");
+        assert_eq!(first.recent_searches.len(), 2);
+        assert_eq!(first.local_matches("Sophia").len(),1);
+        first.search_groups = merge_search_hits(hits);
+        assert!(!first.search_groups.is_empty());
+        let config_json = serde_json::to_string(&cfg).unwrap();
+        assert!(!config_json.contains("wiki_recent_searches") && !config_json.contains("Sophia"));
+        let restored: AppConfig = serde_json::from_str(&config_json).unwrap();
+        let mut fresh = WikiManager::new(WikiLang::En);
+        fresh.sync_config(&restored);
+        assert!(fresh.at_home && fresh.history_idx.is_none() && fresh.history.is_empty());
+        assert!(fresh.recent_searches.is_empty() && fresh.query.is_empty() && fresh.search_groups.is_empty());
+        assert!(fresh.current_page.is_none() && fresh.local_matches("Sophia").is_empty());
+        assert!(fresh.page_rx.is_none() && fresh.search_rx.is_none());
+        assert!(fresh.fetch_cfg.session.lock().unwrap().searches.is_empty());
+        assert!(!fresh.has_cached_page_in(&site, "Sophia"));
+        assert_eq!(fresh.active_sources(), first.active_sources());
+        assert_eq!(restored.wiki_font_size, 19.0);
+        assert_eq!(restored.wiki_selected_source_id.as_deref(), Some("stardew_en"));
+        assert!(fresh.choose_source(None));
+        assert_eq!(fresh.sources_for_search().len(),2);
+    }
+
+    #[test]
     fn selected_wiki_persists_and_searches_only_the_enabled_selection() {
         let mut config: AppConfig = serde_json::from_str("{}").unwrap();
         config.wiki_display_mode = WikiDisplayMode::Selected;
@@ -3045,7 +3018,7 @@ mod tests {
 
     #[test]
     fn expansion_page_and_search_caches_are_scoped_to_the_current_wiki() {
-        let root = temp_root("expansion_source_isolation");
+        let wiki = WikiManager::new(WikiLang::En);
         let sve = find_wiki_source("sve_wiki_gg", &[]);
         let ridgeside = find_wiki_source("ridgeside_wiki_gg", &[]);
         let title = "Festival";
@@ -3057,25 +3030,17 @@ mod tests {
         ).unwrap();
         assert_eq!(article.source_url, "https://stardewvalleyexpanded.wiki.gg/wiki/Festival");
         assert_eq!(article.source_id, "sve_wiki_gg");
-        save_page_to_disk_cache(&root, &sve, title, &article);
-        assert!(read_cached_page_for_source(&root, &sve, title).is_some());
-        assert!(read_cached_page_for_source(&root, &ridgeside, title).is_none());
-
-        let core = find_wiki_source("stardew_en", &[]);
-        let legacy = page_cache_path(&root, WikiLang::En, "Legacy");
-        fs::write(legacy, serde_json::to_string(&article).unwrap()).unwrap();
-        let wiki = WikiManager::new(WikiLang::En);
-        assert!(wiki.has_cached_page_in(&root, &core, "Legacy"));
-        assert!(!wiki.has_cached_page_in(&root, &sve, "Legacy"));
-        assert!(!wiki.has_cached_page_in(&root, &ridgeside, "Legacy"));
-        assert_ne!(source_search_cache_path(&root, &sve, title), source_search_cache_path(&root, &ridgeside, title));
+        wiki.fetch_cfg.remember(title, &article);
+        assert!(wiki.has_cached_page_in(&sve, title));
+        assert!(!wiki.has_cached_page_in(&ridgeside, title));
+        assert_ne!(mem_key(&sve.id, title), mem_key(&ridgeside.id, title));
+        assert!(!WikiManager::new(WikiLang::En).has_cached_page_in(&sve, title));
 
         let hits = parse_search_response(&serde_json::json!({
             "query": {"search": [{"title": "Jio", "snippet": "Ridgeside villager"}]}
         }), &ridgeside);
         assert_eq!(hits[0].source_tag, "Ridgeside");
         assert_eq!(hits[0].source_id, "ridgeside_wiki_gg");
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3126,13 +3091,6 @@ mod tests {
         assert!(blocks.iter().any(|b| matches!(b, WikiBlock::Table { headers, rows } if headers.len() == 2 && rows.len() == 1)));
     }
 
-    fn temp_root(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("junimobox_wiki_{name}_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("pages")).expect("temp cache dir");
-        dir
-    }
-
     fn parse_json(title: &str, html: &str) -> Value {
         serde_json::json!({
             "parse": {
@@ -3151,66 +3109,61 @@ mod tests {
 
     #[test]
     fn opened_page_reopens_from_cache_without_network_even_when_old() {
-        let root = temp_root("reopen");
-        let first = fetch_wiki_page_with(&root, WikiLang::Zh, "铱锭", false, |_| {
+        let cfg = WikiFetchConfig::default();
+        let first = fetch_wiki_page_with(&cfg, &find_wiki_source(WikiLang::Zh.default_source_id(), &[]), "铱锭", false, |_| {
             Ok(parse_json("铱锭", "<p>稀有金属</p>"))
         })
         .expect("first load");
         assert!(!first.from_cache);
 
-        let path = page_cache_path(&root, WikiLang::Zh, "铱锭");
-        let mut aged: WikiPage = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let mut aged = first.clone();
         aged.fetched_at = 0;
-        fs::write(&path, serde_json::to_string(&aged).unwrap()).unwrap();
+        cfg.remember(&aged.title, &aged);
 
-        let again = fetch_wiki_page_with(&root, WikiLang::Zh, "铱锭", false, no_network).expect("from cache");
+        let again = fetch_wiki_page_with(&cfg, &find_wiki_source(WikiLang::Zh.default_source_id(), &[]), "铱锭", false, no_network).expect("from cache");
         assert!(again.from_cache);
         assert_eq!(again.title, "铱锭");
-        let via_link = fetch_wiki_page_with(&root, WikiLang::Zh, " 铱锭#用途", false, no_network).expect("anchor link");
+        let via_link = fetch_wiki_page_with(&cfg, &find_wiki_source(WikiLang::Zh.default_source_id(), &[]), " 铱锭#用途", false, no_network).expect("anchor link");
         assert!(via_link.from_cache);
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn redirected_page_is_cached_under_its_real_title_too() {
-        let root = temp_root("redirect");
-        fetch_wiki_page_with(&root, WikiLang::Zh, "鱼", false, |_| Ok(parse_json("鱼类", "<p>鱼</p>")))
+        let cfg = WikiFetchConfig::default();
+        fetch_wiki_page_with(&cfg, &find_wiki_source(WikiLang::Zh.default_source_id(), &[]), "鱼", false, |_| Ok(parse_json("鱼类", "<p>鱼</p>")))
             .expect("load via redirect");
-        let by_real_name = fetch_wiki_page_with(&root, WikiLang::Zh, "鱼类", false, no_network)
+        let by_real_name = fetch_wiki_page_with(&cfg, &find_wiki_source(WikiLang::Zh.default_source_id(), &[]), "鱼类", false, no_network)
             .expect("real title opens from cache");
         assert!(by_real_name.from_cache);
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn refresh_falls_back_to_cache_on_network_or_api_errors() {
-        let root = temp_root("fallback");
-        fetch_wiki_page_with(&root, WikiLang::En, "Iridium Bar", false, |_| {
+        let cfg = WikiFetchConfig::default();
+        fetch_wiki_page_with(&cfg, &find_wiki_source(WikiLang::En.default_source_id(), &[]), "Iridium Bar", false, |_| {
             Ok(parse_json("Iridium Bar", "<p>bar</p>"))
         })
         .expect("first load");
-        let offline = fetch_wiki_page_with(&root, WikiLang::En, "Iridium Bar", true, |_| {
+        let offline = fetch_wiki_page_with(&cfg, &find_wiki_source(WikiLang::En.default_source_id(), &[]), "Iridium Bar", true, |_| {
             Err("无法连接 Stardew Valley Wiki API: status code 429".to_string())
         })
         .expect("offline refresh keeps the cached copy");
         assert!(offline.from_cache);
-        let api_err = fetch_wiki_page_with(&root, WikiLang::En, "Iridium Bar", true, |_| {
+        let api_err = fetch_wiki_page_with(&cfg, &find_wiki_source(WikiLang::En.default_source_id(), &[]), "Iridium Bar", true, |_| {
             Ok(serde_json::json!({"error": {"code": "ratelimited", "info": "slow down"}}))
         })
         .expect("API error keeps the cached copy");
         assert!(api_err.from_cache);
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn missing_title_is_reported_so_the_ui_can_search_instead() {
-        let root = temp_root("missing");
-        let err = fetch_wiki_page_with(&root, WikiLang::Zh, "鱼", false, |_| {
+        let cfg = WikiFetchConfig::default();
+        let err = fetch_wiki_page_with(&cfg, &find_wiki_source(WikiLang::Zh.default_source_id(), &[]), "鱼", false, |_| {
             Ok(serde_json::json!({"error": {"code": "missingtitle", "info": "The page you specified doesn't exist."}}))
         })
         .expect_err("no such page");
         assert!(err.starts_with(MISSING_TITLE_MARKER));
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3224,8 +3177,8 @@ mod tests {
 
     #[test]
     fn repeated_search_answers_from_cache() {
-        let root = temp_root("search");
-        let hits = search_wiki_cached_with(&root, WikiLang::Zh, "鱼", |_| {
+        let cfg = WikiFetchConfig::default();
+        let hits = search_wiki_cached_with(&cfg, &find_wiki_source(WikiLang::Zh.default_source_id(), &[]), "鱼", |_| {
             Ok(vec![WikiSearchHit {
                 source_id: "stardew_zh".into(),
                 source_tag: "官方中文".into(),
@@ -3235,12 +3188,11 @@ mod tests {
         })
         .expect("first search");
         assert_eq!(hits.len(), 1);
-        let again = search_wiki_cached_with(&root, WikiLang::Zh, " 鱼 ", |_| -> Result<Vec<WikiSearchHit>, String> {
+        let again = search_wiki_cached_with(&cfg, &find_wiki_source(WikiLang::Zh.default_source_id(), &[]), " 鱼 ", |_| -> Result<Vec<WikiSearchHit>, String> {
             panic!("a cached search must not go to the network")
         })
         .expect("cached search");
         assert_eq!(again[0].title, "鱼类");
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

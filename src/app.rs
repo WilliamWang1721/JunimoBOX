@@ -125,7 +125,9 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod primary_defaults;
 mod farm_board;
+mod page_saves;
 mod home;
 mod command_palette;
 mod live_photo_view;
@@ -140,6 +142,7 @@ mod coop_qr;
 mod coop_preflight;
 mod coop_retry;
 mod bisect_panel;
+mod bisect_run;
 mod predictor_panel;
 mod sections;
 mod backup_view;
@@ -288,6 +291,7 @@ pub struct JunimoApp {
     profiles: ProfileStore,
     detected_saves: Vec<String>,
     save_previews: Vec<SavePreviewCard>,
+    primary_discovery: primary_defaults::Discovery,
     mods: Vec<ModEntry>,
     conflicts: Vec<ModConflict>,
     view: ActiveView,
@@ -310,11 +314,13 @@ pub struct JunimoApp {
     show_onboarding: bool,
     onboarding_step: usize,
     onboarding_update_channel: Option<UpdateChannel>,
+    onboarding_god_mode: Option<bool>,
     update_channel_confirmation: Option<update_channel_view::UpdateChannelSurface>,
     onboarding_step_at: Instant,
     onboarding_dir: f32,
     onboarding_furthest: usize,
     onboarding_more: bool,
+    onboarding_language: Option<AppLang>,
 
     // Spotlight feature tour (dims the window and points at one sidebar control at a time)
     tour: Option<TourState>,
@@ -546,7 +552,7 @@ pub struct JunimoApp {
     last_vfs_health: Option<VfsHealthReport>,
     bisect_session: Option<crate::bisect::BisectSession>,
     bisect_auto_pin_deps: bool,
-    smapi_launched_for_bisect: bool,
+    bisect_monitor: bisect_run::Monitor,
 
     // Silent Onboarding Environment & External Drive Speed Check
     env_check_rx: Option<Receiver<EnvCheckReport>>,
@@ -556,7 +562,7 @@ pub struct JunimoApp {
     companion: CompanionGatewayClient,
     companion_install_status: CompanionInstallStatus,
     cached_dashboards: Vec<(CachedCompanionRecord, CacheFreshness)>,
-    selected_dashboard_save: Option<String>,
+    page_saves: page_saves::PageSaves,
     dashboard_sub_tab: usize,
     dashboard_npc_search: String,
     dashboard_only_incomplete_bundles: bool,
@@ -935,7 +941,7 @@ impl JunimoApp {
         }
 
         set_sfx_enabled(config.enable_ui_sfx);
-        let check_on_start = config.auto_check_updates && !show_onboarding;
+        let check_on_start = !cfg!(test) && config.auto_check_updates && !show_onboarding;
         let startup_update_rx = if check_on_start {
             Some(spawn_check_github_release(config.update_channel))
         } else {
@@ -956,6 +962,7 @@ impl JunimoApp {
             profiles,
             detected_saves,
             save_previews,
+            primary_discovery: Default::default(),
             mods: Vec::new(),
             conflicts: Vec::new(),
             view: ActiveView::Home,
@@ -976,11 +983,13 @@ impl JunimoApp {
             show_onboarding,
             onboarding_step: 0,
             onboarding_update_channel: None,
+            onboarding_god_mode: None,
             update_channel_confirmation: None,
             onboarding_step_at: Instant::now(),
             onboarding_dir: 1.0,
             onboarding_furthest: 0,
             onboarding_more: false,
+            onboarding_language: None,
             tour: None,
             tour_anchors: HashMap::new(),
             tour_focus: None,
@@ -1162,13 +1171,13 @@ impl JunimoApp {
             last_vfs_health: None,
             bisect_session: crate::bisect::BisectSession::load(),
             bisect_auto_pin_deps: true,
-            smapi_launched_for_bisect: false,
+            bisect_monitor: Default::default(),
             env_check_rx: None,
             env_report: None,
             companion: CompanionGatewayClient::start(),
             companion_install_status: CompanionInstallStatus::NoGameDir,
             cached_dashboards: Vec::new(),
-            selected_dashboard_save: None,
+            page_saves: Default::default(),
             dashboard_sub_tab: 0,
             dashboard_npc_search: String::new(),
             dashboard_only_incomplete_bundles: true,
@@ -1309,7 +1318,8 @@ impl JunimoApp {
             show_live_photo_settings_modal: false,
             show_notify_settings_modal: false,
         };
-        if app.config.enable_companion_mod {
+        // UI fixtures must not launch updater, disk probes or Companion sync.
+        if !cfg!(test) && app.config.enable_companion_mod {
             if let Some(gd) = app.paths.game_dir.clone() {
                 let mode = app.config.config_bridge_mode;
                 std::thread::spawn(move || {
@@ -1323,13 +1333,17 @@ impl JunimoApp {
             app.request_open_changelog_modal();
         }
         app.refresh_companion_status_and_cache();
-        app.env_check_rx = Some(spawn_silent_env_check(
-            app.paths.game_dir.clone(),
-            app.library_dir.clone(),
-        ));
+        if !show_onboarding && !cfg!(test) {
+            app.env_check_rx = Some(spawn_silent_env_check(
+                app.paths.game_dir.clone(),
+                app.library_dir.clone(),
+            ));
+        }
         app.reload_mods();
-        app.check_smapi_update_async();
-        app.start_silent_batch_update_check();
+        if !cfg!(test) {
+            app.check_smapi_update_async();
+            app.start_silent_batch_update_check();
+        }
         app
     }
 
@@ -1437,11 +1451,15 @@ impl JunimoApp {
             self.set_status("未找到星露谷存档目录", true);
             return;
         };
+        self.backup_save_root(&saves_dir, reason, true);
+    }
+
+    fn backup_save_root(&mut self, saves_dir: &Path, reason: &str, resets_timer: bool) {
         let bkp_root = self.config.backup_root_dir();
-        match create_save_backup(&saves_dir, &bkp_root, reason, &self.config.backup) {
+        match create_save_backup(saves_dir, &bkp_root, reason, &self.config.backup) {
             Ok(snap) => {
                 self.refresh_backups();
-                self.last_periodic_backup = Instant::now();
+                if resets_timer { self.last_periodic_backup = Instant::now(); }
                 self.set_status(
                     format!("已备份存档（{} · {}）", reason, format_bytes(snap.size_bytes)),
                     false,
@@ -1669,6 +1687,10 @@ impl JunimoApp {
                 if self.config.auto_switch_english_ime {
                     switch_to_english_ime();
                 }
+                let profile = self.profiles.active();
+                self.bisect_monitor.begin(proc.pid(), bisect_run::Purpose::Normal(bisect_run::Profile {
+                    id: profile.id.clone(), enabled: profile.enabled_mods.clone(),
+                }));
                 self.smapi_proc = Some(proc);
                 self.sync_native_game_exit_guard();
                 self.profiler_data.debug_mode_injected = debug_injected;
@@ -1710,6 +1732,7 @@ impl JunimoApp {
     }
 
     fn stop_embedded_smapi(&mut self) {
+        self.bisect_monitor.stopped();
         self.reset_game_controls();
         self.pending_second_launch_at = None;
         let mut stopped = 0;
@@ -2350,7 +2373,7 @@ impl JunimoApp {
         let mut switched_view: Option<ActiveView> = None;
         ctx.input(|i| {
             if i.modifiers.command {
-                for spec in NAV_SHORTCUTS {
+                for spec in visible_navigation(self.config.god_mode_enabled) {
                     if i.key_pressed(spec.key) {
                         switched_view = Some(spec.view);
                         break;
@@ -2415,6 +2438,24 @@ const NAV_SHORTCUTS: &[NavShortcutSpec] = &[
     NavShortcutSpec { view: ActiveView::Guide,     icon: PixelIcon::Gear,     key: Key::Num9, key_digit: "9", sidebar_label: "系统设置", menu_label: "系统设置" },
 ];
 
+fn visible_navigation(god_mode: bool) -> impl Iterator<Item = &'static NavShortcutSpec> {
+    NAV_SHORTCUTS.iter().filter(move |spec| spec.view != ActiveView::Editor || god_mode)
+}
+
+impl JunimoApp {
+    // Restoring preferences or a stale route must not re-open editor-only UI.
+    // Leave save drafts, backups and Companion settings alone.
+    fn enforce_editor_access(&mut self) {
+        if !self.config.god_mode_enabled {
+            self.show_save_picker_modal = false;
+            if self.view == ActiveView::Editor {
+                self.view = ActiveView::Home;
+                self.view_switched_at = Instant::now();
+            }
+        }
+    }
+}
+
 fn shortcut_hint(key: &str) -> String {
     if cfg!(target_os = "macos") {
         let k = if key == "Enter" { "↩" } else { key };
@@ -2452,8 +2493,10 @@ impl eframe::App for JunimoApp {
         if self.exit_gate.closing {
             return;
         }
+        self.poll_primary_saves(ctx);
         self.tour_anchors.clear();
         self.poll_background_tasks(ctx);
+        self.enforce_editor_access();
         self.poll_coop_game_launch();
         self.sync_native_game_exit_guard();
         if self.exit_gate.closing {
@@ -2682,7 +2725,7 @@ impl eframe::App for JunimoApp {
                                         }
                                     });
                                     ui.menu_button(i18n::localize_str("视图").as_ref(), |ui| {
-                                        for spec in NAV_SHORTCUTS {
+                                        for spec in visible_navigation(self.config.god_mode_enabled) {
                                             if ui.button(menu_label_with_shortcut(spec.menu_label, spec.key_digit)).clicked() {
                                                 if matches!(spec.view, ActiveView::Backup | ActiveView::Editor) {
                                                     self.refresh_backups();
@@ -2756,7 +2799,7 @@ impl eframe::App for JunimoApp {
                             .count();
 
                         let main_mod_cnt = self.mods.iter().filter(|m| !is_smapi_builtin_mod(m) && m.category != ModCategory::Framework).count();
-                        for (idx, spec) in NAV_SHORTCUTS.iter().enumerate() {
+                        for (idx, spec) in visible_navigation(self.config.god_mode_enabled).enumerate() {
                             if idx > 0 {
                                 ui.add_space(3.0);
                             }
@@ -3114,122 +3157,8 @@ impl eframe::App for JunimoApp {
                 });
         }
 
-        // Official-Style Stardew Save Picker Modal (with Pixel Farmer Portrait!)
         if self.show_save_picker_modal {
-            let mut picked: Option<SavePreviewCard> = None;
-            if stardew_modal_backdrop(ctx, "save_picker_dim", 180) {
-                self.show_save_picker_modal = false;
-            }
-
-            egui::Area::new(egui::Id::new("custom_stardew_save_picker"))
-                .sense(modal_pointer_sense())
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.set_width(580.0);
-                    stardew_panel(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            draw_pixel_icon(ui, PixelIcon::SaveBox, 2.6);
-                            pixel_bold_label(ui, "选择星露谷农场存档", 18.5, INK_PRIMARY);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if pixel_chip_button(ui, "关闭", PixelBtnStyle::Parchment).clicked() {
-                                    self.show_save_picker_modal = false;
-                                }
-                            });
-                        });
-                        ui.add_space(10.0);
-                        if self.save_previews.is_empty() {
-                            metro_tile(ui, ui.available_width(), 72.0, CREAM_CARD, Some(BERRY_WARN), |ui| {
-                                ui.label(i18n::localize_str("未找到本地存档，可在「系统设置」中添加额外存档目录。").as_ref());
-                            });
-                        } else {
-                            egui::ScrollArea::vertical()
-                                .id_salt("stardew_save_picker_sc")
-                                .max_height(380.0)
-                                .show(ui, |ui| {
-                                    let row_w = ui.available_width();
-                                    for card in &self.save_previews {
-                                        let tile_rect_before = ui.cursor().min;
-                                        metro_tile(ui, row_w, 86.0, CREAM_CARD, Some(HONEY_GOLD), |ui| {
-                                            ui.horizontal_centered(|ui| {
-                                                Frame::new()
-                                                    .fill(PARCHMENT_BG)
-                                                    .stroke(Stroke::new(2.0_f32, WOOD_BORDER))
-                                                    .inner_margin(Margin::same(4))
-                                                    .show(ui, |ui| {
-                                                        draw_pixel_farmer(ui, 3.0, card.hair_rgb, card.shirt_rgb);
-                                                    });
-                                                ui.add_space(10.0);
-                                                let farm_short = truncate_ellipsis(&card.farm_name, 14);
-                                                let player_short = truncate_ellipsis(&card.player_name, 12);
-                                                let gold_compact = format_gold_compact(card.money);
-                                                ui.vertical(|ui| {
-                                                    ui.set_max_width((row_w - 220.0).max(160.0));
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(format!("{farm_short} 农场"))
-                                                                .size(16.0)
-                                                                .strong()
-                                                                .color(INK_PRIMARY),
-                                                        )
-                                                        .truncate(),
-                                                    )
-                                                    .on_hover_text(format!("{} 农场", card.farm_name));
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(format!("农夫：{player_short}  ·  {}", card.season_label))
-                                                                .size(12.5)
-                                                                .color(INK_MUTED),
-                                                        )
-                                                        .truncate(),
-                                                    )
-                                                    .on_hover_text(format!("农夫：{} · {}", card.player_name, card.season_label));
-                                                });
-                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                    pixel_badge(ui, &gold_compact, HONEY_SOFT, WOOD_DARK)
-                                                        .on_hover_text(format!("精确金额：{} G", card.money));
-                                                });
-                                            });
-                                        });
-                                        let click_rect = egui::Rect::from_min_size(tile_rect_before, Vec2::new(row_w, 86.0));
-                                        let resp = ui.interact(
-                                            click_rect,
-                                            egui::Id::new(("save_card_pick", &card.saves_root, &card.save_folder)),
-                                            egui::Sense::click(),
-                                        ).on_hover_cursor(CursorIcon::PointingHand);
-                                        if resp.clicked() {
-                                            picked = Some(card.clone());
-                                        }
-                                        ui.add_space(8.0);
-                                    }
-                                });
-                        }
-                    });
-                });
-
-            if let Some(card) = picked {
-                self.show_save_picker_modal = false;
-                if self.save_config_editor.is_dirty()
-                    && !self.save_config_editor.selection_matches(&card.saves_root, &card.save_folder)
-                {
-                    self.set_status("请先保存或放弃未保存的配置修改", true);
-                } else {
-                    match load_save_god_fields(&card.saves_root, &card.save_folder) {
-                        Ok(fields) => {
-                            self.save_config_editor.select(card.saves_root, card.save_folder);
-                            if self.show_advanced_editor {
-                                self.save_config_editor.load_if_needed();
-                            }
-                            // Picker selection is an on-disk save. Never put its values
-                            // into the controls that are editing the currently loaded game.
-                            if !self.companion.is_live_save_loaded() {
-                                self.god_fields = Some(fields);
-                            }
-                        }
-                        Err(err) => self.set_status(err, true),
-                    }
-                }
-            }
+            self.page_picker_modal(ctx);
         }
 
         if let Some(target_dir) = self.mod_settings_dir.clone() {
@@ -3274,6 +3203,7 @@ impl eframe::App for JunimoApp {
             self.render_skin_preview_modal(ctx);
         }
 
+        self.render_bisect_offer(ctx);
         if self.show_essentials_modal {
             self.render_essentials_modal(ctx);
         }
@@ -3639,6 +3569,7 @@ impl JunimoApp {
         BridgeStateSnapshot {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             active_theme_id: self.config.active_theme_id.clone(),
+            god_mode_enabled: self.config.god_mode_enabled,
             wiki_lang: self.wiki.lang.code().to_string(),
             active_profile_name,
             game_running: self.smapi_proc.is_some(),
@@ -3777,7 +3708,7 @@ impl JunimoApp {
     // The palette owns its own key handling, including its global toggle.
     // Other overlays must not start background actions or change page focus.
     fn has_blocking_dialog(&self) -> bool {
-        self.show_onboarding
+        self.bisect_monitor.pending() || self.show_onboarding
             || self.tour.is_some()
             || self.show_add_mod_popup
             || self.pending_batch_delete.is_some()
@@ -3821,12 +3752,7 @@ impl JunimoApp {
         self.companion_install_status = inspect_companion_status(self.paths.game_dir.as_deref());
         let roots = self.config.all_save_roots();
         self.cached_dashboards = load_all_cached_states(&companion_cache_dir(), &roots);
-        if self.selected_dashboard_save.is_none() {
-            self.selected_dashboard_save = self
-                .cached_dashboards
-                .first()
-                .map(|(rec, _)| rec.save_folder.clone());
-        }
+
     }
 
     fn apply_companion_install_toggle(&mut self) {

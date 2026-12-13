@@ -248,6 +248,9 @@ impl ClassicModActionDisplay {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct AppConfig {
+    /// Device-local preference. Never export device paths via cloud config.
+    #[serde(skip)]
+    pub primary_save: Option<crate::primary_save::PrimarySave>,
     pub game_dir: Option<PathBuf>,
     pub mods_dir: Option<PathBuf>,
     #[serde(default)]
@@ -320,8 +323,6 @@ pub struct AppConfig {
     pub wiki_letter_spacing: f32,
     #[serde(default)]
     pub seen_view_guides: Vec<String>,
-    #[serde(default)]
-    pub wiki_recent_searches: Vec<String>,
     #[serde(default)]
     pub cloud_sync: crate::cloud_sync::CloudSyncConfig,
     #[serde(default = "default_true")]
@@ -685,6 +686,7 @@ impl AppConfig {
                     .and_then(|s| serde_json::from_str(&s).ok())
             })
             .unwrap_or_else(|| serde_json::from_str("{}").unwrap_or_default());
+        cfg.primary_save = crate::primary_save::PrimarySave::load(&Self::data_root_dir());
         if cfg.wiki_font_size < 1.0 {
             cfg.wiki_font_size = default_wiki_font_size();
         }

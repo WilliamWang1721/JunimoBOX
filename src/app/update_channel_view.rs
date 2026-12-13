@@ -270,7 +270,7 @@ mod tests {
         app.config.update_channel = UpdateChannel::Stable;
         app.config.auto_check_updates = false;
         app.show_onboarding = true;
-        app.onboarding_step = 3;
+        app.onboarding_step = onboarding::OB_LAST;
         app.onboarding_step_at = Instant::now() - Duration::from_secs(20);
         app.self_update_rx = None;
         let wizard = UpdateChannelSurface::Onboarding;
@@ -285,7 +285,7 @@ mod tests {
         assert_eq!(app.update_channel_confirmation, Some(wizard));
         frame(&ctx, &mut app, wizard, key(Key::ArrowLeft));
         assert!(app.update_channel_confirmation.is_none());
-        assert_eq!(app.onboarding_step, 3);
+        assert_eq!(app.onboarding_step, onboarding::OB_LAST);
         assert_eq!(app.onboarding_update_channel, Some(UpdateChannel::Preview));
         assert_eq!(app.config.update_channel, UpdateChannel::Stable);
 
@@ -297,7 +297,7 @@ mod tests {
 
         let back = onboarding::t("← 上一步", "← Back");
         click_label(&ctx, &mut app, wizard, back.as_ref());
-        assert_eq!(app.onboarding_step, 2);
+        assert_eq!(app.onboarding_step, onboarding::OB_LAST - 1);
         assert!(app.onboarding_update_channel.is_none());
         assert_eq!(app.config.update_channel, UpdateChannel::Stable);
         assert!(app.self_update_rx.is_none());

@@ -2,6 +2,8 @@
 //! 4-column grid whose row height stretches to fill the window; the launch control is an
 //! L-shaped hero button with a docked side button in its notch.
 
+mod primary_picker;
+
 use super::onboarding::{check_chip, junimo};
 use super::*;
 use crate::pixel_icons::{paint_pixel_icon_at, PixelIcon};
@@ -897,7 +899,16 @@ impl JunimoApp {
     // Page header (plain text, outside any card) and the slim alert bar
     // ------------------------------------------------------------------------
     fn home_header(&mut self, ui: &mut egui::Ui, w: f32, time: f32) {
-        let (r, _) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::hover());
+        let w = w.min(ui.clip_rect().right() - ui.cursor().left()).max(1.0);
+        let running = self.smapi_proc.is_some();
+        let test_width = if running {
+            ui.painter().layout_no_wrap(
+                i18n::localize_str("检测连接").into_owned(), FontId::proportional(13.5), INK_PRIMARY,
+            ).size().x + 18.0 + ui.spacing().item_spacing.x
+        } else { 0.0 };
+        let stacked = w < 530.0 + test_width;
+        let action_width = if stacked { w } else { (w * 0.38).clamp(180.0, 320.0) + test_width };
+        let (r, _) = ui.allocate_exact_size(Vec2::new(w, if stacked { 70.0 } else { 36.0 }), Sense::hover());
         let p = ui.painter();
         let now = crate::seasons::local_now();
         let greeting = match now.hour {
@@ -906,7 +917,6 @@ impl JunimoApp {
             13..=17 => "下午好",
             _ => "晚上好",
         };
-        let running = self.smapi_proc.is_some();
         let err_cnt = self.smart_alerts.iter().filter(|a| !a.resolved && a.severity == AlertSeverity::Error).count();
         let status = if err_cnt > 0 || !self.runtime_status.skipped_mods.is_empty() {
             "运行中发现了问题"
@@ -926,30 +936,16 @@ impl JunimoApp {
         let tx = r.left() + 46.0;
         let sep = if i18n::active_lang().is_chinese() { "，" } else { ", " };
         let title = format!("{}{sep}{}", i18n::localize_str(greeting), i18n::localize_str(status));
-        text(p, Pos2::new(tx, r.top() + 17.0), Align2::LEFT_CENTER, &title, 22.0, INK_PRIMARY, true, None);
-        let slot = Rect::from_min_max(Pos2::new(r.right() - 380.0, r.top() + 6.0), Pos2::new(r.right(), r.top() + 32.0));
+        let title_right = if stacked { r.right() } else { r.right() - action_width - GAP };
+        let title_rect = Rect::from_min_max(Pos2::new(tx, r.top()), Pos2::new(title_right, r.top() + 36.0));
+        let mut heading = ui.new_child(UiBuilder::new().max_rect(title_rect).layout(Layout::left_to_right(Align::Center)));
+        heading.add(egui::Label::new(RichText::new(title).size(22.0).strong().color(INK_PRIMARY)).truncate());
+        let slot = Rect::from_min_size(
+            Pos2::new(r.right() - action_width, r.bottom() - 32.0),
+            Vec2::new(action_width, 28.0),
+        );
         let mut c = ui.new_child(UiBuilder::new().max_rect(slot).layout(Layout::right_to_left(Align::Center)));
-        let layout_btn_lbl = if self.home_edit_mode {
-            super::onboarding::t("完成布局", "Done Layout")
-        } else {
-            super::onboarding::t("自定义布局", "Edit Layout")
-        };
-        if pixel_chip_button(
-            &mut c,
-            &layout_btn_lbl,
-            if self.home_edit_mode { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-        )
-        .clicked()
-        {
-            self.home_edit_mode = !self.home_edit_mode;
-            if !self.home_edit_mode {
-                self.home_drag = None;
-                self.home_resize_tile = None;
-            }
-        }
-        if pixel_chip_button(&mut c, "Nexus 主页 ↗", PixelBtnStyle::Parchment).clicked() {
-            open_url_in_browser(JUNIMOBOX_NEXUS_MOD_URL);
-        }
+        self.home_primary_action(&mut c, (action_width - test_width).max(1.0));
         if running && pixel_chip_button(&mut c, "检测连接", PixelBtnStyle::Parchment).clicked() {
             self.companion.test_connection();
         }
@@ -1204,11 +1200,13 @@ impl JunimoApp {
         let top_row = Rect::from_min_size(inner.min, Vec2::new(inner.width(), row_h));
         let bot_row = Rect::from_min_size(Pos2::new(inner.left(), top_row.bottom() + 6.0), Vec2::new(inner.width(), inner.height() - row_h - 6.0));
         let mut rects = split_cols(top_row, 4, 6.0);
-        rects.extend(split_cols(bot_row, 4, 6.0));
-        for (k, (icon, title, stat, accent, target)) in cells.iter().enumerate() {
+        let editor_visible = self.config.god_mode_enabled;
+        rects.extend(split_cols(bot_row, if editor_visible { 4 } else { 3 }, 6.0));
+        let visible = cells.iter().filter(|cell| cell.4 != ActiveView::Editor || editor_visible);
+        for (k, (icon, title, stat, accent, target)) in visible.enumerate() {
             let cr = rects[k];
             let mut resp = ui
-                .interact(cr, Id::new(("home_feature", k)), Sense::click())
+                .interact(cr, Id::new(("home_feature", target)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             if *target == ActiveView::Backup {
                 resp = resp.on_hover_text(format!(
@@ -2085,12 +2083,7 @@ impl JunimoApp {
             }
         }
         if searched {
-            let q = self.wiki.query.trim().to_string();
-            self.wiki.trigger_search();
-            self.config.wiki_recent_searches.retain(|x| x != &q);
-            self.config.wiki_recent_searches.insert(0, q);
-            self.config.wiki_recent_searches.truncate(10);
-            self.config.save();
+            self.wiki.submit_query();
             act.go = Some(ActiveView::Wiki);
         } else if clicked {
             act.go = Some(ActiveView::Wiki);

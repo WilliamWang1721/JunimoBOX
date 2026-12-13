@@ -1516,6 +1516,7 @@ dependencies = [
  "json5",
  "libc",
  "qrcode",
+ "quick-xml",
  "rfd",
  "ring",
  "same-file",
