@@ -1,4 +1,6 @@
-use crate::config::{AppConfig, CustomWikiSource, WikiDisplayMode, WikiNetworkMode};
+use crate::config::{
+    canonical_wiki_builtin_source_id, AppConfig, CustomWikiSource, WikiDisplayMode, WikiNetworkMode,
+};
 use crate::wiki_webview::{
     self, fetch_via_native_webview, invalidate_cf_session, load_cf_session, url_host,
     WebViewFetchResult,
@@ -144,6 +146,18 @@ impl WikiSource {
         }
     }
 
+    pub fn home_title(&self) -> &'static str {
+        match self.id.as_str() {
+            "sve_wiki_gg" => "Stardew Valley Expanded Wiki",
+            "ridgeside_wiki_gg" => "Ridgeside Village Wiki",
+            _ => self.lang.default_home_page(),
+        }
+    }
+
+    pub fn is_expansion_source(&self) -> bool {
+        matches!(self.id.as_str(), "sve_wiki_gg" | "ridgeside_wiki_gg")
+    }
+
     pub fn article_url(&self, title: &str) -> String {
         let base = self.article_base_url.trim_end_matches('/');
         format!("{base}/{}", url_encode(&title.replace(' ', "_")))
@@ -219,21 +233,21 @@ pub fn builtin_wiki_sources() -> Vec<WikiSource> {
             default_enabled: false,
         },
         WikiSource {
-            id: "sve_fandom".into(),
-            name: "Stardew Valley Expanded (SVE 扩展维基)".into(),
+            id: "sve_wiki_gg".into(),
+            name: "Stardew Valley Expanded Wiki".into(),
             short_tag: "SVE".into(),
-            api_url: "https://stardew-valley-expanded.fandom.com/api.php".into(),
-            article_base_url: "https://stardew-valley-expanded.fandom.com/wiki".into(),
+            api_url: "https://stardewvalleyexpanded.wiki.gg/api.php".into(),
+            article_base_url: "https://stardewvalleyexpanded.wiki.gg/wiki".into(),
             lang: WikiLang::En,
             builtin: true,
             default_enabled: false,
         },
         WikiSource {
-            id: "ridgeside_fandom".into(),
-            name: "Ridgeside Village (里奇赛德村维基)".into(),
-            short_tag: "里奇赛德".into(),
-            api_url: "https://ridgeside.fandom.com/api.php".into(),
-            article_base_url: "https://ridgeside.fandom.com/wiki".into(),
+            id: "ridgeside_wiki_gg".into(),
+            name: "Ridgeside Village Wiki".into(),
+            short_tag: "Ridgeside".into(),
+            api_url: "https://ridgesidevillage.wiki.gg/api.php".into(),
+            article_base_url: "https://ridgesidevillage.wiki.gg/wiki".into(),
             lang: WikiLang::En,
             builtin: true,
             default_enabled: false,
@@ -287,6 +301,7 @@ pub fn all_wiki_sources(custom: &[CustomWikiSource]) -> Vec<WikiSource> {
 }
 
 pub fn find_wiki_source(source_id: &str, custom: &[CustomWikiSource]) -> WikiSource {
+    let source_id = canonical_wiki_builtin_source_id(source_id);
     let all = all_wiki_sources(custom);
     all.iter()
         .find(|s| s.id == source_id)
@@ -296,7 +311,9 @@ pub fn find_wiki_source(source_id: &str, custom: &[CustomWikiSource]) -> WikiSou
 
 pub fn active_wiki_sources(cfg: &AppConfig) -> Vec<WikiSource> {
     let all = all_wiki_sources(&cfg.wiki_custom_sources);
-    let enabled_set: HashSet<&str> = cfg.wiki_enabled_sources.iter().map(String::as_str).collect();
+    let enabled_set: HashSet<&str> = cfg.wiki_enabled_sources.iter()
+        .map(|id| canonical_wiki_builtin_source_id(id))
+        .collect();
     let mut active: Vec<WikiSource> = all
         .iter()
         .filter(|s| {
@@ -1415,7 +1432,7 @@ pub fn fetch_wiki_page_for_source(
     let root = wiki_cache_root();
     let clean_title = title.split('#').next().unwrap_or_default().trim().replace('_', " ");
     let clean_title = if clean_title.is_empty() {
-        source.lang.default_home_page().replace('_', " ")
+        source.home_title().replace('_', " ")
     } else {
         clean_title
     };
@@ -2364,6 +2381,7 @@ pub struct WikiManager {
     mem_order: Vec<String>,
     fetch_cfg: WikiFetchConfig,
     display_mode: WikiDisplayMode,
+    configured_search_source_id: Option<String>,
     active_sources: Vec<WikiSource>,
     all_custom_sources: Vec<CustomWikiSource>,
     search_rx: Option<Receiver<AggregatedSearchOutcome>>,
@@ -2410,6 +2428,7 @@ impl WikiManager {
             mem_order: Vec::new(),
             fetch_cfg: WikiFetchConfig::default(),
             display_mode: WikiDisplayMode::Aggregate,
+            configured_search_source_id: None,
             active_sources,
             all_custom_sources: Vec::new(),
             search_rx: None,
@@ -2423,15 +2442,36 @@ impl WikiManager {
     /// Synchronizes runtime Wiki network/source settings from `AppConfig`.
     pub fn sync_config(&mut self, cfg: &AppConfig) {
         self.fetch_cfg = WikiFetchConfig::from_app_config(cfg);
-        self.display_mode = cfg.wiki_display_mode;
-        self.all_custom_sources = cfg.wiki_custom_sources.clone();
-        self.active_sources = active_wiki_sources(cfg);
-        if !self.active_sources.iter().any(|s| s.id == self.active_source_id) {
-            if let Some(first) = self.active_sources.first() {
-                self.active_source_id = first.id.clone();
-                self.lang = first.lang;
-            }
+        let active_sources = active_wiki_sources(cfg);
+        let selected = if cfg.wiki_display_mode == WikiDisplayMode::Selected {
+            cfg.wiki_selected_source_id.as_deref()
+                .map(canonical_wiki_builtin_source_id)
+                .and_then(|id| active_sources.iter().find(|s| s.id == id))
+        } else {
+            None
+        };
+        let source = selected
+            .or_else(|| active_sources.iter().find(|s| s.id == self.active_source_id))
+            .or_else(|| active_sources.first());
+        let source_changed = source.is_some_and(|source| source.id != self.active_source_id);
+        if source_changed || self.display_mode != cfg.wiki_display_mode || self.active_sources != active_sources {
+            self.clear_search_results();
         }
+        if let Some(source) = source.filter(|_| source_changed) {
+            self.active_source_id = source.id.clone();
+            self.lang = source.lang;
+            self.page_rx = None;
+            self.loading_page = false;
+            self.current_page = None;
+            self.current_variants.clear();
+            self.pending_cf = None;
+            self.last_error = None;
+            self.notice = None;
+        }
+        self.display_mode = cfg.wiki_display_mode;
+        self.configured_search_source_id = selected.map(|s| s.id.clone());
+        self.all_custom_sources = cfg.wiki_custom_sources.clone();
+        self.active_sources = active_sources;
     }
 
     pub fn active_sources(&self) -> &[WikiSource] {
@@ -2449,23 +2489,34 @@ impl WikiManager {
         self.pending_images.clear();
     }
 
+    fn clear_search_results(&mut self) {
+        self.search_rx = None;
+        self.searching = false;
+        self.search_groups.clear();
+        self.search_cf_warnings.clear();
+    }
+
+    fn selected_search_source(&self) -> Option<&WikiSource> {
+        self.configured_search_source_id.as_deref()
+            .and_then(|id| self.active_sources.iter().find(|source| source.id == id))
+            .or_else(|| self.active_sources.iter().find(|source| source.id == self.active_source_id))
+            .or_else(|| self.active_sources.first())
+    }
+
+    fn sources_for_search(&self) -> Vec<WikiSource> {
+        match self.display_mode {
+            WikiDisplayMode::Aggregate => self.active_sources.clone(),
+            WikiDisplayMode::Selected => self.selected_search_source().cloned().into_iter().collect(),
+        }
+    }
+
     pub fn trigger_search(&mut self) {
         let q = self.query.trim().to_string();
         if q.is_empty() {
-            self.search_groups.clear();
-            self.search_cf_warnings.clear();
+            self.clear_search_results();
             return;
         }
-        let sources = match self.display_mode {
-            WikiDisplayMode::Aggregate => self.active_sources.clone(),
-            WikiDisplayMode::Selected => {
-                if self.active_sources.is_empty() {
-                    vec![self.current_source()]
-                } else {
-                    self.active_sources.clone()
-                }
-            }
-        };
+        let sources = self.sources_for_search();
         let cfg = self.fetch_cfg.clone();
         let (tx, rx) = mpsc::channel();
         self.searching = true;
@@ -2477,12 +2528,31 @@ impl WikiManager {
         });
     }
 
-    pub fn has_cached_page(&self, lang: WikiLang, title: &str) -> bool {
-        let src = find_wiki_source(&self.active_source_id, &self.all_custom_sources);
-        let root = wiki_cache_root();
-        self.mem_pages.contains_key(&mem_key(&src.id, title))
-            || source_page_cache_path(&root, &src, title).is_file()
-            || page_cache_path(&root, lang, title).is_file()
+    fn has_cached_page_in(&self, root: &Path, source: &WikiSource, title: &str) -> bool {
+        self.mem_pages.contains_key(&mem_key(&source.id, title))
+            || source_page_cache_path(root, source, title).is_file()
+            || (source.id == source.lang.default_source_id()
+                && page_cache_path(root, source.lang, title).is_file())
+    }
+
+    #[allow(dead_code)]
+    pub fn has_cached_page(&self, _lang: WikiLang, title: &str) -> bool {
+        self.selected_search_source()
+            .is_some_and(|source| self.has_cached_page_in(&wiki_cache_root(), source, title))
+    }
+
+    /// Open an exact cached search hit in the configured wiki, not the last
+    /// site visited via history/navigation. Returns false if a search is needed.
+    pub fn open_cached_search_result(&mut self, title: &str) -> bool {
+        let Some(source) = self.selected_search_source().cloned() else {
+            return false;
+        };
+        if !self.has_cached_page_in(&wiki_cache_root(), &source, title) {
+            return false;
+        }
+        self.clear_search_results();
+        self.open_page_in_source(&source.id, title.to_owned(), false, true, None);
+        true
     }
 
     fn remember_page(&mut self, requested_title: &str, page: &WikiPage) {
@@ -2527,6 +2597,12 @@ impl WikiManager {
         variants: Option<Vec<WikiPageVariant>>,
     ) {
         let source = find_wiki_source(source_id, &self.all_custom_sources);
+        if self.active_source_id != source.id {
+            if self.display_mode == WikiDisplayMode::Selected {
+                self.clear_search_results();
+            }
+            self.current_variants.clear();
+        }
         self.active_source_id = source.id.clone();
         self.lang = source.lang;
         self.last_error = None;
@@ -2552,10 +2628,11 @@ impl WikiManager {
         }
         self.loading_page = true;
         let cfg = self.fetch_cfg.clone();
-        let fallback_sources: Vec<WikiSource> = if self.display_mode == WikiDisplayMode::Aggregate && !force_refresh {
+        let fallback_sources: Vec<WikiSource> = if self.display_mode == WikiDisplayMode::Aggregate
+            && !force_refresh && !source.is_expansion_source() {
             self.active_sources
                 .iter()
-                .filter(|s| s.id != source.id && s.lang == source.lang)
+                .filter(|s| s.id != source.id && s.lang == source.lang && !s.is_expansion_source())
                 .cloned()
                 .collect()
         } else {
@@ -2914,6 +2991,110 @@ pub fn clear_cf_sessions() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expansion_wikis_are_opt_in_and_legacy_subscriptions_move_once() {
+        let default: AppConfig = serde_json::from_str("{}").unwrap();
+        let defaults = active_wiki_sources(&default);
+        assert_eq!(defaults.len(), 4);
+        assert!(defaults.iter().all(|source| !source.is_expansion_source()));
+
+        let migrated: AppConfig = serde_json::from_value(serde_json::json!({
+            "wiki_enabled_sources": ["stardew_zh", "sve_fandom", "ridgeside_fandom", "sve_wiki_gg"],
+            "wiki_selected_source_id": "ridgeside_fandom"
+        })).unwrap();
+        assert_eq!(migrated.wiki_enabled_sources, ["stardew_zh", "sve_wiki_gg", "ridgeside_wiki_gg"]);
+        assert_eq!(migrated.wiki_selected_source_id.as_deref(), Some("ridgeside_wiki_gg"));
+        let sources = active_wiki_sources(&migrated);
+        assert_eq!(sources.len(), 3);
+        assert!(sources.iter().filter(|s| s.is_expansion_source()).all(|s| !s.default_enabled));
+        assert_eq!(find_wiki_source("sve_fandom", &[]).host(), "stardewvalleyexpanded.wiki.gg");
+        assert_eq!(find_wiki_source("ridgeside_fandom", &[]).host(), "ridgesidevillage.wiki.gg");
+    }
+
+    #[test]
+    fn selected_wiki_persists_and_searches_only_the_enabled_selection() {
+        let mut config: AppConfig = serde_json::from_str("{}").unwrap();
+        config.wiki_display_mode = WikiDisplayMode::Selected;
+        config.wiki_selected_source_id = Some("sve_wiki_gg".into());
+
+        let mut wiki = WikiManager::new(WikiLang::Zh);
+        wiki.sync_config(&config);
+        assert_eq!(wiki.current_source().id, "stardew_zh", "disabled source was selected");
+        assert_eq!(wiki.sources_for_search().len(), 1);
+
+        config.wiki_enabled_sources.extend(["sve_wiki_gg".into(), "ridgeside_wiki_gg".into()]);
+        wiki.sync_config(&config);
+        assert_eq!(wiki.current_source().id, "sve_wiki_gg");
+        assert_eq!(wiki.current_source().home_title(), "Stardew Valley Expanded Wiki");
+        assert_eq!(wiki.lang, WikiLang::En);
+        assert_eq!(wiki.sources_for_search(), vec![wiki.current_source()]);
+
+        config.wiki_selected_source_id = Some("ridgeside_wiki_gg".into());
+        wiki.sync_config(&config);
+        assert_eq!(wiki.current_source().id, "ridgeside_wiki_gg");
+        assert_eq!(wiki.sources_for_search(), vec![wiki.current_source()]);
+        wiki.active_source_id = "stardew_en".into(); // a Back/Forward history entry
+        assert_eq!(wiki.sources_for_search()[0].id, "ridgeside_wiki_gg");
+
+        config.wiki_display_mode = WikiDisplayMode::Aggregate;
+        wiki.sync_config(&config);
+        assert_eq!(wiki.sources_for_search().len(), 6);
+        assert!(wiki.sources_for_search().iter().any(|s| s.id == "sve_wiki_gg"));
+    }
+
+    #[test]
+    fn expansion_page_and_search_caches_are_scoped_to_the_current_wiki() {
+        let root = temp_root("expansion_source_isolation");
+        let sve = find_wiki_source("sve_wiki_gg", &[]);
+        let ridgeside = find_wiki_source("ridgeside_wiki_gg", &[]);
+        let title = "Festival";
+        let article = parse_page_response_for_source(
+            &parse_json(title, r#"<p>SVE has its own <a href="/wiki/Sophia">villagers</a>.</p>"#),
+            &sve,
+            title,
+            false,
+        ).unwrap();
+        assert_eq!(article.source_url, "https://stardewvalleyexpanded.wiki.gg/wiki/Festival");
+        assert_eq!(article.source_id, "sve_wiki_gg");
+        save_page_to_disk_cache(&root, &sve, title, &article);
+        assert!(read_cached_page_for_source(&root, &sve, title).is_some());
+        assert!(read_cached_page_for_source(&root, &ridgeside, title).is_none());
+
+        let core = find_wiki_source("stardew_en", &[]);
+        let legacy = page_cache_path(&root, WikiLang::En, "Legacy");
+        fs::write(legacy, serde_json::to_string(&article).unwrap()).unwrap();
+        let wiki = WikiManager::new(WikiLang::En);
+        assert!(wiki.has_cached_page_in(&root, &core, "Legacy"));
+        assert!(!wiki.has_cached_page_in(&root, &sve, "Legacy"));
+        assert!(!wiki.has_cached_page_in(&root, &ridgeside, "Legacy"));
+        assert_ne!(source_search_cache_path(&root, &sve, title), source_search_cache_path(&root, &ridgeside, title));
+
+        let hits = parse_search_response(&serde_json::json!({
+            "query": {"search": [{"title": "Jio", "snippet": "Ridgeside villager"}]}
+        }), &ridgeside);
+        assert_eq!(hits[0].source_tag, "Ridgeside");
+        assert_eq!(hits[0].source_id, "ridgeside_wiki_gg");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "requires network access to the expansion wikis"]
+    fn loads_real_expansion_search_results_and_articles() {
+        let fetch = WikiFetchConfig { network_mode: WikiNetworkMode::Direct, ..Default::default() };
+        for (id, title) in [("sve_wiki_gg", "Sophia"), ("ridgeside_wiki_gg", "Jio")] {
+            let source = find_wiki_source(id, &[]);
+            let hits = search_wiki_source(&source, title, &fetch).unwrap();
+            assert!(hits.iter().any(|h| h.title == title && h.source_id == id));
+            let page = fetch_wiki_page_for_source(&source, title, true, &fetch).unwrap();
+            assert!(!page.from_cache, "expected a direct fetch for {id}");
+            assert_eq!(page.title, title);
+            assert_eq!(page.source_id, id);
+            assert_eq!(page.source_url, source.article_url(title));
+            assert!(!page.sections.is_empty());
+            assert!(!page.blocks.is_empty());
+        }
+    }
 
     #[test]
     fn parses_mediawiki_infobox_headings_links_and_tables() {

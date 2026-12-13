@@ -424,10 +424,7 @@ impl SmapiProcess {
         }
         cmd.arg("--use-current-shell")
             .env("SMAPI_USE_CURRENT_SHELL", "true")
-            .current_dir(game_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .current_dir(game_dir);
 
         if let Some(mods_path) = custom_mods_path {
             cmd.arg("--mods-path")
@@ -435,7 +432,20 @@ impl SmapiProcess {
                 .env("SMAPI_MODS_PATH", mods_path);
         }
 
-        let mut child = cmd
+        Self::spawn_piped(cmd)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn spawn_test_child() -> Result<Self, String> {
+        // A fake Stardew executable would interfere with concurrent tests
+        // that use the real system-wide game process detector.
+        Self::spawn_piped(Command::new("/bin/cat"))
+    }
+
+    fn spawn_piped(mut cmd: Command) -> Result<Self, String> {
+        let mut child = cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("启动 SMAPI 失败: {e}"))?;
 

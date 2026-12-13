@@ -250,7 +250,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn window_close_language_and_ready_update_leave_managed_process_running_on_cancel() {
-        use std::os::unix::fs::PermissionsExt;
         struct Fixture(PathBuf);
         impl Drop for Fixture {
             fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
@@ -258,12 +257,9 @@ mod tests {
         let suffix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = Fixture(std::env::temp_dir().join(format!("junimo-exit-test-{}-{suffix}", std::process::id())));
         fs::create_dir(&root.0).unwrap();
-        let script = root.0.join("StardewModdingAPI");
-        fs::write(&script, "#!/bin/sh\nwhile IFS= read -r line; do echo \"$line\"; done\n").unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let ctx = egui::Context::default();
         let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
-        app.smapi_proc = Some(SmapiProcess::spawn(&root.0, None).unwrap());
+        app.smapi_proc = Some(SmapiProcess::spawn_test_child().unwrap());
         struct StopOnDrop<'a>(&'a mut JunimoApp);
         impl Drop for StopOnDrop<'_> {
             fn drop(&mut self) { self.0.stop_embedded_smapi(); }

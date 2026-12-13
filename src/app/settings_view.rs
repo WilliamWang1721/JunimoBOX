@@ -657,19 +657,37 @@ impl JunimoApp {
                         ui.add_space(gap);
 
                         uniform_card(ui, &mut |ui| {
-                            pixel_bold_label(ui, "星露谷百科 · 维基源与聚合模式", 15.5, INK_PRIMARY);
+                            pixel_bold_label(ui, "阅读排版：", 15.5, INK_PRIMARY);
+                            let mut changed = false;
+                            ui.horizontal_wrapped(|ui| {
+                                for (preset, label) in [("default", "像素默认"), ("sans", "清晰阅读"), ("mono", "等宽字体")] {
+                                    let style = if self.config.wiki_font_preset == preset { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment };
+                                    if pixel_chip_button(ui, label, style).clicked() {
+                                        self.config.wiki_font_preset = preset.to_owned();
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(i18n::localize_str("字号").as_ref());
+                                changed |= ui.add(egui::Slider::new(&mut self.config.wiki_font_size, 11.0..=22.0).step_by(1.0)).changed();
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(i18n::localize_str("字距").as_ref());
+                                changed |= ui.add(egui::Slider::new(&mut self.config.wiki_letter_spacing, 0.0..=3.0).step_by(0.5)).changed();
+                            });
+                            if changed { self.config.save(); }
+                        });
+                        ui.add_space(gap);
+
+                        uniform_card(ui, &mut |ui| {
+                            pixel_bold_label(ui, "百科来源", 15.5, INK_PRIMARY);
                             ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(i18n::localize_str("默认开启聚合模式：搜索后同时检索所有启用的维基源，同名词条自动合并并支持在词条内自由切换不同维基版本。").as_ref())
-                                    .size(12.0)
-                                    .color(INK_MUTED),
-                            );
-                            ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new(i18n::localize_str("展示模式：").as_ref()).size(12.5).color(INK_PRIMARY));
                                 for (mode, lbl) in [
-                                    (WikiDisplayMode::Aggregate, "聚合模式（合并多维基同名词条）"),
-                                    (WikiDisplayMode::Selected, "指定源模式（仅展示勾选源）"),
+                                    (WikiDisplayMode::Aggregate, "全部来源"),
+                                    (WikiDisplayMode::Selected, "指定来源"),
                                 ] {
                                     let active = self.config.wiki_display_mode == mode;
                                     if pixel_chip_button(
@@ -685,6 +703,35 @@ impl JunimoApp {
                                     }
                                 }
                             });
+                            let active_sources = self.wiki.active_sources().to_vec();
+                            if active_sources.len() > 1 && self.config.wiki_display_mode == WikiDisplayMode::Selected {
+                                let current = self.config.wiki_selected_source_id.as_deref()
+                                    .and_then(|id| active_sources.iter().find(|source| source.id == id))
+                                    .or_else(|| active_sources.iter().find(|source| source.id == self.wiki.active_source_id))
+                                    .unwrap_or(&active_sources[0]);
+                                let mut selected = None;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(i18n::localize_str("阅读来源").as_ref());
+                                    egui::ComboBox::from_id_salt("wiki_reading_source")
+                                        .selected_text(&current.name)
+                                        .show_ui(ui, |ui| {
+                                            for source in &active_sources {
+                                                if ui.selectable_label(current.id == source.id, &source.name).clicked() {
+                                                    selected = Some(source);
+                                                }
+                                            }
+                                        });
+                                });
+                                if let Some(source) = selected.filter(|source| current.id != source.id) {
+                                    self.config.wiki_selected_source_id = Some(source.id.clone());
+                                    self.config.wiki_lang = source.lang.code().to_owned();
+                                    self.config.save();
+                                    self.wiki.sync_config(&self.config);
+                                    self.wiki.open_page_in_source(
+                                        &source.id, source.home_title().to_owned(), false, true, None,
+                                    );
+                                }
+                            }
                             ui.add_space(8.0);
                             ui.label(RichText::new(i18n::localize_str("内置维基源（点击勾选/取消）：").as_ref()).size(12.5).color(INK_PRIMARY));
                             ui.add_space(4.0);

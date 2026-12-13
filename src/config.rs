@@ -349,8 +349,13 @@ pub struct AppConfig {
     pub wiki_proxy_url: String,
     #[serde(default)]
     pub wiki_display_mode: WikiDisplayMode,
-    #[serde(default = "default_wiki_enabled_sources")]
+    #[serde(
+        default = "default_wiki_enabled_sources",
+        deserialize_with = "deserialize_wiki_enabled_sources"
+    )]
     pub wiki_enabled_sources: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_wiki_selected_source")]
+    pub wiki_selected_source_id: Option<String>,
     #[serde(default)]
     pub wiki_custom_sources: Vec<CustomWikiSource>,
     #[serde(default = "default_true")]
@@ -777,6 +782,34 @@ fn default_live_photo_hotkey() -> String { "F8".to_string() }
 fn default_live_photo_countdown() -> f32 { 3.0 }
 fn default_live_photo_duration() -> f32 { 3.0 }
 fn default_live_photo_fps() -> u8 { 15 }
+
+/// Keep existing opt-ins when these community wikis move hosts, without
+/// adding a third-party expansion source to an existing default setup.
+pub(crate) fn canonical_wiki_builtin_source_id(id: &str) -> &str {
+    match id {
+        "sve_fandom" => "sve_wiki_gg",
+        "ridgeside_fandom" => "ridgeside_wiki_gg",
+        _ => id,
+    }
+}
+
+fn deserialize_wiki_enabled_sources<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let ids = Vec::<String>::deserialize(deserializer)?;
+    let mut seen = std::collections::HashSet::new();
+    Ok(ids.into_iter()
+        .map(|id| canonical_wiki_builtin_source_id(&id).to_owned())
+        .filter(|id| seen.insert(id.clone()))
+        .collect())
+}
+
+fn deserialize_wiki_selected_source<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?
+        .map(|id| canonical_wiki_builtin_source_id(&id).to_owned()))
+}
 
 pub fn default_wiki_enabled_sources() -> Vec<String> {
     vec![

@@ -983,6 +983,14 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("跳转时间:", "Warp Time:"),
         ("选当前已开", "Select Enabled"),
         ("选择颜色：", "Color:"),
+        ("百科来源", "Wiki sources"),
+        ("指定来源", "Selected source"),
+        ("阅读来源", "Reading source"),
+        ("像素默认", "Default pixel font"),
+        ("清晰阅读", "Easy reading"),
+        ("等宽字体", "Monospace"),
+        ("字号", "Font size"),
+        ("字距", "Letter spacing"),
         ("阅读排版：", "Reading Layout:"),
         ("隔离方案:", "Profile:"),
         ("预设已生成", "Preset created"),
@@ -2127,6 +2135,14 @@ fn lookup_regional_exact(lang: AppLang, s: &str) -> Option<&'static str> {
 
 fn lookup_fr_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "百科来源" => "Sources du wiki",
+        "指定来源" => "Source sélectionnée",
+        "阅读来源" => "Source de lecture",
+        "像素默认" => "Police pixel par défaut",
+        "清晰阅读" => "Lecture confortable",
+        "等宽字体" => "Chasse fixe",
+        "字号" => "Taille du texte",
+        "字距" => "Espacement des lettres",
         "查阅物品、村民和地点。" => "Consultez les objets, les habitants et les lieux.",
         "搜索百科词条" => "Rechercher dans le wiki",
         "全部来源" => "Toutes les sources",
@@ -2601,6 +2617,14 @@ fn lookup_fr_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ru_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "百科来源" => "Источники вики",
+        "指定来源" => "Выбранный источник",
+        "阅读来源" => "Источник для чтения",
+        "像素默认" => "Пиксельный шрифт по умолчанию",
+        "清晰阅读" => "Удобное чтение",
+        "等宽字体" => "Моноширинный",
+        "字号" => "Размер шрифта",
+        "字距" => "Межбуквенный интервал",
         "查阅物品、村民和地点。" => "Сведения о предметах, жителях и местах.",
         "搜索百科词条" => "Поиск по вики",
         "全部来源" => "Все источники",
@@ -3075,6 +3099,14 @@ fn lookup_ru_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_es_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "百科来源" => "Fuentes de la wiki",
+        "指定来源" => "Fuente seleccionada",
+        "阅读来源" => "Fuente de lectura",
+        "像素默认" => "Fuente pixelada predeterminada",
+        "清晰阅读" => "Lectura fácil",
+        "等宽字体" => "Monoespaciada",
+        "字号" => "Tamaño del texto",
+        "字距" => "Espaciado entre letras",
         "查阅物品、村民和地点。" => "Consulta objetos, habitantes y lugares.",
         "搜索百科词条" => "Buscar en la wiki",
         "全部来源" => "Todas las fuentes",
@@ -3549,6 +3581,14 @@ fn lookup_es_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ja_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "百科来源" => "Wiki 情報源",
+        "指定来源" => "選択した情報源",
+        "阅读来源" => "閲覧元",
+        "像素默认" => "既定のピクセル書体",
+        "清晰阅读" => "読みやすい書体",
+        "等宽字体" => "等幅フォント",
+        "字号" => "文字サイズ",
+        "字距" => "字間",
         "查阅物品、村民和地点。" => "アイテム、住民、場所を調べる。",
         "搜索百科词条" => "Wiki の記事を検索",
         "全部来源" => "すべての情報源",
@@ -4000,6 +4040,14 @@ fn lookup_ja_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ko_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "百科来源" => "위키 출처",
+        "指定来源" => "선택한 출처",
+        "阅读来源" => "읽기 출처",
+        "像素默认" => "기본 픽셀 글꼴",
+        "清晰阅读" => "읽기 편한 글꼴",
+        "等宽字体" => "고정폭 글꼴",
+        "字号" => "글자 크기",
+        "字距" => "자간",
         "查阅物品、村民和地点。" => "아이템, 주민, 장소를 찾아보세요.",
         "搜索百科词条" => "위키 문서 검색",
         "全部来源" => "모든 출처",
@@ -4451,6 +4499,14 @@ fn lookup_ko_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_de_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "百科来源" => "Wiki-Quellen",
+        "指定来源" => "Gewählte Quelle",
+        "阅读来源" => "Lesequelle",
+        "像素默认" => "Standard-Pixelschrift",
+        "清晰阅读" => "Gut lesbar",
+        "等宽字体" => "Nichtproportional",
+        "字号" => "Schriftgröße",
+        "字距" => "Zeichenabstand",
         "查阅物品、村民和地点。" => "Gegenstände, Dorfbewohner und Orte nachschlagen.",
         "搜索百科词条" => "Wiki-Artikel suchen",
         "全部来源" => "Alle Quellen",
@@ -4902,6 +4958,14 @@ fn lookup_de_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_pt_br_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "百科来源" => "Fontes da wiki",
+        "指定来源" => "Fonte selecionada",
+        "阅读来源" => "Fonte de leitura",
+        "像素默认" => "Fonte pixel padrão",
+        "清晰阅读" => "Leitura fácil",
+        "等宽字体" => "Monoespaçada",
+        "字号" => "Tamanho da fonte",
+        "字距" => "Espaçamento entre letras",
         "查阅物品、村民和地点。" => "Consulte itens, moradores e lugares.",
         "搜索百科词条" => "Buscar artigos da wiki",
         "全部来源" => "Todas as fontes",

@@ -10,31 +10,25 @@ enum WikiHeaderAction {
     Back,
     Forward,
     SwitchLanguage,
-    Refresh,
-    OpenBrowser,
-    Settings,
 }
 
 type WikiActionSpec = (WikiHeaderAction, &'static str, PixelBtnStyle);
 
-fn wiki_header_actions(lang: WikiLang, back: bool, forward: bool, has_page: bool) -> Vec<WikiActionSpec> {
+fn wiki_header_actions(lang: WikiLang, back: bool, forward: bool, can_switch_language: bool) -> Vec<WikiActionSpec> {
     use WikiHeaderAction::*;
-    let mut actions = Vec::with_capacity(6);
+    let mut actions = Vec::with_capacity(3);
     if back {
         actions.push((Back, "← 返回", PixelBtnStyle::Wood));
     }
     if forward {
         actions.push((Forward, "前进 →", PixelBtnStyle::Wood));
     }
-    actions.push((SwitchLanguage, match lang {
-        WikiLang::Zh => "切至 English",
-        WikiLang::En => "切至 中文",
-    }, PixelBtnStyle::Gold));
-    actions.push((Refresh, "刷新", PixelBtnStyle::Parchment));
-    if has_page {
-        actions.push((OpenBrowser, "浏览器打开", PixelBtnStyle::Parchment));
+    if can_switch_language {
+        actions.push((SwitchLanguage, match lang {
+            WikiLang::Zh => "切至 English",
+            WikiLang::En => "切至 中文",
+        }, PixelBtnStyle::Gold));
     }
-    actions.push((Settings, "百科设置 ⚙", PixelBtnStyle::Parchment));
     actions
 }
 
@@ -115,7 +109,83 @@ fn render_wiki_header(
     clicked
 }
 
+#[derive(Default, Debug, PartialEq)]
+struct WikiSearchIntent {
+    submit: bool,
+    pick: Option<String>,
+    clear: bool,
+}
+
+fn render_wiki_search(
+    ui: &mut egui::Ui,
+    query: &mut String,
+    history: &[String],
+    busy: bool,
+) -> WikiSearchIntent {
+    let mut result = WikiSearchIntent::default();
+    ui.horizontal_wrapped(|ui| {
+        let width = ui.available_width();
+        let gap = ui.spacing().item_spacing.x;
+        let button_w = ui.painter().layout_no_wrap(
+            i18n::localize_str("搜索").into_owned(), egui::FontId::proportional(14.0), INK_PRIMARY
+        ).size().x.ceil() + 24.0;
+        let history_w = if history.is_empty() { 0.0 } else { 28.0 + gap };
+        let busy_w = if busy { 22.0 + gap } else { 0.0 };
+        let inline_search = width - button_w - history_w - busy_w - gap * 2.0;
+        let search_w = if inline_search >= 100.0 { inline_search } else { width };
+        let search = pixel_search_box(ui, query, "搜索百科词条", search_w);
+        result.submit = search.enabled() && search.lost_focus()
+            && ui.input(|input| input.key_pressed(Key::Enter));
+        if !history.is_empty() {
+            let desc = i18n::localize_str("最近搜索：");
+            let button = pixel_button_sized(ui, "▾", PixelBtnStyle::Parchment, Vec2::new(28.0, 28.0))
+                .on_hover_text(desc.as_ref());
+            button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), desc.as_ref()));
+            let id = ui.make_persistent_id("wiki_search_history");
+            if button.clicked() {
+                ui.memory_mut(|mem| mem.toggle_popup(id));
+            }
+            egui::popup_below_widget(ui, id, &button, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                ui.set_max_width(width.clamp(80.0, 220.0));
+                ui.weak(desc.as_ref());
+                for term in history {
+                    if ui.add(egui::Button::new(term).truncate()).on_hover_text(term).clicked() {
+                        result.pick = Some(term.clone());
+                    }
+                }
+                ui.separator();
+                result.clear = ui.button(i18n::localize_str("清空").as_ref()).clicked();
+                if result.clear || result.pick.is_some() {
+                    ui.memory_mut(|mem| mem.close_popup());
+                }
+            });
+        }
+        if pixel_button_sized(ui, "搜索", PixelBtnStyle::Green, Vec2::new(button_w, 28.0)).clicked() {
+            result.submit = true;
+        }
+        if busy {
+            junimo_spinner(ui, 22.0);
+        }
+    });
+    result
+}
+
 impl JunimoApp {
+    fn submit_wiki_search(&mut self, ctx: &egui::Context) {
+        let query = self.wiki.query.trim().to_owned();
+        if query.is_empty() { return; }
+        self.config.wiki_recent_searches.retain(|old| old != &query);
+        self.config.wiki_recent_searches.insert(0, query.clone());
+        self.config.wiki_recent_searches.truncate(10);
+        self.config.save();
+        if self.config.wiki_display_mode != WikiDisplayMode::Selected
+            || !self.wiki.open_cached_search_result(&query)
+        {
+            self.wiki.trigger_search();
+        }
+        ctx.request_repaint();
+    }
+
     /// Built-in lightweight Stardew Valley Wiki reader powered purely by MediaWiki API + local cache.
     pub(super) fn render_wiki_view(&mut self, ui: &mut egui::Ui) {
         // Lazy-load default landing page on first visit to Wiki tab
@@ -125,7 +195,10 @@ impl JunimoApp {
             && self.wiki.last_error.is_none()
         {
             let lang = self.wiki.lang;
-            let initial_title = if lang == WikiLang::Zh {
+            let source = self.wiki.current_source();
+            let initial_title = if source.is_expansion_source() {
+                source.home_title().to_owned()
+            } else if lang == WikiLang::Zh {
                 "铱锭".to_string()
             } else {
                 "Iridium Bar".to_string()
@@ -133,35 +206,28 @@ impl JunimoApp {
             self.wiki.open_page(lang, initial_title, false, true);
         }
 
+        let selected = self.config.wiki_display_mode == WikiDisplayMode::Selected;
+        let current_source = self.wiki.current_source();
+        let opposite_source = self.wiki.lang.opposite().default_source_id();
+        let can_switch_lang = !selected || (!current_source.is_expansion_source()
+            && self.wiki.active_sources().iter().any(|source| source.id == opposite_source));
         let actions = wiki_header_actions(
             self.wiki.lang,
             self.wiki.can_go_back(),
             self.wiki.can_go_forward(),
-            self.wiki.current_page.is_some(),
+            can_switch_lang,
         );
         match render_wiki_header(ui, &actions, |_, _| {}) {
-            Some(WikiHeaderAction::Settings) => {
-                self.view = ActiveView::Guide;
-                self.settings_category = 4;
-                self.view_switched_at = Instant::now();
-            }
-            Some(WikiHeaderAction::OpenBrowser) => {
-                if let Some(page) = &self.wiki.current_page {
-                    open_url_in_browser(&page.source_url);
-                }
-            }
             Some(WikiHeaderAction::SwitchLanguage) => {
                 self.wiki.switch_language();
                 self.config.wiki_lang = self.wiki.lang.code().to_string();
+                if selected {
+                    self.config.wiki_selected_source_id = Some(self.wiki.active_source_id.clone());
+                }
                 self.config.save();
             }
             Some(WikiHeaderAction::Back) => self.wiki.go_back(),
             Some(WikiHeaderAction::Forward) => self.wiki.go_forward(),
-            Some(WikiHeaderAction::Refresh) => {
-                if let Some(page) = self.wiki.current_page.clone() {
-                    self.wiki.open_page_in_source(&page.source_id, page.title, true, false, None);
-                }
-            }
             None => {}
         }
 
@@ -176,176 +242,19 @@ impl JunimoApp {
             ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::new(sz, family));
         }
 
-        // Row 1: Search bar + Source strip + Typography + Recent searches
         stardew_panel(ui, |ui| {
-            let mut run_search = false;
-            ui.horizontal(|ui| {
-                let search_w = (ui.available_width() - 110.0).max(240.0);
-                let search_resp = pixel_search_box(
-                    ui,
-                    &mut self.wiki.query,
-                    "搜索百科词条",
-                    search_w,
-                );
-                if search_resp.enabled() && search_resp.lost_focus()
-                    && ui.input(|i| i.key_pressed(Key::Enter))
-                    && !self.wiki.query.trim().is_empty()
-                {
-                    run_search = true;
-                }
-                if pixel_button(ui, "搜索", PixelBtnStyle::Green).clicked() {
-                    run_search = true;
-                }
-                if self.wiki.searching || self.wiki.webview_verifying {
-                    junimo_spinner(ui, 22.0);
-                }
-            });
-            if run_search {
-                let q = self.wiki.query.trim().to_string();
-                if !q.is_empty() {
-                    self.config.wiki_recent_searches.retain(|x| x != &q);
-                    self.config.wiki_recent_searches.insert(0, q.clone());
-                    self.config.wiki_recent_searches.truncate(10);
-                    self.config.save();
-                    if self.config.wiki_display_mode == WikiDisplayMode::Selected {
-                        let lang = self.wiki.lang;
-                        if self.wiki.has_cached_page(lang, &q) {
-                            self.wiki.search_groups.clear();
-                            self.wiki.open_page(lang, q, false, true);
-                        } else {
-                            self.wiki.trigger_search();
-                        }
-                    } else {
-                        self.wiki.trigger_search();
-                    }
-                    ui.ctx().request_repaint();
-                }
-            }
-
-            // Quick Wiki Source & Network Mode strip
-            ui.add_space(4.0);
-            let mut quick_switch_source: Option<String> = None;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(i18n::localize_str("维基源：").as_ref()).size(11.5).color(INK_MUTED));
-                let agg_active = self.config.wiki_display_mode == WikiDisplayMode::Aggregate;
-                if pixel_chip_button(
-                    ui,
-                    "全部来源",
-                    if agg_active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                )
-                .clicked()
-                {
-                    self.config.wiki_display_mode = if agg_active {
-                        WikiDisplayMode::Selected
-                    } else {
-                        WikiDisplayMode::Aggregate
-                    };
-                    self.config.save();
-                    self.wiki.sync_config(&self.config);
-                }
-                let active_srcs = self.wiki.active_sources().to_vec();
-                for src in &active_srcs {
-                    let is_cur = self.wiki.active_source_id == src.id;
-                    if pixel_chip_button(
-                        ui,
-                        &src.short_tag,
-                        if is_cur { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
-                    )
-                    .clicked()
-                    {
-                        quick_switch_source = Some(src.id.clone());
-                    }
-                }
-                ui.add_space(6.0);
-                let net_lbl = match self.config.wiki_network_mode {
-                    WikiNetworkMode::Auto => "网络: 智能直连",
-                    WikiNetworkMode::Direct => "网络: 强制直连",
-                    WikiNetworkMode::Proxy => "网络: 代理通道",
-                };
-                if pixel_chip_button(ui, net_lbl, PixelBtnStyle::Parchment).clicked() {
-                    self.config.wiki_network_mode = match self.config.wiki_network_mode {
-                        WikiNetworkMode::Auto => WikiNetworkMode::Direct,
-                        WikiNetworkMode::Direct => WikiNetworkMode::Proxy,
-                        WikiNetworkMode::Proxy => WikiNetworkMode::Auto,
-                    };
-                    self.config.save();
-                    self.wiki.sync_config(&self.config);
-                }
-            });
-            if let Some(src_id) = quick_switch_source {
-                let target_title = self
-                    .wiki
-                    .current_page
-                    .as_ref()
-                    .map(|p| p.title.clone())
-                    .unwrap_or_else(|| "铱锭".to_string());
-                self.wiki.open_page_in_source(&src_id, target_title, false, true, None);
-            }
-
-            // Curated typography settings strip (preset font, font size, letter spacing)
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(i18n::localize_str("阅读排版：").as_ref()).size(11.5).color(INK_MUTED));
-                for (preset, lbl) in [("default", "像素默认"), ("sans", "清晰阅读"), ("mono", "等宽字体")] {
-                    let active = self.config.wiki_font_preset == preset;
-                    if pixel_chip_button(ui, lbl, if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment }).clicked() {
-                        self.config.wiki_font_preset = preset.to_string();
-                        self.config.save();
-                    }
-                }
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("字号 {:.0}", self.config.wiki_font_size)).size(11.5).color(INK_MUTED));
-                if pixel_chip_button(ui, "A-", PixelBtnStyle::Parchment).clicked() {
-                    self.config.wiki_font_size = (self.config.wiki_font_size - 1.0).clamp(11.0, 22.0);
-                    self.config.save();
-                }
-                if pixel_chip_button(ui, "A+", PixelBtnStyle::Parchment).clicked() {
-                    self.config.wiki_font_size = (self.config.wiki_font_size + 1.0).clamp(11.0, 22.0);
-                    self.config.save();
-                }
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("字距 {:.1}", self.config.wiki_letter_spacing)).size(11.5).color(INK_MUTED));
-                if pixel_chip_button(ui, "-", PixelBtnStyle::Parchment).clicked() {
-                    self.config.wiki_letter_spacing = (self.config.wiki_letter_spacing - 0.5).clamp(0.0, 3.0);
-                    self.config.save();
-                }
-                if pixel_chip_button(ui, "+", PixelBtnStyle::Parchment).clicked() {
-                    self.config.wiki_letter_spacing = (self.config.wiki_letter_spacing + 0.5).clamp(0.0, 3.0);
-                    self.config.save();
-                }
-            });
-
-            ui.add_space(6.0);
-            let mut quick_pick: Option<String> = None;
-            let mut clear_recent = false;
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(i18n::localize_str("最近搜索：").as_ref()).size(12.5).color(INK_MUTED));
-                if self.config.wiki_recent_searches.is_empty() {
-                    ui.label(RichText::new(i18n::localize_str("暂无搜索记录，在上方输入词条按回车即可记录").as_ref()).size(12.0).color(INK_MUTED));
-                } else {
-                    for term in &self.config.wiki_recent_searches {
-                        if pixel_chip_button(ui, term, PixelBtnStyle::Parchment).clicked() {
-                            quick_pick = Some(term.clone());
-                        }
-                    }
-                    if pixel_chip_button(ui, "清空", PixelBtnStyle::Red).clicked() {
-                        clear_recent = true;
-                    }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let toc_lbl = if self.wiki_toc_collapsed { "展开目录 ◂" } else { "收起目录 ▸" };
-                    if pixel_chip_button(ui, toc_lbl, PixelBtnStyle::Gold).clicked() {
-                        self.wiki_toc_collapsed = !self.wiki_toc_collapsed;
-                    }
-                });
-            });
-            if clear_recent {
+            let busy = self.wiki.searching || self.wiki.webview_verifying;
+            let intent = render_wiki_search(ui, &mut self.wiki.query, &self.config.wiki_recent_searches, busy);
+            if intent.clear {
                 self.config.wiki_recent_searches.clear();
                 self.config.save();
             }
-            if let Some(t) = quick_pick {
-                self.wiki.query = t;
-                self.wiki.trigger_search();
+            let picked = intent.pick.is_some();
+            if let Some(term) = intent.pick {
+                self.wiki.query = term;
+            }
+            if intent.submit || picked {
+                self.submit_wiki_search(ui.ctx());
             }
 
             // Aggregated Search Results (merged by title, with per-source version chips)
@@ -601,14 +510,25 @@ impl JunimoApp {
                             stardew_panel(ui, |ui| {
                                 let mut switch_variant: Option<(String, String)> = None;
                                 ui.horizontal_wrapped(|ui| {
-                                    pixel_bold_label(ui, &page.display_title, 20.0, INK_PRIMARY);
+                                    let heading = ui.add(egui::Label::new(
+                                        RichText::new(&page.display_title).size(20.0).strong().color(INK_PRIMARY)
+                                    ).wrap().sense(egui::Sense::click()));
+                                    heading.context_menu(|ui| {
+                                        if ui.button(i18n::localize_str("刷新").as_ref()).clicked() {
+                                            self.wiki.open_page_in_source(&page.source_id, page.title.clone(), true, false, None);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(i18n::localize_str("浏览器打开").as_ref()).clicked() {
+                                            open_url_in_browser(&page.source_url);
+                                            ui.close_menu();
+                                        }
+                                    });
                                     pixel_badge(ui, &page.source_tag, CREAM_CARD, WOOD_DARK);
-                                    if page.via_webview {
-                                        pixel_badge(ui, "WebView 闭环拉取", JUNIMO_SOFT, JUNIMO_LO);
-                                    } else if page.from_cache {
-                                        pixel_badge(ui, "本地离线缓存", JUNIMO_SOFT, JUNIMO_LO);
-                                    } else {
-                                        pixel_badge(ui, "实时 API 拉取", HONEY_SOFT, WOOD_DARK);
+                                    if page.infobox.is_some() || !page.sections.is_empty() {
+                                        let label = if self.wiki_toc_collapsed { "展开目录 ◂" } else { "收起目录 ▸" };
+                                        if pixel_chip_button(ui, label, PixelBtnStyle::Parchment).clicked() {
+                                            self.wiki_toc_collapsed = !self.wiki_toc_collapsed;
+                                        }
                                     }
                                 });
                                 if self.wiki.current_variants.len() > 1 {
@@ -1243,6 +1163,7 @@ mod wiki_header_tests {
                 crate::theme::apply_stardew_theme(&ctx);
                 let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 320.0));
                 let actions = wiki_header_actions(language, true, true, true);
+                assert_eq!(actions.len(), 3, "no extra permanent header actions");
                 let frame = |events| {
                     let mut controls = Vec::new();
                     let mut clicked = None;
@@ -1273,7 +1194,7 @@ mod wiki_header_tests {
                     }
                 }
 
-                for action in [WikiHeaderAction::Back, WikiHeaderAction::SwitchLanguage, WikiHeaderAction::Settings] {
+                for action in [WikiHeaderAction::Back, WikiHeaderAction::SwitchLanguage, WikiHeaderAction::Forward] {
                     let pos = controls.iter().find(|(candidate, _)| *candidate == action).unwrap().1.center();
                     let button = |pressed| egui::Event::PointerButton {
                         pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
@@ -1283,5 +1204,41 @@ mod wiki_header_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wiki_search_history_is_hidden_until_requested_and_remains_clickable() {
+        let ctx = egui::Context::default();
+        crate::theme::apply_stardew_theme(&ctx);
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(260.0, 320.0));
+        let history = ["Sophia".to_owned(), "Iridium Bar".to_owned()];
+        let frame = |events| {
+            let mut result = WikiSearchIntent::default();
+            let output = ctx.run(egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    result = render_wiki_search(ui, &mut String::new(), &history, false);
+                });
+            });
+            (result, output)
+        };
+        let find = |out: &egui::FullOutput, text| {
+            let mut matches = Vec::new();
+            for shape in &out.shapes { painted_text(&mut matches, &shape.shape, text); }
+            matches.first().copied()
+        };
+        let press = |pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        };
+        let (_, out) = frame(Vec::new());
+        assert!(find(&out, "Sophia").is_none());
+        let toggle = find(&out, "▾").expect("history chevron").center();
+        let (_, _) = frame(press(toggle));
+        let (_, out) = frame(Vec::new());
+        let term = find(&out, "Sophia").expect("history menu appears only after click").center();
+        assert_eq!(frame(press(term)).0.pick.as_deref(), Some("Sophia"));
+        assert!(find(&frame(Vec::new()).1, "Sophia").is_none());
     }
 }
