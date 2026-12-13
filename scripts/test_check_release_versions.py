@@ -86,6 +86,24 @@ class ReleaseVersionPolicy(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "match Cargo.toml"):
                 validate_versions(conflict, "v4.3.3", releases)
 
+    def test_nightly_cannot_be_published_by_the_formal_workflow(self):
+        with test_repo():
+            commit("4.3.2", "4.3.2")
+            releases = [publish("v4.3.2")]
+            nightly = commit("4.4.0-nightly.20261213", "4.3.2")
+            for tag in ("", "v4.4.0-nightly.20261213"):
+                with self.assertRaisesRegex(ValueError, "Nightly builds"):
+                    validate_versions(nightly, tag, releases)
+
+    def test_nightly_history_cannot_become_companion_release_baseline(self):
+        with test_repo():
+            commit("4.3.2", "4.3.2")
+            releases = [publish("v4.3.2")]
+            commit("4.3.3-nightly.20261213", "4.3.3-nightly.20261213", behavior="nightly-only")
+            releases.append(publish("v4.3.3-nightly.20261213", prerelease=True))
+            preview = commit("4.4.0-preview.1", "4.3.2")
+            self.assertEqual(validate_versions(preview, "", releases)["previous_release"], "v4.3.2")
+
     def test_stable_uses_latest_stable_ancestor_not_preview(self):
         with test_repo():
             commit("4.3.2", "4.3.2")

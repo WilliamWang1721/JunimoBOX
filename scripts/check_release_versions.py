@@ -28,6 +28,20 @@ def version_key(value):
     return (int(major), int(minor), int(patch), suffix is None, tuple(ids))
 
 
+def formal_channel(version):
+    version_key(version)
+    suffix = SEMVER.fullmatch(version).group(4)
+    if suffix is None:
+        return "stable"
+    track, *build_numbers = suffix.split(".")
+    if track in {"preview", "alpha", "beta", "rc"} and all(n.isdigit() for n in build_numbers):
+        return "preview"
+    raise ValueError(
+        f"{version} is not a Stable or Preview release version. "
+        "Nightly builds must not enter the public Release workflow."
+    )
+
+
 def git(*args):
     return subprocess.run(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
 
@@ -73,6 +87,7 @@ def previous_release(releases, target, app_version):
         if release.get("draft") or not tag.startswith("v"):
             continue
         try:
+            formal_channel(tag[1:])
             k = version_key(tag[1:])
         except ValueError:
             continue
@@ -90,7 +105,7 @@ def validate_versions(target, tag, releases):
     if not app:
         raise ValueError("Cannot identify the desktop version in Cargo.toml")
     app_version = app.group(1).decode()
-    version_key(app_version)
+    formal_channel(app_version)
     tag = tag or f"v{app_version}"
     if tag != f"v{app_version}":
         raise ValueError(f"Release tag {tag} must be v{app_version} to match Cargo.toml")

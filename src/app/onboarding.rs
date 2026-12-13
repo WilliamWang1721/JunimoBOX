@@ -188,6 +188,8 @@ impl JunimoApp {
         self.tour = None;
         self.show_onboarding = true;
         self.onboarding_step = 0;
+        self.onboarding_update_channel = None;
+        self.update_channel_confirmation = None;
         self.onboarding_furthest = 0;
         self.onboarding_dir = 1.0;
         self.onboarding_more = false;
@@ -198,6 +200,10 @@ impl JunimoApp {
         let step = step.min(OB_LAST);
         if step == self.onboarding_step {
             return;
+        }
+        if self.onboarding_step == OB_LAST && step < OB_LAST {
+            self.onboarding_update_channel = None;
+            self.update_channel_confirmation = None;
         }
         self.onboarding_dir = if step > self.onboarding_step { 1.0 } else { -1.0 };
         self.onboarding_step = step;
@@ -213,8 +219,18 @@ impl JunimoApp {
     }
 
     fn ob_finish(&mut self, start_tour: bool) {
+        let first_run = !self.config.onboarding_dismissed;
         self.config.onboarding_dismissed = true;
-        self.config.save();
+        self.update_channel_confirmation = None;
+        let check = self.config.auto_check_updates;
+        let changed = self.onboarding_update_channel.take()
+            .is_some_and(|channel| self.switch_update_channel(channel, check));
+        if !changed {
+            self.config.save();
+            if first_run && check {
+                self.begin_selected_channel_check();
+            }
+        }
         self.apply_companion_install_toggle();
         self.show_onboarding = false;
         if start_tour {
@@ -238,7 +254,12 @@ impl JunimoApp {
                 }
                 self.reload_mods();
                 self.refresh_backups();
+                self.onboarding_update_channel = None;
+                self.update_channel_confirmation = None;
                 self.show_onboarding = false;
+                if self.config.auto_check_updates {
+                    self.begin_selected_channel_check();
+                }
                 self.set_status("已成功恢复 JunimoBOX 备份配置", false);
             }
             Err(e) => self.set_status(e, true),
@@ -293,7 +314,7 @@ impl JunimoApp {
         ctx.request_repaint_after(Duration::from_millis(if focused { 33 } else { 400 }));
 
         // Keyboard: → / Enter = next, ← = back (ignored while a text field has focus)
-        if ctx.memory(|m| m.focused().is_none()) {
+        if self.update_channel_confirmation.is_none() && ctx.memory(|m| m.focused().is_none()) {
             let (fwd, back) = ctx.input(|i| {
                 (
                     i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::Enter),
@@ -367,7 +388,9 @@ impl JunimoApp {
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 ui.set_width(inner_w);
-                                self.ob_card_contents(ui, step, since, time);
+                                ui.add_enabled_ui(self.update_channel_confirmation.is_none(), |ui| {
+                                    self.ob_card_contents(ui, step, since, time);
+                                });
                             });
                     });
                 let fr = frame.response.rect;
@@ -494,7 +517,7 @@ impl JunimoApp {
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
-            if ui.available_width() >= 430.0 {
+            if ui.available_width() >= if step == OB_LAST { 510.0 } else { 430.0 } {
                 self.ob_progress_crops(ui, step, time);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -509,6 +532,12 @@ impl JunimoApp {
                         .clicked()
                     {
                         self.ob_finish(false);
+                    }
+                    ui.add_space(4.0);
+                    if pixel_button_sized(ui, &t("← 上一步", "← Back"), PixelBtnStyle::Parchment, Vec2::new(100.0, 36.0))
+                        .clicked()
+                    {
+                        self.ob_go(step - 1);
                     }
                 } else {
                     let next = if step == 0 { t("开始吧 →", "Let's go →") } else { t("下一步 →", "Next →") };
@@ -1389,6 +1418,8 @@ impl JunimoApp {
                 check_chip(ui, &lbl, ok);
             }
         });
+        ui.add_space(12.0);
+        self.render_update_channel_picker(ui, update_channel_view::UpdateChannelSurface::Onboarding);
         ui.add_space(6.0);
         ui.label(
             RichText::new(t(

@@ -1,4 +1,4 @@
-//! GitHub Release auto-updater (Stable & Preview channels) + safe data-preserving overwrite installer.
+//! GitHub Release auto-updater (Stable, Preview and opt-in Nightly channels) + safe data-preserving overwrite installer.
 
 use crate::config::UpdateChannel;
 use serde::Deserialize;
@@ -12,8 +12,12 @@ use std::thread;
 
 pub const GITHUB_REPO: &str = "WilliamWang1721/JunimoBox";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
+    /// Which feed was checked, and what this release actually is. A Preview
+    /// check can return a Stable release, but is stale after switching feeds.
+    pub requested_channel: UpdateChannel,
+    pub channel: UpdateChannel,
     pub version: String,
     pub body: String,
     pub html_url: String,
@@ -31,8 +35,14 @@ pub enum UpdateCheckEvent {
         current: String,
         channel: UpdateChannel,
     },
+    NoCompatibleRelease {
+        channel: UpdateChannel,
+    },
     UpdateAvailable(ReleaseInfo),
-    CheckFailed(String),
+    CheckFailed {
+        channel: UpdateChannel,
+        error: String,
+    },
     DownloadProgress {
         downloaded: u64,
         total: u64,
@@ -69,57 +79,63 @@ struct GhRelease {
     assets: Vec<GhAsset>,
 }
 
-fn parse_ver_tuple(raw: &str) -> ((u32, u32, u32), Option<String>) {
-    let cleaned = raw.trim().trim_start_matches(['v', 'V']);
-    let (core, pre) = match cleaned.split_once('-') {
-        Some((c, p)) => (c, Some(p.to_lowercase())),
-        None => (cleaned, None),
-    };
-    let mut parts = core.split('.').map(|s| s.parse::<u32>().unwrap_or(0));
-    let major = parts.next().unwrap_or(0);
-    let minor = parts.next().unwrap_or(0);
-    let patch = parts.next().unwrap_or(0);
-    ((major, minor, patch), pre)
+fn accepts(requested: UpdateChannel, actual: UpdateChannel) -> bool {
+    requested == actual || (requested == UpdateChannel::Preview && actual == UpdateChannel::Stable)
 }
 
-/// Compares two pre-release suffixes the SemVer way: dot-separated, numeric parts compared as numbers
-/// (so `preview.10` > `preview.9`), numeric parts sort before text parts, and a longer list wins a tie.
-fn cmp_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    let mut ai = a.split('.');
-    let mut bi = b.split('.');
-    loop {
-        match (ai.next(), bi.next()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(x), Some(y)) => {
-                let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
-                    (Ok(nx), Ok(ny)) => nx.cmp(&ny),
-                    (Ok(_), Err(_)) => Ordering::Less,
-                    (Err(_), Ok(_)) => Ordering::Greater,
-                    (Err(_), Err(_)) => x.cmp(y),
-                };
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
+/// Match the release preflight's strict three-component versions. Never infer a
+/// channel from substrings or a release title. Historic plain numeric GitHub
+/// prereleases sort below any named prerelease of that same core version.
+fn classify_release(raw: &str, prerelease: bool) -> Option<(semver::Version, UpdateChannel)> {
+    let tag = raw.strip_prefix(['v', 'V']).unwrap_or(raw);
+    let mut version = semver::Version::parse(tag).ok()?;
+    if !version.build.is_empty() {
+        return None;
+    }
+    let channel = if version.pre.is_empty() {
+        if prerelease {
+            version.pre = semver::Prerelease::new("0").ok()?;
+            UpdateChannel::Preview
+        } else {
+            UpdateChannel::Stable
         }
-    }
+    } else {
+        let mut parts = version.pre.as_str().split('.');
+        let channel = match parts.next()? {
+            "alpha" | "beta" | "preview" | "rc" => UpdateChannel::Preview,
+            "nightly" => UpdateChannel::Nightly,
+            _ => return None,
+        };
+        if !parts.all(|part| part.bytes().all(|b| b.is_ascii_digit())) {
+            return None;
+        }
+        channel
+    };
+    Some((version, channel))
 }
 
-/// Returns true if `remote_tag` is newer than `current_ver`.
 pub fn is_remote_release_newer(current_ver: &str, remote_tag: &str, remote_prerelease: bool) -> bool {
-    let (cur_nums, cur_pre) = parse_ver_tuple(current_ver);
-    let (rem_nums, rem_pre) = parse_ver_tuple(remote_tag);
-    if rem_nums != cur_nums {
-        return rem_nums > cur_nums;
+    let Some((current, running)) = classify_release(current_ver, false) else { return false };
+    let Some((remote, incoming)) = classify_release(remote_tag, remote_prerelease) else { return false };
+    // Independent nightly and preview build counters are not comparable. A
+    // higher core version or a promotion to Stable is still a genuine upgrade.
+    if running != incoming && running != UpdateChannel::Stable && incoming != UpdateChannel::Stable
+        && (remote.major, remote.minor, remote.patch) == (current.major, current.minor, current.patch)
+    {
+        return false;
     }
-    match (cur_pre, rem_pre) {
-        (Some(_), None) => !remote_prerelease,
-        (None, Some(_)) => false,
-        (Some(cp), Some(rp)) => cmp_prerelease(&rp, &cp) == std::cmp::Ordering::Greater,
-        (None, None) => false,
+    remote > current
+}
+
+impl ReleaseInfo {
+    pub(crate) fn is_eligible_for(&self, active: UpdateChannel) -> bool {
+        self.requested_channel == active
+            && accepts(active, self.channel)
+            && classify_release(&self.version, self.prerelease).is_some_and(|(_, kind)| kind == self.channel)
+            && is_remote_release_newer(env!("CARGO_PKG_VERSION"), &self.version, self.prerelease)
+            && self.asset_size > 0
+            && !self.asset_name.is_empty()
+            && self.asset_url.starts_with("https://github.com/")
     }
 }
 
@@ -143,7 +159,6 @@ fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
                 low.ends_with(".zip") && low.contains("windows")
             })
             .or_else(|| assets.iter().find(|a| a.name.to_lowercase().ends_with(".exe")))
-            .or_else(|| assets.iter().find(|a| a.name.to_lowercase().ends_with(".zip")))
     }
     #[cfg(target_os = "linux")]
     {
@@ -182,12 +197,6 @@ fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
                     low.ends_with(".appimage") && arch_match(&low)
                 })
             })
-            .or_else(|| {
-                assets.iter().find(|a| {
-                    let low = a.name.to_lowercase();
-                    low.ends_with(".tar.gz") && low.contains("linux")
-                })
-            })
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
@@ -195,98 +204,99 @@ fn select_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
     }
 }
 
-/// Spawns a non-blocking GitHub Release check for the selected channel (Stable or Preview).
+// Bound API traffic, but don't let a burst of Nightly builds on page one
+// hide the most recent Stable or Preview package.
+const RELEASES_PER_PAGE: usize = 100;
+const MAX_RELEASE_PAGES: usize = 3;
+
+fn fetch_release_page(page: usize) -> Result<Vec<GhRelease>, String> {
+    let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page={RELEASES_PER_PAGE}&page={page}");
+    ureq::get(&url)
+        .set("User-Agent", concat!("JunimoBox/", env!("CARGO_PKG_VERSION")))
+        .set("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(12))
+        .call()
+        .map_err(|e| format!("无法连接 GitHub 检查更新: {e}"))?
+        .into_json()
+        .map_err(|e| format!("解析 GitHub Release 失败: {e}"))
+}
+
+fn check_releases(
+    requested: UpdateChannel,
+    current: &str,
+    mut fetch: impl FnMut(usize) -> Result<Vec<GhRelease>, String>,
+) -> UpdateCheckEvent {
+    let mut best: Option<(semver::Version, ReleaseInfo)> = None;
+    let mut compatible = false;
+    let mut newer_without_package = false;
+    for page in 1..=MAX_RELEASE_PAGES {
+        let releases = match fetch(page) {
+            Ok(list) => list,
+            Err(error) => return UpdateCheckEvent::CheckFailed { channel: requested, error },
+        };
+        let last = releases.len() < RELEASES_PER_PAGE;
+        for mut rel in releases {
+            if rel.draft { continue; }
+            let Some((version, channel)) = classify_release(&rel.tag_name, rel.prerelease) else { continue };
+            if !accepts(requested, channel) { continue; }
+            let newer = is_remote_release_newer(current, &rel.tag_name, rel.prerelease);
+            rel.assets.retain(|a| a.size > 0 && a.browser_download_url.starts_with("https://github.com/"));
+            let Some(asset) = select_platform_asset(&rel.assets) else {
+                newer_without_package |= newer;
+                continue;
+            };
+            compatible = true;
+            if !newer || best.as_ref().is_some_and(|(v, _)| *v >= version) {
+                continue;
+            }
+            // Keep the original version for display, not the internal ordering
+            // key used for plain numeric legacy prereleases.
+            let info = ReleaseInfo {
+                requested_channel: requested,
+                channel,
+                version: rel.tag_name.trim_start_matches(['v', 'V']).to_owned(),
+                body: rel.body.unwrap_or_default(),
+                html_url: rel.html_url,
+                prerelease: channel != UpdateChannel::Stable,
+                asset_name: asset.name.clone(),
+                asset_url: asset.browser_download_url.clone(),
+                asset_size: asset.size,
+                asset_sha256: asset.digest.as_deref()
+                    .and_then(|d| d.strip_prefix("sha256:"))
+                    .map(|h| h.trim().to_ascii_lowercase()),
+            };
+            best = Some((version, info));
+        }
+        if last { break; }
+    }
+    if let Some((_, release)) = best {
+        UpdateCheckEvent::UpdateAvailable(release)
+    } else if compatible && !newer_without_package {
+        UpdateCheckEvent::UpToDate { current: current.to_owned(), channel: requested }
+    } else {
+        UpdateCheckEvent::NoCompatibleRelease { channel: requested }
+    }
+}
+
 pub fn spawn_check_github_release(channel: UpdateChannel) -> Receiver<UpdateCheckEvent> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=15");
-        let resp = ureq::get(&url)
-            .set("User-Agent", concat!("JunimoBox/", env!("CARGO_PKG_VERSION")))
-            .set("Accept", "application/vnd.github+json")
-            .timeout(std::time::Duration::from_secs(12))
-            .call();
-
-        let releases: Vec<GhRelease> = match resp {
-            Ok(r) => match r.into_json() {
-                Ok(list) => list,
-                Err(e) => {
-                    let _ = tx.send(UpdateCheckEvent::CheckFailed(format!("解析 GitHub Release 失败: {e}")));
-                    return;
-                }
-            },
-            Err(e) => {
-                let _ = tx.send(UpdateCheckEvent::CheckFailed(format!("无法连接 GitHub 检查更新: {e}")));
-                return;
-            }
-        };
-
-        let candidate = releases.into_iter().find(|r| {
-            if r.draft {
-                return false;
-            }
-            match channel {
-                UpdateChannel::Stable => !r.prerelease,
-                UpdateChannel::Preview => true,
-            }
-        });
-
-        let Some(rel) = candidate else {
-            let _ = tx.send(UpdateCheckEvent::UpToDate {
-                current: env!("CARGO_PKG_VERSION").to_string(),
-                channel,
-            });
-            return;
-        };
-
-        let current = env!("CARGO_PKG_VERSION");
-        let is_preview_tag = rel.prerelease || parse_ver_tuple(&rel.tag_name).1.is_some();
-
-        // Only offer a strictly newer version. (Offering any preview whose tag merely differs from the
-        // running version would downgrade a stable build to its own preview, and loop forever when a
-        // preview build's Cargo.toml version doesn't carry the `-preview.N` suffix.)
-        let newer = is_remote_release_newer(current, &rel.tag_name, is_preview_tag);
-
-        if !newer {
-            let _ = tx.send(UpdateCheckEvent::UpToDate {
-                current: current.to_string(),
-                channel,
-            });
-            return;
-        }
-
-        let (asset_name, asset_url, asset_size, asset_sha256) = match select_platform_asset(&rel.assets) {
-            Some(a) => (
-                a.name.clone(),
-                a.browser_download_url.clone(),
-                a.size,
-                a.digest
-                    .as_deref()
-                    .and_then(|d| d.strip_prefix("sha256:"))
-                    .map(|h| h.trim().to_ascii_lowercase()),
-            ),
-            None => (String::new(), String::new(), 0, None),
-        };
-
-        let version = rel.tag_name.trim_start_matches(['v', 'V']).to_string();
-        let info = ReleaseInfo {
-            version,
-                body: rel.body.unwrap_or_default(),
-            html_url: rel.html_url,
-            prerelease: is_preview_tag,
-                asset_name,
-            asset_url,
-            asset_size,
-            asset_sha256,
-        };
-        let _ = tx.send(UpdateCheckEvent::UpdateAvailable(info));
+        let _ = tx.send(check_releases(channel, env!("CARGO_PKG_VERSION"), fetch_release_page));
     });
     rx
 }
 
 /// Downloads the GitHub Release installer asset to a temp directory with streaming progress.
-pub fn spawn_download_release_asset(release: ReleaseInfo) -> Receiver<UpdateCheckEvent> {
+pub fn spawn_download_release_asset(
+    release: ReleaseInfo,
+    active: UpdateChannel,
+) -> Receiver<UpdateCheckEvent> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
+        if !release.is_eligible_for(active) {
+            let _ = tx.send(UpdateCheckEvent::NoCompatibleRelease { channel: active });
+            return;
+        }
         if release.asset_url.is_empty() {
             let _ = tx.send(UpdateCheckEvent::DownloadFailed(
                 "该 Release 未包含适配当前系统的安装包资产，请前往 GitHub 页面查看".into(),
@@ -1173,6 +1183,133 @@ fn copy_update_entry(src: &Path, dst: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(tag: &str, prerelease: bool) -> GhRelease {
+        let assets = [
+            "JunimoBOX-universal.dmg",
+            "JunimoBox-Windows-x64.zip",
+            "JunimoBOX-Linux-x86_64.tar.gz",
+            "JunimoBOX-Linux-aarch64.tar.gz",
+        ].map(|name| serde_json::json!({
+            "name":name,
+            "browser_download_url": format!("https://github.com/{GITHUB_REPO}/releases/download/{tag}/{name}"),
+            "size":123,
+            "digest":"sha256:ABCD",
+        }));
+        serde_json::from_value(serde_json::json!({
+            "tag_name":tag, "prerelease":prerelease, "assets":assets,
+        })).unwrap()
+    }
+
+    fn check(channel: UpdateChannel, current: &str, list: Vec<GhRelease>) -> UpdateCheckEvent {
+        let mut page = Some(list);
+        check_releases(channel, current, |_| Ok(page.take().unwrap()))
+    }
+
+    #[test]
+    fn update_channels_are_isolated_even_when_github_flags_disagree() {
+        use UpdateChannel::*;
+        for (tag, flag, actual) in [
+            ("v5.0.0", false, Stable),
+            ("5.0.0", true, Preview),
+            ("v5.0.0-preview.1", false, Preview),
+            ("v5.0.0-rc.3", true, Preview),
+            ("v5.0.0-alpha", true, Preview),
+            ("v5.0.0-beta.2", true, Preview),
+            ("v5.0.0-nightly.20261213.2", false, Nightly),
+            ("v5.0.0-nightly", true, Nightly),
+        ] {
+            for requested in [Stable, Preview, Nightly] {
+                let event = check(requested, "4.3.2", vec![fixture(tag, flag)]);
+                if requested == actual || (requested == Preview && actual == Stable) {
+                    let UpdateCheckEvent::UpdateAvailable(rel) = event else { panic!("{tag} {requested:?}") };
+                    assert_eq!(rel.requested_channel, requested);
+                    assert_eq!(rel.channel, actual);
+                    assert_eq!(rel.version, tag.trim_start_matches('v'));
+                    assert_eq!(rel.asset_sha256.as_deref(), Some("abcd"));
+                } else {
+                    assert!(matches!(event, UpdateCheckEvent::NoCompatibleRelease { channel } if channel == requested));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn update_channels_refuse_ambiguous_tags_repeats_and_downgrades() {
+        for bad in [
+            "vv9.1.0", "v9.0", "9.0.0.1", "v9.01.0", "9.0.0-dev.5", "9.0.0-nightlyish",
+            "9.0.0-rc.nightly", "v9.0.0-nightly.01", "v9.0.0+nightly.2", "v9.0.0-rc.1 ",
+        ] {
+            assert!(classify_release(bad, false).is_none(), "{bad}");
+            assert!(classify_release(bad, true).is_none(), "{bad}");
+        }
+        assert!(!is_remote_release_newer("4.3.1", "v4.3.1", true));
+        assert!(!is_remote_release_newer("4.3.1-preview.1", "v4.3.1", true));
+        assert!(!is_remote_release_newer("4.3.1", "v4.3.1-nightly.99", false));
+        assert!(!is_remote_release_newer("4.3.1-beta.7", "v4.3.1-nightly.99", true));
+        assert!(!is_remote_release_newer("4.3.1-nightly.3", "v4.3.1-rc.5", true));
+        assert!(is_remote_release_newer("4.3.1-nightly.3", "v4.3.1", false));
+        assert!(is_remote_release_newer("4.3.1-nightly.9", "v4.3.1-nightly.10", true));
+        assert!(is_remote_release_newer("4.3.1", "v4.3.2", true));
+        assert!(matches!(check(UpdateChannel::Nightly, "4.3.1-nightly.9",
+            vec![fixture("v4.3.1-nightly.9", true)]), UpdateCheckEvent::UpToDate { .. }));
+    }
+
+    #[test]
+    fn update_selection_ranks_compatible_releases_instead_of_using_api_order() {
+        use UpdateChannel::*;
+        let mut draft = fixture("v8.0.0", false);
+        draft.draft = true;
+        let mut missing = fixture("v7.0.0", false);
+        missing.assets.clear();
+        let mut wrong = fixture("v6.0.0", false);
+        for asset in &mut wrong.assets { asset.name = "Sources.txt".into(); }
+        let list = vec![draft, missing, wrong, fixture("v5.0.0-nightly.12", true),
+            fixture("v4.4.0-preview.2", true), fixture("v4.4.0-preview.10", true),
+            fixture("v4.4.0", true), fixture("v4.3.4", false)];
+        let UpdateCheckEvent::UpdateAvailable(rel) = check(Preview, "4.3.2", list) else { panic!() };
+        assert_eq!(rel.version, "4.4.0-preview.10");
+        assert!(matches!(check(Nightly, "4.3.2", vec![]),
+            UpdateCheckEvent::NoCompatibleRelease { channel: Nightly }));
+        let mut no_package = fixture("v4.4.0-nightly.1", true);
+        no_package.assets.clear();
+        assert!(matches!(check(Nightly, "4.3.2", vec![no_package]),
+            UpdateCheckEvent::NoCompatibleRelease { channel: Nightly }));
+    }
+
+    #[test]
+    fn stable_search_can_pass_a_full_page_of_nightlies_and_is_bounded() {
+        let event = check_releases(UpdateChannel::Stable, "4.3.2", |page| match page {
+            1 => Ok((0..RELEASES_PER_PAGE).map(|_| fixture("v5.0.0-nightly.1", true)).collect()),
+            2 => Ok(vec![fixture("v4.3.3", false)]),
+            _ => panic!("unexpected fetch after last page"),
+        });
+        assert!(matches!(event, UpdateCheckEvent::UpdateAvailable(rel) if rel.version == "4.3.3"));
+        let mut last = 0;
+        let event = check_releases(UpdateChannel::Nightly, "4.3.2", |page| {
+            last = page;
+            Ok((0..RELEASES_PER_PAGE).map(|_| fixture("v5.0.0", false)).collect())
+        });
+        assert_eq!(last, MAX_RELEASE_PAGES);
+        assert!(matches!(event, UpdateCheckEvent::NoCompatibleRelease { .. }));
+        assert!(matches!(check_releases(UpdateChannel::Stable, "4.3.2", |_| Err("offline".into())),
+            UpdateCheckEvent::CheckFailed { channel: UpdateChannel::Stable, .. }));
+    }
+
+    #[test]
+    fn download_rejects_stale_origin_even_for_an_otherwise_allowed_release() {
+        use UpdateChannel::*;
+        let UpdateCheckEvent::UpdateAvailable(mut release) =
+            check(Preview, "4.3.2", vec![fixture("v999.0.0", false)]) else { panic!() };
+        assert!(release.is_eligible_for(Preview));
+        assert!(!release.is_eligible_for(Stable));
+        assert!(!release.is_eligible_for(Nightly));
+        let rejected = spawn_download_release_asset(release.clone(), Stable);
+        assert!(matches!(rejected.recv_timeout(std::time::Duration::from_secs(2)),
+            Ok(UpdateCheckEvent::NoCompatibleRelease { channel: Stable })));
+        release.version = "999.0.0-nightly.2".into();
+        assert!(!release.is_eligible_for(Preview));
+    }
 
     #[test]
     fn compares_stable_and_preview_versions() {

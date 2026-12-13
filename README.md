@@ -31,7 +31,7 @@
 | **加密多人联机** | **局域网自动发现 / P2P 打洞 / Tailscale 异地组网**、双人/最多 8 人联机、四重加密握手与 Mod 直连同步 | 穿透对称 NAT、杜绝串包与版本/Mod 不一致导致的联机崩溃 |
 | **实时农场看板** | 单通道 `JunimoBox.Companion` 伴侣网关、每日运气/天气/献祭/村民/任务离线秒看、**一键回床睡眠并保存退出** | 切出游戏即可查攻略与进度，临时有事一键安全存盘退出 |
 | **省电与效率** | 定时后台挂机（macOS `caffeinate` / Linux `systemd-inhibit` / Windows API 防休眠）、CPU 归零进程冻结、内置 MediaWiki 星露谷百科、SMAPI 日志中文翻译与一键修复 | 不开浏览器查百科，报错自动翻译并给出一键解决方案 |
-| **自动更新与三平台 CI** | GitHub Release 自动检测与无损覆盖升级、**Stable / Preview 双渠道**、更新后自动弹出提交级更新日志 | macOS、Windows 与 Linux / Steam Deck 全平台原生打包，配置与数据全程保留 |
+| **自动更新与三平台 CI** | GitHub Release 自动检测与无损覆盖升级、**Stable / Preview / Nightly 渠道**、更新后自动弹出提交级更新日志 | macOS、Windows 与 Linux / Steam Deck 全平台原生打包，配置与数据全程保留 |
 
 ---
 
@@ -95,10 +95,12 @@
 - **原生系统集成**：AFK 后台挂机通过 `systemd-inhibit`（`SleepInhibitor`）自动防休眠；支持通过 `xdg-mime` 注册 `x-scheme-handler/nxm` 响应 Nexus Mods 浏览器一键下载。
 - 详细配置步骤、手柄映射建议、Flatpak 本地构建命令与 `fcitx5` 输入法说明请参阅 👉 [**Steam Deck & Linux 完整使用指南**](docs/STEAM_DECK_LINUX.md)。
 
-### 3. 自动更新与 Preview 预览渠道
-- JunimoBox 默认在启动时后台自动检测 GitHub Release 更新，发现新版本后弹窗展示更新日志并支持**一键下载与自动替换重启**。
-- 更新过程自动保护全部配置、Mod 与 macOS 便携模式内部 `JunimoBoxData`，绝不丢失数据。
-- 可在 **「系统设置 → Nexus 与更新」** 中随时切换 **正式版（Stable）** 与 **预览版（Preview）** 渠道。
+### 3. 自动更新渠道
+- **Stable（稳定版）**：新装默认，只接受正式版。
+- **Preview（预览版）**：愿意先试新功能时可选；仍可升级到更新的正式版，不会收到 Nightly。
+- **Nightly（每日构建）**：显式确认后才启用，可能遇到崩溃或兼容问题，建议用测试存档。没有适用构建时，不会切换到其他渠道。
+- 可在首次全屏引导或 **「系统设置 → Nexus 与更新」** 中选择，也可随时切回 Stable。切换不会自动降级已安装的版本。
+- 目前正式 Release 流程只负责 Stable 和 Preview；Nightly 测试包可从 Actions 单独分发。开发版应使用下一个计划版本号，例如 `v4.4.0-nightly.20261213`。在旧客户端能够安全区分两者前，不要把 Nightly 发布到同一仓库的 Releases 列表。
 
 ---
 

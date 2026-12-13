@@ -25,7 +25,37 @@ fn live_photo_saved_notice(
     Some((token, key_frame_only))
 }
 
+fn drain_update_events(rx: &Receiver<UpdateCheckEvent>) -> (Vec<UpdateCheckEvent>, bool) {
+    let mut events = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(event) => events.push(event),
+            Err(mpsc::TryRecvError::Empty) => return (events, false),
+            Err(mpsc::TryRecvError::Disconnected) => return (events, true),
+        }
+    }
+}
+
+// A matching channel alone isn't enough to authorize installation: the exact
+// package the user selected must still be the active download.
+fn matches_active_download(
+    active: UpdateChannel,
+    downloading: bool,
+    selected: Option<&ReleaseInfo>,
+    received: &ReleaseInfo,
+) -> bool {
+    downloading && selected == Some(received) && received.is_eligible_for(active)
+}
+
 impl JunimoApp {
+    fn clear_update_offer(&mut self) {
+        self.self_update_available = None;
+        self.pending_auto_update_modal = None;
+        self.show_auto_update_modal = false;
+        self.self_update_progress = None;
+        self.self_update_downloading = false;
+    }
+
     pub(super) fn poll_background_tasks(&mut self, ctx: &egui::Context) {
         // Periodic auto-refresh of Mods directory (every 3s) to sync external manual add/remove
         if self.last_mods_watch_at.elapsed() >= Duration::from_secs(3) {
@@ -544,18 +574,35 @@ impl JunimoApp {
 
         self.finish_smapi_session_if_idle();
 
+        // Settings replace the receiver on every switch, even A -> B -> A.
+        // Also guard pending translations and any already-delivered events.
+        let active = self.config.update_channel;
+        if self.self_update_available.as_ref().is_some_and(|rel| !rel.is_eligible_for(active)) {
+            self.clear_update_offer();
+            self.self_update_status.clear();
+        }
         if let Some(rx) = &self.self_update_rx {
-            let evs: Vec<UpdateCheckEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            let (evs, disconnected) = drain_update_events(rx);
             let mut done = false;
             for ev in evs {
                 match ev {
                     UpdateCheckEvent::UpToDate { current, channel } => {
-                        self.self_update_status = format!("✓ 已是最新 v{current}（{}）", channel.label());
-                        self.self_update_available = None;
                         done = true;
+                        if channel != active { continue; }
+                        self.clear_update_offer();
+                        self.self_update_status = format!("✓ 已是最新 v{current}（{}）", channel.label());
+                    }
+                    UpdateCheckEvent::NoCompatibleRelease { channel } => {
+                        done = true;
+                        if channel != active { continue; }
+                        self.clear_update_offer();
+                        self.self_update_status = format!("{} · {}", channel.label(),
+                            i18n::localize_str("此渠道暂无适用于当前系统的版本"));
                     }
                     UpdateCheckEvent::UpdateAvailable(rel) => {
-                        let ch = if rel.prerelease { "Preview" } else { "Stable" };
+                        done = true;
+                        if !rel.is_eligible_for(active) { continue; }
+                        let ch = rel.channel.label();
                         let lines = extract_markdown_translatable_lines(&rel.body);
                         let (tr_done, tr_total) = self
                             .translator
@@ -570,35 +617,49 @@ impl JunimoApp {
                             self.pending_auto_update_modal = Some(Instant::now());
                             self.show_auto_update_modal = false;
                         }
-                        done = true;
                     }
-                    UpdateCheckEvent::CheckFailed(err) => {
-                        self.self_update_status = err;
+                    UpdateCheckEvent::CheckFailed { channel, error } => {
                         done = true;
+                        if channel != active { continue; }
+                        self.clear_update_offer();
+                        self.self_update_status = error;
                     }
                     UpdateCheckEvent::DownloadProgress { downloaded, total } => {
-                        self.self_update_progress = Some((downloaded, total));
+                        if self.self_update_downloading && self.self_update_available.is_some() {
+                            self.self_update_progress = Some((downloaded, total));
+                        }
                     }
                     UpdateCheckEvent::DownloadReady { path, release } => {
+                        done = true;
+                        let approved = matches_active_download(
+                            active, self.self_update_downloading, self.self_update_available.as_ref(), &release,
+                        );
                         self.self_update_downloading = false;
                         self.self_update_progress = None;
+                        if !approved { continue; }
                         self.config.save();
                         self.self_update_status = format!("已下载 v{}，正在保留数据并替换重启…", release.version);
-                        done = true;
                         if let Err(e) = apply_overwrite_update(&path) {
                             self.show_important_notice("自动替换更新失败", e, true);
                         }
                     }
                     UpdateCheckEvent::DownloadFailed(err) => {
+                        done = true;
+                        if !self.self_update_downloading { continue; }
                         self.self_update_downloading = false;
                         self.self_update_progress = None;
                         self.self_update_status = err.clone();
                         self.show_important_notice("下载更新失败", err, true);
-                        done = true;
                     }
                 }
             }
-            if done {
+            if disconnected && !done {
+                // A dropped worker without a terminal event must not leave a
+                // permanent spinner or lock the user out of changing channels.
+                self.clear_update_offer();
+                self.self_update_status = i18n::localize_str("更新中断，请重试。").into_owned();
+            }
+            if done || disconnected {
                 self.self_update_rx = None;
             } else {
                 ctx.request_repaint_after(Duration::from_millis(120));
@@ -617,7 +678,7 @@ impl JunimoApp {
             if all_ready || timed_out {
                 self.pending_auto_update_modal = None;
                 if let Some(rel) = &self.self_update_available {
-                    let ch = if rel.prerelease { "Preview" } else { "Stable" };
+                    let ch = rel.channel.label();
                     self.self_update_status = format!("发现新版本 v{} [{ch}]", rel.version);
                     self.show_auto_update_modal = true;
                 }
@@ -1271,5 +1332,50 @@ mod live_photo_reveal_tests {
         assert_eq!(live_photo_saved_notice(false, &result), Some(("token", false)));
         result.outputs.clear();
         assert_eq!(live_photo_saved_notice(false, &result), None);
+    }
+}
+
+#[cfg(test)]
+mod update_channel_poll_tests {
+    use super::*;
+
+    #[test]
+    fn applying_requires_the_exact_active_download_not_just_a_matching_channel() {
+        use UpdateChannel::*;
+        let release = ReleaseInfo {
+            requested_channel: Nightly, channel: Nightly,
+            version: "999.0.0-nightly.9".into(), prerelease: true,
+            body: String::new(), html_url: String::new(), asset_size: 1,
+            asset_url: "https://github.com/unused".into(), asset_name: "unused.zip".into(),
+            asset_sha256: None,
+        };
+        assert!(matches_active_download(Nightly, true, Some(&release), &release));
+        assert!(!matches_active_download(Stable, true, Some(&release), &release));
+        assert!(!matches_active_download(Nightly, false, Some(&release), &release));
+        assert!(!matches_active_download(Nightly, true, None, &release));
+        let mut other = release.clone();
+        other.asset_url.push_str("-other");
+        assert!(!matches_active_download(Nightly, true, Some(&release), &other));
+    }
+
+    #[test]
+    fn a_new_receiver_drops_old_results_and_detects_interrupted_workers() {
+        use UpdateChannel::*;
+        let (old, mut rx) = mpsc::channel();
+        old.send(UpdateCheckEvent::NoCompatibleRelease { channel: Nightly }).unwrap();
+        let (middle, middle_rx) = mpsc::channel();
+        drop(std::mem::replace(&mut rx, middle_rx));
+        middle.send(UpdateCheckEvent::NoCompatibleRelease { channel: Stable }).unwrap();
+        let (fresh, fresh_rx) = mpsc::channel();
+        drop(std::mem::replace(&mut rx, fresh_rx));
+        assert!(old.send(UpdateCheckEvent::NoCompatibleRelease { channel: Nightly }).is_err());
+        assert!(middle.send(UpdateCheckEvent::NoCompatibleRelease { channel: Stable }).is_err());
+        let (events, closed) = drain_update_events(&rx);
+        assert!(events.is_empty() && !closed);
+        fresh.send(UpdateCheckEvent::DownloadProgress { downloaded: 1, total: 10 }).unwrap();
+        drop(fresh);
+        let (events, closed) = drain_update_events(&rx);
+        assert!(closed);
+        assert!(matches!(events.as_slice(), [UpdateCheckEvent::DownloadProgress { .. }]));
     }
 }

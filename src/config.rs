@@ -142,6 +142,7 @@ pub enum UpdateChannel {
     #[default]
     Stable,
     Preview,
+    Nightly,
 }
 
 impl UpdateChannel {
@@ -149,6 +150,7 @@ impl UpdateChannel {
         match self {
             Self::Stable => "正式版 (Stable)",
             Self::Preview => "预览版 (Preview)",
+            Self::Nightly => "每夜版 (Nightly)",
         }
     }
 }
@@ -788,6 +790,25 @@ pub fn default_wiki_enabled_sources() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_channel_defaults_and_backwards_compatibility() {
+        use UpdateChannel::*;
+        let old: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.update_channel, Stable);
+        assert_eq!(AppConfig::default().update_channel, Stable);
+        for (channel, key) in [(Stable, "stable"), (Preview, "preview"), (Nightly, "nightly")] {
+            let config: AppConfig = serde_json::from_value(serde_json::json!({
+                "update_channel": key,
+                "auto_check_updates": false,
+            })).unwrap();
+            assert_eq!(config.update_channel, channel);
+            assert!(!config.auto_check_updates);
+            let saved = serde_json::to_value(config).unwrap();
+            assert_eq!(saved["update_channel"], key);
+            assert_eq!(saved["auto_check_updates"], false);
+        }
+    }
 
     #[test]
     fn fresh_config_has_expected_defaults() {

@@ -1048,7 +1048,9 @@ impl JunimoApp {
         if !self.show_auto_update_modal {
             return;
         }
-        let Some(rel) = self.self_update_available.clone() else {
+        let Some(rel) = self.self_update_available.clone().filter(|offer| {
+            offer.is_eligible_for(self.config.update_channel)
+        }) else {
             self.show_auto_update_modal = false;
             return;
         };
@@ -1063,14 +1065,15 @@ impl JunimoApp {
             .show(ctx, |ui| {
                 ui.set_width(560.0);
                 stardew_panel(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         draw_pixel_icon(ui, PixelIcon::Sparkle, 2.4);
                         pixel_bold_label(ui, &format!("发现 JunimoBox 新版本 v{}", rel.version), 18.0, INK_PRIMARY);
-                        if rel.prerelease {
-                            pixel_badge(ui, "Preview 预览版", HONEY_SOFT, WOOD_DARK);
-                        } else {
-                            pixel_badge(ui, "Stable 正式版", JUNIMO_SOFT, JUNIMO_LO);
-                        }
+                        let (fill, text) = match rel.channel {
+                            UpdateChannel::Stable => (JUNIMO_SOFT, JUNIMO_LO),
+                            UpdateChannel::Preview => (HONEY_SOFT, WOOD_DARK),
+                            UpdateChannel::Nightly => (BERRY_SOFT, BERRY_LO),
+                        };
+                        pixel_badge(ui, rel.channel.label(), fill, text);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if !self.self_update_downloading
                                 && pixel_chip_button(ui, "稍后", PixelBtnStyle::Parchment).clicked()
@@ -1123,7 +1126,7 @@ impl JunimoApp {
                                     self.self_update_downloading = true;
                                     self.self_update_progress = Some((0, rel.asset_size));
                                     self.self_update_status = format!("正在下载 {}…", rel.asset_name);
-                                    self.self_update_rx = Some(spawn_download_release_asset(rel.clone()));
+                                    self.self_update_rx = Some(spawn_download_release_asset(rel.clone(), self.config.update_channel));
                                 }
                             }
                             if !rel.html_url.is_empty()

@@ -143,6 +143,7 @@ mod mods_view;
 mod p2p_view;
 mod settings_view;
 mod tools_and_checkup_view;
+mod update_channel_view;
 mod wiki_view;
 use tools_and_checkup_view::{render_inline_flowchart, render_json_visual_fields_translated};
 use wiki_view::{build_inline_rich_job, extract_markdown_translatable_lines, render_markdown_rich_text};
@@ -295,6 +296,8 @@ pub struct JunimoApp {
     // Onboarding (mandatory unless importing backup)
     show_onboarding: bool,
     onboarding_step: usize,
+    onboarding_update_channel: Option<UpdateChannel>,
+    update_channel_confirmation: Option<update_channel_view::UpdateChannelSurface>,
     onboarding_step_at: Instant,
     onboarding_dir: f32,
     onboarding_furthest: usize,
@@ -901,12 +904,13 @@ impl JunimoApp {
         }
 
         set_sfx_enabled(config.enable_ui_sfx);
-        let startup_update_rx = if config.auto_check_updates {
+        let check_on_start = config.auto_check_updates && !show_onboarding;
+        let startup_update_rx = if check_on_start {
             Some(spawn_check_github_release(config.update_channel))
         } else {
             None
         };
-        let startup_update_status = if config.auto_check_updates {
+        let startup_update_status = if check_on_start {
             format!("启动时正在检查 {} 更新…", config.update_channel.label())
         } else {
             String::new()
@@ -940,6 +944,8 @@ impl JunimoApp {
             toast_expires_at: None,
             show_onboarding,
             onboarding_step: 0,
+            onboarding_update_channel: None,
+            update_channel_confirmation: None,
             onboarding_step_at: Instant::now(),
             onboarding_dir: 1.0,
             onboarding_furthest: 0,
@@ -2772,7 +2778,9 @@ impl eframe::App for JunimoApp {
                 }
             });
 
-        self.render_auto_update_modal(ctx);
+        if !self.show_onboarding && self.update_channel_confirmation.is_none() {
+            self.render_auto_update_modal(ctx);
+        }
         self.render_lang_modal(ctx);
         self.render_alert_detail_modal(ctx);
         self.render_dep_board_modal(ctx);
@@ -3186,6 +3194,8 @@ impl eframe::App for JunimoApp {
         } else if self.tour.is_some() {
             self.render_feature_tour(ctx);
         }
+
+        self.render_update_channel_confirmation(ctx);
 
         if let Some((msg, is_err)) = self.status_msg.clone() {
             if let Some(exp) = self.toast_expires_at {
@@ -3728,6 +3738,7 @@ impl JunimoApp {
             || self.show_tag_manager_modal
             || self.version_mgr_mod.is_some()
             || self.show_auto_update_modal
+            || self.update_channel_confirmation.is_some()
             || self.mod_settings_dir.is_some()
             || self.show_licenses_modal
             || self.show_essentials_modal

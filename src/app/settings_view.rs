@@ -973,36 +973,16 @@ impl JunimoApp {
                                     if pixel_chip_button(ui, "立即检查更新", PixelBtnStyle::Green).clicked()
                                         && !self.self_update_downloading
                                     {
-                                        self.self_update_status = format!("正在检查 {} 更新…", self.config.update_channel.label());
-                                        self.self_update_rx = Some(spawn_check_github_release(self.config.update_channel));
+                                        self.begin_selected_channel_check();
                                     }
                                 });
                             });
                             ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(i18n::localize_str("更新渠道：").as_ref()).size(12.5).color(INK_MUTED));
-                                for ch in [UpdateChannel::Stable, UpdateChannel::Preview] {
-                                    let active = self.config.update_channel == ch;
-                                    if pixel_chip_button(
-                                        ui,
-                                        ch.label(),
-                                        if active { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                                    )
-                                    .clicked()
-                                        && !active
-                                        && !self.self_update_downloading
-                                    {
-                                        self.config.update_channel = ch;
-                                        self.config.save();
-                                        self.self_update_status = format!("已切换至 {}，正在检查更新…", ch.label());
-                                        self.self_update_rx = Some(spawn_check_github_release(ch));
-                                    }
-                                }
-                                ui.add_space(8.0);
-                                if pixel_checkbox(ui, &mut self.config.auto_check_updates, "启动时自动检测更新").changed() {
-                                    self.config.save();
-                                }
-                            });
+                            self.render_update_channel_picker(ui, update_channel_view::UpdateChannelSurface::Settings);
+                            ui.add_space(6.0);
+                            if pixel_checkbox(ui, &mut self.config.auto_check_updates, "启动时自动检测更新").changed() {
+                                self.config.save();
+                            }
                             if !self.self_update_status.is_empty() {
                                 ui.add_space(4.0);
                                 ui.label(RichText::new(&self.self_update_status).size(12.5).color(INK_PRIMARY));
@@ -1017,7 +997,9 @@ impl JunimoApp {
                                     JUNIMO_GREEN,
                                 );
                             }
-                            if let Some(rel) = self.self_update_available.clone() {
+                            if let Some(rel) = self.self_update_available.clone()
+                                .filter(|rel| rel.is_eligible_for(self.config.update_channel))
+                            {
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
                                     if pixel_button(
@@ -1031,7 +1013,7 @@ impl JunimoApp {
                                         self.self_update_downloading = true;
                                         self.self_update_progress = Some((0, rel.asset_size));
                                         self.self_update_status = format!("正在从 GitHub Release 下载 {}…", rel.asset_name);
-                                        self.self_update_rx = Some(spawn_download_release_asset(rel));
+                                        self.self_update_rx = Some(spawn_download_release_asset(rel, self.config.update_channel));
                                     }
                                 });
                             }
