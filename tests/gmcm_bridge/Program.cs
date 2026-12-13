@@ -135,6 +135,7 @@ internal class NumericModOption<T> : SimpleModOption<T> where T : struct
 internal class ChoiceModOption<T> : SimpleModOption<T>
 {
     public T[] Choices { get; }
+    public Func<string, string>? FormatChoice { get; init; }
     public ChoiceModOption(string id, Func<T> getter, Action<T> setter, T[] choices)
         : base(id, getter, setter) => Choices = choices;
 }
@@ -188,7 +189,8 @@ internal static class Program
         var next = new Page("Attachments");
         config.Pages.Add(next.Id, next);
         next.Options.Add(new SimpleModOption<bool>("enabled", () => enabled, v => enabled = v));
-        next.Options.Add(new ChoiceModOption<string>("tool", () => tool, v => tool = v, new[] { "hoe", "axe" }));
+        next.Options.Add(new ChoiceModOption<string>("tool", () => tool, v => tool = v, new[] { "hoe", "axe", "Auto" })
+        { FormatChoice = key => key == "hoe" ? "Houe" : key == "axe" ? "Hache" : throw new InvalidOperationException() });
         var manager = Menu.instance.ConfigManager;
         manager.Configs.Add(config);
         var api = new GmcmBridgeApi { LocateMenu = () => typeof(Menu), Warn = Console.WriteLine };
@@ -219,7 +221,12 @@ internal static class Program
         Check(first.GetProperty("min").GetInt32() == 0 && first.GetProperty("max").GetInt32() == 10
               && first.GetProperty("interval").GetInt32() == 1, "numeric bounds");
         Check(opts[2].GetProperty("name").GetString() == "Attachments", "missing second page");
-        Check(opts[4].GetProperty("allowedValues").GetArrayLength() == 2, "missing choices");
+        Check(opts[4].GetProperty("allowedValues").GetArrayLength() == 3, "missing choices");
+        var labels = opts[4].GetProperty("choiceLabels");
+        Check(labels.GetProperty("hoe").GetString() == "Houe" && labels.GetProperty("axe").GetString() == "Hache"
+            && labels.GetProperty("Auto").GetString() == "Auto", "choice formatter or raw fallback");
+        try { Set("tool", "Hache"); throw new Exception("localized label was accepted as raw value"); }
+        catch (ArgumentException) { Check(tool == "hoe", "localized text changed saved choice"); }
         Check(Set("distance", 25) == null && distance == 10, "set didn't apply clamped live value");
         Check(log.SequenceEqual(new[] { "set:10", "save", "after" }), "incorrect callback order");
         Check(Set("enabled", false) == null && !enabled, "boolean write");
@@ -297,9 +304,14 @@ internal static class Program
         api.LocateMenu = null; // Companion-owned standalone mode.
         api.Register(tractor, () => { }, () => throw new InvalidOperationException("save failed"));
         api.AddNumberOption(tractor, () => distance, n => distance = n, () => "distance", fieldId: "distance");
+        api.AddTextOption(tractor, () => tool, v => tool = v, () => "Tool",
+            allowedValues: new[] { "axe", "hoe", "Auto" }, formatAllowedValue: key => key == "axe" ? "Hache" : key,
+            fieldId: "tool");
+        Check(Options()[1].GetProperty("choiceLabels").GetProperty("axe").GetString() == "Hache",
+            "standalone choice formatter not advertised");
         api.SetTitleScreenOnlyForNextOptions(tractor, true);
         api.AddBoolOption(tractor, () => enabled, v => enabled = v, () => "hidden", fieldId: "locked");
-        Check(Options().GetArrayLength() == 1 && Set("locked", true) != null, "title-only guard");
+        Check(Options().GetArrayLength() == 2 && Set("locked", true) != null, "title-only guard");
         try { Set("distance", 7); throw new Exception("failed save was acknowledged"); }
         catch (InvalidOperationException ex) { Check(ex.Message == "save failed", "callback exception lost"); }
         bool ran = false;

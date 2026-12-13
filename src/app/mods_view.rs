@@ -1,6 +1,9 @@
 //! Extracted view/controller submodule `mods_view` from `src/app.rs`.
 
 use super::*;
+use super::mod_setting_controls::{
+    collect_config_labels, edit_live_number, gmcm_control_row, render_config_fields, setting_switch,
+};
 use crate::config::ClassicModActionDisplay;
 
 const MOD_ACTION_GAP: f32 = 5.0;
@@ -244,26 +247,6 @@ fn mod_detail_section<T>(
         .show(ui, content)
 }
 
-
-// Keep a control's own width out of the label's budget. Long translations
-// and narrow panes stack label and control instead of squeezing either away.
-fn gmcm_control_row(ui: &mut egui::Ui, label: &str, tip: &str, control: impl FnOnce(&mut egui::Ui)) {
-    let text = RichText::new(label).size(13.0).color(INK_PRIMARY);
-    let label_width = ui.fonts(|fonts| {
-        fonts.layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), INK_PRIMARY).size().x
-    });
-    if ui.available_width() >= 210.0 + label_width {
-        ui.horizontal(|ui| {
-            ui.label(text).on_hover_text(tip);
-            ui.with_layout(Layout::right_to_left(Align::Center), control);
-        });
-    } else {
-        ui.vertical(|ui| {
-            ui.add(egui::Label::new(text).wrap()).on_hover_text(tip);
-            control(ui);
-        });
-    }
-}
 
 fn mod_settings_modal_width(viewport: f32, multiple_sections: bool) -> f32 {
     let desired: f32 = if multiple_sections { 760.0 } else { 640.0 };
@@ -676,18 +659,13 @@ impl JunimoApp {
                 if !opt.tooltip.is_empty() {
                     all_translatable.push(opt.tooltip.clone());
                 }
+                if let Some(choices) = &opt.allowed_values {
+                    all_translatable.extend(choices.iter().map(|key| opt.choice_label(key).to_owned()));
+                }
             }
         }
         if let Some(val) = &self.mod_settings_cfg_val {
-            fn collect_json_keys(v: &Value, out: &mut Vec<String>) {
-                if let Some(map) = v.as_object() {
-                    for (k, child) in map {
-                        out.push(k.clone());
-                        collect_json_keys(child, out);
-                    }
-                }
-            }
-            collect_json_keys(val, &mut all_translatable);
+            collect_config_labels(val, &mut all_translatable, 0);
         }
         let (tr_done, tr_total) = if self.gmcm_show_translated {
             self.translator.enqueue_batch(all_translatable.iter().map(String::as_str))
@@ -907,12 +885,7 @@ impl JunimoApp {
                                                  translator: &mut TranslateManager,
                                                  pending: &mut Vec<(String, String, Value)>| {
                             let opt_label = translator.get_or_request(&opt.name, auto_tr).to_string();
-                            let tip = if opt.tooltip.is_empty() {
-                                opt.name.clone()
-                            } else {
-                                format!("{}
-{}", opt.name, opt.tooltip)
-                            };
+                            let tip = translator.get_or_request(&opt.tooltip, auto_tr).to_string();
                             if opt.kind != "paragraph" && !opt.is_editable() {
                                 return;
                             }
@@ -922,75 +895,47 @@ impl JunimoApp {
                                     ui.add_space(2.0);
                                 }
                                 "bool" => {
-                                    let mut cur = opt.value.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
+                                    let mut cur = opt.value.as_ref().and_then(Value::as_bool).unwrap();
                                     gmcm_control_row(ui, &opt_label, &tip, |ui| {
-                                            if toggle_switch(ui, cur).clicked() {
-                                                cur = !cur;
-                                                opt.value = Some(Value::Bool(cur));
-                                                pending.push((mid.clone(), opt.field_id.clone(), Value::Bool(cur)));
-                                            }
+                                        if setting_switch(ui, &opt_label, &mut cur).changed() {
+                                            opt.value = Some(Value::Bool(cur));
+                                            pending.push((mid.clone(), opt.field_id.clone(), Value::Bool(cur)));
+                                        }
                                     });
-                                    ui.add_space(3.0);
                                 }
-                                "int" => {
-                                    let mut cur = opt.value.as_ref().and_then(|v| v.as_i64()).unwrap_or(0);
-                                    let min = opt.min.unwrap_or(-9999.0) as i64;
-                                    let max = opt.max.unwrap_or(9999.0) as i64;
+                                "int" | "float" => {
                                     gmcm_control_row(ui, &opt_label, &tip, |ui| {
-                                            let ch = if opt.min.is_some() && opt.max.is_some() && min <= max {
-                                                let mut slider = egui::Slider::new(&mut cur, min..=max);
-                                                if let Some(step) = opt.interval.filter(|x| x.is_finite() && *x > 0.0) {
-                                                    slider = slider.step_by(step);
-                                                }
-                                                ui.add(slider).changed()
-                                            } else {
-                                                ui.add(egui::DragValue::new(&mut cur)).changed()
-                                            };
-                                            if ch {
-                                                opt.value = Some(Value::from(cur));
-                                                pending.push((mid.clone(), opt.field_id.clone(), Value::from(cur)));
-                                            }
+                                        if let Some(value) = edit_live_number(ui, &mid, opt, &opt_label) {
+                                            opt.value = Some(value.clone());
+                                            pending.push((mid.clone(), opt.field_id.clone(), value));
+                                        }
                                     });
-                                    ui.add_space(3.0);
-                                }
-                                "float" => {
-                                    let mut cur = opt.value.as_ref().and_then(|v| v.as_f64()).unwrap_or(0.0);
-                                    let min = opt.min.unwrap_or(-999.0);
-                                    let max = opt.max.unwrap_or(999.0);
-                                    gmcm_control_row(ui, &opt_label, &tip, |ui| {
-                                            let ch = if opt.min.is_some() && opt.max.is_some() && min <= max {
-                                                let mut slider = egui::Slider::new(&mut cur, min..=max);
-                                                if let Some(step) = opt.interval.filter(|x| x.is_finite() && *x > 0.0) {
-                                                    slider = slider.step_by(step);
-                                                }
-                                                ui.add(slider).changed()
-                                            } else {
-                                                ui.add(egui::DragValue::new(&mut cur).speed(0.1)).changed()
-                                            };
-                                            if ch {
-                                                if let Some(num) = serde_json::Number::from_f64(cur) {
-                                                    opt.value = Some(Value::Number(num.clone()));
-                                                    pending.push((mid.clone(), opt.field_id.clone(), Value::Number(num)));
-                                                }
-                                            }
-                                    });
-                                    ui.add_space(3.0);
                                 }
                                 "text" | "keybind" => {
-                                    let mut cur = opt.value.as_ref().and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                    let cur = opt.value.as_ref().and_then(|v| v.as_str()).unwrap_or("").to_string();
                                     gmcm_control_row(ui, &opt_label, &tip, |ui| {
-                                            if let Some(allowed) = &opt.allowed_values {
+                                            if let Some(allowed) = opt.allowed_values.as_ref().filter(|choices| !choices.is_empty()) {
+                                                let selected = if allowed.contains(&cur) {
+                                                    translator.get_or_request(opt.choice_label(&cur), auto_tr)
+                                                } else {
+                                                    cur.as_str()
+                                                };
+                                                let mut new_choice = None;
                                                 egui::ComboBox::from_id_salt(("m_gmcm", &mid, &opt.field_id))
-                                                    .selected_text(truncate_ellipsis(&cur, 26))
+                                                    .selected_text(truncate_ellipsis(selected, 22))
+                                                    .width(ui.available_width().clamp(1.0, 150.0))
                                                     .show_ui(ui, |ui| {
                                                         for choice in allowed {
-                                                            if ui.selectable_label(&cur == choice, choice).clicked() {
-                                                                cur = choice.clone();
-                                                                opt.value = Some(Value::String(cur.clone()));
-                                                                pending.push((mid.clone(), opt.field_id.clone(), Value::String(cur.clone())));
+                                                            let shown = translator.get_or_request(opt.choice_label(choice), auto_tr);
+                                                            if ui.selectable_label(&cur == choice, shown).clicked() && cur != *choice {
+                                                                new_choice = Some(choice.clone());
                                                             }
                                                         }
                                                     });
+                                                if let Some(choice) = new_choice {
+                                                    opt.value = Some(Value::String(choice.clone()));
+                                                    pending.push((mid.clone(), opt.field_id.clone(), Value::String(choice)));
+                                                }
                                             } else {
                                                 // Keep edits through repaints and the three-second schema refresh.
                                                 let id = ui.make_persistent_id(("gmcm_edit", &mid, &opt.field_id));
@@ -1131,7 +1076,7 @@ impl JunimoApp {
                         stardew_card(ui, HONEY_SOFT, HONEY_GOLD, |ui| {
                             ui.label(i18n::localize_str("只能在游戏标题界面编辑").as_ref());
                         });
-                    } else if let Some(mut val) = self.mod_settings_cfg_val.clone() {
+                    } else if self.mod_settings_cfg_val.is_some() {
                         if live_gmcm_idx.is_some() && !has_interactive_gmcm {
                             stardew_card(ui, HONEY_SOFT, HONEY_GOLD, |ui| {
                                 ui.label(
@@ -1162,9 +1107,12 @@ impl JunimoApp {
                                 .id_salt("modal_cfg_sc")
                                 .max_height(pane_h)
                                 .show(ui, |ui| {
-                                    render_json_visual_fields_translated(ui, &mut val, "", Some(&mut self.translator), auto_tr);
+                                    if let Some(val) = &mut self.mod_settings_cfg_val {
+                                        ui.push_id(&target_dir, |ui| {
+                                            render_config_fields(ui, val, &mut self.translator, auto_tr);
+                                        });
+                                    }
                                 });
-                            self.mod_settings_cfg_val = Some(val.clone());
                         }
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
@@ -1189,7 +1137,8 @@ impl JunimoApp {
                                 save_cfg_now = true;
                             }
                             if !raw_view && pixel_chip_button(ui, "编辑 JSON", PixelBtnStyle::Parchment).clicked() {
-                                self.mod_settings_json_text = serde_json::to_string_pretty(&val).ok();
+                                self.mod_settings_json_text = self.mod_settings_cfg_val.as_ref()
+                                    .and_then(|value| serde_json::to_string_pretty(value).ok());
                             }
                             if self.mod_settings_json_error {
                                 pixel_badge(ui, "JSON 格式无效", BERRY_SOFT, BERRY_LO);

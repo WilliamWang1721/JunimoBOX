@@ -1591,6 +1591,12 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("已游玩天数:", "Days Played:"),
         ("已自动从上次异常退出会话中恢复配置并完成安全回写", "Recovered config from previous unexpected exit and safely wrote back."),
         ("常规设置", "General"),
+        ("开", "On"),
+        ("关", "Off"),
+        ("配置值", "Setting value"),
+        ("拖动调整，点击输入", "Drag to adjust or click to type"),
+        ("请在 JSON 中编辑", "Edit in JSON"),
+        ("未填写", "Not set"),
         ("开关 · ↑↓ 选择 · Enter 打开 · Esc 关闭", "Toggle · ↑↓ Select · Enter Open · Esc Close"),
         ("当前已启用 Mod 少于 2 个，无需二分排查", "Fewer than 2 enabled mods — no need to bisect."),
         ("当前日期下已没有可来得及收获的露天作物（可考虑温室或姜岛种植）。", "No outdoor crops can finish growing before season end (consider Greenhouse or Ginger Island)."),
@@ -2109,6 +2115,12 @@ fn lookup_regional_exact(lang: AppLang, s: &str) -> Option<&'static str> {
 
 fn lookup_fr_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "开" => "Activé",
+        "关" => "Désactivé",
+        "配置值" => "Valeur du paramètre",
+        "拖动调整，点击输入" => "Glissez pour régler ou cliquez pour saisir",
+        "请在 JSON 中编辑" => "Modifier dans le JSON",
+        "未填写" => "Non défini",
         "筛选" => "Filtres",
         "清除筛选" => "Effacer les filtres",
         "状态筛选" => "Par état",
@@ -2565,6 +2577,12 @@ fn lookup_fr_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ru_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "开" => "Вкл.",
+        "关" => "Выкл.",
+        "配置值" => "Значение настройки",
+        "拖动调整，点击输入" => "Перетащите для изменения или нажмите для ввода",
+        "请在 JSON 中编辑" => "Измените в JSON",
+        "未填写" => "Не задано",
         "筛选" => "Фильтры",
         "清除筛选" => "Сбросить фильтры",
         "状态筛选" => "По статусу",
@@ -3021,6 +3039,12 @@ fn lookup_ru_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_es_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "开" => "Activado",
+        "关" => "Desactivado",
+        "配置值" => "Valor del ajuste",
+        "拖动调整，点击输入" => "Arrastra para ajustar o haz clic para escribir",
+        "请在 JSON 中编辑" => "Edita en JSON",
+        "未填写" => "Sin definir",
         "筛选" => "Filtros",
         "清除筛选" => "Borrar filtros",
         "状态筛选" => "Por estado",
@@ -3477,6 +3501,12 @@ fn lookup_es_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ja_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "开" => "オン",
+        "关" => "オフ",
+        "配置值" => "設定値",
+        "拖动调整，点击输入" => "ドラッグで調整、クリックで入力",
+        "请在 JSON 中编辑" => "JSON で編集",
+        "未填写" => "未設定",
         "筛选" => "絞り込み",
         "清除筛选" => "絞り込みを解除",
         "状态筛选" => "状態で絞り込み",
@@ -3910,6 +3940,12 @@ fn lookup_ja_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ko_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "开" => "켜짐",
+        "关" => "꺼짐",
+        "配置值" => "설정값",
+        "拖动调整，点击输入" => "끌어서 조절하거나 클릭해서 입력",
+        "请在 JSON 中编辑" => "JSON에서 편집",
+        "未填写" => "설정 안 됨",
         "筛选" => "필터",
         "清除筛选" => "필터 지우기",
         "状态筛选" => "상태별",
@@ -4343,6 +4379,12 @@ fn lookup_ko_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_de_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "开" => "An",
+        "关" => "Aus",
+        "配置值" => "Einstellungswert",
+        "拖动调整，点击输入" => "Ziehen zum Anpassen oder zum Eingeben klicken",
+        "请在 JSON 中编辑" => "In JSON bearbeiten",
+        "未填写" => "Nicht festgelegt",
         "筛选" => "Filter",
         "清除筛选" => "Filter zurücksetzen",
         "状态筛选" => "Nach Status",
@@ -4776,6 +4818,12 @@ fn lookup_de_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_pt_br_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "开" => "Ligado",
+        "关" => "Desligado",
+        "配置值" => "Valor da configuração",
+        "拖动调整，点击输入" => "Arraste para ajustar ou clique para digitar",
+        "请在 JSON 中编辑" => "Edite no JSON",
+        "未填写" => "Não definido",
         "筛选" => "Filtros",
         "清除筛选" => "Limpar filtros",
         "状态筛选" => "Por status",

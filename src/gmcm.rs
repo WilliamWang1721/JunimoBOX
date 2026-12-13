@@ -24,9 +24,17 @@ pub struct GmcmOption {
     pub max: Option<f64>,
     pub interval: Option<f64>,
     pub allowed_values: Option<Vec<String>>,
+    pub choice_labels: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl GmcmOption {
+    pub fn choice_label<'a>(&'a self, value: &'a str) -> &'a str {
+        self.choice_labels.as_ref()
+            .and_then(|labels| labels.get(value))
+            .filter(|label| !label.trim().is_empty())
+            .map_or(value, String::as_str)
+    }
+
     /// Never show a synthetic 0, false or empty string when a mod's getter failed.
     pub fn is_editable(&self) -> bool {
         match (self.kind.as_str(), self.value.as_ref()) {

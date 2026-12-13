@@ -2648,6 +2648,7 @@ namespace JunimoBox.Companion
         public double? Max { get; init; }
         public double? Interval { get; init; }
         public string[]? AllowedValues { get; init; }
+        public Func<string, string>? FormatChoice { get; init; }
     }
 
     public sealed class GmcmBridgeApi : IGenericModConfigMenuApi
@@ -2764,6 +2765,7 @@ namespace JunimoBox.Companion
             AddOpt(mod, new OptionEntry
             {
                 FieldId = id, Kind = "text", Name = name, Tooltip = tooltip, AllowedValues = allowedValues,
+                FormatChoice = formatAllowedValue,
                 Getter = () => getValue(),
                 Setter = el =>
                 {
@@ -2983,6 +2985,7 @@ namespace JunimoBox.Companion
 
             var dataType = simple.GetGenericArguments()[0];
             var choices = Read(option, "Choices") as string[];
+            var formatChoice = Read(option, "FormatChoice") as Func<string, string>;
             var onOpen = BindAction(option, "BeforeMenuOpened");
             var beforeSave = BindAction(option, "BeforeSave");
             var afterSave = BindAction(option, "AfterSave");
@@ -3005,6 +3008,7 @@ namespace JunimoBox.Companion
                     Max = ToNullableDouble(Read(option, "Maximum")),
                     Interval = ToNullableDouble(Read(option, "Interval")),
                     AllowedValues = choices,
+                    FormatChoice = formatChoice,
                     Getter = () => kind == "keybind" ? get()?.ToString() ?? "" : get(),
                     Setter = element =>
                     {
@@ -3040,6 +3044,20 @@ namespace JunimoBox.Companion
             _ => null
         };
 
+        private static Dictionary<string, string>? DisplayChoices(OptionEntry option)
+        {
+            if (option.FormatChoice is not { } format || option.AllowedValues is not { Length: > 0 } keys)
+                return null;
+            var labels = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var key in keys)
+            {
+                if (key is null || labels.ContainsKey(key)) continue;
+                var label = SafeCall(() => format(key), key);
+                labels[key] = string.IsNullOrWhiteSpace(label) ? key : label;
+            }
+            return labels;
+        }
+
         public object SnapshotAllMods()
         {
             lock (_lock)
@@ -3067,7 +3085,8 @@ namespace JunimoBox.Companion
                             min = ToNullableDouble(o.Min),
                             max = ToNullableDouble(o.Max),
                             interval = ToNullableDouble(o.Interval),
-                            allowedValues = o.AllowedValues
+                            allowedValues = o.AllowedValues,
+                            choiceLabels = DisplayChoices(o)
                         }).ToList()
                     }).ToList();
             }
