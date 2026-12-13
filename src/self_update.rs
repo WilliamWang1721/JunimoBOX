@@ -436,19 +436,46 @@ pub fn spawn_download_release_asset(
     rx
 }
 
-/// Detects the currently running `.app` bundle path on macOS, falling back to `/Applications/JunimoBox.app`.
+/// Update only the active bundle; a loose development binary must never
+/// overwrite a different copy in Applications.
 #[cfg(target_os = "macos")]
 pub fn current_app_bundle_path() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(app) = exe
-            .ancestors()
-            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
-        {
-            return Some(app.to_path_buf());
+    let exe = std::env::current_exe().ok()?;
+    let macos = exe.parent().filter(|p| p.ends_with("Contents/MacOS"))?;
+    let app = macos.parent()?.parent()?;
+    (app.extension().and_then(|e| e.to_str()) == Some("app")).then(|| app.to_path_buf())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_update_stage(app: &Path) -> Option<PathBuf> {
+    let mut name = app.file_name()?.to_os_string();
+    name.push(".junimobox-update");
+    Some(app.with_file_name(name))
+}
+
+/// Acknowledge only the exact update helper that launched this copy, after
+/// the app reached its first UI frame; plain Launch Services success is not enough.
+#[cfg(target_os = "macos")]
+pub(crate) fn acknowledge_macos_update_frame() {
+    static ATTEMPT: std::sync::Once = std::sync::Once::new();
+    ATTEMPT.call_once(|| {
+        let Some(token) = std::env::args_os().find_map(|arg| {
+            arg.to_str()?.strip_prefix("--junimobox-update-ready=").map(str::to_owned)
+        }) else { return; };
+        if token.len() != 8 || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return;
         }
-    }
-    let default_app = if PathBuf::from("/Applications/JunimoBOX.app").exists() { PathBuf::from("/Applications/JunimoBOX.app") } else { PathBuf::from("/Applications/JunimoBox.app") };
-    default_app.is_dir().then_some(default_app)
+        let Some(stage) = current_app_bundle_path().and_then(|app| macos_update_stage(&app)) else {
+            return;
+        };
+        if !fs::symlink_metadata(&stage).is_ok_and(|meta| meta.is_dir()) {
+            return;
+        }
+        let Ok(expected) = fs::read_to_string(stage.join("launch-token")) else { return; };
+        if expected.trim_end() == token {
+            let _ = fs::OpenOptions::new().write(true).create_new(true).open(stage.join("ready"));
+        }
+    });
 }
 
 /// Applies an overwrite self-update while preserving all user data (including macOS Portable `JunimoBoxData`):
@@ -461,6 +488,31 @@ pub fn apply_overwrite_update(source_path: &Path) -> Result<(), String> {
         let target_app = current_app_bundle_path()
             .ok_or_else(|| "请先将 JunimoBox.app 放入 /Applications 或从 .app 包启动后再执行覆盖更新".to_string())?;
 
+        let stage = macos_update_stage(&target_app).ok_or_else(|| "无法定位更新恢复目录".to_string())?;
+        match fs::symlink_metadata(&stage) {
+            Ok(_) => return Err(format!(
+                "上一次更新仍保留恢复副本。请先检查此目录，再重试更新：{}",
+                stage.display(),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("无法检查更新恢复目录：{error}")),
+        }
+        // Treat App Translocation as read-only even if a surrounding temp
+        // directory is writable. Convert a permission error into a setup hint
+        // before asking the UI to close and before mounting a source image.
+        if target_app.components().any(|p| p.as_os_str() == "AppTranslocation") {
+            return Err("请先把 JunimoBOX.app 拖到「应用程序」，再打开并更新。".into());
+        }
+        let parent = target_app.parent().ok_or_else(|| "无法定位 JunimoBOX.app 所在目录".to_string())?;
+        let probe = parent.join(format!(
+            ".JunimoBOX-write-test.{}-{}",
+            std::process::id(), crate::util::next_unique_seq()
+        ));
+        fs::create_dir(&probe).map_err(|error| {
+            format!("无法写入应用所在目录，请先将 JunimoBOX.app 复制到可写位置：{error}")
+        })?;
+        fs::remove_dir(&probe).map_err(|error| format!("无法清理升级检查目录：{error}"))?;
+
         let ext = source_path
             .extension()
             .and_then(|e| e.to_str())
@@ -470,17 +522,22 @@ pub fn apply_overwrite_update(source_path: &Path) -> Result<(), String> {
         let (src_app, mount_point): (PathBuf, Option<PathBuf>) = if ext == "app" && source_path.is_dir() {
             (source_path.to_path_buf(), None)
         } else if ext == "dmg" && source_path.is_file() {
-            let mnt = std::env::temp_dir().join(format!("junimobox_dmg_mnt_{}", std::process::id()));
-            let _ = fs::remove_dir_all(&mnt);
-            fs::create_dir_all(&mnt).map_err(|e| format!("创建临时挂载点失败: {e}"))?;
-            let st = Command::new("hdiutil")
+            let mnt = crate::util::unique_temp_path("junimobox-dmg-mount", "");
+            fs::create_dir(&mnt).map_err(|e| format!("创建临时挂载点失败: {e}"))?;
+            let attach = Command::new("hdiutil")
                 .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
                 .arg(&mnt)
                 .arg(source_path)
-                .status()
-                .map_err(|e| format!("挂载 DMG 失败: {e}"))?;
-            if !st.success() {
-                return Err("挂载 DMG 镜像失败，请确认文件完整".into());
+                .status();
+            match attach {
+                Ok(status) if status.success() => {}
+                other => {
+                    let _ = fs::remove_dir(&mnt);
+                    return Err(match other {
+                        Err(error) => format!("挂载 DMG 失败: {error}"),
+                        Ok(_) => "挂载 DMG 镜像失败，请确认文件完整".into(),
+                    });
+                }
             }
             let found_app = fs::read_dir(&mnt)
                 .ok()
@@ -492,6 +549,7 @@ pub fn apply_overwrite_update(source_path: &Path) -> Result<(), String> {
                 })
                 .ok_or_else(|| {
                     let _ = Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mnt).status();
+                    let _ = fs::remove_dir(&mnt);
                     "DMG 镜像中未找到 .app 应用包".to_string()
                 })?;
             (found_app, Some(mnt))
@@ -499,62 +557,22 @@ pub fn apply_overwrite_update(source_path: &Path) -> Result<(), String> {
             return Err("请选择有效的 .dmg 安装镜像或 .app 应用包".into());
         };
 
-        let pid = std::process::id();
-        let script_path = std::env::temp_dir().join(format!("junimobox_self_update_{pid}.sh"));
-        let unmount_cmd = match &mount_point {
-            Some(m) => format!("hdiutil detach -quiet {} || true", shell_quote(m)),
-            None => "true".to_string(),
-        };
-
-        // Copy the new app next to the old one first, and only then swap. If the copy fails (no write
-        // permission, disk full) the old app and its portable JunimoBoxData stay untouched and are
-        // reopened. The portable data is moved with a same-volume rename, never through /tmp.
-        let script = format!(
-            r#"#!/bin/sh
-sleep 1
-while kill -0 {pid} 2>/dev/null; do sleep 0.2; done
-TARGET={target}
-SRC={src}
-STAGE="$TARGET.updating"
-fail() {{ rm -rf "$STAGE"; {unmount_cmd}; open -a "$TARGET"; rm -f {script_self}; exit 1; }}
-rm -rf "$STAGE"
-cp -R "$SRC" "$STAGE" || fail
-{unmount_cmd}
-if [ -d "$TARGET/Contents/MacOS/JunimoBoxData" ]; then
-  mkdir -p "$STAGE/Contents/MacOS" || fail
-  rm -rf "$STAGE/Contents/MacOS/JunimoBoxData"
-  mv "$TARGET/Contents/MacOS/JunimoBoxData" "$STAGE/Contents/MacOS/JunimoBoxData" || fail
-fi
-OLD="$TARGET.old"
-rm -rf "$OLD"
-if mv "$TARGET" "$OLD" && mv "$STAGE" "$TARGET"; then
-  rm -rf "$OLD"
-else
-  [ -d "$OLD" ] && [ ! -d "$TARGET" ] && mv "$OLD" "$TARGET"
-  if [ -d "$STAGE/Contents/MacOS/JunimoBoxData" ] && [ ! -d "$TARGET/Contents/MacOS/JunimoBoxData" ]; then
-    mv "$STAGE/Contents/MacOS/JunimoBoxData" "$TARGET/Contents/MacOS/JunimoBoxData"
-  fi
-  fail
-fi
-xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
-LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-if [ -x "$LSREG" ] && [ -d "$TARGET/Contents/Helpers/JunimoBoxNxmHandler.app" ]; then "$LSREG" -f "$TARGET/Contents/Helpers/JunimoBoxNxmHandler.app" || true; fi
-open -a "$TARGET"
-rm -f {script_self}
-"#,
-            pid = pid,
-            target = shell_quote(&target_app),
-            src = shell_quote(&src_app),
-            unmount_cmd = unmount_cmd,
-            script_self = shell_quote(&script_path),
-        );
-
-        fs::write(&script_path, script).map_err(|e| format!("写入更新脚本失败: {e}"))?;
-        let _ = Command::new("chmod").arg("+x").arg(&script_path).status();
-        Command::new("/bin/sh")
-            .arg(&script_path)
-            .spawn()
-            .map_err(|e| format!("启动更新守护脚本失败: {e}"))?;
+        // The helper waits for the guarded app exit, then copies to a private
+        // directory on the same volume before touching the installed bundle.
+        let spawn = Command::new("/bin/sh")
+            .args(["-c", include_str!("../scripts/apply_macos_update.sh"), "junimobox-macos-update"])
+            .arg(std::process::id().to_string())
+            .arg(&target_app)
+            .arg(&src_app)
+            .arg(mount_point.as_deref().unwrap_or_else(|| Path::new("")))
+            .spawn();
+        if let Err(error) = spawn {
+            if let Some(point) = &mount_point {
+                let _ = Command::new("hdiutil").args(["detach", "-quiet"]).arg(point).status();
+                let _ = fs::remove_dir(point);
+            }
+            return Err(format!("启动更新守护脚本失败: {error}"));
+        }
 
         Ok(())
     }

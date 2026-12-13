@@ -304,7 +304,25 @@ APPLESCRIPT
   fi
 fi
 
-hdiutil convert "$DMG_RW" -format UDZO -imagekey zlib-level=9 -ov -o "$DMG_PATH" >/dev/null
+# A just-detached image can remain briefly locked by DiskImages/Finder.
+# Retry only a transient lock, rebuilding the output; never skip conversion.
+convert_release_dmg() {
+  local attempt log status
+  for attempt in 1 2 3; do
+    if log="$(LC_ALL=C hdiutil convert "$DMG_RW" -format UDZO -imagekey zlib-level=9 -ov -o "$DMG_PATH" 2>&1)"; then
+      return 0
+    else
+      status=$?
+    fi
+    printf '%s\n' "$log" >&2
+    if [ "$attempt" -eq 3 ] || [[ "$log" != *"Resource temporarily unavailable"* && "$log" != *"Resource busy"* ]]; then
+      return "$status"
+    fi
+    rm -f -- "$DMG_PATH" || return "$status"
+    sleep "$((attempt * 3))"
+  done
+}
+convert_release_dmg
 rm -rf "$DMG_STAGING" "$DMG_RW"
 
 echo "Built: $APP_BUNDLE"

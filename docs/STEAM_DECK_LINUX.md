@@ -6,18 +6,20 @@ JunimoBOX 采用纯原生 Rust + egui 架构，完整支持 **Steam Deck（Steam
 
 ## 1. AppImage 一键运行（Steam Deck 推荐）
 
-AppImage 是 Steam Deck 上最省心的方式，所有依赖与 `JunimoBox.Companion` 伴侣模组均内置打包，不会改动 SteamOS 只读系统分区：
+普通用户只需下载 [GitHub Releases](https://github.com/WilliamWang1721/JunimoBox/releases) 中的 **`JunimoBOX-x86_64.AppImage`**（包括 Steam Deck）。不需要解压，也不需要管理员权限：
 
-1. 切换到 **桌面模式（Desktop Mode）**，前往 [GitHub Releases](https://github.com/WilliamWang1721/JunimoBox/releases) 下载 `JunimoBOX-x86_64.AppImage`。
-2. 赋予可执行权限（二选一）：
-   - **图形界面**：右键文件 → **属性（Properties）** → **权限（Permissions）** → 勾选 **允许作为程序执行（Is Executable）**。
-   - **终端（Konsole）**：
-     ```bash
-     chmod +x ~/Downloads/JunimoBOX-x86_64.AppImage
-     ```
-3. 建议移动到固定位置（例如 `~/Applications/JunimoBOX-x86_64.AppImage`），双击即可运行。
+1. 在桌面模式下，右键下载的文件 → **属性 → 权限 → 允许作为程序执行**，再双击打开。Steam Deck 的文件管理器也可能把这个选项显示为 **Is Executable**。浏览器下载后通常不会自动设可执行权限，只需设置一次。
+2. 在首次向导的存储方式页面，保持「标准本机模式」，点击 **安装到应用菜单**。以后从应用菜单启动即可。安装只写入当前用户的应用目录，不移动原有配置，不修改星露谷存档，也不接管 Nexus 链接的默认处理。安装成功后可以删除下载目录里的那份 AppImage；使用应用菜单打开的新副本接收应用内更新。
+3. 不想安装？继续运行下载的 AppImage 即可。若选了 **便携模式**，重启后软件数据会放到 AppImage 同级的 `JunimoBoxData/`。换电脑时，把 AppImage 和这个文件夹一起复制；游戏自己的存档不会被移动。
 
-> 如需在 AppImage 下响应浏览器 `nxm://` 一键下载链接，推荐使用 [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) 集成桌面快捷方式，或参考下方第 5 节手动注册 `xdg-mime`。
+如果 AppImage 提示 FUSE 不可用，可以从同一目录用下列命令启动，不用修改系统。由该次启动创建的菜单入口会记住此兼容方式：
+
+```bash
+chmod +x JunimoBOX-x86_64.AppImage
+APPIMAGE_EXTRACT_AND_RUN=1 ./JunimoBOX-x86_64.AppImage
+```
+
+想移除菜单安装时，可删除用户数据目录中的 `applications/io.github.williamwang1721.JunimoBox.AppImage.desktop`、`icons/hicolor/256x256/apps/io.github.williamwang1721.JunimoBox.AppImage.png` 以及 `junimobox/app/` 中的 `JunimoBOX.AppImage` 和 `start-junimobox`。用户数据目录默认是 `~/.local/share`，如果设置了 `XDG_DATA_HOME` 则用它。不要删配置或便携数据目录。
 
 ---
 
@@ -105,7 +107,8 @@ cd JunimoBOX-Linux-x86_64
 # 查看当前 nxm:// 默认处理器
 xdg-mime query default x-scheme-handler/nxm
 
-# 手动绑定（Flatpak 版请改为 io.github.williamwang1721.JunimoBox.desktop）
+# 手动绑定（AppImage 菜单安装版用 io.github.williamwang1721.JunimoBox.AppImage.desktop；
+# Flatpak 版用 io.github.williamwang1721.JunimoBox.desktop）
 xdg-mime default junimobox.desktop x-scheme-handler/nxm
 update-desktop-database ~/.local/share/applications
 ```

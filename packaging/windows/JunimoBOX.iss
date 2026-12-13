@@ -46,8 +46,8 @@ Name: "simplifiedchinese"; MessagesFile: "{#ChineseMessages}"
 english.ModeTitle=How do you want to use JunimoBOX?
 english.ModeDescription=Choose an installation type.
 english.ModeHint=Both options include the application and its required files.
-english.InstallMode=Install (recommended) – Add JunimoBOX to the Start menu for this account
-english.PortableMode=Portable – Keep the application and its data together in one folder
+english.InstallMode=Install (recommended) · Add a Start menu shortcut
+english.PortableMode=Portable · Keep app and data in one folder
 english.OpenApp=Launch JunimoBOX
 english.WrongInstallDir=This folder contains portable JunimoBOX data. Choose Portable mode or select a different folder.
 english.WrongPortableDir=This folder contains an installed copy of JunimoBOX. Choose Install mode or select a different folder.

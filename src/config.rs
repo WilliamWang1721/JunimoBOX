@@ -461,11 +461,67 @@ fn set_portable_selected(dir: &Path, enabled: bool) -> std::io::Result<()> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn rebase_macos_builtin_library(path: &Path, active_root: &Path) -> Option<PathBuf> {
+    // Recognize only JunimoBOX's bundle-local default, never a distinct
+    // user-selected library.
+    let old_bundle_default = path.ends_with("Contents/MacOS/JunimoBoxData/library")
+        && path.ancestors().any(|p| p.extension().and_then(|e| e.to_str()) == Some("app"));
+    old_bundle_default.then(|| active_root.join("library"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
+fn seed_first_run_config(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            // A previous portable profile stays authoritative; do not merge it
+            // with another profile or replace it with first-launch choices.
+            if fs::symlink_metadata(path)?.is_file() { return Ok(()); }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    let write = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if write.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    write
+}
+
+#[cfg(target_os = "macos")]
+fn check_macos_portable_writable(path: &Path) -> std::io::Result<()> {
+    let probe = path.join(format!(
+        ".junimobox-write-test.{}-{}",
+        std::process::id(), crate::util::next_unique_seq()
+    ));
+    let handle = fs::OpenOptions::new().create_new(true).write(true).open(&probe)?;
+    drop(handle);
+    fs::remove_file(probe)
+}
+
 impl AppConfig {
     /// Portable data directory:
     /// - macOS: stored cleanly INSIDE `JunimoBox.app/Contents/MacOS/JunimoBoxData` (no external sibling folder!).
     /// - Windows/Linux: prefers internal/OS appdata without cluttering sibling folders next to the single .exe.
     pub fn portable_root_candidate() -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        // AppImage's executable runs from a temporary, often read-only AppDir.
+        // Put portable data beside the actual image so it survives relaunches and updates.
+        if let Some(image) = std::env::var_os("APPIMAGE")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && path.is_file())
+        {
+            return image.parent().map(|base| base.join("JunimoBoxData"));
+        }
         let exe = std::env::current_exe().ok()?;
         #[cfg(target_os = "macos")]
         {
@@ -512,6 +568,40 @@ impl AppConfig {
         let _ = Self::active_portable_root();
         let dir = Self::portable_root_candidate()
             .ok_or_else(|| "无法确定程序所在目录".to_string())?;
+        #[cfg(target_os = "macos")]
+        {
+            // The read-only DMG or Gatekeeper's translocated view must not
+            // appear to accept a choice that cannot be saved.
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            if exe.components().any(|part| part.as_os_str() == "AppTranslocation") {
+                return Err(crate::i18n::localize_str(
+                    "请先把 JunimoBOX.app 复制到可写位置，再开启便携模式。",
+                ).into_owned());
+            }
+            let prepare = || -> std::io::Result<()> {
+                let created = match fs::symlink_metadata(&dir) {
+                    Ok(metadata) if metadata.is_dir() => false,
+                    Ok(_) => return Err(std::io::Error::other("Portable data path is not a directory")),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir(&dir)?;
+                        true
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Err(error) = check_macos_portable_writable(&dir) {
+                    if created {
+                        // A failed probe must not leave an empty directory that
+                        // the next launch would mistake for an opted-in profile.
+                        let _ = fs::remove_dir(&dir);
+                    }
+                    return Err(error);
+                }
+                Ok(())
+            };
+            prepare().map_err(|e| format!("{} {e}", crate::i18n::localize_str(
+                "请先把 JunimoBOX.app 复制到可写位置，再开启便携模式。",
+            )))?;
+        }
         set_portable_selected(&dir, true).map_err(|e| format!("启用便携模式失败: {e}"))?;
         Ok(dir)
     }
@@ -623,6 +713,14 @@ impl AppConfig {
         if cfg.active_library_id.is_none() {
             cfg.active_library_id = cfg.libraries.first().map(|l| l.id.clone());
         }
+        #[cfg(target_os = "macos")]
+        if let Some(root) = Self::active_portable_root() {
+            for library in cfg.libraries.iter_mut().filter(|l| l.id == "default_lib") {
+                if let Some(rebased) = rebase_macos_builtin_library(&library.path, root) {
+                    library.path = rebased;
+                }
+            }
+        }
         cfg
     }
 
@@ -632,6 +730,35 @@ impl AppConfig {
             let _ = atomic_write_private(&path, json);
             restrict_to_owner(&path);
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn finish_portable_setup(&self) -> std::io::Result<()> {
+        if Self::is_portable_active() || !Self::is_portable_selected() {
+            return Ok(());
+        }
+        let target = Self::portable_root_candidate()
+            .ok_or_else(|| std::io::Error::other("Missing portable directory"))?;
+        self.seed_first_run_portable_profile(&Self::data_root_dir(), &target)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", all(test, unix)))]
+    fn seed_first_run_portable_profile(&self, active_root: &Path, target: &Path) -> std::io::Result<()> {
+        // Carry first-run choices to a new portable profile. Reset only the
+        // managed default library, not locations the user chose explicitly.
+        let old_default = active_root.join("library");
+        let target_default = target.join("library");
+        let mut value = serde_json::to_value(self)?;
+        if let Some(libraries) = value["libraries"].as_array_mut() {
+            for library in libraries {
+                if library["id"].as_str() == Some("default_lib")
+                    && library["path"].as_str().is_some_and(|p| Path::new(p) == old_default)
+                {
+                    library["path"] = serde_json::to_value(&target_default)?;
+                }
+            }
+        }
+        seed_first_run_config(&target.join("config.json"), &serde_json::to_vec_pretty(&value)?)
     }
 
     pub fn active_library_path(&self) -> PathBuf {
@@ -953,6 +1080,68 @@ fn atomic_write_with_privacy(path: &Path, bytes: &[u8], private: bool) -> std::i
 #[cfg(test)]
 mod atomic_write_tests {
     use super::*;
+
+    #[test]
+    fn moving_a_mac_bundle_rebases_only_its_managed_default_library() {
+        let root = Path::new("/Volumes/New Drive/JunimoBOX.app/Contents/MacOS/JunimoBoxData");
+        assert_eq!(
+            rebase_macos_builtin_library(
+                Path::new("/Applications/JunimoBOX.app/Contents/MacOS/JunimoBoxData/library"),
+                root,
+            ),
+            Some(root.join("library"))
+        );
+        assert_eq!(
+            rebase_macos_builtin_library(Path::new("/Volumes/User Mods/my-library"), root),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_run_portable_handoff_keeps_choices_and_rebases_only_managed_library() {
+        let root = crate::util::unique_temp_path("junimobox-profile-handoff", "");
+        let _guard = crate::util::TempPathGuard::new(root.clone());
+        let native = root.join("native");
+        let portable = root.join("JunimoBoxData");
+        let selected = root.join("my-selected-library");
+        fs::create_dir_all(&portable).unwrap();
+        fs::create_dir_all(native.join("library")).unwrap();
+        fs::write(native.join("library/mod.zip"), b"old profile data").unwrap();
+        let config = AppConfig {
+            onboarding_dismissed: true,
+            update_channel: UpdateChannel::Preview,
+            libraries: vec![
+                ModLibraryEntry { id: "default_lib".into(), name: "Default".into(), path: native.join("library") },
+                ModLibraryEntry { id: "chosen".into(), name: "Chosen".into(), path: selected.clone() },
+            ],
+            active_library_id: Some("chosen".into()),
+            ..Default::default()
+        };
+        config.seed_first_run_portable_profile(&native, &portable).unwrap();
+        let saved: AppConfig = serde_json::from_slice(&fs::read(portable.join("config.json")).unwrap()).unwrap();
+        assert!(saved.onboarding_dismissed);
+        assert_eq!(saved.update_channel, UpdateChannel::Preview);
+        assert_eq!(saved.libraries[0].path, portable.join("library"));
+        assert_eq!(saved.libraries[1].path, selected);
+        assert_eq!(saved.active_library_id.as_deref(), Some("chosen"));
+        assert!(!portable.join("library/mod.zip").exists());
+        assert_eq!(fs::read(native.join("library/mod.zip")).unwrap(), b"old profile data");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_run_seed_never_overwrites_an_existing_portable_profile() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::util::unique_temp_path("junimobox-profile-seed", "");
+        fs::create_dir(&root).unwrap();
+        let config = root.join("config.json");
+        seed_first_run_config(&config, b"initial choices").unwrap();
+        assert_eq!(config.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        seed_first_run_config(&config, b"different choices").unwrap();
+        assert_eq!(fs::read(&config).unwrap(), b"initial choices");
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn portable_mode_toggle_does_not_delete_old_backups_or_config() {

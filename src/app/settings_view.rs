@@ -406,6 +406,10 @@ impl JunimoApp {
                                     }
                                 });
                             });
+                            #[cfg(target_os = "macos")]
+                            ui.small(crate::i18n::localize_str(
+                                "便携模式将数据存入应用包的 Contents/MacOS/JunimoBoxData。请先把应用复制到可写位置；修改应用包可能影响 macOS 的签名验证。",
+                            ));
                         });
                         ui.add_space(gap);
 

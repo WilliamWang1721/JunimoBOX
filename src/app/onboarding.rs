@@ -15,6 +15,9 @@ use crate::theme::{
 use egui::{Align2, FontFamily, FontId, Id, Order, Pos2, Rect, Sense, Shape, UiBuilder};
 use std::f32::consts::{PI, TAU};
 
+#[cfg(target_os = "linux")]
+mod linux_desktop;
+
 const OB_LAST: usize = 3;
 /// Backdrop time of day per page: dawn → noon → sunset → starry night with fireworks.
 const OB_PHASE: [f32; OB_LAST + 1] = [0.0, 0.34, 0.68, 1.0];
@@ -229,6 +232,15 @@ impl JunimoApp {
             self.config.save();
             if first_run && check {
                 self.begin_selected_channel_check();
+            }
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if first_run {
+            if let Err(error) = self.config.finish_portable_setup() {
+                self.config.onboarding_dismissed = false;
+                self.config.save();
+                self.set_status(error.to_string(), true);
+                return;
             }
         }
         self.apply_companion_install_toggle();
@@ -741,11 +753,17 @@ impl JunimoApp {
                 );
             });
             ui.add_space(4.0);
+            #[cfg(target_os = "macos")]
+            let storage_description = crate::i18n::localize_str(
+                "便携模式将数据存入应用包的 Contents/MacOS/JunimoBoxData。请先把应用复制到可写位置；修改应用包可能影响 macOS 的签名验证。",
+            );
+            #[cfg(not(target_os = "macos"))]
+            let storage_description = t(
+                "便携模式会把配置、MOD 库与备份存放在程序同级文件夹（适合 U 盘/移动硬盘）；一开始选好可避免日后迁移数据。",
+                "Portable Mode keeps configs, Mod Library, and backups next to the app (great for USB/external drives). Pick early to avoid moving data later.",
+            );
             ui.label(
-                RichText::new(t(
-                    "便携模式会把配置、MOD 库与备份存放在程序同级文件夹（适合 U 盘/移动硬盘）；一开始选好可避免日后迁移数据。",
-                    "Portable Mode keeps configs, Mod Library, and backups next to the app (great for USB/external drives). Pick early to avoid moving data later.",
-                ))
+                RichText::new(storage_description)
                 .size(11.5)
                 .color(INK_MUTED),
             );
@@ -782,6 +800,64 @@ impl JunimoApp {
                     }
                 }
             });
+        });
+        #[cfg(target_os = "linux")]
+        self.ob_linux_appimage_install(ui);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ob_linux_appimage_install(&mut self, ui: &mut egui::Ui) {
+        type ResultSlot = std::sync::Arc<std::sync::Mutex<Option<Result<(), String>>>>;
+        let Some(image) = linux_desktop::source() else { return };
+        if AppConfig::is_portable_active() || AppConfig::is_portable_selected() {
+            return;
+        }
+        let key = egui::Id::new("onboarding_linux_appimage_install");
+        let task = ui.data(|d| d.get_temp::<ResultSlot>(key));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if let Some(task) = task {
+                let result = task.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(result) = result {
+                    ui.data_mut(|d| d.remove::<ResultSlot>(key));
+                    match result {
+                        Ok(()) => self.set_status(
+                            t("下次从应用菜单打开 JunimoBOX 即可。", "Open JunimoBOX from your app menu next time."),
+                            false,
+                        ),
+                        Err(err) => self.set_status(
+                            format!("{}: {err}", t("安装未完成，可继续直接运行", "Install didn’t finish. You can keep using this copy")),
+                            true,
+                        ),
+                    }
+                } else {
+                    ui.label(t("正在添加到应用菜单…", "Adding to the app menu…"));
+                    return;
+                }
+            }
+            if linux_desktop::installed() {
+                ui.label(t("已添加到应用菜单", "Added to the app menu"));
+                return;
+            }
+            if pixel_chip_button(
+                ui,
+                &t("安装到应用菜单", "Install to the app menu"),
+                PixelBtnStyle::Gold,
+            )
+            .clicked()
+            {
+                let task: ResultSlot = Default::default();
+                ui.data_mut(|d| d.insert_temp(key, task.clone()));
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let result = linux_desktop::install(image).map_err(|err| err.to_string());
+                    if let Ok(mut slot) = task.lock() {
+                        *slot = Some(result);
+                    }
+                    ctx.request_repaint();
+                });
+            }
+            ui.label(t("不移动配置或存档", "Keeps your settings and saves in place"));
         });
     }
 

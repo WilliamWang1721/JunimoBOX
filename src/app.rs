@@ -2802,6 +2802,9 @@ impl eframe::App for JunimoApp {
                 }
             });
 
+        #[cfg(target_os = "macos")]
+        crate::self_update::acknowledge_macos_update_frame();
+
         if self.exit_gate.pending.is_some() {
             self.render_exit_confirmation(ctx);
             return;

@@ -232,6 +232,8 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
     static EN_MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     let map = EN_MAP.get_or_init(|| {
         const ENTRIES: &[(&str, &str)] = &[
+        ("便携模式将数据存入应用包的 Contents/MacOS/JunimoBoxData。请先把应用复制到可写位置；修改应用包可能影响 macOS 的签名验证。", "Portable mode stores data inside the app at Contents/MacOS/JunimoBoxData. Copy the app to a writable location first. Changing the bundle may affect macOS signature verification."),
+        ("请先把 JunimoBOX.app 复制到可写位置，再开启便携模式。", "Copy JunimoBOX.app to a writable location before enabling portable mode."),
         ("缺少 DebugMode.dll 或 manifest.json，无法启用调试模式。", "Debug Mode is unavailable: DebugMode.dll or manifest.json is missing."),
         ("调试模式设置失败", "Could not configure Debug Mode"),
         ("已是最新版本", "Up to date"),
@@ -1111,6 +1113,12 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
         ("工匠(+40%)", "Artisan (+40%)"),
         ("已卸载第三方主题", "Third-party theme uninstalled"),
         ("已复制预设分享码", "Preset share code copied"),
+        ("下次从应用菜单打开 JunimoBOX 即可。", "Open JunimoBOX from your app menu next time."),
+        ("安装未完成，可继续直接运行", "Install didn’t finish. You can keep using this copy"),
+        ("正在添加到应用菜单…", "Adding to the app menu…"),
+        ("已添加到应用菜单", "Added to the app menu"),
+        ("安装到应用菜单", "Install to the app menu"),
+        ("不移动配置或存档", "Keeps your settings and saves in place"),
         ("应用数据存储方式", "App Data Storage"),
         ("开启网页一键下载", "Enable 1-Click Web Downloads"),
         ("归档当前版本快照", "Archive Current Version"),
@@ -2137,6 +2145,9 @@ fn lookup_regional_exact(lang: AppLang, s: &str) -> Option<&'static str> {
 
 fn lookup_fr_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "便携模式将数据存入应用包的 Contents/MacOS/JunimoBoxData。请先把应用复制到可写位置；修改应用包可能影响 macOS 的签名验证。" => "Le mode portable stocke les données dans le paquet, sous Contents/MacOS/JunimoBoxData. Copiez d’abord l’application vers un emplacement accessible en écriture. Modifier le paquet peut affecter la vérification de signature macOS.",
+        "请先把 JunimoBOX.app 复制到可写位置，再开启便携模式。" => "Copiez JunimoBOX.app vers un emplacement accessible en écriture avant d’activer le mode portable.",
+        "便携模式会把配置、MOD 库与备份存放在程序同级文件夹（适合 U 盘/移动硬盘）；一开始选好可避免日后迁移数据。" => "Le mode portable conserve la configuration, les mods et les sauvegardes à côté de l’application. Choisissez ce mode dès le départ pour éviter une migration ultérieure.",
         "百科来源" => "Sources du wiki",
         "指定来源" => "Source sélectionnée",
         "阅读来源" => "Source de lecture",
@@ -2599,6 +2610,12 @@ fn lookup_fr_exact(s: &str) -> Option<&'static str> {
         "恢复默认设置" => "Réinitialiser",
         "稍后再说" => "Plus tard",
         "直接开始" => "Commencer",
+        "下次从应用菜单打开 JunimoBOX 即可。" => "Ouvrez JunimoBOX depuis le menu des applications la prochaine fois.",
+        "安装未完成，可继续直接运行" => "Installation inachevée. Vous pouvez continuer à utiliser cette copie",
+        "正在添加到应用菜单…" => "Ajout au menu des applications…",
+        "已添加到应用菜单" => "Ajouté au menu des applications",
+        "安装到应用菜单" => "Ajouter au menu des applications",
+        "不移动配置或存档" => "Les paramètres et les sauvegardes restent en place",
         "核心框架" => "Frameworks",
         "大型扩展" => "Extensions",
         "美化皮肤" => "Visuels",
@@ -2621,6 +2638,9 @@ fn lookup_fr_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ru_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "便携模式将数据存入应用包的 Contents/MacOS/JunimoBoxData。请先把应用复制到可写位置；修改应用包可能影响 macOS 的签名验证。" => "Портативный режим хранит данные внутри приложения в Contents/MacOS/JunimoBoxData. Сначала скопируйте приложение в папку с правом записи. Изменение пакета может повлиять на проверку подписи macOS.",
+        "请先把 JunimoBOX.app 复制到可写位置，再开启便携模式。" => "Перед включением портативного режима скопируйте JunimoBOX.app в папку с правом записи.",
+        "便携模式会把配置、MOD 库与备份存放在程序同级文件夹（适合 U 盘/移动硬盘）；一开始选好可避免日后迁移数据。" => "В портативном режиме настройки, моды и резервные копии хранятся рядом с приложением. Выберите его сразу, чтобы не переносить данные позже.",
         "百科来源" => "Источники вики",
         "指定来源" => "Выбранный источник",
         "阅读来源" => "Источник для чтения",
@@ -3083,6 +3103,12 @@ fn lookup_ru_exact(s: &str) -> Option<&'static str> {
         "恢复默认设置" => "Сбросить",
         "稍后再说" => "Позже",
         "直接开始" => "Начать",
+        "下次从应用菜单打开 JunimoBOX 即可。" => "В следующий раз откройте JunimoBOX из меню приложений.",
+        "安装未完成，可继续直接运行" => "Установка не завершена. Можно продолжить работу с этой копией",
+        "正在添加到应用菜单…" => "Добавление в меню приложений…",
+        "已添加到应用菜单" => "Добавлено в меню приложений",
+        "安装到应用菜单" => "Добавить в меню приложений",
+        "不移动配置或存档" => "Настройки и сохранения останутся на месте",
         "核心框架" => "Фреймворки",
         "大型扩展" => "Расширения",
         "美化皮肤" => "Визуал",
@@ -3105,6 +3131,9 @@ fn lookup_ru_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_es_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "便携模式将数据存入应用包的 Contents/MacOS/JunimoBoxData。请先把应用复制到可写位置；修改应用包可能影响 macOS 的签名验证。" => "El modo portátil guarda los datos dentro de la aplicación, en Contents/MacOS/JunimoBoxData. Copia primero la aplicación a una ubicación con permiso de escritura. Modificar el paquete puede afectar a la verificación de la firma de macOS.",
+        "请先把 JunimoBOX.app 复制到可写位置，再开启便携模式。" => "Copia JunimoBOX.app a una ubicación con permiso de escritura antes de activar el modo portátil.",
+        "便携模式会把配置、MOD 库与备份存放在程序同级文件夹（适合 U 盘/移动硬盘）；一开始选好可避免日后迁移数据。" => "El modo portátil guarda la configuración, los mods y las copias de seguridad junto a la aplicación. Elígelo desde el principio para evitar una migración más adelante.",
         "百科来源" => "Fuentes de la wiki",
         "指定来源" => "Fuente seleccionada",
         "阅读来源" => "Fuente de lectura",
@@ -3567,6 +3596,12 @@ fn lookup_es_exact(s: &str) -> Option<&'static str> {
         "恢复默认设置" => "Restablecer",
         "稍后再说" => "Más tarde",
         "直接开始" => "Empezar",
+        "下次从应用菜单打开 JunimoBOX 即可。" => "La próxima vez, abre JunimoBOX desde el menú de aplicaciones.",
+        "安装未完成，可继续直接运行" => "La instalación no se completó. Puedes seguir usando esta copia",
+        "正在添加到应用菜单…" => "Añadiendo al menú de aplicaciones…",
+        "已添加到应用菜单" => "Añadido al menú de aplicaciones",
+        "安装到应用菜单" => "Añadir al menú de aplicaciones",
+        "不移动配置或存档" => "Mantiene tus ajustes y partidas guardadas en su lugar",
         "核心框架" => "Frameworks",
         "大型扩展" => "Expansiones",
         "美化皮肤" => "Visuales",
@@ -3589,6 +3624,9 @@ fn lookup_es_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ja_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "便携模式将数据存入应用包的 Contents/MacOS/JunimoBoxData。请先把应用复制到可写位置；修改应用包可能影响 macOS 的签名验证。" => "ポータブルモードでは、データをアプリ内の Contents/MacOS/JunimoBoxData に保存します。先にアプリを書き込み可能な場所へコピーしてください。バンドルの変更は macOS の署名検証に影響することがあります。",
+        "请先把 JunimoBOX.app 复制到可写位置，再开启便携模式。" => "ポータブルモードを有効にする前に、JunimoBOX.app を書き込み可能な場所にコピーしてください。",
+        "便携模式会把配置、MOD 库与备份存放在程序同级文件夹（适合 U 盘/移动硬盘）；一开始选好可避免日后迁移数据。" => "ポータブルモードでは、設定、Mod、バックアップをアプリの隣に保存します。後から移行せずに済むよう、最初に選択してください。",
         "百科来源" => "Wiki 情報源",
         "指定来源" => "選択した情報源",
         "阅读来源" => "閲覧元",
@@ -4028,6 +4066,12 @@ fn lookup_ja_exact(s: &str) -> Option<&'static str> {
         "恢复默认设置" => "初期設定に戻す",
         "稍后再说" => "あとで",
         "直接开始" => "はじめる",
+        "下次从应用菜单打开 JunimoBOX 即可。" => "次回はアプリメニューから JunimoBOX を開けます。",
+        "安装未完成，可继续直接运行" => "インストールが完了しませんでした。このコピーは引き続き使えます",
+        "正在添加到应用菜单…" => "アプリメニューに追加しています…",
+        "已添加到应用菜单" => "アプリメニューに追加しました",
+        "安装到应用菜单" => "アプリメニューに追加",
+        "不移动配置或存档" => "設定とセーブデータはそのままです",
         "核心框架" => "フレームワーク",
         "大型扩展" => "大型拡張",
         "美化皮肤" => "ビジュアル",
@@ -4050,6 +4094,9 @@ fn lookup_ja_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ko_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "便携模式将数据存入应用包的 Contents/MacOS/JunimoBoxData。请先把应用复制到可写位置；修改应用包可能影响 macOS 的签名验证。" => "포터블 모드에서는 앱 번들 내부의 Contents/MacOS/JunimoBoxData에 데이터를 저장합니다. 먼저 앱을 쓰기 가능한 위치로 복사하세요. 번들을 수정하면 macOS의 서명 검증에 영향을 줄 수 있습니다.",
+        "请先把 JunimoBOX.app 复制到可写位置，再开启便携模式。" => "포터블 모드를 켜기 전에 JunimoBOX.app을 쓰기 가능한 위치에 복사하세요.",
+        "便携模式会把配置、MOD 库与备份存放在程序同级文件夹（适合 U 盘/移动硬盘）；一开始选好可避免日后迁移数据。" => "포터블 모드에서는 설정, 모드, 백업을 앱 옆에 저장합니다. 나중에 데이터를 옮기지 않으려면 처음부터 선택하세요.",
         "百科来源" => "위키 출처",
         "指定来源" => "선택한 출처",
         "阅读来源" => "읽기 출처",
@@ -4489,6 +4536,12 @@ fn lookup_ko_exact(s: &str) -> Option<&'static str> {
         "恢复默认设置" => "기본값 복원",
         "稍后再说" => "나중에",
         "直接开始" => "시작하기",
+        "下次从应用菜单打开 JunimoBOX 即可。" => "다음에는 앱 메뉴에서 JunimoBOX를 열 수 있습니다.",
+        "安装未完成，可继续直接运行" => "설치를 완료하지 못했습니다. 이 복사본을 계속 사용할 수 있습니다",
+        "正在添加到应用菜单…" => "앱 메뉴에 추가하는 중…",
+        "已添加到应用菜单" => "앱 메뉴에 추가했습니다",
+        "安装到应用菜单" => "앱 메뉴에 추가",
+        "不移动配置或存档" => "설정과 저장 파일은 그대로 유지됩니다",
         "核心框架" => "프레임워크",
         "大型扩展" => "대형 확장",
         "美化皮肤" => "리텍/비주얼",
@@ -4511,6 +4564,9 @@ fn lookup_ko_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_de_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "便携模式将数据存入应用包的 Contents/MacOS/JunimoBoxData。请先把应用复制到可写位置；修改应用包可能影响 macOS 的签名验证。" => "Im portablen Modus liegen die Daten im App-Paket unter Contents/MacOS/JunimoBoxData. Kopiere die App zuerst an einen beschreibbaren Ort. Änderungen am Paket können die macOS-Signaturprüfung beeinträchtigen.",
+        "请先把 JunimoBOX.app 复制到可写位置，再开启便携模式。" => "Kopiere JunimoBOX.app vor Aktivierung des portablen Modus an einen beschreibbaren Ort.",
+        "便携模式会把配置、MOD 库与备份存放在程序同级文件夹（适合 U 盘/移动硬盘）；一开始选好可避免日后迁移数据。" => "Im portablen Modus liegen Einstellungen, Mods und Sicherungen neben der App. Wähle ihn gleich am Anfang, um eine spätere Datenmigration zu vermeiden.",
         "百科来源" => "Wiki-Quellen",
         "指定来源" => "Gewählte Quelle",
         "阅读来源" => "Lesequelle",
@@ -4950,6 +5006,12 @@ fn lookup_de_exact(s: &str) -> Option<&'static str> {
         "恢复默认设置" => "Zurücksetzen",
         "稍后再说" => "Später",
         "直接开始" => "Loslegen",
+        "下次从应用菜单打开 JunimoBOX 即可。" => "Öffne JunimoBOX beim nächsten Mal über das Anwendungsmenü.",
+        "安装未完成，可继续直接运行" => "Installation nicht abgeschlossen. Diese Kopie ist weiterhin nutzbar",
+        "正在添加到应用菜单…" => "Anwendungsmenü wird ergänzt…",
+        "已添加到应用菜单" => "Zum Anwendungsmenü hinzugefügt",
+        "安装到应用菜单" => "Zum Anwendungsmenü hinzufügen",
+        "不移动配置或存档" => "Einstellungen und Spielstände bleiben unverändert",
         "核心框架" => "Frameworks",
         "大型扩展" => "Erweiterungen",
         "美化皮肤" => "Optik",
@@ -4972,6 +5034,9 @@ fn lookup_de_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_pt_br_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "便携模式将数据存入应用包的 Contents/MacOS/JunimoBoxData。请先把应用复制到可写位置；修改应用包可能影响 macOS 的签名验证。" => "O modo portátil salva os dados no pacote do app, em Contents/MacOS/JunimoBoxData. Copie o app para um local com permissão de gravação. Alterar o pacote pode afetar a verificação de assinatura do macOS.",
+        "请先把 JunimoBOX.app 复制到可写位置，再开启便携模式。" => "Copie JunimoBOX.app para um local com permissão de gravação antes de ativar o modo portátil.",
+        "便携模式会把配置、MOD 库与备份存放在程序同级文件夹（适合 U 盘/移动硬盘）；一开始选好可避免日后迁移数据。" => "O modo portátil guarda configurações, mods e backups ao lado do app. Escolha essa opção desde o início para evitar uma migração mais tarde.",
         "百科来源" => "Fontes da wiki",
         "指定来源" => "Fonte selecionada",
         "阅读来源" => "Fonte de leitura",
@@ -5411,6 +5476,12 @@ fn lookup_pt_br_exact(s: &str) -> Option<&'static str> {
         "恢复默认设置" => "Restaurar Padrões",
         "稍后再说" => "Mais Tarde",
         "直接开始" => "Começar",
+        "下次从应用菜单打开 JunimoBOX 即可。" => "Na próxima vez, abra o JunimoBOX pelo menu de aplicativos.",
+        "安装未完成，可继续直接运行" => "A instalação não foi concluída. Você pode continuar usando esta cópia",
+        "正在添加到应用菜单…" => "Adicionando ao menu de aplicativos…",
+        "已添加到应用菜单" => "Adicionado ao menu de aplicativos",
+        "安装到应用菜单" => "Adicionar ao menu de aplicativos",
+        "不移动配置或存档" => "Mantém suas configurações e seus jogos salvos no lugar",
         "核心框架" => "Frameworks",
         "大型扩展" => "Expansões",
         "美化皮肤" => "Visuais",

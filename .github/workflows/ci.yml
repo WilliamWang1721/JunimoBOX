@@ -44,6 +44,8 @@ jobs:
         run: python3 scripts/audit_security_md.py
       - name: Packaging metadata matches Cargo
         run: python3 scripts/check_package_metadata.py
+      - name: Test macOS app update preservation and rollback
+        run: python3 -m unittest scripts/test_apply_macos_update.py
       - name: Test Companion release version rules
         run: python3 scripts/test_check_release_versions.py
       - name: Test translation checks
