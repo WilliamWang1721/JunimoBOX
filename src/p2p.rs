@@ -1274,14 +1274,22 @@ pub fn start_coop_session_with_auto_sync_source(
 type RecvFileBuffer = (String, u32, u32, Vec<Option<Vec<u8>>>);
 
 const ADMISSION_RETRY_INTERVAL: Duration = Duration::from_millis(350);
-const ADMISSION_RETRY_WINDOW: Duration = Duration::from_millis(2_200);
-const ADMISSION_RETRY_COUNT: u8 = 5;
+// Keep the original five quick retries. A brief outage can swallow all
+// six decisions, even though heartbeats resume. Space the last three out
+// without renewing the deadline, changing sessions or repeating approval.
+const ADMISSION_RETRY_WINDOW: Duration = Duration::from_secs(15);
+const ADMISSION_RETRY_DELAYS: [Duration; 8] = [
+    ADMISSION_RETRY_INTERVAL, ADMISSION_RETRY_INTERVAL, ADMISSION_RETRY_INTERVAL,
+    ADMISSION_RETRY_INTERVAL, ADMISSION_RETRY_INTERVAL,
+    Duration::from_millis(1500), Duration::from_secs(3), Duration::from_secs(6),
+];
 
 struct AdmissionRetry {
+    peer: SocketAddr,
     payload: Vec<u8>,
     next_at: Instant,
     stop_at: Instant,
-    remaining: u8,
+    attempt: usize,
 }
 
 struct PeerSession {
@@ -1589,10 +1597,11 @@ impl PeerSession {
         let first = self.seal_or_plain(PKT_ADMIT, &payload);
         if self.can_share_room() {
             self.admission_retry = Some(AdmissionRetry {
+                peer: self.addr,
                 payload,
-                next_at: now + ADMISSION_RETRY_INTERVAL,
+                next_at: now + ADMISSION_RETRY_DELAYS[0],
                 stop_at: now + ADMISSION_RETRY_WINDOW,
-                remaining: ADMISSION_RETRY_COUNT,
+                attempt: 0,
             });
         }
         Some(first)
@@ -1602,7 +1611,7 @@ impl PeerSession {
         let mut retry = self.admission_retry.take()?;
         if !self.can_share_room() || self.rejected_reason.is_some()
             || !matches!(self.version_check.status, CheckStatus::Pass | CheckStatus::Warn)
-            || now >= retry.stop_at || retry.remaining == 0
+            || now >= retry.stop_at || self.addr != retry.peer
         {
             return None;
         }
@@ -1613,9 +1622,9 @@ impl PeerSession {
         // A guest may have processed enough other packets to retire the
         // original nonce. Reseal under the same current cipher for freshness.
         let packet = self.seal_or_plain(PKT_ADMIT, &retry.payload);
-        retry.remaining -= 1;
-        if retry.remaining > 0 {
-            retry.next_at = now + ADMISSION_RETRY_INTERVAL;
+        retry.attempt += 1;
+        if let Some(delay) = ADMISSION_RETRY_DELAYS.get(retry.attempt) {
+            retry.next_at = now + *delay;
             self.admission_retry = Some(retry);
         }
         Some(packet)
@@ -3639,12 +3648,28 @@ mod room_payload_tests {
         assert!(!guest.admitted && guest.rejected_reason.is_some());
         assert!(host.next_admission_retry(now + ADMISSION_RETRY_WINDOW).is_none());
 
-        let (mut host, _) = peers();
+        // Lose every decision during a 2.5s outage. The first delayed
+        // retry recovers exactly once; even a silent guest has a hard cap.
+        let (mut host, mut guest) = peers();
         host.admit_on_host(now, "bounded test").unwrap();
-        for n in 1..=ADMISSION_RETRY_COUNT {
-            assert!(host.next_admission_retry(now + ADMISSION_RETRY_INTERVAL * u32::from(n)).is_some());
+        let mut due = now;
+        for delay in ADMISSION_RETRY_DELAYS {
+            due += delay;
+            assert!(host.next_admission_retry(due - Duration::from_millis(1)).is_none());
+            let packet = host.next_admission_retry(due).unwrap();
+            if due >= now + Duration::from_millis(2500) {
+                let expected = (!guest.admitted).then_some(true);
+                assert_eq!(guest.receive_guest_admission(&packet[4..]), expected);
+            }
         }
-        assert!(host.next_admission_retry(now + ADMISSION_RETRY_INTERVAL * (u32::from(ADMISSION_RETRY_COUNT) + 1)).is_none());
+        assert!(guest.admitted && host.admission_retry.is_none());
+        assert!(host.next_admission_retry(due + Duration::from_secs(1)).is_none());
+
+        let (mut host, _) = peers();
+        host.admit_on_host(now, "address change").unwrap();
+        host.addr = "127.0.0.1:3002".parse().unwrap();
+        assert!(host.next_admission_retry(now + ADMISSION_RETRY_INTERVAL).is_none());
+        assert!(host.admission_retry.is_none());
 
         let (mut host, _) = peers();
         host.admit_on_host(now, "trust ends after removal").unwrap();
@@ -3692,6 +3717,7 @@ mod room_payload_tests {
             }, host_offers))
         }
 
+        #[track_caller]
         fn event<T>(handle: &P2pTunnelHandle, find: impl Fn(P2pEvent) -> Option<T>) -> T {
             let deadline = Instant::now() + Duration::from_secs(4);
             loop {
