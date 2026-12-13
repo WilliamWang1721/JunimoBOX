@@ -11,14 +11,17 @@ if ($env:JUNIMO_REQUIRE_FRESH_COMPANION -eq "1") {
 }
 
 Write-Host "Building JunimoBOX Single-File Executable for Windows (opt-level=3, thin LTO, PE hardened)..." -ForegroundColor Green
-cargo build --release --locked
+$Target = "x86_64-pc-windows-msvc"
+cargo build --release --locked --target $Target
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
 $DistRoot = Join-Path $PSScriptRoot "..\dist"
 if (!(Test-Path $DistRoot)) { New-Item -ItemType Directory -Path $DistRoot | Out-Null }
 
 $SingleExe = Join-Path $DistRoot "JunimoBox.exe"
-Copy-Item (Join-Path $PSScriptRoot "..\target\release\junimobox.exe") $SingleExe -Force
+Copy-Item (Join-Path $PSScriptRoot "..\target\$Target\release\junimobox.exe") $SingleExe -Force
+& python (Join-Path $PSScriptRoot "check_windows_runtime.py") $SingleExe
+if ($LASTEXITCODE -ne 0) { throw "Windows executable is not portable without the Visual C++ runtime." }
 if ($ReleaseCompanionDll) {
     & python (Join-Path $PSScriptRoot "check_embedded_companion.py") $SingleExe $env:JUNIMO_COMPANION_ARTIFACT_DIR
     if ($LASTEXITCODE -ne 0) { throw "The executable lacks the source-built Companion." }
