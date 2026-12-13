@@ -26,9 +26,10 @@ All HTTP goes through `ureq` in these files. Hosts are literals in the source un
 | File | Hosts | What is sent / received | Trigger |
 |---|---|---|---|
 | `src/nexus.rs` | `api.nexusmods.com`, `www.nexusmods.com`, `api.github.com` | Your Nexus API key (header) to validate / list files / get download links; GitHub "latest release" lookups for mods that distribute on GitHub. Download URLs come from the Nexus API or a link you paste. | You use Nexus features / paste a link |
-| `src/nexus_thumbs.rs` | `api.nexusmods.com`, `www.nexusmods.com` (+ image CDN URLs returned by Nexus) | Mod IDs of the first mods in your library, to fetch thumbnails | Automatic after the library loads when a Nexus ID is known |
+| `src/nexus_thumbs.rs` | `api.nexusmods.com`, `staticdelivery.nexusmods.com` | Visible Mod IDs and your key to the API only; official Stardew cover path to the image host. No redirects. | Only in Gallery view on cache miss, with a configured Nexus key |
 | `src/collections.rs` | `api.nexusmods.com`, `next.nexusmods.com`, `www.nexusmods.com` | Collection GraphQL / file lists | You open or import a collection |
 | `src/self_update.rs` | `api.github.com`; downloads **only** from `https://github.com/` (other hosts are rejected) | App release metadata; installer asset. When GitHub reports a SHA-256 for the asset it is compared before install | Startup check if "auto check updates" is on (default on), or you click update |
+| `src/app/game_care.rs` | `api.steampowered.com`; external browser links to `help.steampowered.com` / `support.gog.com` | Fixed public Stardew Valley announcement query (app 413150); no local files, versions, IDs, credentials or paths sent | Manual check or separate startup opt-in (default off), only for recognized Steam stable installs with version evidence. Platform help opens on click only. |
 | `src/smapi.rs` | `api.github.com` (Pathoschild/SMAPI latest release) | SMAPI release metadata and installer | Startup, or you click install |
 | `src/updates.rs` | `smapi.io` | The same batch query SMAPI itself makes: your mods' unique IDs and installed versions (+ game/SMAPI version) to get update info | Startup and on reload / "check updates" |
 | `src/compat_db.rs` | `raw.githubusercontent.com` | Downloads the public SMAPI compatibility list; nothing about you is sent | Every `compat_sync_interval_hours` (default 24h; 0 disables) |
@@ -73,7 +74,7 @@ Pinned by the unit test `config::opt_in_defaults_tests`.
 | P2P / LAN co-op, Tailscale / tsnet | Not started | You start a session on the Co-op page |
 | Cloud sync (WebDAV etc.) | Runs only on button press | You configure a target and press sync |
 
-Default-on, read-only metadata calls (disclosed in §3): app update check (toggle: "check updates on launch"), SMAPI release check, batch mod update query to `smapi.io`, compatibility list sync (interval setting), Nexus thumbnails when an API key / Nexus ID is present.
+Default-on, read-only metadata calls (disclosed in §3): app update check (toggle: "check updates on launch"), SMAPI release check, batch mod update query to `smapi.io`, compatibility list sync (interval setting). Nexus cover requests require selecting Gallery view.
 
 A no-co-op, no-companion "Core/Lite" build (compile-time feature flags) is a good idea but not shipped yet; until then every component above can be left unused.
 

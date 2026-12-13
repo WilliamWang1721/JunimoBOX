@@ -128,6 +128,7 @@ use std::time::{Duration, Instant};
 mod primary_defaults;
 mod farm_board;
 mod page_saves;
+mod game_care;
 mod home;
 mod command_palette;
 mod live_photo_view;
@@ -287,6 +288,7 @@ struct TimelapseViewCache {
 pub struct JunimoApp {
     config: AppConfig,
     paths: GamePaths,
+    game_care: game_care::GameCare,
     library_dir: PathBuf,
     profiles: ProfileStore,
     detected_saves: Vec<String>,
@@ -299,7 +301,7 @@ pub struct JunimoApp {
     search: String,
     filter: FilterTab,
     category_filter: Option<ModCategory>,
-    grid_mode: bool,
+    library_layout: mods_view::LibraryLayout,
     show_lib_profile_drawer: bool,
     show_add_mod_popup: bool,
     show_vortex_guide_modal: bool,
@@ -956,6 +958,7 @@ impl JunimoApp {
             && config.last_seen_changelog_version != env!("CARGO_PKG_VERSION");
         let coop_local_peer_id = format!("peer-{}", crate::coop_hub::now_ms() % 1_000_000);
         let mut app = Self {
+            game_care: game_care::GameCare::new(config.check_game_updates_on_start && !show_onboarding),
             config,
             paths,
             library_dir,
@@ -970,7 +973,7 @@ impl JunimoApp {
             search: String::new(),
             filter: FilterTab::All,
             category_filter: None,
-            grid_mode: true,
+            library_layout: mods_view::LibraryLayout::Tiles,
             show_lib_profile_drawer: false,
             show_add_mod_popup: false,
             show_vortex_guide_modal: false,
@@ -1426,13 +1429,6 @@ impl JunimoApp {
         self.conflicts = detect_mod_conflicts(&self.mods);
         self.confirm_delete = None;
         self.refresh_config_bridge_conflict();
-
-        // Lazy thumbnail prefetch: only warm up first 18 visible mods to prevent network storms on 1000+ mod collections
-        for m in self.mods.iter().take(18) {
-            if let Some(nid) = m.nexus_id {
-                self.thumb_mgr.request(nid, &self.config.nexus_api_key);
-            }
-        }
     }
 
     fn refresh_backups(&mut self) {
@@ -1775,6 +1771,11 @@ impl JunimoApp {
     fn push_console_line(&mut self, raw: &str) {
         self.profiler_data.ingest_log_line(raw);
         let parsed = parse_log_line(raw);
+        if self.smapi_proc.is_some() {
+            if let Some((dir, _, _)) = &self.smapi_session_paths {
+                self.game_care.observe(dir, &parsed);
+            }
+        }
         if let Some(mut alert) = self.runtime_status.ingest(&parsed) {
             alert.resolve_installed_update(&self.mods);
             if let AutoFix::UpdateMod {
@@ -2503,6 +2504,7 @@ impl eframe::App for JunimoApp {
             return;
         }
         self.poll_timelapse_job();
+        self.poll_game_care(ctx);
         self.wiki.poll(ctx);
         if let Some(rx) = &self.custom_wiki_probe_rx {
             match rx.try_recv() {

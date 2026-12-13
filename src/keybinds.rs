@@ -582,6 +582,7 @@ mod tests {
             required_deps: vec![],
             missing_deps: vec![],
             nexus_id: None,
+            cover_nexus_id: None,
             category: crate::mods::ModCategory::Utility,
             translations: vec![],
             attached_translations: vec![],

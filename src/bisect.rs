@@ -477,6 +477,7 @@ mod tests {
             required_deps: deps.iter().map(|d| d.to_string()).collect(),
             missing_deps: Vec::new(),
             nexus_id: None,
+            cover_nexus_id: None,
             category,
             translations: Vec::new(),
             attached_translations: Vec::new(),

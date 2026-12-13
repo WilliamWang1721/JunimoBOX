@@ -79,6 +79,8 @@ pub struct ModEntry {
     pub required_deps: Vec<String>,
     pub missing_deps: Vec<String>,
     pub nexus_id: Option<u64>,
+    /// Strict, unambiguous primary manifest ID, independent of update matching.
+    pub cover_nexus_id: Option<u64>,
     pub category: ModCategory,
     pub translations: Vec<String>,
     pub attached_translations: Vec<AttachedTranslation>,
@@ -318,6 +320,25 @@ fn format_version(val: Option<&serde_json::Value>) -> String {
     }
 }
 
+// Unlike update checks, do not infer a gallery image from an unrelated bundled
+// component or a key with an ambiguous numeric prefix.
+fn cover_nexus_id(manifests: &[(PathBuf, RawManifest)]) -> Option<u64> {
+    let (path, primary) = manifests.first()?;
+    let mut found = None;
+    for (other_path, manifest) in manifests {
+        for key in &manifest.update_keys {
+            let Some((source, value)) = key.trim().split_once(':') else { continue };
+            if !source.eq_ignore_ascii_case("nexus") { continue; }
+            if !value.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            let id = value.parse::<u64>().ok()?;
+            if id == 0 || found.is_some_and(|old| old != id) { return None; }
+            if other_path != path && found.is_none() { return None; }
+            found = Some(id);
+        }
+    }
+    found.filter(|id| extract_nexus_id(&primary.update_keys) == Some(*id))
+}
+
 fn extract_nexus_id(keys: &[String]) -> Option<u64> {
     for k in keys {
         let lower = k.trim().to_lowercase();
@@ -407,6 +428,7 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
                 required_deps: Vec::new(),
                 missing_deps: Vec::new(),
                 nexus_id: None,
+                cover_nexus_id: None,
                 category: ModCategory::Other,
                 translations: Vec::new(),
                 attached_translations: Vec::new(),
@@ -478,6 +500,7 @@ pub fn scan_mods(mods_dir: &Path) -> Vec<ModEntry> {
             required_deps,
             missing_deps: Vec::new(),
             nexus_id,
+            cover_nexus_id: cover_nexus_id(&manifests),
             category,
             translations: init_translations,
             attached_translations: Vec::new(),
@@ -2368,6 +2391,7 @@ mod tests {
             required_deps: vec!["Pathoschild.ContentPatcher".into()],
             missing_deps: Vec::new(),
             nexus_id: None,
+            cover_nexus_id: None,
             category: ModCategory::Other,
             translations: Vec::new(),
             attached_translations: Vec::new(),
@@ -2381,6 +2405,20 @@ mod tests {
         assert_eq!(mods[0].missing_deps, vec!["Pathoschild.ContentPatcher"]);
     }
 
+
+    #[test]
+    fn covers_reject_ambiguous_or_invalid_manifest_ids() {
+        let manifest = |folder: &str, keys: &[&str]| -> (PathBuf, RawManifest) {
+            (folder.into(), serde_json::from_value(serde_json::json!({"UpdateKeys": keys})).unwrap())
+        };
+        for key in ["Nexus:0", "Nexus:123oops", "Nexus:12:34", "Nexus:+8"] {
+            assert_eq!(cover_nexus_id(&[manifest("A", &[key])]), None);
+        }
+        assert_eq!(cover_nexus_id(&[manifest("A", &["Nexus:19", "Nexus:20"])]), None);
+        assert_eq!(cover_nexus_id(&[manifest("A", &[]), manifest("B", &["Nexus:20"])]), None);
+        assert_eq!(cover_nexus_id(&[manifest("A", &["Nexus:19"]), manifest("B", &["Nexus:20"])]), None);
+        assert_eq!(cover_nexus_id(&[manifest("A", &["nEXus:19"])]), Some(19));
+    }
 
     #[test]
     fn parses_json5_manifest_and_nexus_update_key() {
@@ -2405,6 +2443,7 @@ mod tests {
         let mods = scan_mods(&tmp);
         assert_eq!(mods.len(), 2);
         assert_eq!(mods[0].nexus_id, Some(1915));
+        assert_eq!(mods[0].cover_nexus_id, Some(1915));
         assert_eq!(mods[0].missing_deps, vec!["farmer.ModB"]);
 
         toggle_mod(&mods[1]).unwrap();

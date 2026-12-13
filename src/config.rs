@@ -344,6 +344,10 @@ pub struct AppConfig {
     pub update_channel: UpdateChannel,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub check_game_updates_on_start: bool,
+    #[serde(default)]
+    pub last_game_notice: String,
     #[serde(default = "default_true")]
     pub enable_ui_sfx: bool,
     #[serde(default)]
@@ -1228,6 +1232,7 @@ mod opt_in_defaults_tests {
         assert!(!cfg.god_mode_enabled, "god mode must be opt-in");
         assert!(!cfg.enable_debug_mode, "debug mode must be opt-in");
         assert!(!cfg.auto_translate_mod_labels);
+        assert!(!cfg.check_game_updates_on_start);
         assert!(!cfg.auto_translate_zh, "online translation must be opt-in");
         assert!(cfg.nexus_api_key.is_empty());
         assert!(cfg.cloud_sync.password.is_empty());

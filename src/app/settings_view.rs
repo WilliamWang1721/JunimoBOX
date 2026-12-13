@@ -458,6 +458,8 @@ impl JunimoApp {
                                     self.add_extra_save_dir_dialog();
                                 }
                             });
+                            ui.add_space(6.0);
+                            self.render_game_care(ui);
                         });
                         ui.add_space(gap);
 

@@ -6,6 +6,38 @@ use super::mod_setting_controls::{
 };
 use crate::config::ClassicModActionDisplay;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum LibraryLayout {
+    Tiles,
+    List,
+    Gallery,
+}
+
+const GALLERY_HEIGHT: f32 = 124.0;
+
+fn gallery_request(mode: LibraryLayout, id: Option<u64>, cached: bool, visible: bool) -> Option<u64> {
+    id.filter(|id| *id != 0 && mode == LibraryLayout::Gallery && !cached && visible)
+}
+
+fn gallery_cover(ui: &mut egui::Ui, texture: Option<&egui::TextureHandle>) -> egui::Rect {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), GALLERY_HEIGHT), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        p.rect_filled(rect, 3.0, CREAM_CARD);
+        if let Some(texture) = texture {
+            let image = texture.size_vec2();
+            let ratio = (rect.width() / image.x).min(rect.height() / image.y);
+            let dst = egui::Rect::from_center_size(rect.center(), image * ratio);
+            p.image(texture.id(), dst, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), Color32::WHITE);
+        } else {
+            crate::pixel_icons::paint_pixel_icon_at(p, PixelIcon::Palette, rect.center() - Vec2::splat(15.0), 3.0);
+        }
+        p.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, WOOD_BORDER), egui::StrokeKind::Inside);
+    }
+    ui.add_space(4.0);
+    rect
+}
+
 const MOD_ACTION_GAP: f32 = 5.0;
 const MOD_ACTION_HEIGHT: f32 = 28.0;
 
@@ -188,6 +220,7 @@ mod compact_card_tests {
             required_deps: Vec::new(),
             missing_deps: Vec::new(),
             nexus_id: Some(1),
+            cover_nexus_id: None,
             category: ModCategory::Other,
             translations: Vec::new(),
             attached_translations: Vec::new(),
@@ -407,7 +440,7 @@ fn mod_toolbar_group(ui: &mut egui::Ui, title: &str, add_choices: impl FnOnce(&m
 
 #[derive(Clone, Copy, Hash)]
 enum LibraryAction {
-    Destination(usize), Tasks, Refresh, Layout, Profiles, Tags, Update, Conflicts,
+    Destination(usize), Tasks, Refresh, Layout(LibraryLayout), Profiles, Tags, Update, Conflicts,
 }
 
 fn mod_toolbar_focus_outline(ui: &egui::Ui, button: &egui::Response) {
@@ -624,6 +657,61 @@ mod library_toolbar_tests {
     }
 
     #[test]
+    fn gallery_is_opt_in_and_keeps_filter_state_in_all_locales() {
+        use i18n::AppLang::*;
+        for lang in [ZhHans, ZhHant, En, Fr, Ru, Es, Ja, Ko, De, PtBr] {
+            let ctx = egui::Context::default();
+            let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+            i18n::set_active_lang(lang);
+            app.search = "tractor".into();
+            app.category_filter = Some(ModCategory::Utility);
+            assert_eq!(app.library_layout, LibraryLayout::Tiles);
+            let (buttons, _, _) = draw_toolbar(&ctx, &mut app, 390.0, vec![]);
+            draw_toolbar(&ctx, &mut app, 390.0, click(buttons.more.unwrap().rect.center()));
+            let (_, _, open) = draw_toolbar(&ctx, &mut app, 390.0, vec![]);
+            let at = visible_text_position(&open, &i18n::localize_str("图片预览")).expect("gallery action");
+            draw_toolbar(&ctx, &mut app, 390.0, click(at));
+            assert_eq!(app.library_layout, LibraryLayout::Gallery);
+            assert_eq!(app.search, "tractor");
+            assert_eq!(app.category_filter, Some(ModCategory::Utility));
+        }
+    }
+
+    #[test]
+    fn gallery_only_requests_visible_uncached_mapped_images_with_stable_bounds() {
+        for mode in [LibraryLayout::List, LibraryLayout::Tiles, LibraryLayout::Gallery] {
+            for id in [None, Some(0), Some(1915)] {
+                for visible in [false, true] {
+                    for cached in [false, true] {
+                        let accepted = mode == LibraryLayout::Gallery && id == Some(1915) && visible && !cached;
+                        assert_eq!(gallery_request(mode, id, cached, visible), accepted.then_some(1915));
+                    }
+                }
+            }
+        }
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture("test_gallery", egui::ColorImage::new([80, 40], Color32::WHITE), Default::default());
+        for width in [190.0, 390.0, 960.0] {
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 430.0))), ..Default::default() };
+            let output = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let placeholder = gallery_cover(ui, None);
+                    let ready = gallery_cover(ui, Some(&texture));
+                    assert_eq!(placeholder.size(), ready.size());
+                    assert!(ui.clip_rect().contains_rect(ready));
+                });
+            });
+            assert!(output.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == texture.id() => {
+                    let bounds = mesh.calc_bounds();
+                    (bounds.width() - 2.0 * bounds.height()).abs() < 1.0
+                }
+                _ => false,
+            }));
+        }
+    }
+
+    #[test]
     fn library_toolbar_search_is_first_and_controls_fit_at_wide_and_narrow_widths() {
         let ctx = egui::Context::default();
         let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
@@ -721,6 +809,7 @@ impl JunimoApp {
                 required_deps: Vec::new(),
                 missing_deps: Vec::new(),
                 nexus_id: None,
+                cover_nexus_id: None,
                 category: ModCategory::Other,
                 translations: Vec::new(),
                 attached_translations: Vec::new(),
@@ -1382,7 +1471,16 @@ impl JunimoApp {
         rows.push(tasks);
         rows.push(localized(Refresh, "刷新目录"));
         if self.mods_sub_tab == 0 {
-            rows.push(localized(Layout, if self.grid_mode { "列表视图" } else { "磁贴视图" }));
+            for (mode, name) in [
+                (LibraryLayout::Tiles, "磁贴视图"),
+                (LibraryLayout::List, "列表视图"),
+                (LibraryLayout::Gallery, "图片预览"),
+            ] {
+                let mut row = localized(Layout(mode), name);
+                row.divider = mode == LibraryLayout::Tiles;
+                row.selected = self.library_layout == mode;
+                rows.push(row);
+            }
             let mut profiles = localized(Profiles, "库与方案");
             profiles.selected = self.show_lib_profile_drawer;
             rows.push(profiles);
@@ -1404,7 +1502,7 @@ impl JunimoApp {
                     }
                     self.set_status("已手动刷新 MOD 目录并重新校验前置依赖", false);
                 }
-                Layout => self.grid_mode = !self.grid_mode,
+                Layout(mode) => self.library_layout = mode,
                 Profiles => self.show_lib_profile_drawer = !self.show_lib_profile_drawer,
                 Tags => self.show_tag_manager_modal = true,
                 Update => { self.start_batch_auto_update(); }
@@ -2063,7 +2161,8 @@ impl JunimoApp {
                 let clip_min_y = ui.clip_rect().top() - 320.0;
                 let clip_max_y = ui.clip_rect().bottom() + 320.0;
 
-                if self.grid_mode {
+                if self.library_layout != LibraryLayout::List {
+                    let gallery = self.library_layout == LibraryLayout::Gallery;
                     // Keep the grid within its pane even when the user zooms in.
                     let avail_w = ui.available_width();
                     let tgap = 7.0;
@@ -2072,9 +2171,9 @@ impl JunimoApp {
                     let orig_col = Color32::from_rgb(138, 96, 56);
 
                     for row_chunk in filtered.chunks(cols) {
-                        let any_thumb_in_row = row_chunk
+                        let any_thumb_in_row = !gallery && row_chunk
                             .iter()
-                            .any(|&i| self.mods[i].nexus_id.and_then(|id| self.thumb_textures.get(&id)).is_some());
+                            .any(|&i| self.mods[i].cover_nexus_id.and_then(|id| self.thumb_textures.get(&id)).is_some());
                         let any_tags_in_row = row_chunk.iter().any(|&i| {
                             let mk = self.mods[i].unique_ids.first().cloned().unwrap_or_else(|| self.mods[i].dir_name.clone());
                             self.mod_org.get_meta(&mk).map(|um| um.custom_category.is_some() || !um.tags.is_empty()).unwrap_or(false)
@@ -2086,6 +2185,7 @@ impl JunimoApp {
                                 .max(controls.rows(tile_w - 25.0, ModCardControls::actions(&self.mods[idx], true, false)))
                         }).max().unwrap_or(1);
                         let est_row_h = compact_mod_grid_row_height(any_thumb_in_row, any_tags_in_row)
+                            + if gallery { GALLERY_HEIGHT + 7.0 } else { 0.0 }
                             + (control_rows.saturating_sub(1) as f32) * (MOD_ACTION_HEIGHT + 3.0);
                         let row_has_expanded = row_chunk.iter().any(|&i| {
                             self.expanded_chain_dir.as_deref() == Some(self.mods[i].dir_name.as_str())
@@ -2101,11 +2201,7 @@ impl JunimoApp {
                             ui.spacing_mut().item_spacing.x = tgap;
                             for &idx in row_chunk {
                                 let m = &self.mods[idx];
-                                if let Some(nid) = m.nexus_id {
-                                    if !self.thumb_textures.contains_key(&nid) {
-                                        self.thumb_mgr.request(nid, &self.config.nexus_api_key);
-                                    }
-                                }
+                                let texture = m.cover_nexus_id.and_then(|id| self.thumb_textures.get(&id));
                                 let has_upd = self.available_updates.contains_key(&m.dir_name);
                                 let cat_color = category_color(m.category);
                                 let fill = if m.enabled { PARCHMENT_INPUT } else { Color32::from_rgb(220, 206, 182) };
@@ -2127,7 +2223,14 @@ impl JunimoApp {
                                     ui.spacing_mut().interact_size.y = 0.0;
 
                                     // Optional Nexus Cover Art Banner
-                                    if let Some(tex) = m.nexus_id.and_then(|id| self.thumb_textures.get(&id)) {
+                                    if gallery {
+                                        let cover = gallery_cover(ui, texture);
+                                        if let Some(id) = gallery_request(
+                                            self.library_layout, m.cover_nexus_id, texture.is_some(), ui.is_rect_visible(cover),
+                                        ) {
+                                            self.thumb_mgr.request(id, &self.config.nexus_api_key);
+                                        }
+                                    } else if let Some(tex) = texture {
                                         let img_w = ui.available_width();
                                         ui.image((tex.id(), Vec2::new(img_w, 72.0)));
                                         ui.add_space(4.0);

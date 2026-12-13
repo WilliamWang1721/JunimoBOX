@@ -2057,6 +2057,7 @@ mod tests {
             required_deps: Vec::new(),
             missing_deps: Vec::new(),
             nexus_id: Some(1915),
+            cover_nexus_id: None,
             category: ModCategory::Framework,
             translations: Vec::new(),
             attached_translations: Vec::new(),
