@@ -459,10 +459,10 @@ mod linux_game {
         }
     }
 
-    pub(super) fn running() -> bool {
+    pub(super) fn running() -> Option<bool> {
         let own = std::process::id();
         let Ok(entries) = fs::read_dir("/proc") else {
-            return false;
+            return None;
         };
         for entry in entries.flatten() {
             let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
@@ -493,10 +493,10 @@ mod linux_game {
                 }
                 bytes
             }) {
-                return true;
+                return Some(true);
             }
         }
-        false
+        Some(false)
     }
 
     #[cfg(test)]
@@ -629,22 +629,27 @@ fn mac_game_pattern_matches_games_but_not_a_concurrent_probe() {
 
 /// Returns true if a Stardew Valley or SMAPI process is currently running anywhere on the system.
 pub fn is_stardew_process_running() -> bool {
+    stardew_process_status().unwrap_or(false)
+}
+
+/// An unavailable process list is not proof that a silent upgrade is safe.
+pub(crate) fn stardew_process_status() -> Option<bool> {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = Command::new("pgrep")
+        let out = Command::new("/usr/bin/pgrep")
             .args(["-f", "-i", MAC_GAME_PATTERN])
-            .output()
-        {
-            if out.status.success() {
+            .output().ok()?;
+        match out.status.code() {
+            Some(0) => {
                 let my_pid = std::process::id().to_string();
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                return stdout.lines().any(|l| {
+                Some(String::from_utf8_lossy(&out.stdout).lines().any(|l| {
                     let t = l.trim();
                     !t.is_empty() && t != my_pid
-                });
+                }))
             }
+            Some(1) => Some(false),
+            _ => None,
         }
-        false
     }
     #[cfg(target_os = "linux")]
     {
@@ -673,6 +678,7 @@ pub fn is_stardew_process_running() -> bool {
         #[link(name = "kernel32")]
         extern "system" {
             fn CreateToolhelp32Snapshot(dw_flags: DWORD, th32_process_id: DWORD) -> HANDLE;
+            fn GetLastError() -> DWORD;
             fn Process32FirstW(h_snapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
             fn Process32NextW(h_snapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
             fn CloseHandle(h_object: HANDLE) -> BOOL;
@@ -680,11 +686,11 @@ pub fn is_stardew_process_running() -> bool {
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap.is_null() || snap as isize == -1 {
-                return false;
+                return None;
             }
             let mut pe: PROCESSENTRY32W = std::mem::zeroed();
             pe.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as DWORD;
-            let mut found = false;
+            let mut found = None;
             if Process32FirstW(snap, &mut pe) != 0 {
                 loop {
                     let len = pe.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(260);
@@ -693,10 +699,12 @@ pub fn is_stardew_process_running() -> bool {
                         || name == "stardewmoddingapi.exe"
                         || name == "stardewvalley.exe"
                     {
-                        found = true;
+                        found = Some(true);
                         break;
                     }
                     if Process32NextW(snap, &mut pe) == 0 {
+                        const ERROR_NO_MORE_FILES: DWORD = 18;
+                        if GetLastError() == ERROR_NO_MORE_FILES { found = Some(false); }
                         break;
                     }
                 }
@@ -707,6 +715,6 @@ pub fn is_stardew_process_running() -> bool {
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        false
+        None
     }
 }

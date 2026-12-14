@@ -10,6 +10,54 @@ pub(super) enum UpdateChannelSurface {
 }
 
 impl JunimoApp {
+    pub(super) fn render_automatic_update_controls(&mut self, ui: &mut egui::Ui) {
+        let mut enabled = self.automatic_update.enabled(self.config.update_channel);
+        let mut checks = self.config.auto_check_updates;
+        ui.add_enabled_ui(!self.manual_update_busy(), |ui| {
+            if pixel_checkbox(ui, &mut checks, "启动时自动检测更新").changed()
+                && (checks || !enabled || self.toggle_automatic_update(false))
+            {
+                self.config.auto_check_updates = checks;
+                if !cfg!(test) { self.config.save(); }
+            }
+            let supported = self.automatic_update.supported();
+            ui.add_enabled_ui(supported, |ui| {
+                if pixel_checkbox(ui, &mut enabled, "自动更新 JunimoBOX").changed() {
+                    self.toggle_automatic_update(enabled);
+                }
+            });
+            let detail = if supported {
+                i18n::localize_str("后台下载，下次打开时安装。游戏运行中会暂缓。")
+            } else {
+                i18n::localize_str("此安装方式需要手动更新。")
+            };
+            ui.label(RichText::new(detail.as_ref()).size(11.5).color(INK_MUTED));
+        });
+    }
+
+    fn manual_update_busy(&self) -> bool {
+        self.self_update_downloading && !self.automatic_update.downloading()
+    }
+
+    fn toggle_automatic_update(&mut self, enabled: bool) -> bool {
+        if self.manual_update_busy() { return false; }
+        if !self.automatic_update.set(self.config.update_channel, enabled) {
+            self.self_update_status = i18n::localize_str("无法保存更新设置，请重试。").into_owned();
+            return false;
+        }
+        self.self_update_rx = None;
+        self.clear_update_offer();
+        self.self_update_status.clear();
+        if enabled {
+            self.config.auto_check_updates = true;
+            if !cfg!(test) {
+                self.config.save();
+                self.begin_selected_channel_check();
+            }
+        }
+        true
+    }
+
     pub(super) fn render_update_channel_picker(
         &mut self,
         ui: &mut egui::Ui,
@@ -21,7 +69,7 @@ impl JunimoApp {
                 self.onboarding_update_channel.unwrap_or(self.config.update_channel)
             }
         };
-        let enabled = !self.self_update_downloading && self.update_channel_confirmation.is_none();
+        let enabled = !self.manual_update_busy() && self.update_channel_confirmation.is_none();
         ui.add_enabled_ui(enabled, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -85,17 +133,21 @@ impl JunimoApp {
     /// Discard every pending offer from the old channel before asking for a new one.
     /// An active install cannot be re-routed to a different channel.
     pub(super) fn switch_update_channel(&mut self, channel: UpdateChannel, check: bool) -> bool {
-        if self.self_update_downloading || self.config.update_channel == channel {
+        if self.manual_update_busy() || self.config.update_channel == channel {
+            return false;
+        }
+        // Enrollment is local and channel-specific. Never carry unattended
+        // installation from Stable into a preview/nightly feed.
+        if self.automatic_update.enabled(self.config.update_channel)
+            && !self.toggle_automatic_update(false)
+        {
             return false;
         }
         self.self_update_rx = None;
-        self.self_update_available = None;
-        self.self_update_progress = None;
-        self.pending_auto_update_modal = None;
-        self.show_auto_update_modal = false;
+        self.clear_update_offer();
         self.self_update_status.clear();
         self.config.update_channel = channel;
-        self.config.save();
+        if !cfg!(test) { self.config.save(); }
         if check {
             self.begin_selected_channel_check();
         }
@@ -114,7 +166,7 @@ impl JunimoApp {
         let Some(surface) = self.update_channel_confirmation else {
             return;
         };
-        if self.self_update_downloading
+        if self.manual_update_busy()
             || (surface == UpdateChannelSurface::Onboarding && !self.show_onboarding)
         {
             self.update_channel_confirmation = None;
@@ -301,5 +353,75 @@ mod tests {
         assert!(app.onboarding_update_channel.is_none());
         assert_eq!(app.config.update_channel, UpdateChannel::Stable);
         assert!(app.self_update_rx.is_none());
+    }
+
+    #[test]
+    fn automatic_updates_are_local_opt_in_and_complete_without_current_session_exit() {
+        let path = crate::util::unique_temp_path("junimo-settings-auto", "");
+        let root = crate::util::TempPathGuard::new(path);
+        let ctx = egui::Context::default();
+        let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.config.update_channel = UpdateChannel::Stable;
+        app.config.auto_check_updates = false;
+        app.automatic_update = Automatic::fixture(root.path(), UpdateChannel::Stable, false);
+        let frame = |app: &mut JunimoApp, events| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(460.0, 220.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.poll_automatic_update(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| app.render_automatic_update_controls(ui));
+                },
+            );
+            assert!(!output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Close));
+            assert!(!app.exit_gate.closing && app.exit_gate.pending.is_none());
+            output
+        };
+        for lang in AppLang::all() {
+            i18n::set_active_lang(lang);
+            let output = frame(&mut app, vec![]);
+            let label = i18n::localize_str("自动更新 JunimoBOX");
+            let pos = text_position(&output, label.as_ref());
+            assert!(pos.x < 460.0);
+        }
+        i18n::set_active_lang(AppLang::En);
+        let click_control = |app: &mut JunimoApp, key: &str| {
+            let output = frame(app, vec![]);
+            let label = i18n::localize_str(key);
+            frame(app, click(text_position(&output, label.as_ref())));
+        };
+        assert!(!app.automatic_update.enabled(UpdateChannel::Stable));
+        click_control(&mut app, "自动更新 JunimoBOX");
+        assert!(app.config.auto_check_updates);
+        assert!(app.automatic_update.enabled(UpdateChannel::Stable));
+        assert!(Automatic::fixture(root.path(), UpdateChannel::Stable, true).enabled(UpdateChannel::Stable));
+        assert!(!Automatic::fixture(root.path(), UpdateChannel::Stable, false).enabled(UpdateChannel::Stable));
+        assert!(!Automatic::fixture(root.path(), UpdateChannel::Nightly, true).enabled(UpdateChannel::Nightly));
+        let (tx, rx) = mpsc::channel();
+        app.automatic_update.set_test_worker(rx);
+        app.self_update_downloading = true;
+        tx.send(AutoStage::Progress(1, 2)).unwrap();
+        frame(&mut app, vec![]);
+        assert_eq!(app.self_update_progress, Some((1, 2)));
+        tx.send(AutoStage::Queued).unwrap();
+        frame(&mut app, vec![]);
+        assert!(!app.self_update_downloading && app.ready_update_for_install.is_none());
+        assert!(!app.show_auto_update_modal);
+        assert_eq!(app.self_update_status, "Update ready for the next launch.");
+        click_control(&mut app, "启动时自动检测更新");
+        assert!(!app.config.auto_check_updates && !app.automatic_update.enabled(UpdateChannel::Stable));
+        click_control(&mut app, "自动更新 JunimoBOX");
+        let (tx, rx) = mpsc::channel();
+        app.automatic_update.set_test_worker(rx);
+        app.self_update_downloading = true;
+        assert!(app.switch_update_channel(UpdateChannel::Preview, false));
+        assert!(tx.send(AutoStage::Queued).is_err());
+        assert!(!app.self_update_downloading);
+        assert!(!app.automatic_update.enabled(UpdateChannel::Preview));
+        assert!(app.switch_update_channel(UpdateChannel::Stable, false));
+        assert!(!app.automatic_update.enabled(UpdateChannel::Stable));
     }
 }

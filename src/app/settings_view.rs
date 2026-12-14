@@ -1041,9 +1041,7 @@ impl JunimoApp {
                             ui.add_space(6.0);
                             self.render_update_channel_picker(ui, update_channel_view::UpdateChannelSurface::Settings);
                             ui.add_space(6.0);
-                            if pixel_checkbox(ui, &mut self.config.auto_check_updates, "启动时自动检测更新").changed() {
-                                self.config.save();
-                            }
+                            self.render_automatic_update_controls(ui);
                             if !self.self_update_status.is_empty() {
                                 ui.add_space(4.0);
                                 ui.label(RichText::new(&self.self_update_status).size(12.5).color(INK_PRIMARY));

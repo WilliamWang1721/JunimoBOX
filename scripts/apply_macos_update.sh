@@ -1,6 +1,7 @@
 #!/bin/sh
 # Called by the desktop after it has validated and acquired the update source.
-# The last argument is the read-only mount point, empty for a local .app.
+# The fourth argument is the read-only mount point, empty for a local .app.
+# Automatic handoffs pass the running-session lease on stdin until the swap.
 set -eu
 
 pid=$1
@@ -26,6 +27,7 @@ cleanup() {
 }
 
 report() {
+    exec </dev/null
     recovery=$1
     # Also print the path in case the graphical session cannot show a dialog.
     printf '%s\n' "JunimoBOX could not install the update. The previous app and its data were kept at: $recovery" >&2
@@ -142,6 +144,13 @@ token=${token_path##*.}
 printf '%s\n' "$token" > "$stage/launch-token" || fail
 old_id=$(bundle_id "$target") || fail
 new_id=$(bundle_id "$candidate") || fail
+if [ "${5:-}" = automatic ]; then
+    # Portable profiles can take a while to copy. A game started meanwhile
+    # or an unavailable process list must stop us before the first rename.
+    status=0
+    pgrep -fi '[S]tardewModdingAPI|[S]tardew Valley' >/dev/null 2>&1 || status=$?
+    [ "$status" = 1 ] || fail
+fi
 retained=1
 if ! mv "$target" "$old"; then
     if vacant "$old" && [ "$(bundle_id "$target")" = "$old_id" ]; then retained=; fi
@@ -159,6 +168,7 @@ fi
 # -n starts an independent instance; -W keeps the waiter alive until that
 # instance exits. A timeout alone is NOT permission to swap out a live app.
 # Detach its stdio so a successful update needn't wait for the app to quit.
+exec </dev/null
 open -W -n -a "$target" --args "--junimobox-update-ready=$token" </dev/null >/dev/null 2>&1 &
 waiter=$!
 ticks=0

@@ -11,7 +11,9 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-pub const GITHUB_REPO: &str = "WilliamWang1721/JunimoBox";
+pub(crate) mod automatic;
+
+pub const GITHUB_REPO: &str = "WilliamWang1721/JunimoBOX";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
@@ -221,13 +223,18 @@ const MAX_RELEASE_PAGES: usize = 3;
 
 fn fetch_release_page(page: usize) -> Result<Vec<GhRelease>, Failure> {
     let url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page={RELEASES_PER_PAGE}&page={page}");
-    ureq::get(&url)
+    // Release metadata is the trust root for unattended package hashes.
+    // Never accept metadata redirected outside this exact repository endpoint.
+    let response = ureq::AgentBuilder::new().https_only(true).redirects(0).build().get(&url)
         .set("User-Agent", concat!("JunimoBox/", env!("CARGO_PKG_VERSION")))
         .set("Accept", "application/vnd.github+json")
         .timeout(std::time::Duration::from_secs(12))
         .call()
-        .map_err(|e| github_http::request_error("update release request", "无法连接 GitHub 检查更新", e))?
-        .into_json()
+        .map_err(|e| github_http::request_error("update release request", "无法连接 GitHub 检查更新", e))?;
+    if response.status() != 200 {
+        return Err("无法连接 GitHub 检查更新".into());
+    }
+    response.into_json()
         .map_err(|e| github_http::response_error("update release response", "解析 GitHub Release 失败", e))
 }
 
@@ -482,8 +489,16 @@ pub(crate) fn acknowledge_macos_update_frame() {
 /// Applies an overwrite self-update while preserving all user data (including macOS Portable `JunimoBoxData`):
 /// - macOS: `.dmg` disk image or `.app` bundle
 /// - Windows: `.exe` executable or `.zip` portable package (pure-Rust in-place rename + restart, zero batch/PowerShell)
+///
 /// Returns once the replacement has been prepared; the app owns the guarded exit.
 pub fn apply_overwrite_update(source_path: &Path) -> Result<(), String> {
+    apply_prepared_update(source_path, None)
+}
+
+fn apply_prepared_update(
+    source_path: &Path,
+    verified: Option<automatic::Prepared<'_>>,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let target_app = current_app_bundle_path()
@@ -520,12 +535,15 @@ pub fn apply_overwrite_update(source_path: &Path) -> Result<(), String> {
             .unwrap_or("")
             .to_lowercase();
 
+        let lease = verified.as_ref()
+            .map(|prepared| prepared.gate.try_clone())
+            .transpose().map_err(|e| format!("Cannot lease update: {e}"))?;
         let (src_app, mount_point): (PathBuf, Option<PathBuf>) = if ext == "app" && source_path.is_dir() {
             (source_path.to_path_buf(), None)
         } else if ext == "dmg" && source_path.is_file() {
             let mnt = crate::util::unique_temp_path("junimobox-dmg-mount", "");
             fs::create_dir(&mnt).map_err(|e| format!("创建临时挂载点失败: {e}"))?;
-            let attach = Command::new("hdiutil")
+            let attach = Command::new("/usr/bin/hdiutil")
                 .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
                 .arg(&mnt)
                 .arg(source_path)
@@ -549,7 +567,7 @@ pub fn apply_overwrite_update(source_path: &Path) -> Result<(), String> {
                         .find(|p| p.is_dir() && p.extension().and_then(|e| e.to_str()) == Some("app"))
                 })
                 .ok_or_else(|| {
-                    let _ = Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mnt).status();
+                    let _ = Command::new("/usr/bin/hdiutil").args(["detach", "-quiet"]).arg(&mnt).status();
                     let _ = fs::remove_dir(&mnt);
                     "DMG 镜像中未找到 .app 应用包".to_string()
                 })?;
@@ -558,18 +576,38 @@ pub fn apply_overwrite_update(source_path: &Path) -> Result<(), String> {
             return Err("请选择有效的 .dmg 安装镜像或 .app 应用包".into());
         };
 
+        // Official DMGs currently use ad-hoc signing. This validates the
+        // mounted bundle's seal, not an independent publisher identity.
+        if verified.is_some() && (crate::process_ctrl::stardew_process_status() != Some(false)
+            || !src_app.symlink_metadata().is_ok_and(|m| m.is_dir())
+            || src_app.file_name().is_none_or(|name| name != "JunimoBOX.app")
+            || !Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"])
+                .arg(&src_app).status().is_ok_and(|s| s.success()))
+        {
+            if let Some(point) = &mount_point {
+                let _ = Command::new("/usr/bin/hdiutil").args(["detach", "-quiet"]).arg(point).status();
+                let _ = fs::remove_dir(point);
+            }
+            return Err("App bundle verification failed".into());
+        }
+
         // The helper waits for the guarded app exit, then copies to a private
         // directory on the same volume before touching the installed bundle.
-        let spawn = Command::new("/bin/sh")
+        let mut command = Command::new("/bin/sh");
+        if let Some(lease) = lease {
+            command.stdin(lease).env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        }
+        let spawn = command
             .args(["-c", include_str!("../scripts/apply_macos_update.sh"), "junimobox-macos-update"])
             .arg(std::process::id().to_string())
             .arg(&target_app)
             .arg(&src_app)
             .arg(mount_point.as_deref().unwrap_or_else(|| Path::new("")))
+            .arg(if verified.is_some() { "automatic" } else { "manual" })
             .spawn();
         if let Err(error) = spawn {
             if let Some(point) = &mount_point {
-                let _ = Command::new("hdiutil").args(["detach", "-quiet"]).arg(point).status();
+                let _ = Command::new("/usr/bin/hdiutil").args(["detach", "-quiet"]).arg(point).status();
                 let _ = fs::remove_dir(point);
             }
             return Err(format!("启动更新守护脚本失败: {error}"));
@@ -614,7 +652,11 @@ pub fn apply_overwrite_update(source_path: &Path) -> Result<(), String> {
             source_path.to_path_buf()
         } else {
             fs::create_dir(&extract_root).map_err(|e| format!("创建临时解压目录失败: {e}"))?;
-            extract_zip_safely(source_path, &extract_root)?;
+            let archive = match verified.as_ref() {
+                Some(prepared) => prepared.file.try_clone().map_err(|e| format!("Cannot read verified archive: {e}"))?,
+                None => fs::File::open(source_path).map_err(|e| format!("打开更新压缩包失败: {e}"))?,
+            };
+            extract_zip_safely(archive, &extract_root)?;
             let found = find_file_case_insensitive(&extract_root, "junimobox.exe")
                 .ok_or_else(|| "更新压缩包中未找到 JunimoBox.exe".to_string())?;
             let package = found.parent().ok_or("无效的更新压缩包布局")?;
@@ -651,10 +693,12 @@ pub fn apply_overwrite_update(source_path: &Path) -> Result<(), String> {
         if fs::metadata(&staged_new).map(|m| m.len()).ok() != Some(expected_len) {
             return Err("暂存的新版程序大小不匹配，未更改已安装文件".into());
         }
-        let staged_motw = PathBuf::from(format!("{}:Zone.Identifier", staged_new.display()));
-        let _ = fs::remove_file(&staged_motw);
 
         let move_file = |from: &Path, to: &Path| rename_with_retry(from, to, 10, Duration::from_millis(150));
+        if let Some(prepared) = verified {
+            return automatic::activate_checked(&prepared, &mut txn, &current_exe, &move_file);
+        }
+        // Manual installs may target older builds without the readiness protocol.
         if let Err(e) = txn.activate(&move_file) {
             return Err(txn.abort(format!("无法完成桌面程序与配套文件的更新: {e}"), &move_file));
         }
@@ -726,36 +770,19 @@ pub fn apply_overwrite_update(source_path: &Path) -> Result<(), String> {
         let target_exe = appimage.map(PathBuf::from).unwrap_or(
                 std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?,
             );
+        if let Some(prepared) = verified {
+            return automatic::linux::apply(&prepared, &target_exe, is_appimage_src);
+        }
         let pid = std::process::id();
-        let script_path = std::env::temp_dir().join(format!("junimobox_self_update_{pid}.sh"));
-
+        // Keep the manual installer out of shared /tmp.
+        let mut command = Command::new("/bin/sh");
         let script = if is_appimage_src {
-            format!(
-                r#"#!/bin/sh
-sleep 1
-while kill -0 {pid} 2>/dev/null; do sleep 0.2; done
-TARGET={target}
-SRC={src}
-STAGE="$TARGET.updating"
-cp -f "$SRC" "$STAGE" && chmod +x "$STAGE" && mv -f "$STAGE" "$TARGET"
-nohup "$TARGET" >/dev/null 2>&1 &
-rm -f {script_self}
-"#,
-                pid = pid,
-                target = shell_quote(&target_exe),
-                src = shell_quote(source_path),
-                script_self = shell_quote(&script_path),
-            )
+            linux_image_update_script(pid, &target_exe, source_path)
         } else {
-            linux_tar_update_script(pid, &target_exe, source_path, &script_path)
+            linux_tar_update_script(pid, &target_exe, source_path)
         };
-
-        fs::write(&script_path, script).map_err(|e| format!("写入 Linux 更新脚本失败: {e}"))?;
-        let _ = Command::new("chmod").arg("+x").arg(&script_path).status();
-        Command::new("/bin/sh")
-            .arg(&script_path)
-            .spawn()
-            .map_err(|e| format!("启动更新守护脚本失败: {e}"))?;
+        command.args(["-c", &script, "junimobox-update"]);
+        command.spawn().map_err(|e| format!("启动更新守护脚本失败: {e}"))?;
 
         Ok(())
     }
@@ -775,14 +802,39 @@ fn shell_quote(p: &Path) -> String {
 
 
 #[cfg(target_os = "linux")]
-fn linux_tar_update_script(pid: u32, target: &Path, source: &Path, script: &Path) -> String {
+fn linux_image_update_script(pid: u32, target: &Path, source: &Path) -> String {
     format!(
         r#"#!/bin/sh
-sleep 1
 while kill -0 {pid} 2>/dev/null; do sleep 0.2; done
 TARGET={target}
 SRC={source}
-SCRIPT={script}
+TXN=
+finish() {{
+  trap - HUP INT TERM
+  if [ -n "$TXN" ]; then rm -rf -- "$TXN"; fi
+  nohup "$TARGET" </dev/null >/dev/null 2>&1 &
+  exit "$1"
+}}
+TXN=$(mktemp -d "${{TARGET%/*}}/.junimobox-update.XXXXXX") || finish 1
+trap 'finish 1' HUP INT TERM
+NEXT="$TXN/next"
+cp -- "$SRC" "$NEXT" || finish 1
+[ -f "$TARGET" ] && [ ! -L "$TARGET" ] && [ -s "$NEXT" ] || finish 1
+chmod 755 "$NEXT" && mv -T -- "$NEXT" "$TARGET" || finish 1
+finish 0
+"#,
+        target = shell_quote(target),
+        source = shell_quote(source),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_tar_update_script(pid: u32, target: &Path, source: &Path) -> String {
+    format!(
+        r#"#!/bin/sh
+while kill -0 {pid} 2>/dev/null; do sleep 0.2; done
+TARGET={target}
+SRC={source}
 APP_DIR=${{TARGET%/*}}
 TXN=
 PREPARED=0
@@ -790,8 +842,7 @@ HAS_FFMPEG=0
 RECOVERY_FAILED=0
 
 finish() {{
-  if [ -x "$TARGET" ]; then nohup "$TARGET" >/dev/null 2>&1 & fi
-  rm -f -- "$SCRIPT"
+  if [ -x "$TARGET" ]; then nohup "$TARGET" </dev/null >/dev/null 2>&1 & fi
 }}
 fail() {{
   trap - HUP INT TERM
@@ -827,7 +878,7 @@ fail() {{
     fi
   fi
   # Never relaunch a mixed version if a backup could not be restored.
-  if [ "$RECOVERY_FAILED" = 0 ]; then finish; else rm -f -- "$SCRIPT"; fi
+  if [ "$RECOVERY_FAILED" = 0 ]; then finish; fi
   exit 1
 }}
 trap fail HUP INT TERM
@@ -855,6 +906,9 @@ cp -- "$BIN_PATH" "$TXN/next-bin" && chmod +x "$TXN/next-bin" || fail
 if [ -e "$APP_DIR/Companion" ] || [ -L "$APP_DIR/Companion" ]; then
   [ -d "$APP_DIR/Companion" ] && [ ! -L "$APP_DIR/Companion" ] || fail
 fi
+# Copy before PREPARED so a failed copy is never eligible for rollback.
+# Keep the original executable in place until the atomic replacement.
+cp -p -- "$TARGET" "$TXN/previous-bin" || fail
 PREPARED=1
 if [ -d "$APP_DIR/Companion" ]; then
   mv -T -- "$APP_DIR/Companion" "$TXN/previous-companion" || fail
@@ -866,7 +920,6 @@ if [ "$HAS_FFMPEG" = 1 ]; then
   fi
   mv -T -- "$TXN/next-ffmpeg" "$APP_DIR/FFmpeg" || fail
 fi
-mv -T -- "$TARGET" "$TXN/previous-bin" || fail
 mv -T -- "$TXN/next-bin" "$TARGET" || fail
 [ -x "$TARGET" ] && [ -s "$APP_DIR/Companion/JunimoBox.Companion.dll" ] || fail
 trap - HUP INT TERM
@@ -876,7 +929,6 @@ finish
         pid = pid,
         target = shell_quote(target),
         source = shell_quote(source),
-        script = shell_quote(script),
     )
 }
 
@@ -957,7 +1009,7 @@ fn windows_update_stage_paths(current_exe: &Path, pid: u32) -> (PathBuf, PathBuf
     )
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 fn copy_and_sync_file(src: &Path, dst: &Path) -> Result<(), String> {
     let mut reader = fs::File::open(src).map_err(|e| format!("打开源文件失败: {e}"))?;
     let mut writer = fs::OpenOptions::new().write(true).create_new(true).open(dst).map_err(|e| format!("创建目标文件失败: {e}"))?;
@@ -991,8 +1043,7 @@ fn rename_with_retry(
 }
 
 #[cfg(target_os = "windows")]
-fn extract_zip_safely(zip_path: &Path, dst_dir: &Path) -> Result<(), String> {
-    let file = fs::File::open(zip_path).map_err(|e| format!("打开更新压缩包失败: {e}"))?;
+fn extract_zip_safely(file: fs::File, dst_dir: &Path) -> Result<(), String> {
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("解析更新压缩包失败: {e}"))?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| format!("读取压缩条目失败: {e}"))?;
@@ -1038,10 +1089,10 @@ fn find_file_case_insensitive(dir: &Path, target_lower: &str) -> Option<PathBuf>
     None
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 const UPDATE_TXN_PREFIX: &str = ".junimobox-update-";
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 struct UpdateSwap {
     staged: PathBuf,
     target: PathBuf,
@@ -1051,19 +1102,33 @@ struct UpdateSwap {
     installed: bool,
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 struct UpdateTransaction {
     dir: crate::util::TempPathGuard,
     entries: Vec<UpdateSwap>,
+    #[cfg(target_os = "linux")]
+    exchange: bool,
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 impl UpdateTransaction {
     fn new(parent: &Path) -> Result<Self, String> {
         let name = format!("{UPDATE_TXN_PREFIX}{}-{}-{}", std::process::id(), crate::util::now_unix_secs(), crate::util::next_unique_seq());
         let dir = parent.join(name);
-        fs::create_dir(&dir).map_err(|e| format!("创建更新事务目录失败: {e}"))?;
-        Ok(Self { dir: crate::util::TempPathGuard::new(dir), entries: Vec::new() })
+        #[cfg(unix)]
+        let create = {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        #[cfg(not(unix))]
+        let create = fs::create_dir(&dir);
+        create.map_err(|e| format!("创建更新事务目录失败: {e}"))?;
+        Ok(Self {
+            dir: crate::util::TempPathGuard::new(dir),
+            entries: Vec::new(),
+            #[cfg(target_os = "linux")]
+            exchange: false,
+        })
     }
 
     fn stage(&mut self, source: &Path, target: &Path) -> Result<PathBuf, String> {
@@ -1095,6 +1160,14 @@ impl UpdateTransaction {
                     {
                         return Err(format!("更新目标的类型不安全: {}", e.target.display()));
                     }
+                    #[cfg(target_os = "linux")]
+                    if self.exchange {
+                        mv(&e.staged, &e.backup)?;
+                        automatic::linux::exchange(&e.backup, &e.target)?;
+                        e.original_saved = true;
+                        e.installed = true;
+                        continue;
+                    }
                     mv(&e.target, &e.backup)?;
                     e.original_saved = true;
                 }
@@ -1110,6 +1183,17 @@ impl UpdateTransaction {
     fn abort(&mut self, cause: String, mv: &impl Fn(&Path, &Path) -> Result<(), String>) -> String {
         let mut errors = Vec::new();
         for e in self.entries.iter_mut().rev() {
+            #[cfg(target_os = "linux")]
+            if self.exchange && e.installed && e.original_saved && e.target.symlink_metadata().is_ok() {
+                match automatic::linux::exchange(&e.backup, &e.target) {
+                    Ok(()) => {
+                        e.original_saved = false;
+                        e.installed = false;
+                    }
+                    Err(err) => errors.push(format!("{}: {err}", e.target.display())),
+                }
+                continue;
+            }
             if e.installed {
                 let result = update_path_exists(&e.target)
                     .and_then(|present| if present { mv(&e.target, &e.rejected) } else { Ok(()) });
@@ -1143,7 +1227,7 @@ impl UpdateTransaction {
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 fn update_path_exists(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -1164,7 +1248,7 @@ fn ensure_update_directory(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn validate_update_companion_dir(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|_| "更新包缺少伴生模组目录".to_string())?;
     if !meta.is_dir() || crate::util::is_symlink_or_reparse_point(&meta) {
@@ -1194,7 +1278,7 @@ fn validate_update_ffmpeg_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 fn copy_update_entry(src: &Path, dst: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
     if crate::util::is_symlink_or_reparse_point(&meta) {
@@ -1520,7 +1604,7 @@ mod tests {
             let archive = root.path().join("update.tar.gz");
             assert!(Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&source).arg(".").status().unwrap().success());
             let script = root.path().join("apply.sh");
-            fs::write(&script, linux_tar_update_script(u32::MAX, &old_bin, &archive, &script)).unwrap();
+            fs::write(&script, linux_tar_update_script(u32::MAX, &old_bin, &archive)).unwrap();
             let mut executor = Command::new("sh");
             executor.arg(&script);
             if injected != "none" {
