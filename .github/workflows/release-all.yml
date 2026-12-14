@@ -19,7 +19,7 @@ on:
         default: false
   push:
     branches:
-      - "release/nightly/v4.3.5-nightly.20261213"
+      - "release/nightly/v4.3.5-nightly.20261214"
     tags:
       - "v*"
 
@@ -73,12 +73,12 @@ jobs:
           elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
             # The connector can create a branch, but cannot dispatch a workflow
             # or create a tag. Allow exactly this one reviewed release request.
-            if [[ "$GITHUB_REF" != refs/heads/release/nightly/v4.3.5-nightly.20261213 ]] \
+            if [[ "$GITHUB_REF" != refs/heads/release/nightly/v4.3.5-nightly.20261214 ]] \
               || ! jq -e '.created == true and .deleted == false and .forced == false' "$GITHUB_EVENT_PATH" >/dev/null; then
               echo "::error::Only the initial creation of the explicitly named Nightly release branch is allowed."
               exit 1
             fi
-            REQUESTED_TAG=v4.3.5-nightly.20261213
+            REQUESTED_TAG=v4.3.5-nightly.20261214
             REQUESTED_NIGHTLY=true
           fi
           args=()

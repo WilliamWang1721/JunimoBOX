@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "junimobox"
-version = "4.3.5-nightly.20261213"
+version = "4.3.5-nightly.20261214"
 dependencies = [
  "arboard",
  "base64",
