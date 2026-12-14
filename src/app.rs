@@ -35,6 +35,7 @@ use crate::timelapse::{
 };
 use crate::perf::{spawn_perf_sample, PerfHistory, PerfSample};
 use crate::sfx::{play_sfx, set_sfx_enabled, Sfx};
+use crate::self_update::automatic::{Automatic, Stage as AutoStage};
 use crate::self_update::{spawn_check_github_release, spawn_download_release_asset, ReleaseInfo, UpdateCheckEvent};
 use crate::translate::TranslateManager;
 use crate::editor::{
@@ -491,6 +492,7 @@ pub struct JunimoApp {
     version_mgr_list: Vec<StoredModVersion>,
 
     // GitHub Release Auto-Updater (Stable / Preview channel + startup check)
+    automatic_update: Automatic,
     self_update_rx: Option<Receiver<UpdateCheckEvent>>,
     self_update_status: String,
     self_update_available: Option<ReleaseInfo>,
@@ -972,6 +974,7 @@ impl JunimoApp {
             && config.last_seen_changelog_version != env!("CARGO_PKG_VERSION");
         let coop_local_peer_id = format!("peer-{}", crate::coop_hub::now_ms() % 1_000_000);
         let mut app = Self {
+            automatic_update: Automatic::load(config.update_channel, config.auto_check_updates),
             game_care: game_care::GameCare::new(config.check_game_updates_on_start && !show_onboarding),
             config,
             paths,
@@ -2521,6 +2524,10 @@ impl eframe::App for JunimoApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.update_desk(ctx);
+        #[cfg(any(windows, target_os = "linux"))]
+        if !self.exit_gate.closing {
+            crate::self_update::automatic::acknowledge_frame(ctx, _frame.info().cpu_usage.is_some());
+        }
         // Keep window controls above onboarding, tours and other full-window surfaces.
         #[cfg(target_os = "macos")]
         if self.classic_titlebar_active && !self.exit_gate.closing {

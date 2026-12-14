@@ -53,13 +53,33 @@ fn copy_fresh_host_room_code(role: Option<P2pRole>, previous: &str, current: &st
 }
 
 impl JunimoApp {
-    fn clear_update_offer(&mut self) {
+    pub(super) fn clear_update_offer(&mut self) {
         self.self_update_available = None;
         self.ready_update_for_install = None;
         self.pending_auto_update_modal = None;
         self.show_auto_update_modal = false;
         self.self_update_progress = None;
         self.self_update_downloading = false;
+    }
+
+    pub(super) fn poll_automatic_update(&mut self, ctx: &egui::Context) {
+        // An unattended worker never produces a manual DownloadReady event.
+        // In particular, completing it cannot close this app or stop a game.
+        match self.automatic_update.poll() {
+            Some(AutoStage::Progress(done, total)) => self.self_update_progress = Some((done, total)),
+            Some(AutoStage::Queued) => {
+                self.clear_update_offer();
+                self.self_update_status = i18n::localize_str("更新已备好，下次打开时安装。").into_owned();
+            }
+            Some(AutoStage::Failed) => {
+                self.clear_update_offer();
+                self.self_update_status = i18n::localize_str("无法自动更新，请稍后重试或手动更新。").into_owned();
+            }
+            None => {}
+        }
+        if self.automatic_update.downloading() {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
     }
 
     pub(super) fn poll_background_tasks(&mut self, ctx: &egui::Context) {
@@ -647,6 +667,14 @@ impl JunimoApp {
                     UpdateCheckEvent::UpdateAvailable(rel) => {
                         done = true;
                         if !rel.is_eligible_for(active) { continue; }
+                        if self.config.auto_check_updates && self.automatic_update.enabled(active) {
+                            self.clear_update_offer();
+                            self.self_update_downloading = true;
+                            self.self_update_progress = Some((0, rel.asset_size));
+                            self.self_update_status = i18n::localize_str("正在后台下载更新…").into_owned();
+                            self.automatic_update.start(rel);
+                            continue;
+                        }
                         let ch = rel.channel.label();
                         let lines = extract_markdown_translatable_lines(&rel.body);
                         let (tr_done, tr_total) = self
@@ -719,6 +747,8 @@ impl JunimoApp {
                 ctx.request_repaint_after(Duration::from_millis(120));
             }
         }
+
+        self.poll_automatic_update(ctx);
 
         if let Some(since) = self.pending_auto_update_modal {
             let timed_out = since.elapsed() >= Duration::from_secs(12);

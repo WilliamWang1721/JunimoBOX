@@ -112,9 +112,9 @@ class MacBundleUpdateTests(unittest.TestCase):
         path.write_text("#!/bin/sh\n" + body + "\n")
         path.chmod(0o755)
 
-    def run_update(self, **settings):
+    def run_update(self, mode="manual", **settings):
         return subprocess.run(
-            ["/bin/sh", "-c", SCRIPT.read_text(), "junimobox-macos-update", "2147483647", self.target, self.source, ""],
+            ["/bin/sh", "-c", SCRIPT.read_text(), "junimobox-macos-update", "2147483647", self.target, self.source, "", mode],
             env={**os.environ, "PATH": str(self.bin) + ":" + os.environ["PATH"], "TEST_ROOT": str(self.root), **settings},
             capture_output=True,
             text=True,
@@ -129,6 +129,18 @@ class MacBundleUpdateTests(unittest.TestCase):
         self.assertEqual((self.target / "version").read_text(), "old")
         self.assertEqual((self.target / DATA / "config.json").read_text(), "my-config")
         self.assertFalse(self.recovery.exists())
+
+    def test_automatic_swap_rechecks_game_after_portable_copy(self):
+        self.put_data()
+        for status in ("0", "2"):
+            result = self.run_update(mode="automatic", PROCESS_RESULT=status)
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assert_old_restored()
+            self.assertFalse((self.root / "attempted").exists())
+        result = self.run_update(mode="automatic", PROCESS_RESULT="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.target / "version").read_text(), "new")
+        self.assertEqual((self.target / DATA / "config.json").read_text(), "my-config")
 
     def test_upgrade_carries_internal_profile_and_preserves_legacy_external_data(self):
         self.put_data()

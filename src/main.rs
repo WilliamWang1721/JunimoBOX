@@ -72,24 +72,68 @@ mod windows_renderer;
 mod loading_anim;
 mod util;
 
+#[cfg(any(windows, target_os = "linux", test))]
+fn show_update_recovery(target: &std::path::Path) {
+    // Only the locale is needed; do not start a migration or load a game.
+    #[derive(serde::Deserialize)]
+    struct Language {
+        ui_lang: String,
+    }
+    let locale = std::fs::read(config::AppConfig::data_root_dir().join("config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Language>(&bytes).ok())
+        .map(|cfg| i18n::AppLang::from_code(&cfg.ui_lang))
+        .unwrap_or_else(i18n::detect_system_lang);
+    i18n::set_active_lang(locale);
+    let help = i18n::tr(
+        "上次更新未完成。请保留以下文件夹，并将完整的 JunimoBOX 安装到新文件夹后再打开。",
+        "上次更新未完成。請保留以下資料夾，並將完整的 JunimoBOX 安裝到新資料夾後再開啟。",
+        "The last update did not finish. Keep the folder below and install a complete copy of JunimoBOX in a new folder before opening it.",
+    );
+    let message = format!("{help}\n\n{}", target.parent().unwrap_or(target).display());
+    eprintln!("{message}");
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("JunimoBOX")
+        .set_description(message)
+        .show();
+}
+
 fn main() -> eframe::Result {
-    self_update::cleanup_old_exe_backup();
     let nxm_urls: Vec<String> = std::env::args()
         .skip(1)
         .filter(|arg| arg.starts_with("nxm://"))
         .collect();
     let got_nxm = !nxm_urls.is_empty();
 
+    let existing = macos_menu::windows_single_instance_mutex_already_running();
+    // Never consume an update during a link handoff, a launch with arguments,
+    // or an active app session. No game or UI job is owned at this point.
+    let normal = !existing && std::env::args_os().len() == 1;
+    let _update_lease = match self_update::automatic::startup(normal) {
+        self_update::automatic::Startup::HandedOff | self_update::automatic::Startup::Busy => return Ok(()),
+        #[cfg(any(windows, target_os = "linux", test))]
+        self_update::automatic::Startup::Recovery(target) => {
+            show_update_recovery(&target);
+            return Ok(());
+        }
+        self_update::automatic::Startup::Continue(lease) => lease,
+    };
+
+    // Neither forwarding nor persisting a link is safe during an unresolved
+    // swap. Keep our lease while forwarding, even if this process exits early.
     #[cfg(target_os = "linux")]
     if macos_menu::linux_single_instance_handoff(&nxm_urls) && got_nxm {
         return Ok(());
     }
-
     for url in &nxm_urls {
         nexus::enqueue_nxm_url(url);
     }
-    if macos_menu::windows_single_instance_mutex_already_running() && got_nxm {
+    if existing && got_nxm {
         return Ok(());
+    }
+    if normal {
+        self_update::cleanup_old_exe_backup();
     }
 
     let mut viewport = egui::ViewportBuilder::default()
