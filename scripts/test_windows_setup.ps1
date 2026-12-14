@@ -1,5 +1,11 @@
 # Run in a disposable Windows test account (such as the CI hosted runner).
+# -VerifyLaunch also starts the actual app. Use a VM without a game installation:
+# the real first-run discovery can find games outside the test profile.
+param([switch]$VerifyLaunch)
 $ErrorActionPreference = "Stop"
+if ($VerifyLaunch) {
+    . (Join-Path $PSScriptRoot "windows_launch_probe.ps1")
+}
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $Archive = Join-Path $Root "dist/JunimoBox-Windows-x64.zip"
 $Setup = Join-Path $Root "dist/JunimoBOX-Setup.exe"
@@ -39,6 +45,12 @@ $BaseArguments = @("/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
 $Uninstalled = $false
 try {
     Expand-Archive -LiteralPath $Archive -DestinationPath $Expected
+    if ($VerifyLaunch) {
+        Write-Host "Windows Setup launch check (silent Setup, not an interactive wizard test)."
+        foreach ($File in @($Setup, $Archive, (Join-Path $Expected "JunimoBox.exe"))) {
+            Write-Host "$(Split-Path -Leaf $File) SHA-256: $((Get-FileHash -LiteralPath $File).Hash)"
+        }
+    }
 
     # Existing portable data must survive package extraction.
     $PortableData = Join-Path $Portable "JunimoBoxData"
@@ -54,6 +66,12 @@ try {
         (Test-Path -LiteralPath (Join-Path $Portable "unins000.exe"))) {
         throw "Portable setup must not register an uninstall entry or shortcut."
     }
+    if ($VerifyLaunch) {
+        Invoke-JunimoLaunchProbe -Location $Portable -ProfileDir (Join-Path $Scratch "portable-profile") -Portable
+        if ((Get-Content -LiteralPath $PortableSentinel) -ne "existing portable data") {
+            throw "Portable launch did not preserve existing data."
+        }
+    }
 
     Invoke-TestSetup $Setup ($BaseArguments + @("/LANG=english", "/DIR=`"$Normal`""))
     Assert-SamePayload $Expected $Normal
@@ -61,6 +79,9 @@ try {
         (Get-ItemPropertyValue -LiteralPath $Registry -Name "InstallDir") -ne $Normal -or
         (Test-Path -LiteralPath (Join-Path $Normal "JunimoBoxData"))) {
         throw "Normal setup did not register the per-user application correctly."
+    }
+    if ($VerifyLaunch) {
+        Invoke-JunimoLaunchProbe -Location $Normal -ProfileDir (Join-Path $Scratch "installed-profile")
     }
     $Extra = Join-Path $Normal "local-user-file.txt"
     Set-Content -LiteralPath $Extra "do not remove"

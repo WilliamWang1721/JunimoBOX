@@ -98,14 +98,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Missing or incompatible Companion DLL" }
           Get-FileHash -Algorithm SHA256 -LiteralPath $exe
           Get-AuthenticodeSignature -LiteralPath $exe | Select-Object Status, StatusMessage
-      - name: Build and smoke-test Windows Setup
+      - name: Build Windows Setup
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           pwsh -NoProfile -File scripts/build_windows_setup.ps1
           if ($LASTEXITCODE -ne 0) { throw "Failed to build Windows Setup." }
-          pwsh -NoProfile -File scripts/test_windows_setup.ps1
+      - name: Smoke-test Windows Setup and all four app launches
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
+        timeout-minutes: 12
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
+            throw "App launch checks require a disposable GitHub-hosted Windows runner."
+          }
+          pwsh -NoProfile -File scripts/test_windows_setup.ps1 -VerifyLaunch | Tee-Object -Variable smoke
           if ($LASTEXITCODE -ne 0) { throw "Windows Setup smoke test failed." }
+          # A successful installer-only run is not evidence that the app opened.
+          foreach ($mode in 'Portable', 'Installed') {
+            foreach ($pass in 'first launch', 'relaunch') {
+              if (!($smoke -clike "$mode $pass passed:*")) { throw "Missing $mode $pass result." }
+            }
+          }
       - name: Build and check macOS DMG
         if: runner.os == 'macOS'
         shell: bash
