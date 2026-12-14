@@ -1,3 +1,58 @@
+# Test branch only: report the default Windows rendering context independently
+# of the app. A basic Hyper-V display is not proof of the actual GL version.
+function Write-GraphicsEvidence {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class DesktopGL {
+    [StructLayout(LayoutKind.Explicit, Size=40)]
+    struct PixelFormat {
+        [FieldOffset(0)] public ushort size;
+        [FieldOffset(2)] public ushort version;
+        [FieldOffset(4)] public uint flags;
+        [FieldOffset(9)] public byte colorBits;
+    }
+    [DllImport("user32")] static extern IntPtr GetDC(IntPtr window);
+    [DllImport("user32")] static extern int ReleaseDC(IntPtr window, IntPtr dc);
+    [DllImport("gdi32")] static extern int ChoosePixelFormat(IntPtr dc, ref PixelFormat pfd);
+    [DllImport("gdi32")] static extern bool SetPixelFormat(IntPtr dc, int id, ref PixelFormat pfd);
+    [DllImport("opengl32")] static extern IntPtr wglCreateContext(IntPtr dc);
+    [DllImport("opengl32")] static extern bool wglMakeCurrent(IntPtr dc, IntPtr context);
+    [DllImport("opengl32")] static extern bool wglDeleteContext(IntPtr context);
+    [DllImport("opengl32")] static extern IntPtr glGetString(uint property);
+    public static string Describe(IntPtr window) {
+        IntPtr dc = GetDC(window), context = IntPtr.Zero;
+        if (dc == IntPtr.Zero) return "GetDC failed";
+        try {
+            // PFD_DOUBLEBUFFER | PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL.
+            var p = new PixelFormat { size = 40, version = 1, flags = 0x25, colorBits = 24 };
+            int id = ChoosePixelFormat(dc, ref p);
+            if (id == 0 || !SetPixelFormat(dc, id, ref p)) return "pixel format unavailable";
+            context = wglCreateContext(dc);
+            if (context == IntPtr.Zero || !wglMakeCurrent(dc, context)) return "WGL context unavailable";
+            return "vendor=" + Marshal.PtrToStringAnsi(glGetString(0x1F00))
+                + ", renderer=" + Marshal.PtrToStringAnsi(glGetString(0x1F01))
+                + ", version=" + Marshal.PtrToStringAnsi(glGetString(0x1F02));
+        } finally {
+            if (context != IntPtr.Zero) {
+                wglMakeCurrent(IntPtr.Zero, IntPtr.Zero);
+                wglDeleteContext(context);
+            }
+            ReleaseDC(window, dc);
+        }
+    }
+}
+'@
+        $Form = [Windows.Forms.Form]::new()
+        try { Write-Host "Default OpenGL context: $([DesktopGL]::Describe($Form.Handle))" }
+        finally { $Form.Dispose() }
+    } catch {
+        Write-Warning "Independent OpenGL query unavailable: $($_.Exception.GetType().Name)"
+    }
+}
+
 # Invoked after test_windows_setup.ps1 has verified the installed bytes.
 # Process-only startup is not success: a loader dialog or an early crash can
 # also leave a process running. Observe the launched PID, never a global title.
@@ -80,10 +135,13 @@ function Invoke-JunimoLaunchProbe([string]$Location, [string]$ProfileDir, [switc
                 throw "$Mode $Pass did not close cleanly."
             }
         } catch {
-            # Never write untrusted app output into the CI log.
-            if ($Child.HasExited -and $Diagnostic -and $Diagnostic.Wait(1000) -and
-                $Diagnostic.Result -match "OpenGL|Glutin|WGL|GL context") {
-                Write-Warning "Graphics initialization mentioned in app diagnostics. Check the Windows graphics driver."
+            # No raw stderr, escape sequences, commands, multiline or unlimited output.
+            if ($Child.HasExited -and $Diagnostic -and $Diagnostic.Wait(1000)) {
+                $Lines = $Diagnostic.Result -split "\r?\n" | Where-Object { $_ -match "OpenGL|Glutin|WGL|GL context" } | Select-Object -First 2
+                foreach ($Line in $Lines) {
+                    $Safe = $Line.Substring(0, [Math]::Min(512, $Line.Length)) -replace "[^A-Za-z0-9 .,=()_/+-]", " "
+                    Write-Warning "App graphics diagnostic: $Safe"
+                }
             }
             throw
         } finally {

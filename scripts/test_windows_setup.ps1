@@ -5,6 +5,7 @@ param([switch]$VerifyLaunch)
 $ErrorActionPreference = "Stop"
 if ($VerifyLaunch) {
     . (Join-Path $PSScriptRoot "windows_launch_probe.ps1")
+    Write-GraphicsEvidence
 }
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $Archive = Join-Path $Root "dist/JunimoBox-Windows-x64.zip"
@@ -43,6 +44,7 @@ $Portable = Join-Path $Scratch "JunimoBOX portable"
 $Uninstaller = Join-Path $Normal "unins000.exe"
 $BaseArguments = @("/SP-", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
 $Uninstalled = $false
+$PortableFailure = $null
 try {
     Expand-Archive -LiteralPath $Archive -DestinationPath $Expected
     if ($VerifyLaunch) {
@@ -67,7 +69,15 @@ try {
         throw "Portable setup must not register an uninstall entry or shortcut."
     }
     if ($VerifyLaunch) {
-        Invoke-JunimoLaunchProbe -Location $Portable -ProfileDir (Join-Path $Scratch "portable-profile") -Portable
+        try {
+            Invoke-JunimoLaunchProbe -Location $Portable -ProfileDir (Join-Path $Scratch "portable-profile") -Portable
+        } catch {
+            # Diagnose the other mode too, but never continue with a running
+            # process, and never convert the first failure to a pass.
+            if (Get-Process -Name JunimoBox -ErrorAction SilentlyContinue) { throw }
+            $PortableFailure = $_.Exception.Message
+            Write-Warning "Portable launch failed: $PortableFailure"
+        }
         if ((Get-Content -LiteralPath $PortableSentinel) -ne "existing portable data") {
             throw "Portable launch did not preserve existing data."
         }
@@ -91,6 +101,7 @@ try {
         (Test-Path -LiteralPath $Shortcut)) {
         throw "Uninstall did not preserve user files and remove app registration."
     }
+    if ($PortableFailure) { throw "Portable launch failed: $PortableFailure" }
     Write-Host "Windows Setup passed: matched ZIP bytes, bilingual install, portable data, and uninstall."
 } finally {
     # Inno Setup removes its own executable asynchronously after a successful
