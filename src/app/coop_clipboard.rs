@@ -1,6 +1,7 @@
 //! One local clipboard read during foreground startup; never a join request.
 use super::*;
 
+use crate::p2p::candidates::DirectInvite;
 use std::net::SocketAddr;
 use std::sync::mpsc;
 
@@ -13,6 +14,7 @@ pub(super) struct RoomCode {
     route: CoopTransportMode,
     address: SocketAddr,
     legacy_prefix: bool,
+    direct: Option<DirectInvite>,
 }
 
 impl RoomCode {
@@ -20,6 +22,14 @@ impl RoomCode {
         let code = text.trim();
         if code.len() > MAX_CODE_LEN || !code.is_ascii() {
             return None;
+        }
+        if let Some(invite) = DirectInvite::decode(code) {
+            return Some(Self {
+                route: CoopTransportMode::StunP2p,
+                address: invite.primary(),
+                legacy_prefix: false,
+                direct: Some(invite),
+            });
         }
         let (prefix, _) = code.split_once(':')?;
         let (route, legacy_prefix) = match prefix {
@@ -37,11 +47,12 @@ impl RoomCode {
         if address.port() == 0 || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
             return None;
         }
-        let parsed = Self { route, address, legacy_prefix };
+        let parsed = Self { route, address, legacy_prefix, direct: None };
         (parsed.encode() == code).then_some(parsed)
     }
 
     fn encode(self) -> String {
+        if let Some(invite) = self.direct { return invite.encode(); }
         let code = crate::p2p::encode_peer_code_for(self.route, self.address);
         if self.legacy_prefix {
             code.replacen("JBOXCOOP:", "JBOXP2P:", 1)
@@ -73,7 +84,7 @@ impl StartupRoomClipboard {
         let ctx = ctx.clone();
         let worker = thread::Builder::new().name("startup-room-clipboard".into()).spawn(move || {
             // Unrelated clipboard contents never leave this stack, and
-            // only the parsed endpoint (not the raw string) is returned.
+            // only the parsed invite (not the raw string) is returned.
             let room = arboard::Clipboard::new().ok()
                 .and_then(|mut clipboard| clipboard.get_text().ok())
                 .and_then(|text| RoomCode::from_clipboard(&text));
@@ -203,6 +214,23 @@ mod tests {
         assert!(startup.take_offer().is_some());
         assert!(startup.take_offer().is_none());
         assert!(matches!(StartupRoomClipboard::new(true), StartupRoomClipboard::Done));
+    }
+
+    #[test]
+    fn direct_clipboard_preserves_the_full_pinned_code_until_explicit_join() {
+        let invite = crate::p2p::candidates::fixture_invite();
+        let code = invite.encode();
+        let parsed = RoomCode::from_clipboard(&format!("  {code}\n")).unwrap();
+        let older = crate::p2p::encode_peer_code_for(CoopTransportMode::StunP2p, invite.primary());
+        assert!(parsed.matches_own(&older));
+        assert!(parsed.direct == Some(invite));
+        assert!(RoomCode::from_clipboard(&format!("{code}!")).is_none());
+        let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(egui::Context::default()));
+        app.coop_startup_clipboard = StartupRoomClipboard::Offer(parsed);
+        app.open_clipboard_room_page();
+        assert_eq!(app.coop_lobby_step, p2p_view::CoopLobbyStep::GuestCode);
+        assert_eq!(app.p2p_peer_input, code);
+        assert!(app.p2p_role.is_none() && app.p2p_handle.is_none());
     }
 
     #[test]

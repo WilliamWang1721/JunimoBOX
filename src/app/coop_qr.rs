@@ -66,6 +66,11 @@ mod tests {
 
     #[test]
     fn room_codes_keep_the_exact_payload_and_scale_as_whole_pixels() {
+        let invite = crate::p2p::candidates::fixture_invite().encode();
+        let versioned = encode(&invite).unwrap();
+        assert_eq!(versioned.to_colors(),
+            QrCode::with_error_correction_level(invite.as_bytes(), EcLevel::M).unwrap().to_colors());
+        assert!(module_size(110.0, 1.0, versioned.width() + 8).is_some());
         let sample = "JBOXLAN:MTAuMjExLjU1LjI6NDkzMjk";
         let code = encode(sample).unwrap();
         let direct = QrCode::with_error_correction_level(sample.as_bytes(), EcLevel::M).unwrap();

@@ -14,9 +14,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod candidates;
 pub(crate) mod preflight;
 pub(crate) mod save_transfer;
-const STUN_PRIMARY: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
+mod stun;
 
 pub const COOP_PROTO_VERSION: u16 = 2;
 pub const LAN_DISCOVERY_PORT: u16 = 24648;
@@ -30,7 +31,6 @@ const PKT_INVITE_MSG: &[u8; 8] = b"JBOXINV1";
 const PKT_FRIEND_SIGNAL: &[u8; 8] = b"JBOXFRD1";
 const MAX_INVITE_DATAGRAMS_PER_POLL: usize = 64;
 
-const MAGIC_COOKIE: u32 = 0x2112_A442;
 const PKT_PUNCH: &[u8; 4] = b"JBPN";
 const PKT_ACK: &[u8; 4] = b"JBAK";
 const PKT_HELLO: &[u8; 4] = b"JBHS";
@@ -282,6 +282,7 @@ pub enum P2pCommand {
     #[cfg(test)]
     DeliverHubFrame(SocketAddr, Vec<u8>),
     AddPeer(SocketAddr),
+    JoinDirect(candidates::DirectInvite),
     ApprovePeer(SocketAddr),
     KickPeer(SocketAddr, String),
     RequestModSync(SocketAddr, Vec<String>),
@@ -505,6 +506,10 @@ impl P2pTunnelHandle {
     /// the unchanged JBOXLAN format. These stay in the local invite chooser.
     pub fn lan_peer_code_alternatives(&self) -> Vec<(Ipv4Addr, String)> {
         self.lan_code_alternatives.lock().ok().map(|codes| codes.clone()).unwrap_or_default()
+    }
+
+    pub(crate) fn join_direct(&self, invite: candidates::DirectInvite) {
+        let _ = self.cmd_tx.send(P2pCommand::JoinDirect(invite));
     }
 
     pub fn add_peer(&self, peer: SocketAddr) {
@@ -991,7 +996,8 @@ pub enum CoopInviteEvent {
 /// into a UDP signaling SocketAddr (defaulting to `COOP_INVITE_PORT`).
 pub fn resolve_invite_target(target: &str) -> Option<SocketAddr> {
     let trimmed = target.trim();
-    if trimmed.is_empty() {
+    // A versioned room code is never a DNS name or an unpinned invitation address.
+    if trimmed.is_empty() || trimmed.starts_with(candidates::PREFIX) {
         return None;
     }
     if let Ok(sa) = trimmed.parse::<SocketAddr>() {
@@ -1279,6 +1285,16 @@ pub fn start_coop_session_with_auto_sync_source(
     cfg: CoopStartConfig,
     source: Option<AutoSyncSource>,
 ) -> P2pTunnelHandle {
+    start_coop_with_binder(cfg, source, bind_session)
+}
+
+type SessionBinder = fn(&CoopStartConfig, &mpsc::Sender<P2pEvent>, &AtomicBool) -> Result<BoundSession, String>;
+
+fn start_coop_with_binder(
+    cfg: CoopStartConfig,
+    source: Option<AutoSyncSource>,
+    bind: SessionBinder,
+) -> P2pTunnelHandle {
     let (ev_tx, ev_rx) = mpsc::channel();
     let (saves, save_worker) = save_transfer::channel(cfg.role == P2pRole::Host);
     let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -1288,7 +1304,7 @@ pub fn start_coop_session_with_auto_sync_source(
     let lan_codes_shared = Arc::clone(&lan_code_alternatives);
 
     thread::spawn(move || {
-        if let Err(err) = run_coop_worker(cfg, ev_tx.clone(), cmd_rx, stop_clone, lan_codes_shared, source, save_worker) {
+        if let Err(err) = run_coop_worker(cfg, (ev_tx.clone(), cmd_rx), stop_clone, lan_codes_shared, source, save_worker, bind) {
             let _ = ev_tx.send(P2pEvent::Failed(err));
         }
     });
@@ -1340,6 +1356,9 @@ struct PeerSession {
     transport_up: bool,
     rtt_ms: u64,
 
+    // A proved route must use the invitation key in the subsequent session,
+    // including when an ACK arrives before the remote HELLO.
+    expected_host: Option<[u8; 32]>,
     // Handshake state
     hello_sent_at: Instant,
     remote_hello: Option<HandshakeHello>,
@@ -1408,6 +1427,7 @@ impl PeerSession {
             last_seen: now,
             transport_up: false,
             rtt_ms: 0,
+            expected_host: None,
             hello_sent_at: now - Duration::from_secs(5),
             remote_hello: None,
             cipher: None,
@@ -1588,12 +1608,22 @@ impl PeerSession {
         };
     }
 
+    fn matches_invited_host(&self, hello: &HandshakeHello) -> bool {
+        self.expected_host.is_none_or(|key| {
+            hello.encrypt_traffic && hello.transport == CoopTransportMode::StunP2p
+                && hello.cipher_suite == CIPHER_SUITE_NAME && hello.x25519_pub == key
+        })
+    }
+
     /// Idempotent discovery. A repeated plain HELLO may repair a lost ACK,
     /// but cannot replace a cipher, rewind counters, or change pinned metadata.
     fn receive_peer_hello(
         &mut self, remote: HandshakeHello, local: &HandshakeHello,
         keypair: &CoopKeypair, is_host: bool,
     ) -> (Option<Vec<u8>>, bool) {
+        if !self.matches_invited_host(&remote) {
+            return (None, false);
+        }
         if self.cipher.is_some() || self.crypto_confirmed {
             let matching = self.remote_hello.as_ref() == Some(&remote);
             return (if matching { self.handshake_ack_packet(local) } else { None }, false);
@@ -1633,7 +1663,7 @@ impl PeerSession {
         &mut self, ack: HandshakeAck, local: &HandshakeHello,
         keypair: &CoopKeypair, is_host: bool,
     ) -> (Option<Vec<u8>>, bool) {
-        if self.crypto_confirmed || !ack.crypto_ok {
+        if self.crypto_confirmed || !ack.crypto_ok || !self.matches_invited_host(&ack.hello) {
             return (None, false);
         }
 
@@ -2253,55 +2283,50 @@ impl GameSocket {
     }
 }
 
-fn bind_session(cfg: &CoopStartConfig, tx: &mpsc::Sender<P2pEvent>) -> Result<(GameSocket, SocketAddr, NatType), String> {
+type BoundSession = (GameSocket, SocketAddr, NatType, Option<SocketAddr>);
+
+fn bind_session(cfg: &CoopStartConfig, tx: &mpsc::Sender<P2pEvent>, stop: &AtomicBool) -> Result<BoundSession, String> {
+    bind_session_with(cfg, tx, stop, stun::discover_room)
+}
+
+fn bind_session_with(
+    cfg: &CoopStartConfig,
+    tx: &mpsc::Sender<P2pEvent>,
+    stop: &AtomicBool,
+    discover: impl FnOnce(&UdpSocket, &AtomicBool) -> Option<stun::RoomMapping>,
+) -> Result<BoundSession, String> {
     if let Some(pipe) = &cfg.embedded {
         let ip = cfg.tailscale_ip.ok_or("Missing Tailscale address")?;
         let (sock, addr) = pipe.bind(ip)?;
-        return Ok((GameSocket::Embedded(sock), addr, NatType::TailscaleMesh));
+        return Ok((GameSocket::Embedded(sock), addr, NatType::TailscaleMesh, None));
     }
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("绑定本地 UDP 端口失败: {e}"))?;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(10)));
     let bound_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
 
-    let (share_addr, nat_type) = match cfg.transport {
+    let (share_addr, nat_type, alternate) = match cfg.transport {
         CoopTransportMode::Lan => {
             let _ = tx.send(P2pEvent::Status("正在准备局域网连接…".into()));
             let lan_ip = detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
-            (SocketAddr::new(IpAddr::V4(lan_ip), bound_port), NatType::LocalLan)
+            (SocketAddr::new(IpAddr::V4(lan_ip), bound_port), NatType::LocalLan, None)
         }
         CoopTransportMode::Tailscale => {
             let Some(ts_ip) = cfg.tailscale_ip else {
                 return Err("请先登录 Tailscale，再重试连接。".into());
             };
             let _ = tx.send(P2pEvent::Status("正在准备异地组网连接…".into()));
-            (SocketAddr::new(IpAddr::V4(ts_ip), bound_port), NatType::TailscaleMesh)
+            (SocketAddr::new(IpAddr::V4(ts_ip), bound_port), NatType::TailscaleMesh, None)
         }
         CoopTransportMode::StunP2p => {
-            let _ = tx.send(P2pEvent::Status("正在检查能否直连…".into()));
-            let stun1 = stun_binding_query(&sock, STUN_PRIMARY[0])
-                .or_else(|_| stun_binding_query(&sock, "stun1.l.google.com:19302"));
-            let stun2 = stun_binding_query(&sock, STUN_PRIMARY[1])
-                .or_else(|_| stun_binding_query(&sock, "stun2.l.google.com:19302"));
-
-            match (stun1, stun2) {
-                (Ok(a1), Ok(a2)) => {
-                    let nat = if a1.port() == a2.port() && a1.ip() == a2.ip() {
-                        NatType::ConeFriendly
-                    } else {
-                        NatType::SymmetricHard
-                    };
-                    (a1, nat)
-                }
-                (Ok(a1), Err(_)) => (a1, NatType::Unknown),
-                (Err(_), Ok(a2)) => (a2, NatType::Unknown),
-                (Err(_), Err(_)) => {
-                    return Err("无法准备直连。可改用 Tailscale；如果在同一网络，也可以用局域网直连。".into())
-                }
-            }
+            let _ = tx.send(P2pEvent::Status(crate::i18n::localize_str("正在检查能否直连…").into_owned()));
+            let mapping = discover(&sock, stop).ok_or_else(|| {
+                crate::i18n::localize_str("无法准备直连。可改用 Tailscale；如果在同一网络，也可以用局域网直连。").into_owned()
+            })?;
+            (mapping.primary, mapping.nat, mapping.alternate)
         }
     };
 
-    Ok((GameSocket::System(sock), share_addr, nat_type))
+    Ok((GameSocket::System(sock), share_addr, nat_type, alternate))
 }
 
 fn send_session_departure(socket: &GameSocket, reason: &str, peer: &mut PeerSession) {
@@ -2316,14 +2341,16 @@ fn send_session_departure(socket: &GameSocket, reason: &str, peer: &mut PeerSess
 
 fn run_coop_worker(
     cfg: CoopStartConfig,
-    tx: mpsc::Sender<P2pEvent>,
-    cmd_rx: Receiver<P2pCommand>,
+    (tx, cmd_rx): (mpsc::Sender<P2pEvent>, Receiver<P2pCommand>),
     stop: Arc<AtomicBool>,
     lan_codes_shared: Arc<Mutex<Vec<(Ipv4Addr, String)>>>,
     auto_source: Option<AutoSyncSource>,
     mut saves: save_transfer::Worker,
+    bind: SessionBinder,
 ) -> Result<(), String> {
-    let (sock, share_addr, nat_type) = bind_session(&cfg, &tx)?;
+    let bound = bind(&cfg, &tx, &stop);
+    if stop.load(Ordering::Acquire) { return Ok(()); }
+    let (sock, share_addr, nat_type, alternate) = bound?;
 
     // Guest binds local Stardew proxy port 127.0.0.1:24643; Host uses per-peer loopback sockets
     let guest_local_sock = if cfg.role == P2pRole::Guest {
@@ -2407,7 +2434,24 @@ fn run_coop_worker(
             .collect()
     };
 
-    let share_code = encode_peer_code_for(cfg.transport, share_addr);
+    let direct = cfg.transport == CoopTransportMode::StunP2p && cfg.encrypt_traffic
+        && matches!(sock, GameSocket::System(_));
+    let mut responder = None;
+    let mut attempt: Option<candidates::Attempt> = None;
+    // Even after timeout, this worker may not silently switch to an unpinned peer.
+    let mut pinned_join = false;
+    let share_code = if is_host && direct {
+        let local = match &sock {
+            GameSocket::System(socket) => detect_lan_ipv4().zip(socket.local_addr().ok())
+                .map(|(ip, addr)| SocketAddr::from((ip, addr.port()))),
+            _ => None,
+        };
+        let invite = candidates::DirectInvite::new(keypair.public, share_addr, alternate, local)?;
+        responder = Some(candidates::Responder::new(invite, Instant::now()));
+        invite.encode()
+    } else {
+        encode_peer_code_for(cfg.transport, share_addr)
+    };
     let _ = tx.send(P2pEvent::EndpointReady {
         bind_addr: share_addr,
         share_code,
@@ -2484,8 +2528,16 @@ fn run_coop_worker(
         let mut loopback_frame = None;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
+                P2pCommand::JoinDirect(invite) => {
+                    if !direct || is_host || pinned_join || !peers.is_empty() { continue; }
+                    pinned_join = true;
+                    attempt = Some(candidates::Attempt::new(
+                        invite, &keypair, share_addr, detect_lan_ipv4(), Instant::now(),
+                    )?);
+                    let _ = tx.send(P2pEvent::Status(crate::i18n::localize_str("正在查找房间…").into_owned()));
+                }
                 P2pCommand::AddPeer(addr) => {
-                    if peers.contains_key(&addr) {
+                    if pinned_join || peers.contains_key(&addr) {
                         continue;
                     }
                     if !is_host {
@@ -2654,6 +2706,18 @@ fn run_coop_worker(
         }
 
         if stop.load(Ordering::Relaxed) { break; }
+        if let Some(paths) = attempt.as_mut() {
+            let now = Instant::now();
+            if paths.expired(now) {
+                let _ = tx.send(P2pEvent::PeerTimedOut {
+                    peer: paths.invite.primary(),
+                    reason: crate::i18n::localize_str("没有找到房间，请核对联机码。").into_owned(),
+                });
+                attempt = None;
+            } else {
+                paths.send_due(&sock, now);
+            }
+        }
         saves.poll(&mut peers, &sock, Instant::now());
 
         // 3. Periodic punch, handshake hello, mod-manifest chunks, and file transfers per peer
@@ -2792,8 +2856,38 @@ fn run_coop_worker(
         };
         if let Some((n, from)) = received {
             if n >= 4 {
-                // On Host side (LAN or Tailscale), auto-accept incoming connections without needing manual peer code entry!
-                if is_host
+                // A path query never creates a host seat, advances a peer's
+                // keepalive or touches the admission / replay state.
+                let path_frame = &buf[..4] == candidates::QUERY || &buf[..4] == candidates::REPLY;
+                if &buf[..4] == candidates::QUERY {
+                    if !stop.load(Ordering::Relaxed) {
+                        if let Some(reply) = responder.as_mut()
+                            .and_then(|r| r.reply(&buf[..n], &keypair, Instant::now()))
+                        {
+                            let _ = sock.send_to(&reply, from);
+                        }
+                    }
+                } else if &buf[..4] == candidates::REPLY && !stop.load(Ordering::Relaxed) {
+                    let now = Instant::now();
+                    if let Some(paths) = attempt.as_ref() {
+                        if let Some(rtt) = paths.verify(from, &buf[..n], now) {
+                            // Discard the entire race before the first HELLO.
+                            // Only this endpoint can ever enter the real session.
+                            let mut peer = PeerSession::new(from, false, mods_chunks.clone());
+                            peer.expected_host = Some(paths.invite.host_key);
+                            peer.transport_up = true;
+                            peer.last_punch = now;
+                            peer.rtt_ms = rtt.as_millis().min(999) as u64;
+                            attempt = None;
+                            let _ = tx.send(P2pEvent::PeerUpdated(Box::new(peer.snapshot())));
+                            let _ = tx.send(P2pEvent::Status(crate::i18n::localize_str("正在确认连接…").into_owned()));
+                            peers.insert(from, peer);
+                        }
+                    }
+                }
+                // Legacy guests and the selected path use the same admission protocol.
+                // Don't skip game forwarding at the end of a tick with path traffic.
+                if !path_frame && is_host
                     && !peers.contains_key(&from)
                     && (&buf[..4] == PKT_PUNCH || &buf[..4] == PKT_HELLO)
                 {
@@ -2818,7 +2912,7 @@ fn run_coop_worker(
                     }
                 }
 
-                if let Some(p) = peers.get_mut(&from) {
+                if let Some(p) = peers.get_mut(&from).filter(|_| !path_frame) {
                     let tag = &buf[..4];
                     if tag != PKT_HELLO && tag != PKT_HELLO_ACK && tag != save_transfer::TAG {
                         p.last_seen = Instant::now();
@@ -3176,69 +3270,6 @@ fn run_coop_worker(
     Ok(())
 }
 
-/// Minimal RFC 5389 STUN Binding Request to discover external mapped IP:Port.
-fn stun_binding_query(sock: &UdpSocket, server: &str) -> Result<SocketAddr, String> {
-    let addr = server
-        .to_socket_addrs()
-        .map_err(|e| format!("解析 STUN 服务器失败: {e}"))?
-        .find(|a| a.is_ipv4())
-        .ok_or_else(|| "未解析到 IPv4 STUN 地址".to_string())?;
-
-    let mut req = [0u8; 20];
-    req[0..2].copy_from_slice(&0x0001u16.to_be_bytes());
-    req[2..4].copy_from_slice(&0u16.to_be_bytes());
-    req[4..8].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
-    let tx_id: [u8; 12] = [0x4A, 0x42, 0x4F, 0x58, 1, 2, 3, 4, 5, 6, 7, 8];
-    req[8..20].copy_from_slice(&tx_id);
-
-    let prev_timeout = sock.read_timeout().ok().flatten();
-    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-
-    let mut resp = [0u8; 512];
-    let mut mapped = None;
-    for _ in 0..2 {
-        let _ = sock.send_to(&req, addr);
-        if let Ok((n, _)) = sock.recv_from(&mut resp) {
-            if let Some(found) = parse_stun_response(&resp[..n]) {
-                mapped = Some(found);
-                break;
-            }
-        }
-    }
-
-    let _ = sock.set_read_timeout(prev_timeout);
-    mapped.ok_or_else(|| format!("STUN 服务器 {server} 未返回有效公网地址"))
-}
-
-fn parse_stun_response(buf: &[u8]) -> Option<SocketAddr> {
-    if buf.len() < 20 || buf[0..2] != [0x01, 0x01] {
-        return None;
-    }
-    let mut pos = 20usize;
-    while pos + 4 <= buf.len() {
-        let attr_type = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
-        let attr_len = u16::from_be_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
-        pos += 4;
-        if pos + attr_len > buf.len() {
-            break;
-        }
-        let val = &buf[pos..pos + attr_len];
-        if (attr_type == 0x0020 || attr_type == 0x0001) && val.len() >= 8 && val[1] == 0x01 {
-            let raw_port = u16::from_be_bytes([val[2], val[3]]);
-            let raw_ip = u32::from_be_bytes([val[4], val[5], val[6], val[7]]);
-            let (port, ip_u32) = if attr_type == 0x0020 {
-                (raw_port ^ ((MAGIC_COOKIE >> 16) as u16), raw_ip ^ MAGIC_COOKIE)
-            } else {
-                (raw_port, raw_ip)
-            };
-            let ip = IpAddr::V4(Ipv4Addr::from(ip_u32));
-            return Some(SocketAddr::new(ip, port));
-        }
-        pos += (attr_len + 3) & !3;
-    }
-    None
-}
-
 /// Packs a Mod directory into an in-memory ZIP archive for direct encrypted P2P UDP transfer.
 pub fn zip_mod_folder_to_bytes(mod_dir: &Path) -> Result<Vec<u8>, String> {
     let mut buf = Cursor::new(Vec::new());
@@ -3366,23 +3397,6 @@ mod tests {
             assert_eq!(decode_peer_code(&code), Some(addr));
         }
         assert_eq!(decode_peer_code("192.168.1.5:24642"), Some("192.168.1.5:24642".parse().unwrap()));
-    }
-
-    #[test]
-    fn parses_rfc5389_xor_mapped_address() {
-        let port: u16 = 45678 ^ ((MAGIC_COOKIE >> 16) as u16);
-        let ip: u32 = u32::from(Ipv4Addr::new(198, 51, 100, 7)) ^ MAGIC_COOKIE;
-        let mut pkt = vec![0x01, 0x01, 0x00, 0x0C];
-        pkt.extend_from_slice(&MAGIC_COOKIE.to_be_bytes());
-        pkt.extend_from_slice(&[0u8; 12]);
-        pkt.extend_from_slice(&0x0020u16.to_be_bytes());
-        pkt.extend_from_slice(&8u16.to_be_bytes());
-        pkt.extend_from_slice(&[0x00, 0x01]);
-        pkt.extend_from_slice(&port.to_be_bytes());
-        pkt.extend_from_slice(&ip.to_be_bytes());
-
-        let parsed = parse_stun_response(&pkt).expect("should decode XOR-MAPPED-ADDRESS");
-        assert_eq!(parsed, "198.51.100.7:45678".parse::<SocketAddr>().unwrap());
     }
 
     #[test]
@@ -3691,6 +3705,47 @@ mod room_payload_tests {
         assert!(auto_chunk(&frame(1, 2, 2, CHUNK_SIZE)).is_none());
         assert!(auto_chunk(&frame(1, 0, MAX_RECV_FILE_CHUNKS + 1, CHUNK_SIZE)).is_none());
         assert!(auto_chunk(&frame(1, 0, 1, CHUNK_SIZE + 1)).is_none());
+    }
+
+    #[test]
+    fn path_proof_pins_session_hello_and_ack_even_if_ack_arrives_first() {
+        let host_key = CoopKeypair::generate().unwrap();
+        let guest_key = CoopKeypair::generate().unwrap();
+        let other = CoopKeypair::generate().unwrap();
+        let host_hello = HandshakeHello {
+            proto_version: COOP_PROTO_VERSION, app_version: "test".into(), smapi_version: "4.3".into(),
+            game_version: "1.6".into(), display_name: "Host".into(), platform: "fixture".into(),
+            transport: CoopTransportMode::StunP2p, session_mode: CoopSessionMode::Duo,
+            x25519_pub: host_key.public, cipher_suite: CIPHER_SUITE_NAME.into(), encrypt_traffic: true,
+            mod_count: 0, mods_digest: "fixture".into(), auto_mod_sync: false, auto_sync_capable: false,
+        };
+        let guest_hello = HandshakeHello {
+            display_name: "Guest".into(), x25519_pub: guest_key.public, ..host_hello.clone()
+        };
+        let mut guest = PeerSession::new(([127, 0, 0, 1], 3000).into(), false, Vec::new());
+        guest.expected_host = Some(host_key.public);
+        let ack = |key: &CoopKeypair, hello: &HandshakeHello| {
+            let mut host = PeerSession::new(([127, 0, 0, 1], 3001).into(), true, Vec::new());
+            let packet = host.receive_peer_hello(guest_hello.clone(), hello, key, true).0.unwrap();
+            serde_json::from_slice::<HandshakeAck>(&packet[4..]).unwrap()
+        };
+        let wrong = HandshakeHello { x25519_pub: other.public, ..host_hello.clone() };
+        // A valid ACK for another host key is not valid for this invitation.
+        assert_eq!(guest.receive_peer_ack(ack(&other, &wrong), &guest_hello, &guest_key, false), (None, false));
+        for changed in [
+            wrong,
+            HandshakeHello { encrypt_traffic: false, ..host_hello.clone() },
+            HandshakeHello { transport: CoopTransportMode::Lan, ..host_hello.clone() },
+            HandshakeHello { cipher_suite: "different".into(), ..host_hello.clone() },
+        ] {
+            assert_eq!(guest.receive_peer_hello(changed, &guest_hello, &guest_key, false), (None, false));
+            assert!(guest.cipher.is_none() && guest.remote_hello.is_none());
+        }
+        let valid = ack(&host_key, &host_hello);
+        assert!(guest.receive_peer_ack(valid, &guest_hello, &guest_key, false).1);
+        assert!(guest.crypto_confirmed && guest.encrypt_active);
+        assert_eq!(guest.remote_hello, Some(host_hello));
+        assert!(!guest.can_share_room(), "only host admission may grant room access");
     }
 
     #[test]

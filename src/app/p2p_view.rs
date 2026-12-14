@@ -34,7 +34,8 @@ fn contains_coop_endpoint(value: &str) -> bool {
     value.split_whitespace().any(|item| {
         let upper = item.to_ascii_uppercase();
         upper.contains("JBOXLAN:") || upper.contains("JBOXCOOP:") || upper.contains("JBOXTS:")
-            || upper.contains("JBOXP2P:") || item.parse::<std::net::SocketAddr>().is_ok()
+            || upper.contains("JBOXP2P:") || upper.contains(crate::p2p::candidates::PREFIX)
+            || item.parse::<std::net::SocketAddr>().is_ok()
     })
 }
 
@@ -57,8 +58,22 @@ fn coop_group_capacity(capacity: u8) -> u8 {
     if COOP_GROUP_CAPACITIES.contains(&capacity) { capacity } else { 4 }
 }
 
+#[derive(Clone, Copy)]
+struct JoinPlan {
+    route: CoopTransportMode,
+    address: std::net::SocketAddr,
+    direct: Option<crate::p2p::candidates::DirectInvite>,
+}
+
 fn coop_join_target(code: &str) -> Option<(CoopTransportMode, std::net::SocketAddr)> {
+    join_plan(code).map(|plan| (plan.route, plan.address))
+}
+
+fn join_plan(code: &str) -> Option<JoinPlan> {
     let code = code.trim();
+    if let Some(invite) = crate::p2p::candidates::DirectInvite::decode(code) {
+        return Some(JoinPlan { route: CoopTransportMode::StunP2p, address: invite.primary(), direct: Some(invite) });
+    }
     let addr = decode_peer_code(code)?;
     if addr.port() == 0 || addr.ip().is_unspecified() {
         return None;
@@ -85,7 +100,7 @@ fn coop_join_target(code: &str) -> Option<(CoopTransportMode, std::net::SocketAd
             _ => CoopTransportMode::StunP2p,
         }
     };
-    Some((route, addr))
+    Some(JoinPlan { route, address: addr, direct: None })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,7 +192,7 @@ impl JunimoApp {
         self.launch_coop_role_for(role, None);
     }
 
-    fn launch_coop_role_for(&mut self, role: P2pRole, peer: Option<std::net::SocketAddr>) {
+    fn launch_coop_role_for(&mut self, role: P2pRole, join: Option<JoinPlan>) {
         if self.p2p_handle.is_some() {
             return;
         }
@@ -234,7 +249,7 @@ impl JunimoApp {
                 && self.coop_transport == CoopTransportMode::Lan
                 && self.coop_host_lan_discoverable,
             local_mods,
-        }, peer);
+        }, join.map(|j| j.address), join.and_then(|j| j.direct));
     }
 
     fn build_local_coop_panel(&self) -> Option<crate::coop_hub::PeerSharedPanel> {
@@ -819,6 +834,12 @@ impl JunimoApp {
                             });
                     }
                 } else if self.coop_transport == CoopTransportMode::StunP2p {
+                    if let Some(invite) = crate::p2p::candidates::DirectInvite::decode(&self.p2p_my_code) {
+                        if pixel_chip_button(ui, "复制旧版联机码", PixelBtnStyle::Parchment).clicked() {
+                            ui.ctx().copy_text(crate::p2p::encode_peer_code_for(CoopTransportMode::StunP2p, invite.primary()));
+                            self.set_status("已复制 JunimoBox 联机码", false);
+                        }
+                    }
                     ui.weak(i18n::localize_str("直连失败时，可改用 Tailscale。").as_ref());
                 }
             }
@@ -1333,11 +1354,11 @@ impl JunimoApp {
                 let input = ui.add(egui::TextEdit::singleline(&mut self.p2p_peer_input)
                     .id_salt("coop_guest_room_code").desired_width(ui.available_width().min(360.0))
                     .char_limit(256).hint_text(i18n::localize_str("粘贴房主发来的联机码").as_ref()));
-                let target = coop_join_target(&self.p2p_peer_input);
+                let target = join_plan(&self.p2p_peer_input);
                 if !self.p2p_peer_input.trim().is_empty() && target.is_none() {
                     ui.weak(i18n::localize_str("联机码无效，请核对后再试。").as_ref());
                 }
-                let needs_tailscale = target.is_some_and(|(mode, _)| mode == CoopTransportMode::Tailscale);
+                let needs_tailscale = target.is_some_and(|plan| plan.route == CoopTransportMode::Tailscale);
                 if needs_tailscale {
                     if input.changed() && !self.tailscale.busy && matches!(self.tailscale.snapshot.state, TailscaleState::Unknown) {
                         self.tailscale.refresh_status();
@@ -1352,8 +1373,9 @@ impl JunimoApp {
                 let can_join = target.filter(|_| !needs_tailscale || self.tailscale.snapshot.self_ip.is_some());
                 let enter = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 if ui.add_enabled_ui(can_join.is_some(), |ui| pixel_button(ui, "加入房间", PixelBtnStyle::Green)).inner.clicked() || enter {
-                    if let Some((route, addr)) = can_join {
-                        self.join_coop_room(route, addr);
+                    if let Some(plan) = can_join {
+                        self.coop_transport = plan.route;
+                        self.launch_coop_role_for(P2pRole::Guest, Some(plan));
                     }
                 }
 
@@ -1429,11 +1451,6 @@ impl JunimoApp {
         }
     }
 
-    fn join_coop_room(&mut self, route: CoopTransportMode, address: std::net::SocketAddr) {
-        self.coop_transport = route;
-        self.launch_coop_role_for(P2pRole::Guest, Some(address));
-    }
-
     fn render_coop_admission_requests(&self, ui: &mut egui::Ui) {
         if self.p2p_role != Some(P2pRole::Host) {
             return;
@@ -1498,6 +1515,8 @@ impl JunimoApp {
                         "把房间码发给好友。"
                     } else if self.coop_peers.iter().any(can_present_coop_admission) {
                         "正在等待房主确认…"
+                    } else if let Some(stage) = self.coop_recovery.direct_stage() {
+                        stage
                     } else {
                         "正在连接房间…"
                     };
@@ -1721,6 +1740,28 @@ mod inline_room_tests {
                 click(&mut app, "加入房间");
                 assert!(app.p2p_role.is_none());
                 assert!(app.p2p_handle.is_none());
+
+                let invite = crate::p2p::candidates::fixture_invite();
+                let code = invite.encode();
+                app.p2p_peer_input = code.clone();
+                let guest = frame(&mut app, Vec::new());
+                assert!(label_rect(&guest, "联机码无效，请核对后再试。").is_none());
+                assert!(label_rect(&guest, "复制旧版联机码").is_none());
+                assert!(join_plan(&app.p2p_peer_input).unwrap().direct == Some(invite));
+                assert!(app.p2p_handle.is_none());
+
+                app.p2p_role = Some(P2pRole::Host);
+                app.coop_transport = CoopTransportMode::StunP2p;
+                app.p2p_my_code = code.clone();
+                for (key, expected) in [
+                    ("复制联机码", code.clone()),
+                    ("复制旧版联机码", crate::p2p::encode_peer_code_for(CoopTransportMode::StunP2p, invite.primary())),
+                ] {
+                    let output = click(&mut app, key);
+                    assert!(output.platform_output.commands.iter().any(|command|
+                        matches!(command, egui::OutputCommand::CopyText(text) if text == &expected)));
+                    assert_eq!(app.p2p_my_code, code, "legacy copy must not replace the active room code");
+                }
             }
         }
     }
@@ -1759,6 +1800,11 @@ mod inline_room_tests {
                            ("192.0.2.1:12345", CoopTransportMode::StunP2p)] {
             assert_eq!(coop_join_target(raw), Some((mode, raw.parse().unwrap())));
         }
+        let direct = crate::p2p::candidates::fixture_invite();
+        let code = direct.encode();
+        assert_eq!(coop_join_target(&code), Some((CoopTransportMode::StunP2p, direct.primary())));
+        assert!(contains_coop_endpoint(&format!("keeper: {code}")));
+        assert!(join_plan(&code[..code.len() - 1]).is_none());
         assert_eq!(coop_join_target("JBOXLAN:malformed"), None);
         assert_eq!(coop_join_target("0.0.0.0:12345"), None);
         assert_eq!(coop_join_target("127.0.0.1:0"), None);

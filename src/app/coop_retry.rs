@@ -1,6 +1,7 @@
 //! Room-scoped retry policy and app controller. The policy never changes
 //! transport; the controller may only offer a local, opt-in alternative.
 
+use crate::p2p::candidates::DirectInvite;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -254,6 +255,10 @@ enum RecoveryChoice {
 pub(super) struct CoopRecovery {
     policy: CoopRetry,
     launch: Option<CoopStartConfig>,
+    // Retain the exact room identity for retries; never re-read edited text or
+    // turn a versioned invite into a legacy single-address AddPeer command.
+    direct: Option<DirectInvite>,
+    selected: Option<SocketAddr>,
     current: Option<RetryAttempt>,
     generation: u64,
     notice: Option<RetryNotice>,
@@ -270,6 +275,8 @@ impl CoopRecovery {
         }
         self.policy.cancel();
         self.launch = None;
+        self.direct = None;
+        self.selected = None;
         self.current = None;
         self.generation = self.generation.wrapping_add(1);
         self.notice = None;
@@ -326,7 +333,26 @@ impl CoopRecovery {
     }
 
     fn current_peer(&self, peer: SocketAddr) -> Option<RetryAttempt> {
-        self.current.filter(|attempt| attempt.target.peer == Some(peer))
+        self.current.filter(|attempt| self.selected.or(attempt.target.peer) == Some(peer))
+    }
+
+    fn select_direct_peer(&mut self, peer: SocketAddr) {
+        // The worker emits no provisional snapshots: the first matching
+        // snapshot follows a verified reply. Never switch on a later event.
+        if self.selected.is_none() && self.direct.is_some_and(|invite| invite.includes(peer)) {
+            self.selected = Some(peer);
+        }
+    }
+
+    pub(super) fn direct_stage(&self) -> Option<&'static str> {
+        self.direct?;
+        match self.policy.state {
+            State::Attempting { progress: RetryProgress::CheckingMods, .. } => Some("正在核对模组…"),
+            State::Attempting { .. } if self.selected.is_some() => Some("正在确认连接…"),
+            State::Attempting { .. } | State::Backoff { .. } => Some("正在查找房间…"),
+            State::Idle => Some("连接失败，可以重试。"),
+            _ => None,
+        }
     }
 
     fn apply_notice_choice(&mut self, notice: RetryNotice, choice: RecoveryChoice) -> bool {
@@ -374,7 +400,10 @@ fn peer_retry_signal(snapshot: &PeerHandshakeSnapshot) -> Result<RetryProgress, 
 }
 
 impl JunimoApp {
-    pub(super) fn launch_coop_worker(&mut self, config: CoopStartConfig, peer: Option<SocketAddr>) {
+    pub(super) fn launch_coop_worker(
+        &mut self, config: CoopStartConfig, peer: Option<SocketAddr>, direct: Option<DirectInvite>,
+    ) {
+        self.coop_recovery.direct = direct;
         let now = Instant::now();
         self.coop_recovery.start(config.clone(), peer, now);
         self.restart_coop_worker(config, peer);
@@ -382,6 +411,7 @@ impl JunimoApp {
 
     fn restart_coop_worker(&mut self, config: CoopStartConfig, peer: Option<SocketAddr>) {
         self.coop_recovery.attempt_nat = None;
+        self.coop_recovery.selected = None;
         if let Some(handle) = self.p2p_handle.take() {
             handle.stop();
         }
@@ -393,7 +423,11 @@ impl JunimoApp {
         self.coop_auto.reset_room();
         self.start_guided_coop_worker(config);
         if let (Some(peer), Some(handle)) = (peer, &self.p2p_handle) {
-            handle.add_peer(peer);
+            if let Some(invite) = self.coop_recovery.direct {
+                handle.join_direct(invite);
+            } else {
+                handle.add_peer(peer);
+            }
         }
     }
 
@@ -405,6 +439,7 @@ impl JunimoApp {
     }
 
     pub(super) fn coop_retry_peer_updated(&mut self, snapshot: &PeerHandshakeSnapshot) {
+        self.coop_recovery.select_direct_peer(snapshot.peer_addr);
         if let Some(attempt) = self.coop_recovery.current_peer(snapshot.peer_addr) {
             match peer_retry_signal(snapshot) {
                 Ok(progress) => self.coop_recovery.progress(attempt, progress, Instant::now()),
@@ -556,8 +591,9 @@ impl JunimoApp {
             RecoveryChoice::Dismiss => {}
             RecoveryChoice::Retry => {
                 if let Some(config) = self.coop_recovery.launch.take() {
+                    let invite = self.coop_recovery.direct;
                     self.coop_recovery.reset();
-                    self.launch_coop_worker(config, notice.target.peer);
+                    self.launch_coop_worker(config, notice.target.peer, invite);
                 }
             }
             RecoveryChoice::Tailscale => {
@@ -624,6 +660,31 @@ mod tests {
             advertise_lan_room: false,
             local_mods: Vec::new(),
         }
+    }
+
+    #[test]
+    fn direct_retry_follows_only_selected_endpoint_and_stops_after_confirmation() {
+        let now = Instant::now();
+        let invite = crate::p2p::candidates::fixture_invite();
+        let mut driver = CoopRecovery { direct: Some(invite), ..Default::default() };
+        driver.start(guest_config(CoopTransportMode::StunP2p), Some(invite.primary()), now);
+        let initial = driver.current.unwrap();
+        let alternate = ([11, 12, 13, 15], 47002).into();
+        assert_eq!(driver.direct_stage(), Some("正在查找房间…"));
+        driver.select_direct_peer(([127, 0, 0, 1], 47002).into());
+        assert!(driver.selected.is_none());
+        driver.select_direct_peer(alternate);
+        assert_eq!(driver.current_peer(alternate), Some(initial));
+        assert_eq!(driver.direct_stage(), Some("正在确认连接…"));
+        driver.select_direct_peer(invite.primary());
+        assert!(driver.current_peer(invite.primary()).is_none());
+        driver.progress(initial, RetryProgress::CheckingMods, now);
+        assert_eq!(driver.direct_stage(), Some("正在核对模组…"));
+        driver.fail(initial, RetryFailure::HandshakeStalled, now);
+        assert_eq!(driver.notice.unwrap().reason, RetryFailure::VerifiedPeerStalled);
+        assert!(!driver.is_silent_retry_pending());
+        driver.reset();
+        assert!(driver.direct.is_none() && driver.selected.is_none());
     }
 
     #[test]
