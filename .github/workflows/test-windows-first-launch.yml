@@ -1,0 +1,83 @@
+name: Windows first launch (pinned candidate, test only)
+
+on:
+  push:
+    branches: [test/windows-first-launch-1388768]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  first-launch:
+    if: github.repository_id == '1486546543'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/test_windows_setup.ps1
+            /scripts/windows_launch_probe.ps1
+
+      - name: Fetch only candidate 1388768 from the original package run
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Uri = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/artifacts/16701183373"
+          $Headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2026-03-10"
+          }
+          $Sha = "746bb87617293675a6149ac65e3bb64430a4b149e5e761adf630c172f7634450"
+          $Meta = Invoke-RestMethod -Uri $Uri -Headers $Headers -TimeoutSec 30
+          $Run = $Meta.workflow_run
+          if ($Meta.id -ne 16701183373 -or $Meta.expired -ne $false -or
+              $Meta.name -cne "JunimoBOX-test-windows-x64-49174194054" -or
+              $Meta.size_in_bytes -ne 53265098 -or $Meta.digest -cne "sha256:$Sha" -or
+              $Run.id -ne 49174194054 -or $Run.repository_id -ne 1486546543 -or
+              $Run.head_repository_id -ne 1486546543 -or
+              $Run.head_sha -cne "138876807ca6f659cb0aec1a900fe75d00a696b6") {
+            throw "Candidate provenance did not match the approved Windows build."
+          }
+          $Archive = Join-Path $env:RUNNER_TEMP "windows-candidate.zip"
+          # Keep the default behavior of dropping Authorization on redirects.
+          Invoke-WebRequest -Uri "$Uri/zip" -Headers $Headers -OutFile $Archive -TimeoutSec 120
+          if ((Get-Item -LiteralPath $Archive).Length -ne $Meta.size_in_bytes -or
+              (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ne $Sha) {
+            throw "Unexpected candidate bytes."
+          }
+          Write-Host "Artifact $($Meta.id) verified: $Sha"
+          $Names = @("JunimoBOX-Setup.exe", "JunimoBox-Windows-x64.zip")
+          $Zip = [IO.Compression.ZipFile]::OpenRead($Archive)
+          try {
+            if ($Zip.Entries.Count -ne $Names.Count) { throw "Unexpected archive layout." }
+            $Dist = New-Item -ItemType Directory -Path dist
+            foreach ($Name in $Names) {
+              $Entry = $Zip.GetEntry($Name)
+              if (!$Entry -or $Entry.FullName -cne $Name -or $Entry.Length -le 0 -or $Entry.Length -gt 256MB) {
+                throw "Unexpected archive entry."
+              }
+              # Use only fixed destinations, never paths supplied by the archive.
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($Entry, (Join-Path $Dist.FullName $Name))
+            }
+          } finally {
+            $Zip.Dispose()
+          }
+
+      - name: Check installed and portable windows on this hosted desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Write-Host "Hosted $([Environment]::OSVersion) / $([Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
+          Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object Name, DriverVersion | Out-Host
+          foreach ($Dll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll")) {
+            Write-Host "System32/$Dll present: $(Test-Path -LiteralPath (Join-Path $env:SystemRoot System32 $Dll))"
+          }
+          pwsh -NoProfile -File scripts/test_windows_setup.ps1 -VerifyLaunch
+          if ($LASTEXITCODE -ne 0) { throw "Windows first-launch check failed." }
