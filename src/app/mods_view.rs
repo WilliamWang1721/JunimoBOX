@@ -772,6 +772,94 @@ mod library_toolbar_tests {
     }
 
     #[test]
+    fn mod_settings_dialog_scrolls_only_when_settings_do_not_fit() {
+        let root = std::env::temp_dir().join(format!("junimo-mod-dialog-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = root.join("config.json");
+        for (size, scale, lang, rows, fits) in [
+            (Vec2::new(1160.0, 900.0), 1.0, AppLang::En, 11, true),
+            (Vec2::new(1160.0, 900.0), 1.0, AppLang::En, 24, false),
+            (Vec2::new(340.0, 340.0), 1.75, AppLang::De, 24, false),
+        ] {
+            let value = Value::Object((0..rows).map(|i| {
+                (format!("FixtureSetting{i:02}"), Value::Bool(i % 2 == 0))
+            }).collect());
+            let last_field = format!("Fixture Setting{:02}", rows - 1);
+            std::fs::write(&cfg, value.to_string()).unwrap();
+            let ctx = egui::Context::default();
+            let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+            i18n::set_active_lang(lang);
+            app.config.auto_translate_mod_labels = false;
+            app.mods.push(ModEntry {
+                dir_name: "fixture".into(), path: root.clone(), enabled: true,
+                name: "Mod Settings Fixture".into(), author: "".into(), version: "4.0".into(),
+                description: "".into(), unique_ids: vec![], required_deps: vec![], missing_deps: vec![],
+                nexus_id: None, cover_nexus_id: None, category: ModCategory::Other,
+                translations: vec![], attached_translations: vec![], is_unmatched_translation: false,
+                search_haystack: "".into(), has_config_json: true, has_previewable_skins: false,
+                modified_unix: 0,
+            });
+            app.open_unified_mod_settings("fixture");
+            let title = "Mod Settings Fixture";
+            let save = i18n::localize_str("保存设置").into_owned();
+            let edit_json = i18n::localize_str("编辑 JSON").into_owned();
+            let json_action_visible = |output: &egui::FullOutput| {
+                output.shapes.iter().any(|shape| match &shape.shape {
+                    egui::Shape::Text(label) if label.galley.text() == edit_json => {
+                        shape.clip_rect.contains_rect(label.visual_bounding_rect())
+                    }
+                    _ => false,
+                })
+            };
+            let mut frame_no = 0;
+            let mut frame = |events| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    time: Some(f64::from(frame_no) * 0.1),
+                    events,
+                    ..Default::default()
+                };
+                frame_no += 1;
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                ctx.run(input, |_| app.render_mod_settings_modal(&ctx, "fixture"))
+            };
+            for _ in 0..5 { frame(vec![]); }
+            let before = frame(vec![]);
+            let start = visible_text_position(&before, "Fixture Setting00");
+            let header = visible_text_position(&before, title).unwrap();
+            let footer = visible_text_position(&before, &save).unwrap();
+            assert_eq!(
+                json_action_visible(&before), fits,
+                "viewport {size:?}, {rows} rows: first control at {start:?}, footer at {footer:?}",
+            );
+            if fits {
+                assert!(start.is_some());
+                assert!(visible_text_position(&before, &last_field).is_some());
+            }
+            assert!(header.y < footer.y && footer.y < size.y - 12.0);
+            let body_pointer = egui::pos2(size.x / 2.0, (header.y + footer.y) / 2.0);
+            frame(vec![
+                egui::Event::PointerMoved(body_pointer),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, -2000.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            for _ in 0..12 { frame(vec![]); }
+            let after = frame(vec![]);
+            assert_eq!(visible_text_position(&after, title), Some(header));
+            assert_eq!(visible_text_position(&after, &save), Some(footer));
+            assert_eq!(visible_text_position(&after, "Fixture Setting00"), if fits { start } else { None });
+            assert!(visible_text_position(&after, &last_field).is_some());
+            assert!(json_action_visible(&after));
+            frame(click(footer));
+            let saved = std::fs::read_to_string(&cfg).unwrap();
+            assert_eq!(saved, serde_json::to_string_pretty(&value).unwrap());
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn library_toolbar_filter_reset_and_more_menu_work_through_pointer_input() {
         let ctx = egui::Context::default();
         let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
@@ -903,7 +991,6 @@ impl JunimoApp {
         let viewport = ctx.screen_rect();
         let modal_w = mod_settings_modal_width(viewport.width(), use_live_gmcm && gmcm_section_count >= 2);
         let compact = modal_w < 620.0;
-        let pane_h = (viewport.height() * 0.59).clamp(80.0, 410.0);
 
         let title = self.translator.cached_label(&mod_entry.name, auto_tr).to_string();
         let editable = !use_live_gmcm && !title_screen_only
@@ -922,6 +1009,8 @@ impl JunimoApp {
             None,
             editable.then_some(32.0),
             |ui| {
+                    // Use the modal's single viewport-sized vertical scroll area for
+                    // metadata, config and GMCM together; the header/footer stay outside.
                     ui.horizontal_wrapped(|ui| {
                         if use_live_gmcm {
                             pixel_badge(ui, "● 游戏运行中 · 实时生效", JUNIMO_SOFT, JUNIMO_LO);
@@ -1163,64 +1252,54 @@ impl JunimoApp {
                                 // Left clickable category sidebar
                                 ui.vertical(|ui| {
                                     ui.set_width(178.0);
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("modal_gmcm_sec_nav")
-                                        .max_height(pane_h)
-                                        .show(ui, |ui| {
-                                            let all_lbl = format!("{} ({total_ctrls})", i18n::localize_str("全部选项"));
-                                            if pixel_button_sized(
-                                                ui,
-                                                &all_lbl,
-                                                if self.mod_settings_section_idx == 0 { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                                                Vec2::new(168.0, 28.0),
-                                            ).clicked() {
-                                                self.mod_settings_section_idx = 0;
-                                            }
-                                            ui.add_space(4.0);
-                                            for (s_idx, sec) in sections.iter().enumerate() {
-                                                let nav_idx = s_idx + 1;
-                                                let lbl = format!("{} ({})", truncate_ellipsis(&sec.title, 11), sec.ctrl_count);
-                                                if pixel_button_sized(
-                                                    ui,
-                                                    &lbl,
-                                                    if self.mod_settings_section_idx == nav_idx { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
-                                                    Vec2::new(168.0, 28.0),
-                                                ).on_hover_text(&sec.title).clicked() {
-                                                    self.mod_settings_section_idx = nav_idx;
-                                                }
-                                                ui.add_space(3.0);
-                                            }
-                                        });
+                                    let all_lbl = format!("{} ({total_ctrls})", i18n::localize_str("全部选项"));
+                                    if pixel_button_sized(
+                                        ui,
+                                        &all_lbl,
+                                        if self.mod_settings_section_idx == 0 { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                        Vec2::new(168.0, 28.0),
+                                    ).clicked() {
+                                        self.mod_settings_section_idx = 0;
+                                    }
+                                    ui.add_space(4.0);
+                                    for (s_idx, sec) in sections.iter().enumerate() {
+                                        let nav_idx = s_idx + 1;
+                                        let lbl = format!("{} ({})", truncate_ellipsis(&sec.title, 11), sec.ctrl_count);
+                                        if pixel_button_sized(
+                                            ui,
+                                            &lbl,
+                                            if self.mod_settings_section_idx == nav_idx { PixelBtnStyle::Green } else { PixelBtnStyle::Parchment },
+                                            Vec2::new(168.0, 28.0),
+                                        ).on_hover_text(&sec.title).clicked() {
+                                            self.mod_settings_section_idx = nav_idx;
+                                        }
+                                        ui.add_space(3.0);
+                                    }
                                 });
                                 ui.add_space(8.0);
                                 // Right interactive controls pane
                                 ui.vertical(|ui| {
                                     ui.set_width(ui.available_width());
-                                    egui::ScrollArea::vertical()
-                                        .id_salt(("modal_gmcm_sc", self.mod_settings_section_idx))
-                                        .max_height(pane_h)
-                                        .show(ui, |ui| {
-                                            if self.mod_settings_section_idx == 0 {
-                                                for sec in &sections {
-                                                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                                                        pixel_bold_label(ui, &sec.title, 14.0, WOOD_DARK);
-                                                        ui.add_space(4.0);
-                                                        for &opt_i in &sec.indices {
-                                                            render_option_row(ui, &mut m.options[opt_i], &mut self.translator, &mut pending_gmcm_sets);
-                                                        }
-                                                    });
-                                                    ui.add_space(6.0);
+                                    if self.mod_settings_section_idx == 0 {
+                                        for sec in &sections {
+                                            stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                                pixel_bold_label(ui, &sec.title, 14.0, WOOD_DARK);
+                                                ui.add_space(4.0);
+                                                for &opt_i in &sec.indices {
+                                                    render_option_row(ui, &mut m.options[opt_i], &mut self.translator, &mut pending_gmcm_sets);
                                                 }
-                                            } else if let Some(sec) = sections.get(self.mod_settings_section_idx - 1) {
-                                                stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                                                    pixel_bold_label(ui, &sec.title, 14.5, WOOD_DARK);
-                                                    ui.add_space(6.0);
-                                                    for &opt_i in &sec.indices {
-                                                        render_option_row(ui, &mut m.options[opt_i], &mut self.translator, &mut pending_gmcm_sets);
-                                                    }
-                                                });
+                                            });
+                                            ui.add_space(6.0);
+                                        }
+                                    } else if let Some(sec) = sections.get(self.mod_settings_section_idx - 1) {
+                                        stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                            pixel_bold_label(ui, &sec.title, 14.5, WOOD_DARK);
+                                            ui.add_space(6.0);
+                                            for &opt_i in &sec.indices {
+                                                render_option_row(ui, &mut m.options[opt_i], &mut self.translator, &mut pending_gmcm_sets);
                                             }
                                         });
+                                    }
                                 });
                             });
                         } else {
@@ -1241,26 +1320,21 @@ impl JunimoApp {
                                         }
                                     });
                             }
-                            egui::ScrollArea::vertical()
-                                .id_salt(("modal_gmcm_sc_compact", self.mod_settings_section_idx))
-                                .max_height(pane_h)
-                                .show(ui, |ui| {
-                                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                                        let indices = self.mod_settings_section_idx.checked_sub(1)
-                                            .and_then(|i| sections.get(i)).map(|s| s.indices.clone())
-                                            .unwrap_or_else(|| (0..m.options.len()).collect());
-                                        for index in indices {
-                                            let opt = &mut m.options[index];
-                                            if opt.kind == "section" {
-                                                let lbl = self.translator.cached_label(&opt.name, auto_tr).to_string();
-                                                ui.add_space(4.0);
-                                                pixel_bold_label(ui, &lbl, 14.5, WOOD_DARK);
-                                            } else {
-                                                render_option_row(ui, opt, &mut self.translator, &mut pending_gmcm_sets);
-                                            }
-                                        }
-                                    });
-                                });
+                            stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                                let indices = self.mod_settings_section_idx.checked_sub(1)
+                                    .and_then(|i| sections.get(i)).map(|s| s.indices.clone())
+                                    .unwrap_or_else(|| (0..m.options.len()).collect());
+                                for index in indices {
+                                    let opt = &mut m.options[index];
+                                    if opt.kind == "section" {
+                                        let lbl = self.translator.cached_label(&opt.name, auto_tr).to_string();
+                                        ui.add_space(4.0);
+                                        pixel_bold_label(ui, &lbl, 14.5, WOOD_DARK);
+                                    } else {
+                                        render_option_row(ui, opt, &mut self.translator, &mut pending_gmcm_sets);
+                                    }
+                                }
+                            });
                         }
 
                         ui.add_space(10.0);
@@ -1293,9 +1367,10 @@ impl JunimoApp {
                             ui.add_space(6.0);
                         }
                         if let Some(text) = &mut self.mod_settings_json_text {
-                            let changed = egui::ScrollArea::both()
+                            // The dialog owns vertical scrolling. Keep only horizontal
+                            // scrolling here for long lines in the JSON editor.
+                            let changed = egui::ScrollArea::horizontal()
                                 .id_salt("modal_cfg_json_text")
-                                .max_height(pane_h)
                                 .show(ui, |ui| {
                                     ui.add(egui::TextEdit::multiline(text).code_editor()
                                         .desired_width(ui.available_width()).desired_rows(10)).changed()
@@ -1304,16 +1379,11 @@ impl JunimoApp {
                                 self.mod_settings_json_error = false;
                             }
                         } else {
-                            egui::ScrollArea::vertical()
-                                .id_salt("modal_cfg_sc")
-                                .max_height(pane_h)
-                                .show(ui, |ui| {
-                                    if let Some(val) = &mut self.mod_settings_cfg_val {
-                                        ui.push_id(&target_dir, |ui| {
-                                            render_config_fields(ui, val, &mut self.translator, auto_tr);
-                                        });
-                                    }
+                            if let Some(val) = &mut self.mod_settings_cfg_val {
+                                ui.push_id(&target_dir, |ui| {
+                                    render_config_fields(ui, val, &mut self.translator, auto_tr);
                                 });
+                            }
                         }
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
