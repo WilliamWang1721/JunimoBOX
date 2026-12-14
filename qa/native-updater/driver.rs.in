@@ -1,0 +1,49 @@
+// Never part of src/. Appended to automatic.rs in a disposable OLD launcher only.
+// The newly installed desktop is an untouched candidate-package binary.
+pub(crate) fn fixture_main() {
+    let case = PathBuf::from(std::env::var_os("UPDATER_PROBE_CASE").unwrap()).canonicalize().unwrap();
+    let lab = Path::new(env!("QA_ONLY_LAB")).canonicalize().unwrap();
+    assert_eq!(case.parent(), Some(lab.as_path()));
+    let below = |p: &Path| assert!(p.canonicalize().unwrap().starts_with(&case));
+    below(&std::env::current_exe().unwrap());
+    below(&crate::config::user_home_dir().unwrap());
+    #[cfg(windows)]
+    below(&PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()));
+    let store = Store::current().unwrap();
+    below(&store.dir);
+    below(&store.target);
+    below(&AppConfig::data_root_dir());
+    assert!(!crate::macos_menu::windows_single_instance_mutex_already_running());
+    let normal = std::env::args_os().len() == 1;
+    let status = match startup(normal) {
+        Startup::HandedOff if normal => "handoff",
+        Startup::Continue(Some(_lease)) if normal => "continued",
+        Startup::Continue(Some(_lease)) => {
+            assert_eq!(std::env::args().skip(1).collect::<Vec<_>>(), ["--fixture-stage"]);
+            let channel = UpdateChannel::Nightly;
+            assert!(opted_in(channel));
+            let mut worker = Automatic::load(channel, true);
+            assert!(worker.supported() && !worker.enabled(channel));
+            assert!(worker.set(channel, true));
+            let Some(UpdateCheckEvent::UpdateAvailable(release)) = refresh(channel) else {
+                panic!("local metadata did not select the expected native package");
+            };
+            let input = case.join(store.package);
+            below(&input);
+            worker.start_with(release.clone(), move |_| Ok(Box::new(File::open(input)?)));
+            let until = std::time::Instant::now() + Duration::from_secs(90);
+            loop {
+                assert!(std::time::Instant::now() < until, "worker timeout");
+                match worker.poll() {
+                    Some(Stage::Queued) => break,
+                    Some(Stage::Failed) => panic!("staging failed"),
+                    _ => thread::sleep(Duration::from_millis(20)),
+                }
+            }
+            assert!(store.read(QUEUED).is_some() && store.verified_file(&release).is_ok());
+            "queued"
+        }
+        _ => panic!("unexpected updater startup state"),
+    };
+    fs::write(case.join(if normal { "restart" } else { "stage" }), status).unwrap();
+}
