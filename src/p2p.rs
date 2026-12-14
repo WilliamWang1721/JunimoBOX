@@ -54,6 +54,11 @@ const PKT_AUTO_PROGRESS: &[u8; 4] = b"JBXP";
 const AUTO_TRANSFER_TTL: Duration = Duration::from_secs(600);
 const AUTO_IDLE_TTL: Duration = Duration::from_secs(120);
 const AUTO_REQUEST_RETRY: Duration = Duration::from_secs(1);
+// Two spaced repeats before the next normal request retry. A stalled worker
+// may send late, but never burst or keep a cancellation alive indefinitely.
+const AUTO_CANCEL_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(150), Duration::from_millis(350)];
+const AUTO_CANCEL_RETRY_WINDOW: Duration = Duration::from_secs(2);
+const AUTO_CANCEL_RETRY_CAP: usize = 8;
 const AUTO_RECENT_TTL: Duration = Duration::from_secs(45);
 const AUTO_CHUNK_HEADER: usize = 16;
 const PKT_LAN_BEACON: &[u8; 4] = b"JBLN";
@@ -262,7 +267,7 @@ pub enum P2pEvent {
     },
     AutoModOffers { peer: SocketAddr, offers: Vec<AutoModOffer> },
     AutoModOfferPreparationFailed(String),
-    AutoModRequested { peer: SocketAddr, offer: AutoModOffer },
+    AutoModRequested(AutoPackRequest),
     AutoModReceived { peer: SocketAddr, offer: AutoModOffer, zip_bytes: Vec<u8> },
     /// Transport delivery only; the guest still verifies and installs separately.
     AutoModDelivered { peer: SocketAddr, offer: AutoModOffer },
@@ -289,8 +294,7 @@ pub enum P2pCommand {
     ApproveModSync(SocketAddr, Vec<(String, PathBuf)>),
     RejectModSync(SocketAddr),
     RequestAutoMod(SocketAddr, AutoModOffer),
-    SendAutoMod(SocketAddr, AutoModOffer, Vec<u8>),
-    RejectAutoMod(SocketAddr, AutoModOffer),
+    FinishAutoMod(AutoPackRequest, Option<Vec<u8>>),
     CancelAutoMod(SocketAddr, AutoModOffer),
     ReportAutoModProgress(SocketAddr, u8),
     SendHubPayload {
@@ -317,6 +321,30 @@ pub struct AutoModOffer {
     pub unique_id: String,
     pub version: String,
     pub sha256: String,
+}
+
+/// Local-only pack job identity, never serialized. Only the socket worker
+/// owns the lease, so queued results cannot keep a cancelled request alive.
+#[derive(Debug, Clone)]
+pub struct AutoPackRequest {
+    pub peer: SocketAddr,
+    pub offer: AutoModOffer,
+    ticket: u64,
+    cipher_epoch: u64,
+    lease: std::sync::Weak<()>,
+}
+
+impl AutoPackRequest {
+    pub(crate) fn pending(&self) -> bool {
+        self.lease.strong_count() != 0
+    }
+
+    pub(crate) fn admitted_by(&self, peer: &PeerHandshakeSnapshot) -> bool {
+        self.pending() && self.peer == peer.peer_addr && self.cipher_epoch != 0
+            && self.cipher_epoch == peer.cipher_epoch && peer.can_share_room()
+            && peer.rejected_reason.is_none()
+            && matches!(peer.version_check.status, CheckStatus::Pass | CheckStatus::Warn)
+    }
 }
 
 impl AutoModOffer {
@@ -542,17 +570,17 @@ impl P2pTunnelHandle {
         offer.is_valid() && self.cmd_tx.send(P2pCommand::RequestAutoMod(peer, offer)).is_ok()
     }
 
-    /// Accept bytes already packed against that offer by the trusted host app.
-    pub fn send_auto_mod(&self, peer: SocketAddr, offer: AutoModOffer, zip_bytes: Vec<u8>) -> bool {
+    /// Bind both success and failure to the request that started this job.
+    pub fn send_auto_mod(&self, request: AutoPackRequest, zip_bytes: Vec<u8>) -> bool {
         if !valid_auto_archive_size(zip_bytes.len()) {
-            let _ = self.reject_auto_mod(peer, offer);
+            let _ = self.reject_auto_mod(request);
             return false;
         }
-        self.cmd_tx.send(P2pCommand::SendAutoMod(peer, offer, zip_bytes)).is_ok()
+        request.pending() && self.cmd_tx.send(P2pCommand::FinishAutoMod(request, Some(zip_bytes))).is_ok()
     }
 
-    pub fn reject_auto_mod(&self, peer: SocketAddr, offer: AutoModOffer) -> bool {
-        self.cmd_tx.send(P2pCommand::RejectAutoMod(peer, offer)).is_ok()
+    pub fn reject_auto_mod(&self, request: AutoPackRequest) -> bool {
+        request.pending() && self.cmd_tx.send(P2pCommand::FinishAutoMod(request, None)).is_ok()
     }
 
     /// Cancel only this peer's matching pending request. Accepted commands
@@ -1405,6 +1433,8 @@ struct PeerSession {
     auto_refused: Option<(u64, Instant)>,
     // Cancels that reached the host before the corresponding request.
     auto_cancelled: VecDeque<(String, AutoFileRequest)>,
+    // Guest cancellations are independent of the next active pull.
+    auto_cancel_retries: VecDeque<AutoCancelRetry>,
     auto_progress_out: Option<(String, u8, Instant)>,
     auto_progress_in: Option<(String, u8)>,
     auto_progress_report: Option<(String, u8, Instant)>,
@@ -1472,6 +1502,7 @@ impl PeerSession {
             auto_receipt: None,
             auto_refused: None,
             auto_cancelled: VecDeque::new(),
+            auto_cancel_retries: VecDeque::new(),
             auto_progress_out: None,
             auto_progress_in: None,
             auto_progress_report: None,
@@ -1534,6 +1565,9 @@ impl PeerSession {
         // present when the host admitted this peer, not to an address.
         self.admission_retry = None;
         self.shopping_retries.clear();
+        self.auto_cancel_retries.clear();
+        self.auto_send = None;
+        self.auto_refused = None;
         let mut epoch = [0; 8];
         self.save_epoch = crate::coop_crypto::fill_random(&mut epoch)
             .map(|_| u64::from_be_bytes(epoch)).unwrap_or(0);
@@ -1771,6 +1805,7 @@ impl PeerSession {
             self.admitted = true;
         } else {
             self.admitted = false;
+            self.auto_cancel_retries.clear();
             self.rejected_reason = Some(admit.reason);
         }
         Some(self.admitted)
@@ -1807,6 +1842,16 @@ struct AutoFileRequest {
     offer: AutoModOffer,
 }
 
+struct AutoCancelRetry {
+    peer: SocketAddr,
+    epoch: u64,
+    fingerprint: String,
+    request: Vec<u8>,
+    next_at: Instant,
+    stop_at: Instant,
+    attempt: usize,
+}
+
 struct AutoPull {
     request: AutoFileRequest,
     fingerprint: String,
@@ -1820,6 +1865,7 @@ struct AutoPull {
 
 struct AutoSend {
     request: AutoFileRequest,
+    packing: Option<Arc<()>>,
     fingerprint: String,
     deadline: Instant,
     idle_deadline: Instant,
@@ -1890,7 +1936,42 @@ impl PeerSession {
         if self.auto_fingerprint() == Some(pull.fingerprint.as_str()) {
             if let Ok(request) = serde_json::to_vec(&pull.request) {
                 self.send_auto_packet(sock, PKT_AUTO_CANCEL, &request);
+                if self.save_epoch != 0 {
+                    let now = Instant::now();
+                    if self.auto_cancel_retries.len() >= AUTO_CANCEL_RETRY_CAP {
+                        self.auto_cancel_retries.pop_front();
+                    }
+                    self.auto_cancel_retries.push_back(AutoCancelRetry {
+                        peer: self.addr, epoch: self.save_epoch, fingerprint: pull.fingerprint, request,
+                        next_at: now + AUTO_CANCEL_RETRY_DELAYS[0], stop_at: now + AUTO_CANCEL_RETRY_WINDOW,
+                        attempt: 0,
+                    });
+                }
             }
+        }
+    }
+
+    fn next_auto_cancel_retry(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if self.auto_cancel_retries.is_empty() { return None; }
+        if !self.can_share_room() || self.rejected_reason.is_some()
+            || !matches!(self.version_check.status, CheckStatus::Pass | CheckStatus::Warn)
+        {
+            self.auto_cancel_retries.clear();
+            return None;
+        }
+        let cipher = self.cipher.as_ref()?;
+        self.auto_cancel_retries.retain(|retry| {
+            now < retry.stop_at && retry.epoch == self.save_epoch && retry.peer == self.addr
+                && retry.fingerprint == cipher.safety_fingerprint
+        });
+        let index = self.auto_cancel_retries.iter().position(|retry| now >= retry.next_at)?;
+        let retry = &mut self.auto_cancel_retries[index];
+        retry.attempt += 1;
+        if let Some(delay) = AUTO_CANCEL_RETRY_DELAYS.get(retry.attempt) {
+            retry.next_at = now + *delay;
+            Some(retry.request.clone())
+        } else {
+            self.auto_cancel_retries.remove(index).map(|retry| retry.request)
         }
     }
 
@@ -1914,18 +1995,35 @@ impl PeerSession {
         self.auto_cancelled.iter().any(|(bound, cancelled)| bound == fingerprint && cancelled == request)
     }
 
-    fn set_auto_file(&mut self, offer: &AutoModOffer, bytes: Vec<u8>) -> bool {
-        let Some(bound) = self.auto_fingerprint().map(str::to_owned) else { return false; };
-        let Some(send) = self.auto_send.as_mut() else { return false; };
-        let now = Instant::now();
-        if send.fingerprint != bound || &send.request.offer != offer || send.bytes.is_some()
-            || now >= send.deadline || now >= send.idle_deadline || !valid_auto_archive_size(bytes.len())
+    fn finish_auto_pack(
+        &mut self, job: AutoPackRequest, bytes: Option<Vec<u8>>,
+        sock: &GameSocket, tx: &mpsc::Sender<P2pEvent>,
+    ) {
+        // Jobs may complete after cancellation, readmission or a second
+        // request for exactly the same Mod. Recheck at the socket, not
+        // just before queuing the command. Stale results have no effects.
+        if self.addr != job.peer || self.save_epoch == 0 || self.save_epoch != job.cipher_epoch
+            || self.rejected_reason.is_some()
+            || !matches!(self.version_check.status, CheckStatus::Pass | CheckStatus::Warn)
         {
-            return false;
+            return;
         }
-        send.bytes = Some(bytes);
-        send.next_send = now;
-        true
+        let Some(bound) = self.auto_fingerprint().map(str::to_owned) else { return; };
+        let Some(send) = self.auto_send.as_mut() else { return; };
+        let now = Instant::now();
+        if send.fingerprint != bound || send.request.ticket != job.ticket || send.request.offer != job.offer
+            || !send.packing.as_ref().is_some_and(|lease| job.lease.ptr_eq(&Arc::downgrade(lease)))
+            || send.bytes.is_some() || now >= send.deadline || now >= send.idle_deadline
+        {
+            return;
+        }
+        if let Some(bytes) = bytes.filter(|data| valid_auto_archive_size(data.len())) {
+            send.packing = None;
+            send.bytes = Some(bytes);
+            send.next_send = now;
+        } else {
+            self.refuse_active_auto_file(sock, tx);
+        }
     }
 
     fn send_auto_packet(&mut self, sock: &GameSocket, tag: &[u8; 4], payload: &[u8]) {
@@ -1948,25 +2046,24 @@ impl PeerSession {
         self.send_auto_packet(sock, PKT_AUTO_ACK, &ack);
     }
 
-    fn refuse_auto_file(
-        &mut self,
-        offer: &AutoModOffer,
-        sock: &GameSocket,
-        tx: &mpsc::Sender<P2pEvent>,
-    ) {
-        if self.auto_send.as_ref().is_some_and(|send| &send.request.offer == offer) {
-            if let Some(send) = self.auto_send.take() {
-                if self.auto_fingerprint() == Some(send.fingerprint.as_str()) {
-                    self.auto_refused = Some((send.request.ticket, Instant::now() + AUTO_RECENT_TTL));
-                    self.send_auto_packet(sock, PKT_AUTO_FAIL, &send.request.ticket.to_be_bytes());
-                }
-                let _ = tx.send(P2pEvent::AutoModFailed { peer: self.addr, offer: send.request.offer });
+    fn refuse_active_auto_file(&mut self, sock: &GameSocket, tx: &mpsc::Sender<P2pEvent>) {
+        if let Some(send) = self.auto_send.take() {
+            if self.auto_fingerprint() == Some(send.fingerprint.as_str()) {
+                self.auto_refused = Some((send.request.ticket, Instant::now() + AUTO_RECENT_TTL));
+                self.send_auto_packet(sock, PKT_AUTO_FAIL, &send.request.ticket.to_be_bytes());
             }
+            let _ = tx.send(P2pEvent::AutoModFailed { peer: self.addr, offer: send.request.offer });
         }
     }
 
-    fn poll_auto_sync(&mut self, is_host: bool, sock: &GameSocket, tx: &mpsc::Sender<P2pEvent>) {
-        let now = Instant::now();
+    fn poll_auto_sync(&mut self, is_host: bool, sock: &GameSocket, tx: &mpsc::Sender<P2pEvent>, now: Instant) {
+        // Reseal the exact old ticket and offer with a fresh nonce, even
+        // if a new pull is already waiting for the host to become idle.
+        if !is_host {
+            if let Some(request) = self.next_auto_cancel_retry(now) {
+                self.send_auto_packet(sock, PKT_AUTO_CANCEL, &request);
+            }
+        }
         let bound = self.auto_fingerprint().map(str::to_owned);
         if !is_host && !self.auto_offers_emitted {
             if let (Some(bound), Some((expected, offers))) = (bound.as_ref(), self.auto_offers.as_ref()) {
@@ -2009,9 +2106,7 @@ impl PeerSession {
         if self.auto_send.as_ref().is_some_and(|send| {
             Some(&send.fingerprint) != bound.as_ref() || now >= send.deadline || now >= send.idle_deadline
         }) {
-            if let Some(offer) = self.auto_send.as_ref().map(|send| send.request.offer.clone()) {
-                self.refuse_auto_file(&offer, sock, tx);
-            }
+            self.refuse_active_auto_file(sock, tx);
         }
 
         let request = self.auto_pull.as_mut().and_then(|pull| {
@@ -2088,17 +2183,26 @@ impl PeerSession {
                 }
                 // Request retries do not trigger another filesystem/pack job.
                 if self.auto_send.is_some() || request.ticket <= self.auto_ticket { return; }
+                if self.save_epoch == 0 {
+                    self.send_auto_packet(sock, PKT_AUTO_FAIL, &request.ticket.to_be_bytes());
+                    return;
+                }
                 self.auto_ticket = request.ticket;
                 self.auto_cancelled.retain(|(_, cancelled)| cancelled.ticket > self.auto_ticket);
-                let _ = tx.send(P2pEvent::AutoModRequested { peer: self.addr, offer: request.offer.clone() });
+                let packing = Arc::new(());
+                let job = AutoPackRequest {
+                    peer: self.addr, offer: request.offer.clone(), ticket: request.ticket,
+                    cipher_epoch: self.save_epoch, lease: Arc::downgrade(&packing),
+                };
                 self.auto_send = Some(AutoSend {
-                    request, fingerprint,
+                    request, fingerprint, packing: Some(packing),
                     deadline: now + AUTO_TRANSFER_TTL,
                     idle_deadline: now + AUTO_IDLE_TTL,
                     next_send: now,
                     next_index: 0,
                     bytes: None,
                 });
+                let _ = tx.send(P2pEvent::AutoModRequested(job));
             }
             PKT_AUTO_ACK => {
                 let Ok(ack) = <[u8; 12]>::try_from(raw.as_slice()) else { return; };
@@ -2652,15 +2756,10 @@ fn run_coop_worker(
                         let _ = tx.send(P2pEvent::AutoModFailed { peer: addr, offer });
                     }
                 }
-                P2pCommand::SendAutoMod(addr, offer, bytes) => {
-                    if !is_host || !peers.get_mut(&addr).is_some_and(|p| p.set_auto_file(&offer, bytes)) {
-                        let _ = tx.send(P2pEvent::AutoModFailed { peer: addr, offer });
-                    }
-                }
-                P2pCommand::RejectAutoMod(addr, offer) => {
+                P2pCommand::FinishAutoMod(request, bytes) => {
                     if is_host {
-                        if let Some(p) = peers.get_mut(&addr) {
-                            p.refuse_auto_file(&offer, &sock, &tx);
+                        if let Some(p) = peers.get_mut(&request.peer) {
+                            p.finish_auto_pack(request, bytes, &sock, &tx);
                         }
                     }
                 }
@@ -2745,7 +2844,7 @@ fn run_coop_worker(
                     });
                 }
             }
-            p.poll_auto_sync(is_host, &sock, &tx);
+            p.poll_auto_sync(is_host, &sock, &tx, Instant::now());
             let interval = if p.transport_up {
                 Duration::from_secs(5)
             } else {
@@ -3660,7 +3759,7 @@ mod room_payload_tests {
         let now = Instant::now();
         host.auto_ticket = 4;
         host.auto_send = Some(AutoSend {
-            request: request(4, &offer), fingerprint: "fp4".into(), deadline: now + AUTO_TRANSFER_TTL,
+            request: request(4, &offer), packing: Some(Arc::new(())), fingerprint: "fp4".into(), deadline: now + AUTO_TRANSFER_TTL,
             idle_deadline: now + AUTO_IDLE_TTL, next_send: now, next_index: 0, bytes: Some(vec![0x01]),
         });
         host.accept_auto_cancel(request(4, &other), "fp4");
@@ -3669,6 +3768,154 @@ mod room_payload_tests {
         assert!(host.auto_send.is_some());
         host.accept_auto_cancel(request(4, &offer), "fp4");
         assert!(host.auto_send.is_none());
+    }
+
+    fn auto_cancel_loopback() -> (PeerSession, PeerSession, GameSocket, GameSocket, AutoModOffer) {
+        let (mut host, mut guest) = encrypted_peers();
+        let hs = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let gs = UdpSocket::bind("127.0.0.1:0").unwrap();
+        hs.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        host.addr = gs.local_addr().unwrap();
+        guest.addr = hs.local_addr().unwrap();
+        let admit = host.admit_on_host(Instant::now(), "approved").unwrap();
+        assert_eq!(guest.receive_guest_admission(&admit[4..]), Some(true));
+        let offer = AutoModOffer {
+            unique_id: "test.Mod".into(), version: "1.0".into(), sha256: "a".repeat(64),
+        };
+        guest.auto_offers = Some((guest.auto_fingerprint().unwrap().into(), vec![offer.clone()]));
+        guest.auto_offers_emitted = true;
+        (host, guest, GameSocket::System(hs), GameSocket::System(gs), offer)
+    }
+
+    #[test]
+    fn lost_auto_cancel_releases_only_its_own_ticket_on_loopback() {
+        let (mut host, mut guest, hs, gs, offer) = auto_cancel_loopback();
+        let (tx, events) = mpsc::channel();
+        let peer = host.addr;
+        let receive = |tag: &[u8; 4]| {
+            let mut buf = [0; 1024];
+            let (n, from) = hs.receive(&mut buf).unwrap().expect("expected loopback packet");
+            assert_eq!(from, peer);
+            assert_eq!(&buf[..4], tag);
+            buf[..n].to_vec()
+        };
+        let deliver = |host: &mut PeerSession, packet: &[u8]| {
+            host.receive_auto_sync(&packet[..4], &packet[4..], true, Some(std::slice::from_ref(&offer)), &hs, &tx);
+        };
+        let host_snapshot = host.snapshot();
+        let requested = |ticket| match events.try_recv() {
+            Ok(P2pEvent::AutoModRequested(job)) => {
+                assert_eq!((job.peer, &job.offer, job.ticket), (peer, &offer, ticket));
+                assert!(job.admitted_by(&host_snapshot));
+                job
+            }
+            _ => panic!("expected a host pack request"),
+        };
+
+        assert!(guest.request_auto_file(&offer));
+        guest.poll_auto_sync(false, &gs, &tx, Instant::now());
+        deliver(&mut host, &receive(PKT_AUTO_REQ));
+        let first = requested(1);
+        guest.cancel_auto_pull(&offer, &gs);
+        assert!(guest.auto_pull.is_none());
+        let held = receive(PKT_AUTO_CANCEL); // Withhold the first sealed cancellation.
+        let first_due = guest.auto_cancel_retries.front().unwrap().next_at;
+        let start = first_due - AUTO_CANCEL_RETRY_DELAYS[0];
+
+        // Drive a logical clock: request #2 immediately, without any sleeps.
+        assert!(guest.request_auto_file(&offer));
+        guest.auto_pull.as_mut().unwrap().next_retry = start;
+        guest.poll_auto_sync(false, &gs, &tx, start);
+        deliver(&mut host, &receive(PKT_AUTO_REQ));
+        assert_eq!(host.auto_send.as_ref().unwrap().request.ticket, 1);
+        assert!(events.try_recv().is_err(), "must not replace an active transfer");
+
+        guest.poll_auto_sync(false, &gs, &tx, first_due);
+        let repeat = receive(PKT_AUTO_CANCEL);
+        assert_ne!(&held[4..12], &repeat[4..12], "retry must use a fresh nonce");
+        deliver(&mut host, &repeat);
+        assert!(host.auto_send.is_none());
+        let second_due = first_due + AUTO_CANCEL_RETRY_DELAYS[1];
+        guest.poll_auto_sync(false, &gs, &tx, second_due);
+        let late = receive(PKT_AUTO_CANCEL);
+        assert!(guest.auto_cancel_retries.is_empty());
+        guest.poll_auto_sync(false, &gs, &tx, start + AUTO_REQUEST_RETRY);
+        deliver(&mut host, &receive(PKT_AUTO_REQ));
+        let second = requested(2);
+        assert!(!first.pending());
+        // Both cancellations are still authentic, but refer to ticket #1.
+        for packet in [held, late] {
+            let mut cipher = host.cipher.clone().unwrap();
+            let raw = cipher.open_packet(PKT_AUTO_CANCEL, &packet[4..]).unwrap();
+            let request: AutoFileRequest = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(request, AutoFileRequest { ticket: 1, offer: offer.clone() });
+            deliver(&mut host, &packet);
+            assert_eq!(host.auto_send.as_ref().unwrap().request.ticket, 2);
+            assert!(host.cipher.as_mut().unwrap().open_packet(PKT_AUTO_CANCEL, &packet[4..]).is_none());
+        }
+        // Results already queued just before a cancellation may still
+        // reach the worker, even if the UI has discarded its first job.
+        let mut old_session = second.clone();
+        old_session.cipher_epoch = old_session.cipher_epoch.wrapping_add(1);
+        let mut wrong_ticket = second.clone();
+        wrong_ticket.ticket = first.ticket;
+        let mut wrong_offer = second.clone();
+        wrong_offer.offer.sha256 = "b".repeat(64);
+        let mut old_lease = second.clone();
+        old_lease.lease = first.lease.clone();
+        for stale in [first, old_session, wrong_ticket, wrong_offer, old_lease] {
+            for bytes in [Some(vec![0xfa]), None] {
+                host.finish_auto_pack(stale.clone(), bytes, &hs, &tx);
+                assert!(second.pending() && host.auto_send.as_ref().unwrap().bytes.is_none());
+                assert!(host.auto_refused.is_none() && events.try_recv().is_err());
+            }
+        }
+        host.admitted = false;
+        host.finish_auto_pack(second.clone(), None, &hs, &tx);
+        assert!(second.pending() && host.auto_refused.is_none());
+        host.admitted = true;
+        host.finish_auto_pack(second.clone(), Some(vec![1]), &hs, &tx);
+        assert!(!second.pending());
+        host.finish_auto_pack(second, None, &hs, &tx);
+        assert_eq!(host.auto_send.as_ref().unwrap().bytes.as_deref(), Some(&[1][..]));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn auto_cancel_repeats_are_bounded_and_do_not_follow_a_new_session() {
+        let (_host, mut guest, _hs, gs, offer) = auto_cancel_loopback();
+        let enqueue = |guest: &mut PeerSession| {
+            assert!(guest.request_auto_file(&offer));
+            guest.cancel_auto_pull(&offer, &gs);
+            guest.auto_cancel_retries.back().unwrap().next_at
+        };
+        for _ in 0..AUTO_CANCEL_RETRY_CAP + 2 { enqueue(&mut guest); }
+        assert_eq!(guest.auto_cancel_retries.len(), AUTO_CANCEL_RETRY_CAP);
+        let expires = guest.auto_cancel_retries.back().unwrap().stop_at;
+        assert!(guest.next_auto_cancel_retry(expires).is_none());
+        assert!(guest.auto_cancel_retries.is_empty());
+
+        let due = enqueue(&mut guest);
+        guest.set_handshake_cipher(guest.cipher.clone().unwrap());
+        assert!(guest.auto_cancel_retries.is_empty());
+        assert!(guest.next_auto_cancel_retry(due).is_none());
+        let due = enqueue(&mut guest);
+        guest.save_epoch = guest.save_epoch.wrapping_add(1).max(1);
+        assert!(guest.next_auto_cancel_retry(due).is_none());
+        let due = enqueue(&mut guest);
+        let original = guest.addr;
+        guest.addr.set_port(0);
+        assert!(guest.next_auto_cancel_retry(due).is_none());
+        guest.addr = original;
+        let due = enqueue(&mut guest);
+        guest.admitted = false;
+        assert!(guest.next_auto_cancel_retry(due).is_none());
+        guest.admitted = true;
+        assert!(guest.auto_cancel_retries.is_empty());
+        let due = enqueue(&mut guest);
+        guest.encrypt_active = false;
+        assert!(guest.next_auto_cancel_retry(due).is_none());
+        assert!(guest.auto_cancel_retries.is_empty());
     }
 
     #[test]
@@ -4200,33 +4447,44 @@ mod room_payload_tests {
                 _ => None,
             });
             let bytes = vec![0x35; CHUNK_SIZE * 2 + 17];
-            assert!(host.0.send_auto_mod(guest_addr, offer.clone(), bytes.clone()));
-            event(&host.0, |e| match e {
-                P2pEvent::AutoModFailed { peer, offer: rejected } if peer == guest_addr && rejected == offer => Some(()),
-                _ => None,
-            });
+            // No app-side response can be sent without a live host pack job.
+            let unsolicited = AutoPackRequest {
+                peer: guest_addr, offer: offer.clone(), cipher_epoch: 1, ticket: 1, lease: std::sync::Weak::new(),
+            };
+            assert!(!host.0.send_auto_mod(unsolicited.clone(), bytes.clone()));
+            assert!(!host.0.reject_auto_mod(unsolicited.clone()));
+            host.0.cmd_tx.send(P2pCommand::FinishAutoMod(unsolicited, Some(vec![0xfa]))).unwrap();
             assert!(guest.0.request_auto_mod(host_addr, offer.clone()));
-            event(&host.0, |e| match e {
-                P2pEvent::AutoModRequested { peer, offer: requested } if peer == guest_addr => {
-                    assert_eq!(requested, offer);
-                    Some(())
+            let requested = |e| match e {
+                P2pEvent::AutoModRequested(job) if job.peer == guest_addr => {
+                    assert_eq!(job.offer, offer);
+                    Some(job)
                 }
+                P2pEvent::AutoModFailed { .. } => panic!("unexpected host failure"),
                 _ => None,
-            });
+            };
+            let mut job = event(&host.0, requested);
             if cancel_first_request {
                 assert!(guest.0.cancel_auto_mod(host_addr, &offer));
                 assert!(guest.0.request_auto_mod(host_addr, offer.clone()));
-                event(&host.0, |e| match e {
-                    P2pEvent::AutoModRequested { peer, offer: requested }
-                        if peer == guest_addr && requested == offer => Some(()),
-                    _ => None,
-                });
+                let first = job;
+                job = event(&host.0, requested);
+                assert_ne!(job.ticket, first.ticket);
+                assert_eq!(job.cipher_epoch, first.cipher_epoch);
+                assert!(!host.0.reject_auto_mod(first.clone()));
+                assert!(!host.0.send_auto_mod(first.clone(), vec![0xfa]));
+                // Model a success and failure already passing the sender
+                // gate before cancellation, but consumed after request #2.
+                for value in [Some(vec![0xfa]), None] {
+                    host.0.cmd_tx.send(P2pCommand::FinishAutoMod(first.clone(), value)).unwrap();
+                }
                 // A stale UI cancel with another fingerprint must not stop
                 // the newly requested archive for the same unique ID.
                 assert!(guest.0.cancel_auto_mod(host_addr, &unoffered));
             }
-            assert!(host.0.send_auto_mod(guest_addr, offer.clone(), bytes.clone()));
+            assert!(host.0.send_auto_mod(job, bytes.clone()));
             event(&guest.0, |e| match e {
+                P2pEvent::AutoModFailed { .. } => panic!("unexpected guest transfer failure"),
                 P2pEvent::AutoModReceived { peer, offer: received, zip_bytes } if peer == host_addr => {
                     assert_eq!(received, offer);
                     assert_eq!(zip_bytes, bytes);
@@ -4235,6 +4493,7 @@ mod room_payload_tests {
                 _ => None,
             });
             event(&host.0, |e| match e {
+                P2pEvent::AutoModFailed { .. } => panic!("stale result produced a false host failure"),
                 P2pEvent::AutoModDelivered { peer, offer: delivered } if peer == guest_addr && delivered == offer => Some(()),
                 _ => None,
             });

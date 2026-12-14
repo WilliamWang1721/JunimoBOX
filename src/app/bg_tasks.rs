@@ -914,7 +914,7 @@ impl JunimoApp {
                         }
                     }
                     P2pEvent::AutoModOffers { peer, offers } => self.co_op_auto_offers(peer, offers),
-                    P2pEvent::AutoModRequested { peer, offer } => self.co_op_auto_requested(peer, offer),
+                    P2pEvent::AutoModRequested(request) => self.co_op_auto_requested(request),
                     P2pEvent::AutoModReceived { peer, offer, zip_bytes } => self.co_op_auto_received(peer, offer, zip_bytes),
                     P2pEvent::AutoModFailed { peer, offer } => self.co_op_auto_failed(peer, &offer),
                     P2pEvent::AutoModProgress { peer, percent } => self.co_op_auto_progress(peer, percent),

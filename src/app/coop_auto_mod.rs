@@ -3,7 +3,7 @@ use super::*;
 mod commit;
 use crate::coop_sync::{self, LocalModEvidence, ReadinessInput, SyncAction, SyncPlan};
 use crate::coop_sync_archive::{self, ModFingerprint};
-use crate::p2p::{AutoModOffer, CoopStartConfig};
+use crate::p2p::{AutoModOffer, AutoPackRequest, CoopStartConfig};
 use crate::util::TempPathGuard;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
@@ -91,14 +91,20 @@ impl GuestAutoSync {
     }
 }
 
-type PackResult = (SocketAddr, AutoModOffer, Result<Vec<u8>, String>);
+// Each receiver belongs to one exact request, not a peer/Mod pair.
+// A cancelled disk job still occupies its slot until the thread finishes.
+struct OutgoingPack {
+    request: AutoPackRequest,
+    result: mpsc::Receiver<Result<Vec<u8>, String>>,
+    waiting: Option<AutoPackRequest>,
+}
 
 #[derive(Default)]
 pub(super) struct CoopAutoMods {
     commit: Option<commit::Pending>,
     host_paths: BTreeMap<String, PathBuf>,
     host_scope: Option<ProfileScope>,
-    outgoing: Vec<mpsc::Receiver<PackResult>>,
+    outgoing: Vec<OutgoingPack>,
     guest: Option<GuestAutoSync>,
     progress: BTreeMap<SocketAddr, (u8, Instant, String)>,
     opening_inventory: Option<Vec<(String, bool, String, u64)>>,
@@ -297,23 +303,42 @@ impl JunimoApp {
         self.coop_auto.guest = Some(GuestAutoSync::new(peer, offers));
     }
 
-    pub(super) fn co_op_auto_requested(&mut self, peer: SocketAddr, offer: AutoModOffer) {
-        if self.p2p_role != Some(P2pRole::Host) || !self.is_admitted_coop_peer(peer) { return; }
-        if !self.still_advertising_mod(&offer) {
-            if let Some(handle) = &self.p2p_handle { handle.reject_auto_mod(peer, offer); }
+    fn accepts_auto_pack(&self, job: &AutoPackRequest) -> bool {
+        self.p2p_role == Some(P2pRole::Host) && self.coop_peers.iter().any(|p| job.admitted_by(p))
+    }
+
+    pub(super) fn co_op_auto_requested(&mut self, request: AutoPackRequest) {
+        self.start_auto_pack(request, coop_sync_archive::pack_mod);
+    }
+
+    fn start_auto_pack(
+        &mut self, request: AutoPackRequest,
+        pack: impl FnOnce(&std::path::Path, &ModFingerprint) -> Result<Vec<u8>, String> + Send + 'static,
+    ) {
+        if !self.accepts_auto_pack(&request) { return; }
+        if !self.still_advertising_mod(&request.offer) {
+            if let Some(handle) = &self.p2p_handle { handle.reject_auto_mod(request); }
             return;
         }
-        let path = coop_sync::canonical_mod_id(&offer.unique_id)
+        if let Some(running) = self.coop_auto.outgoing.iter_mut().find(|job| job.request.peer == request.peer) {
+            // Only one request can be live per peer. Wait for the old
+            // blocking filesystem job instead of overlapping or reusing it.
+            if !running.request.pending() { running.waiting = Some(request); }
+            return;
+        }
+        let path = coop_sync::canonical_mod_id(&request.offer.unique_id)
             .and_then(|key| self.coop_auto.host_paths.get(&key)).cloned();
         if let Some(path) = path.filter(|_| self.coop_auto.outgoing.len() < MAX_PACK_WORKERS) {
-            let (tx, rx) = mpsc::channel();
+            let job = request.clone();
+            let (tx, result) = mpsc::channel();
             std::thread::spawn(move || {
-                let packed = coop_sync_archive::pack_mod(&path, &fingerprint(&offer));
-                let _ = tx.send((peer, offer, packed));
+                if job.pending() {
+                    let _ = tx.send(pack(&path, &fingerprint(&job.offer)));
+                }
             });
-            self.coop_auto.outgoing.push(rx);
+            self.coop_auto.outgoing.push(OutgoingPack { request, result, waiting: None });
         } else if let Some(handle) = &self.p2p_handle {
-            handle.reject_auto_mod(peer, offer);
+            handle.reject_auto_mod(request);
         }
     }
 
@@ -400,17 +425,25 @@ impl JunimoApp {
     pub(super) fn poll_coop_auto_mods(&mut self) {
         if self.coop_auto.writing() { return; }
         let mut results = Vec::new();
-        self.coop_auto.outgoing.retain(|rx| match rx.try_recv() {
-            Ok(result) => { results.push(result); false }
-            Err(mpsc::TryRecvError::Empty) => true,
-            Err(mpsc::TryRecvError::Disconnected) => false,
+        self.coop_auto.outgoing.retain_mut(|job| {
+            let bytes = match job.result.try_recv() {
+                Ok(result) => result.ok(),
+                Err(mpsc::TryRecvError::Empty) => return true,
+                Err(mpsc::TryRecvError::Disconnected) => None,
+            };
+            results.push((job.request.clone(), job.waiting.take(), bytes));
+            false
         });
-        for (peer, offer, result) in results {
-            if !self.is_admitted_coop_peer(peer) { continue; }
+        for (request, waiting, bytes) in results {
+            if let Some(next) = waiting {
+                self.co_op_auto_requested(next);
+                continue;
+            }
+            if !self.accepts_auto_pack(&request) { continue; }
             if let Some(handle) = &self.p2p_handle {
-                match result {
-                    Ok(bytes) if self.still_advertising_mod(&offer) => { handle.send_auto_mod(peer, offer, bytes); }
-                    _ => { handle.reject_auto_mod(peer, offer); }
+                match bytes {
+                    Some(bytes) if self.still_advertising_mod(&request.offer) => { handle.send_auto_mod(request, bytes); }
+                    _ => { handle.reject_auto_mod(request); }
                 }
             }
         }
@@ -683,6 +716,128 @@ mod tests {
         assert!(!staged.dir.join("config.json").exists());
         assert!(staged.unpacked_bytes > 0);
         assert!(prepare_received_package(AutoModOffer { version: "9.9.9".into(), ..good }, bytes).is_err());
+    }
+
+    #[test]
+    fn late_host_pack_success_and_failure_cannot_consume_a_retried_request() {
+        #[track_caller]
+        fn event<T>(session: &P2pTunnelHandle, find: impl Fn(P2pEvent) -> Option<T>) -> T {
+            let end = Instant::now() + Duration::from_secs(4);
+            loop {
+                let e = session.rx.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap();
+                match &e {
+                    P2pEvent::Failed(reason) | P2pEvent::PeerTimedOut { reason, .. }
+                    | P2pEvent::PeerDisconnected { reason, .. } => panic!("{reason}"),
+                    _ => {}
+                }
+                let failed = matches!(&e, P2pEvent::AutoModFailed { .. });
+                if let Some(value) = find(e) { return value; }
+                assert!(!failed, "unexpected transfer failure");
+            }
+        }
+        fn drain_packs(app: &mut JunimoApp) {
+            let end = Instant::now() + Duration::from_secs(4);
+            while !app.coop_auto.outgoing.is_empty() {
+                assert!(Instant::now() < end, "pack did not finish");
+                app.poll_coop_auto_mods();
+                thread::yield_now();
+            }
+        }
+
+        let root = scratch_dir();
+        let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(egui::Context::default()));
+        app.profiles = ProfileStore::default();
+        app.library_dir = root.path().join("Library");
+        fs::create_dir(&app.library_dir).unwrap();
+        let package = mod_dir(&app.library_dir, "HostMod", "test.example", "1.0.0");
+        app.mods = scan_library_mods(&app.library_dir, std::slice::from_ref(&package.folder));
+        let fp = coop_sync_archive::fingerprint_mod(&package.path).unwrap();
+        let offer = AutoModOffer { unique_id: fp.unique_id.clone(), version: fp.version.clone(), sha256: fp.sha256.clone() };
+        app.coop_auto_mod_sync = true;
+        app.p2p_role = Some(P2pRole::Host);
+        app.start_guided_coop_worker(CoopStartConfig {
+            role: P2pRole::Host, transport: CoopTransportMode::Tailscale, session_mode: CoopSessionMode::Duo,
+            display_name: "Host".into(), room_name: "Test".into(), smapi_version: "4.3.0".into(),
+            game_version: "1.6".into(), tailscale_ip: Some(std::net::Ipv4Addr::LOCALHOST), embedded: None,
+            encrypt_traffic: true, require_host_approval: true, advertise_lan_room: false,
+            local_mods: vec![to_summary(&offer)],
+        });
+        let host = app.p2p_handle.as_ref().unwrap();
+        let h = event(host, |e| match e {
+            P2pEvent::EndpointReady { bind_addr, .. } => Some(bind_addr),
+            _ => None,
+        });
+        assert!(h.ip().is_loopback());
+        let (guest, g) = crate::p2p::save_transfer::tests::endpoint(P2pRole::Guest);
+        guest.add_peer(h);
+        event(host, |e| match e {
+            P2pEvent::PeerUpdated(p) if p.peer_addr == g && p.crypto_check.status == CheckStatus::Pass
+                && p.remote_mods.is_some() => Some(()),
+            _ => None,
+        });
+        host.approve_peer(g);
+        app.coop_peers = vec![event(host, |e| match e {
+            P2pEvent::PeerUpdated(p) if p.peer_addr == g && p.can_share_room() => Some(*p),
+            _ => None,
+        })];
+        event(&guest, |e| match e {
+            P2pEvent::AutoModOffers { peer, offers } if peer == h && offers == [offer.clone()] => Some(()),
+            _ => None,
+        });
+        let request = |app: &JunimoApp| {
+            assert!(guest.request_auto_mod(h, offer.clone()));
+            event(app.p2p_handle.as_ref().unwrap(), |e| match e {
+                P2pEvent::AutoModRequested(job) if job.peer == g && job.offer == offer => Some(job),
+                _ => None,
+            })
+        };
+
+        for fail in [false, true] {
+            let first = request(&app);
+            let (started, running) = mpsc::channel();
+            let (release, blocked) = mpsc::channel();
+            app.start_auto_pack(first.clone(), move |_, _| {
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+                if fail { Err("old pack failed".into()) } else { Ok(b"old pack result".to_vec()) }
+            });
+            running.recv_timeout(Duration::from_secs(4)).unwrap();
+            assert!(guest.cancel_auto_mod(h, &offer));
+            let second = request(&app);
+            assert!(!first.pending() && second.pending());
+            let mut old_peer = app.coop_peers[0].clone();
+            old_peer.cipher_epoch = old_peer.cipher_epoch.wrapping_add(1);
+            assert!(!second.admitted_by(&old_peer));
+            app.co_op_auto_requested(second.clone());
+            app.poll_coop_auto_mods();
+            assert_eq!(app.coop_auto.outgoing.len(), 1, "no parallel packing for this peer");
+            assert!(app.coop_auto.outgoing[0].waiting.as_ref().unwrap().pending());
+            release.send(()).unwrap();
+            drain_packs(&mut app);
+            let bytes = event(&guest, |e| match e {
+                P2pEvent::AutoModReceived { peer, offer: received, zip_bytes }
+                    if peer == h && received == offer => Some(zip_bytes),
+                _ => None,
+            });
+            coop_sync_archive::validate_mod_archive(&bytes, &fp).unwrap();
+            event(app.p2p_handle.as_ref().unwrap(), |e| match e {
+                P2pEvent::AutoModDelivered { peer, offer: sent } if peer == g && sent == offer => Some(()),
+                _ => None,
+            });
+            assert!(!second.pending());
+        }
+
+        // A real failure on the live job must still reach both endpoints.
+        let current = request(&app);
+        app.start_auto_pack(current.clone(), |_, _| Err("current pack failed".into()));
+        drain_packs(&mut app);
+        for (session, other) in [(app.p2p_handle.as_ref().unwrap(), g), (&guest, h)] {
+            event(session, |e| match e {
+                P2pEvent::AutoModFailed { peer, offer: rejected } if peer == other && rejected == offer => Some(()),
+                _ => None,
+            });
+        }
+        assert!(!current.pending());
     }
 
     #[test]
