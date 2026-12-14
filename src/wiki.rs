@@ -2510,6 +2510,20 @@ impl WikiManager {
         self.open_page_in_source(&source_id, title, force_refresh, push_history, None);
     }
 
+    #[cfg(test)]
+    pub(crate) fn remember_test_page(&self, page: &WikiPage) {
+        self.fetch_cfg.remember(&page.title, page);
+    }
+
+    /// A source chip is an explicit site choice, not permission to silently
+    /// show the same article from a different wiki.
+    pub fn open_selected_variant(&mut self, source_id: &str, title: String, variants: Vec<WikiPageVariant>) {
+        self.search_rx = None;
+        self.searching = false;
+        self.current_page = None;
+        self.open_page_request(source_id, title, false, true, Some(variants), false);
+    }
+
     pub fn open_page_in_source(
         &mut self,
         source_id: &str,
@@ -2517,6 +2531,18 @@ impl WikiManager {
         force_refresh: bool,
         push_history: bool,
         variants: Option<Vec<WikiPageVariant>>,
+    ) {
+        self.open_page_request(source_id, title, force_refresh, push_history, variants, true);
+    }
+
+    fn open_page_request(
+        &mut self,
+        source_id: &str,
+        title: String,
+        force_refresh: bool,
+        push_history: bool,
+        variants: Option<Vec<WikiPageVariant>>,
+        allow_automatic_recovery: bool,
     ) {
         self.at_home = false;
         let source = find_wiki_source(source_id, &self.all_custom_sources);
@@ -2551,7 +2577,8 @@ impl WikiManager {
         }
         self.loading_page = true;
         let cfg = self.fetch_cfg.clone();
-        let fallback_sources: Vec<WikiSource> = if self.display_mode == WikiDisplayMode::Aggregate
+        let fallback_sources: Vec<WikiSource> = if allow_automatic_recovery
+            && self.display_mode == WikiDisplayMode::Aggregate
             && !force_refresh && !source.is_expansion_source() {
             self.active_sources
                 .iter()
@@ -2583,6 +2610,16 @@ impl WikiManager {
                     }
                 }
             }
+            let res = if allow_automatic_recovery {
+                res
+            } else {
+                // Render a missing article on the selected site as an error,
+                // rather than starting a search that can overwrite the choice.
+                res.map_err(|e| match e.strip_prefix(MISSING_TITLE_MARKER) {
+                    Some(message) => message.trim().to_owned(),
+                    None => e,
+                })
+            };
             let _ = tx.send((title, String::new(), res));
         });
     }
@@ -2737,6 +2774,10 @@ impl WikiManager {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
+        if self.searching || self.loading_page || self.webview_verifying {
+            // A worker can finish while the app is idle and no input arrives.
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         self.frame = self.frame.wrapping_add(1);
 
         if let Some(rx) = &self.search_rx {
