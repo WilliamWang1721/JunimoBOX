@@ -2048,6 +2048,9 @@ impl PeerSession {
 
     fn refuse_active_auto_file(&mut self, sock: &GameSocket, tx: &mpsc::Sender<P2pEvent>) {
         if let Some(send) = self.auto_send.take() {
+            // Taking auto_send leaves its pack lease alive in this local.
+            // Retire it before either endpoint can observe the failure.
+            drop(send.packing);
             if self.auto_fingerprint() == Some(send.fingerprint.as_str()) {
                 self.auto_refused = Some((send.request.ticket, Instant::now() + AUTO_RECENT_TTL));
                 self.send_auto_packet(sock, PKT_AUTO_FAIL, &send.request.ticket.to_be_bytes());
