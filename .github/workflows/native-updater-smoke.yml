@@ -1,0 +1,57 @@
+name: Native updater proof (isolated, no release)
+
+on:
+  push:
+    branches: ["qa/native-updater-ack-20261214"]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  smoke:
+    if: >-
+      github.repository == 'WilliamWang1721/JunimoBOX' &&
+      github.ref == 'refs/heads/qa/native-updater-ack-20261214' &&
+      !github.event.deleted &&
+      (github.event.created || github.event.before == 'c37cdcb4a99061f7cabad9d8207cdd641c38bb88')
+    name: Native upgrade (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    env:
+      PY: ${{ matrix.os == 'windows-2025' && 'python' || 'python3' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Disposable GitHub runner only
+        run: test "$RUNNER_ENVIRONMENT" = github-hosted
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Bind exact successful candidate packages and verify Actions digests
+        env:
+          READ_TOKEN: ${{ github.token }}
+        run: $PY -I qa/native-updater/fetch.py
+      - name: X11 and software rendering on disposable Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth x11-utils libgl1-mesa-dri libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxdo-dev pkg-config
+      - name: Build test-only older launcher outside the checkout
+        run: |
+          rustc --version
+          "$PY" -I qa/native-updater/build.py
+      - name: Native Windows ZIP and macOS DMG handoff
+        if: runner.os != 'Linux'
+        run: $PY -B qa/native-updater/smoke.py
+      - name: Native Linux tar and no-FUSE AppImage handoff
+        if: runner.os == 'Linux'
+        run: xvfb-run -a -s '-screen 0 1360x900x24 +extension GLX' python3 -B qa/native-updater/smoke.py
+      - name: Ensure the source tree was never modified
+        run: test -z "$(git status --porcelain)"
