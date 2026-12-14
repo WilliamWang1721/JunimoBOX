@@ -1,0 +1,72 @@
+// Never part of src/. Appended to automatic.rs in a disposable OLD launcher only.
+// The newly installed desktop is an untouched candidate-package binary.
+pub(crate) fn fixture_main() {
+    let case = PathBuf::from(std::env::var_os("UPDATER_PROBE_CASE").unwrap()).canonicalize().unwrap();
+    let lab = Path::new(env!("QA_ONLY_LAB")).canonicalize().unwrap();
+    assert_eq!(case.parent(), Some(lab.as_path()));
+    let below = |p: &Path| assert!(p.canonicalize().unwrap().starts_with(&case));
+    below(&std::env::current_exe().unwrap());
+    below(&crate::config::user_home_dir().unwrap());
+    #[cfg(windows)]
+    below(&PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()));
+    let store = Store::current().unwrap();
+    below(&store.dir);
+    below(&store.target);
+    below(&AppConfig::data_root_dir());
+    assert!(!crate::macos_menu::windows_single_instance_mutex_already_running());
+    let normal = std::env::args_os().len() == 1;
+    let status = match startup(normal) {
+        Startup::HandedOff if normal => "handoff",
+        Startup::Continue(Some(_lease)) if normal => "continued",
+        Startup::Continue(Some(_lease)) => {
+            assert_eq!(std::env::args().skip(1).collect::<Vec<_>>(), ["--fixture-stage"]);
+            let channel = UpdateChannel::Nightly;
+            assert!(opted_in(channel));
+            let mut worker = Automatic::load(channel, true);
+            let Some(UpdateCheckEvent::UpdateAvailable(release)) = refresh(channel) else {
+                panic!("local metadata did not select the expected native package");
+            };
+            let input = case.join(store.package);
+            below(&input);
+            #[cfg(target_os = "linux")]
+            if store.package.ends_with(".tar.gz") {
+                // A manual-only desktop may still *check* the release list,
+                // but never enroll, download or install a partial TAR update.
+                assert!(!worker.supported() && !worker.enabled(channel));
+                assert!(!worker.set(channel, true));
+                worker.start_with(release.clone(), |_| panic!("unexpected TAR transfer"));
+                assert!(!worker.downloading() && store.consent().is_none());
+                assert!(store.read(QUEUED).is_none() && !store.dir.join(store.package).exists());
+                // Reproduce a complete legacy offer only in this private case:
+                // matching metadata, approved channel, file and package hash.
+                let consent = Consent { channel, generation: [7; 16] };
+                let fingerprint = sha256(&serde_json::to_vec(&(
+                    consent, env!("CARGO_PKG_VERSION"), release.channel, &release.version,
+                    store.package, release.asset_size, &release.asset_sha256,
+                )).unwrap());
+                atomic_write_private(&store.dir.join(CONSENT), serde_json::to_vec(&consent).unwrap()).unwrap();
+                fs::copy(&input, store.dir.join(store.package)).unwrap();
+                atomic_write_private(&store.dir.join(QUEUED), fingerprint).unwrap();
+                assert!(store.verified_file(&release).is_ok());
+                fs::write(case.join("stage"), "manual-only").unwrap();
+                return;
+            }
+            assert!(worker.supported() && !worker.enabled(channel));
+            assert!(worker.set(channel, true));
+            worker.start_with(release.clone(), move |_| Ok(Box::new(File::open(input)?)));
+            let until = std::time::Instant::now() + Duration::from_secs(90);
+            loop {
+                assert!(std::time::Instant::now() < until, "worker timeout");
+                match worker.poll() {
+                    Some(Stage::Queued) => break,
+                    Some(Stage::Failed) => panic!("staging failed"),
+                    _ => thread::sleep(Duration::from_millis(20)),
+                }
+            }
+            assert!(store.read(QUEUED).is_some() && store.verified_file(&release).is_ok());
+            "queued"
+        }
+        _ => panic!("unexpected updater startup state"),
+    };
+    fs::write(case.join(if normal { "restart" } else { "stage" }), status).unwrap();
+}
