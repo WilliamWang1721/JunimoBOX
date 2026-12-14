@@ -185,6 +185,21 @@ fn source_label(source: &crate::wiki::WikiSource) -> &str {
     }
 }
 
+fn wiki_result_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    label: &str,
+    style: PixelBtnStyle,
+    row_width: f32,
+) -> egui::Response {
+    let width = ui.painter().layout_no_wrap(
+        text.to_owned(), egui::FontId::proportional(13.5), INK_PRIMARY,
+    ).size().x.ceil() + 18.0;
+    let response = pixel_button_sized(ui, text, style, Vec2::new(width.min(row_width), 28.0));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
+    response.on_hover_text(label)
+}
+
 fn wiki_home(
     ui: &mut egui::Ui,
     wiki: &mut WikiManager,
@@ -267,12 +282,12 @@ impl JunimoApp {
             ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::new(sz, family));
         }
 
+        let mut reset_scroll = false;
         stardew_panel(ui, |ui| {
-            if self.wiki.current_page.is_none() {
-                let label = if selected {source_label(&current_source)} else {"全部来源"};
-                pixel_bold_label(ui, label, 14.0, INK_PRIMARY);
-                ui.add_space(5.0);
-            }
+            // Keep search at a stable position when the selected article loads.
+            let label = if selected {source_label(&current_source)} else {"全部来源"};
+            pixel_bold_label(ui, label, 14.0, INK_PRIMARY);
+            ui.add_space(5.0);
             let busy = self.wiki.searching || self.wiki.webview_verifying;
             let intent = render_wiki_search(ui, &mut self.wiki.query, &self.wiki.recent_searches, busy);
             if intent.clear {
@@ -284,98 +299,125 @@ impl JunimoApp {
             }
             if intent.submit || picked {
                 self.wiki.submit_query();
+                reset_scroll = true;
                 ui.ctx().request_repaint();
-            }
-
-            // Aggregated Search Results (merged by title, with per-source version chips)
-            if !self.wiki.search_groups.is_empty() || !self.wiki.search_cf_warnings.is_empty() {
-                ui.add_space(6.0);
-                let groups = self.wiki.search_groups.clone();
-                let cf_warns = self.wiki.search_cf_warnings.clone();
-                let mut picked_variant: Option<(String, String, Vec<WikiPageVariant>)> = None;
-                let mut verify_cf_search: Option<crate::wiki::CfChallengeInfo> = None;
-                stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                    ui.horizontal(|ui| {
-                        pixel_bold_label(
-                            ui,
-                            &format!("聚合搜索结果（{} 个词条）", groups.len()),
-                            13.5,
-                            INK_PRIMARY,
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if pixel_chip_button(ui, "收起", PixelBtnStyle::Parchment).clicked() {
-                                self.wiki.search_groups.clear();
-                                self.wiki.search_cf_warnings.clear();
-                            }
-                        });
-                    });
-                    if !cf_warns.is_empty() {
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(crate::i18n::localize_str("以下维基源触发 CF 防护：").as_ref())
-                                    .size(11.5)
-                                    .color(BERRY_WARN),
-                            );
-                            for cf in &cf_warns {
-                                if pixel_chip_button(
-                                    ui,
-                                    &format!("WebView 验证「{}」", cf.source_name),
-                                    PixelBtnStyle::Gold,
-                                )
-                                .clicked()
-                                {
-                                    verify_cf_search = Some(cf.clone());
-                                }
-                            }
-                        });
-                    }
-                    ui.add_space(4.0);
-                    for grp in groups.iter().take(10) {
-                        let variants: Vec<WikiPageVariant> = grp
-                            .variants
-                            .iter()
-                            .map(|v| WikiPageVariant {
-                                source_id: v.source_id.clone(),
-                                source_tag: v.source_tag.clone(),
-                                title: v.title.clone(),
-                            })
-                            .collect();
-                        ui.horizontal_wrapped(|ui| {
-                            if pixel_chip_button(ui, &grp.display_title, PixelBtnStyle::Gold).clicked() {
-                                if let Some(first) = grp.variants.first() {
-                                    picked_variant = Some((
-                                        first.source_id.clone(),
-                                        first.title.clone(),
-                                        variants.clone(),
-                                    ));
-                                }
-                            }
-                            for v in &grp.variants {
-                                if pixel_chip_button(ui, &v.source_tag, PixelBtnStyle::Parchment).clicked() {
-                                    picked_variant = Some((
-                                        v.source_id.clone(),
-                                        v.title.clone(),
-                                        variants.clone(),
-                                    ));
-                                }
-                            }
-                            if let Some(snip) = grp.variants.iter().find(|v| !v.snippet.is_empty()).map(|v| &v.snippet) {
-                                ui.label(RichText::new(snip).size(12.0).color(INK_MUTED));
-                            }
-                        });
-                    }
-                });
-                if let Some(cf) = verify_cf_search {
-                    self.wiki.start_webview_verify(cf, None, true);
-                }
-                if let Some((src_id, title, variants)) = picked_variant {
-                    self.wiki.open_page_in_source(&src_id, title, false, true, Some(variants));
-                }
             }
         });
 
         ui.add_space(8.0);
+        // Search stays accessible; results, feedback and article share the same
+        // scroll viewport even when the results alone exceed a small window.
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt("wiki_content_scroll")
+            .auto_shrink([false, false]);
+        let scroll = if reset_scroll { scroll.vertical_scroll_offset(0.0) } else { scroll };
+        ui.scope(|ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(ui.available_rect_before_wrap()));
+            scroll.show(ui, |ui| self.render_wiki_content(ui));
+        });
+    }
+
+    fn render_wiki_content(&mut self, ui: &mut egui::Ui) {
+        let mut reveal_page = false;
+        // Aggregated Search Results (merged by title, with per-source version chips)
+        if !self.wiki.search_groups.is_empty() || !self.wiki.search_cf_warnings.is_empty() {
+            ui.add_space(6.0);
+            let groups = self.wiki.search_groups.clone();
+            let cf_warns = self.wiki.search_cf_warnings.clone();
+            let mut picked_variant: Option<(String, String, Vec<WikiPageVariant>)> = None;
+            let mut verify_cf_search: Option<crate::wiki::CfChallengeInfo> = None;
+            stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                ui.horizontal(|ui| {
+                    pixel_bold_label(
+                        ui,
+                        &format!("聚合搜索结果（{} 个词条）", groups.len()),
+                        13.5,
+                        INK_PRIMARY,
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if pixel_chip_button(ui, "收起", PixelBtnStyle::Parchment).clicked() {
+                            self.wiki.search_groups.clear();
+                            self.wiki.search_cf_warnings.clear();
+                        }
+                    });
+                });
+                if !cf_warns.is_empty() {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(crate::i18n::localize_str("以下维基源触发 CF 防护：").as_ref())
+                                .size(11.5)
+                                .color(BERRY_WARN),
+                        );
+                        for cf in &cf_warns {
+                            if pixel_chip_button(
+                                ui,
+                                &format!("WebView 验证「{}」", cf.source_name),
+                                PixelBtnStyle::Gold,
+                            )
+                            .clicked()
+                            {
+                                verify_cf_search = Some(cf.clone());
+                            }
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                for grp in groups.iter().take(10) {
+                    let variants: Vec<WikiPageVariant> = grp
+                        .variants
+                        .iter()
+                        .map(|v| WikiPageVariant {
+                            source_id: v.source_id.clone(),
+                            source_tag: v.source_tag.clone(),
+                            title: v.title.clone(),
+                        })
+                        .collect();
+                    let row_width = ui.available_width().max(1.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let label = grp.variants.first().map_or_else(|| grp.display_title.clone(), |v| {
+                            format!("{} · {}", grp.display_title, v.source_tag)
+                        });
+                        if wiki_result_button(ui, &grp.display_title, &label, PixelBtnStyle::Gold, row_width).clicked() {
+                            if let Some(first) = grp.variants.first() {
+                                picked_variant = Some((
+                                    first.source_id.clone(),
+                                    first.title.clone(),
+                                    variants.clone(),
+                                ));
+                            }
+                        }
+                        for v in &grp.variants {
+                            let label = format!("{} · {}", grp.display_title, v.source_tag);
+                            if wiki_result_button(ui, &v.source_tag, &label, PixelBtnStyle::Parchment, row_width).clicked() {
+                                picked_variant = Some((
+                                    v.source_id.clone(),
+                                    v.title.clone(),
+                                    variants.clone(),
+                                ));
+                            }
+                        }
+                        if let Some(snip) = grp.variants.iter().find(|v| !v.snippet.is_empty()).map(|v| &v.snippet) {
+                            ui.label(RichText::new(snip).size(12.0).color(INK_MUTED));
+                        }
+                    });
+                }
+            });
+            if let Some(cf) = verify_cf_search {
+                self.wiki.start_webview_verify(cf, None, true);
+            }
+            if let Some((src_id, title, variants)) = picked_variant {
+                self.wiki_scroll_target = None;
+                self.wiki.open_selected_variant(&src_id, title, variants);
+                reveal_page = true;
+                ui.ctx().request_repaint();
+            }
+        }
+
+        ui.add_space(8.0);
+        if reveal_page {
+            ui.scroll_to_cursor(Some(Align::TOP));
+        }
 
         // Dedicated Cloudflare 403 Native WebView Closed-Loop Verification Banner
         if let Some(cf) = self.wiki.pending_cf.clone() {
@@ -496,6 +538,14 @@ impl JunimoApp {
 
         if self.wiki.loading_page || self.wiki.webview_verifying {
             stardew_panel(ui, |ui| {
+                if self.wiki.loading_page {
+                    if let Some((source_id, title)) = self.wiki.history_idx.and_then(|i| self.wiki.history.get(i)) {
+                        let source = self.wiki.current_source();
+                        if source.id == *source_id {
+                            ui.label(format!("{title} · {}", source.short_tag));
+                        }
+                    }
+                }
                 junimo_loader(
                     ui,
                     Some(if self.wiki.webview_verifying {
@@ -515,21 +565,24 @@ impl JunimoApp {
         let mut nav_target: Option<String> = None;
         let mut ext_target: Option<String> = None;
 
-        egui::ScrollArea::vertical()
-            .id_salt("wiki_article_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let total_w = ui.available_width().max(540.0);
+        ui.scope(|ui| {
+                let total_w = ui.available_width().max(1.0);
                 let has_sidebar = !self.wiki_toc_collapsed && (page.infobox.is_some() || !page.sections.is_empty());
+                let side_by_side = has_sidebar && total_w >= 620.0;
                 let gap = 8.0;
-                let right_w = if has_sidebar {
+                let right_w = if side_by_side {
                     (total_w * 0.30).clamp(220.0, 290.0)
                 } else {
-                    0.0
+                    total_w
                 };
-                let left_w = if has_sidebar { total_w - gap - right_w } else { total_w };
+                let left_w = if side_by_side { total_w - gap - right_w } else { total_w };
 
-                ui.horizontal_top(|ui| {
+                let article_layout = if side_by_side {
+                    Layout::left_to_right(Align::Min)
+                } else {
+                    Layout::top_down(Align::Min)
+                };
+                ui.with_layout(article_layout, |ui| {
                     ui.spacing_mut().item_spacing.x = gap;
 
                     // Left: Main rich-text article
@@ -581,7 +634,9 @@ impl JunimoApp {
                                     });
                                 }
                                 if let Some((sid, stitle)) = switch_variant {
-                                    self.wiki.open_page_in_source(&sid, stitle, false, true, None);
+                                    self.wiki_scroll_target = None;
+                                    self.wiki.open_selected_variant(&sid, stitle, self.wiki.current_variants.clone());
+                                    ui.ctx().request_repaint();
                                 }
                                 ui.add_space(8.0);
 
@@ -750,7 +805,7 @@ impl JunimoApp {
                                             let shown = match self.wiki.image_state_if_visible(url, on_screen) {
                                                 WikiImageState::Ready(tex) => {
                                                     let sz = tex.size_vec2();
-                                                    let max_w = (left_w - 48.0).min(360.0);
+                                                    let max_w = (left_w - 48.0).clamp(1.0, 360.0);
                                                     let scale = (max_w / sz.x.max(1.0)).min(1.0);
                                                     ui.image((tex.id(), sz * scale));
                                                     true
@@ -883,7 +938,7 @@ impl JunimoApp {
                         );
                     }
                 });
-            });
+        });
 
         if let Some(target) = nav_target {
             let lang = self.wiki.lang;
@@ -1182,6 +1237,84 @@ mod wiki_header_tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn narrow_classic_wiki_scrolls_results_and_reveals_clicked_cached_source() {
+        use crate::wiki::{AggregatedSearchGroup, WikiSearchHit};
+        let ctx = egui::Context::default();
+        let mut app = JunimoApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        i18n::set_active_lang(AppLang::ZhHans);
+        app.config.seen_view_guides.push("wiki".into());
+        app.wiki.choose_source(None);
+        app.wiki.query = "江岛".into();
+        let sources = [("stardew_zh", "官方中文"), ("bwiki_zh", "BWIKI"), ("stardew_en", "Official EN")];
+        app.wiki.search_groups = (0..10).map(|i| {
+            let title = if i == 0 { "江岛".into() } else { format!("江岛条目{i}") };
+            AggregatedSearchGroup {
+                display_title: title.clone(), normalized_key: title.clone(),
+                variants: sources.iter().map(|(id, tag)| WikiSearchHit {
+                    source_id: (*id).into(), source_tag: (*tag).into(), title: title.clone(),
+                    snippet: format!("Offline fixture result {i}: {}", "long excerpt ".repeat(10)),
+                }).collect(),
+            }
+        }).collect();
+        let page: crate::wiki::WikiPage = serde_json::from_value(serde_json::json!({
+            "lang":"zh","source_id":"bwiki_zh","source_tag":"BWIKI","title":"江岛",
+            "display_title":"BWIKI fixture article","source_url":"https://example.invalid/wiki",
+            "fetched_at":0,"from_cache":true,"infobox":null,"sections":[],"image_urls":[],
+            "blocks":[],"langlinks":{}
+        })).unwrap();
+        app.wiki.remember_test_page(&page);
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(328.0, 390.0));
+        let mut frame_index = 0;
+        let mut frame = |app: &mut JunimoApp, events| {
+            let time = frame_index as f64 * 0.1;
+            frame_index += 1;
+            ctx.run(egui::RawInput { screen_rect: Some(bounds), time: Some(time), events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.render_wiki_view(ui));
+            })
+        };
+        let visible = |output: &egui::FullOutput, text: &str| {
+            output.shapes.iter().flat_map(|clipped| {
+                let mut rects = Vec::new();
+                painted_text(&mut rects, &clipped.shape, text);
+                rects.into_iter().filter(move |r| clipped.clip_rect.contains(r.center()) && bounds.contains(r.center()))
+                    .map(|r| r.center())
+            }).next()
+        };
+        let wheel = |amount| vec![
+            egui::Event::PointerMoved(egui::pos2(155.0, 295.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, amount),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let settle = |frame: &mut dyn FnMut(&mut JunimoApp, Vec<egui::Event>) -> egui::FullOutput, app: &mut JunimoApp| {
+            for _ in 0..15 { frame(app, vec![]); }
+            frame(app, vec![])
+        };
+        let initial = settle(&mut frame, &mut app);
+        let search = visible(&initial, "搜索").unwrap();
+        assert!(visible(&initial, "江岛条目9").is_none());
+        frame(&mut app, wheel(-2000.0));
+        let bottom = settle(&mut frame, &mut app);
+        assert!(visible(&bottom, "江岛条目9").is_some(), "wheel must reach results beyond the viewport");
+        assert_eq!(visible(&bottom, "搜索"), Some(search));
+        frame(&mut app, wheel(2000.0));
+        let top = settle(&mut frame, &mut app);
+        let chip = visible(&top, "BWIKI").expect("first BWIKI result chip");
+        let button = |pressed| egui::Event::PointerButton {
+            pos: chip, button: egui::PointerButton::Primary, pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, vec![egui::Event::PointerMoved(chip), button(true)]);
+        let clicked = frame(&mut app, vec![button(false)]);
+        assert!(clicked.platform_output.commands.is_empty(), "must not launch an external browser");
+        let article = settle(&mut frame, &mut app);
+        assert_eq!(app.wiki.current_page.as_ref().unwrap().source_id, "bwiki_zh");
+        assert!(visible(&article, "BWIKI fixture article").is_some(), "clicked source article should be revealed");
+        assert_eq!(visible(&article, "搜索"), Some(search));
     }
 
     #[test]
