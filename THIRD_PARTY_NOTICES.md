@@ -48,6 +48,17 @@ under its MIT option. Room codes are rendered locally and are not sent to a QR s
 
 Copyright (c) 2016 kennytm
 
+### Windows graphics fallback
+
+The Direct3D 12 fallback uses the following Rust crates under the MIT option:
+
+- wgpu 24 and related wgpu crates: Copyright (c) 2021 The gfx-rs developers
+- range-alloc 0.1.5: Copyright (c) 2023 The gfx-rs developers
+- gpu-allocator 0.27.0: Copyright (c) 2021 Traverse Research B.V.
+- presser 0.3.1: Copyright (c) 2019 Embark Studios
+
+### MIT license for QR rendering and the Windows graphics components above
+
 Permission is hereby granted, free of charge, to any person obtaining a copy of
 this software and associated documentation files (the "Software"), to deal in
 the Software without restriction, including without limitation the rights to

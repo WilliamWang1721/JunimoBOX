@@ -66,6 +66,9 @@ function Wait-JunimoWindow($Child, [int]$TimeoutMs = 45000, [int]$StableMs = 150
         if ($Child.HasExited) {
             throw ("Application exited before a stable window (0x{0:X8})." -f $Child.ExitCode)
         }
+        if ($Child.MainWindowTitle -like "JunimoBOX · *") {
+            throw "Native startup warning shown instead of app window."
+        }
         $Handle = $Child.MainWindowHandle
         if ($Handle -ne [IntPtr]::Zero -and $Child.MainWindowTitle -ceq "JunimoBOX" -and $Child.Responding) {
             if ($Window -ne $Handle) {
@@ -127,12 +130,18 @@ function Invoke-JunimoLaunchProbe([string]$Location, [string]$ProfileDir, [switc
             } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Config -Encoding utf8NoBOM
         }
         Write-Host "$Mode $Pass - starting the installed JunimoBox.exe"
+        $Timer = [Diagnostics.Stopwatch]::StartNew()
         $Child = [Diagnostics.Process]::Start($Start)
         try {
             $Diagnostic = $Child.StandardError.ReadToEndAsync()
             Wait-JunimoWindow $Child
+            Write-Host "$Mode $Pass stable-window time (includes 1.5s dwell): $($Timer.ElapsedMilliseconds) ms; peak working set: $($Child.PeakWorkingSet64) bytes; CPU: $($Child.TotalProcessorTime.TotalMilliseconds) ms"
             if (!$Child.CloseMainWindow() -or !$Child.WaitForExit(10000) -or $Child.ExitCode -ne 0) {
                 throw "$Mode $Pass did not close cleanly."
+            }
+            if ($Diagnostic.Wait(1000) -and $Diagnostic.Result -match "(?m)^Windows graphics fallback: (Cpu|VirtualGpu|DiscreteGpu|IntegratedGpu|Other)\r?$") {
+                Write-Host "$Mode $Pass selected DX12 adapter type: $($Matches[1])"
+                $script:Dx12Count++
             }
         } catch {
             # No raw stderr, escape sequences, commands, multiline or unlimited output.

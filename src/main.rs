@@ -67,6 +67,8 @@ mod translate;
 mod updates;
 mod wiki;
 mod wiki_webview;
+#[cfg(any(windows, test))]
+mod windows_renderer;
 mod loading_anim;
 mod util;
 
@@ -111,6 +113,10 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
+    #[cfg(windows)]
+    return windows_renderer::run(options);
+
+    #[cfg(not(windows))]
     eframe::run_native(
         "JunimoBOX",
         options,

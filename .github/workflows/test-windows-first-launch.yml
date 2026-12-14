@@ -1,4 +1,4 @@
-name: Windows first launch (pinned candidate, test only)
+name: Windows DX12 fallback (candidate rebuild, test only)
 
 on:
   push:
@@ -12,15 +12,11 @@ jobs:
   first-launch:
     if: github.repository_id == '1486546543'
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /scripts/test_windows_setup.ps1
-            /scripts/windows_launch_probe.ps1
 
       - name: Fetch only candidate 1388768 from the original package run
         shell: pwsh
@@ -69,6 +65,47 @@ jobs:
           } finally {
             $Zip.Dispose()
           }
+
+      - name: Build the candidate MSVC app and repackage with the pinned support files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Package = "dist/JunimoBox-Windows-x64.zip"
+          $Installer = "dist/JunimoBOX-Setup.exe"
+          if ((Get-FileHash $Package).Hash -ne "D7A4BC8DC75570A09C3EBE89E1B2956686107306FBAB419A81407CFB9516643C" -or
+              (Get-FileHash $Installer).Hash -ne "955AFD899FFD33ADBACF23D9D5BEB4C78FF69A67AD759C36B3C1BB770B9B827B") {
+            throw "Unexpected original package."
+          }
+          $OriginalSetup = (Get-Item $Installer).Length
+          $OriginalZip = (Get-Item $Package).Length
+          $Original = Join-Path $env:RUNNER_TEMP "original"
+          Expand-Archive -LiteralPath $Package -DestinationPath $Original
+          $OldExe = Join-Path $Original "JunimoBox.exe"
+          if ((Get-FileHash -LiteralPath $OldExe).Hash -ne "9C9381441855416E512210FE718BF543983D81CDCE1274231D2478C15647D117") {
+            throw "Unexpected original executable."
+          }
+          rustc -Vv
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Windows build failed." }
+          $NewExe = "target/x86_64-pc-windows-msvc/release/junimobox.exe"
+          python scripts/check_windows_runtime.py $NewExe
+          if ($LASTEXITCODE -ne 0) { throw "External runtime dependency." }
+          Write-Host "EXE bytes: $((Get-Item $OldExe).Length) -> $((Get-Item $NewExe).Length)"
+          $Replacements = @{ "JunimoBox.exe" = $NewExe; "THIRD_PARTY_NOTICES.md" = "THIRD_PARTY_NOTICES.md" }
+          $Zip = [IO.Compression.ZipFile]::Open((Resolve-Path $Package).Path, [IO.Compression.ZipArchiveMode]::Update)
+          try {
+            foreach ($Name in $Replacements.Keys) {
+              $Entry = @($Zip.Entries | Where-Object { $_.FullName -ceq $Name })
+              if ($Entry.Count -ne 1) { throw "Missing or duplicate entry $Name" }
+              $Entry[0].Delete()
+              $File = (Resolve-Path $Replacements[$Name]).Path
+              [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($Zip, $File, $Name)
+            }
+          } finally { $Zip.Dispose() }
+          pwsh -NoProfile -File scripts/build_windows_setup.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Windows Setup build failed." }
+          Write-Host "ZIP bytes: $OriginalZip -> $((Get-Item $Package).Length)"
+          Write-Host "Setup bytes: $OriginalSetup -> $((Get-Item $Installer).Length)"
 
       - name: Check installed and portable windows on this hosted desktop
         shell: pwsh

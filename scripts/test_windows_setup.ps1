@@ -5,6 +5,7 @@ param([switch]$VerifyLaunch)
 $ErrorActionPreference = "Stop"
 if ($VerifyLaunch) {
     . (Join-Path $PSScriptRoot "windows_launch_probe.ps1")
+    $script:Dx12Count = 0
     Write-GraphicsEvidence
 }
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -102,6 +103,9 @@ try {
         throw "Uninstall did not preserve user files and remove app registration."
     }
     if ($PortableFailure) { throw "Portable launch failed: $PortableFailure" }
+    if ($VerifyLaunch -and $script:Dx12Count -ne 4) {
+        throw "App opened but DX12 fallback was verified in only $script:Dx12Count of 4 launches."
+    }
     Write-Host "Windows Setup passed: matched ZIP bytes, bilingual install, portable data, and uninstall."
 } finally {
     # Inno Setup removes its own executable asynchronously after a successful

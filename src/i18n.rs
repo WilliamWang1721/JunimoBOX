@@ -232,6 +232,7 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
     static EN_MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     let map = EN_MAP.get_or_init(|| {
         const ENTRIES: &[(&str, &str)] = &[
+        ("无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。", "Cannot display the window. Update the graphics driver or check your virtual machine’s display settings."),
         ("游戏意外退出", "Game closed unexpectedly"),
         ("分组测试 Mod，不会更改原方案。", "Test mods in groups without changing your profile."),
         ("开始二分排查", "Start mod check"),
@@ -2469,6 +2470,7 @@ fn lookup_regional_exact(lang: AppLang, s: &str) -> Option<&'static str> {
 
 fn lookup_fr_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。" => "Impossible d’afficher la fenêtre. Mettez à jour le pilote graphique ou vérifiez les paramètres d’affichage de votre machine virtuelle.",
         "游戏意外退出" => "Arrêt inattendu du jeu",
         "分组测试 Mod，不会更改原方案。" => "Testez les mods par groupes sans modifier votre profil.",
         "开始二分排查" => "Tester les mods",
@@ -3288,6 +3290,7 @@ fn lookup_fr_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ru_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。" => "Не удалось отобразить окно. Обновите видеодрайвер или проверьте настройки экрана виртуальной машины.",
         "游戏意外退出" => "Игра аварийно завершилась",
         "分组测试 Mod，不会更改原方案。" => "Проверяйте моды по группам, не меняя профиль.",
         "开始二分排查" => "Проверить моды",
@@ -4107,6 +4110,7 @@ fn lookup_ru_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_es_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。" => "No se pudo mostrar la ventana. Actualiza el controlador de gráficos o revisa los ajustes de pantalla de la máquina virtual.",
         "游戏意外退出" => "El juego se cerró inesperadamente",
         "分组测试 Mod，不会更改原方案。" => "Prueba mods por grupos sin cambiar tu perfil.",
         "开始二分排查" => "Probar mods",
@@ -4926,6 +4930,7 @@ fn lookup_es_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ja_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。" => "ウィンドウを表示できません。グラフィックドライバーを更新してください。仮想マシンを使用している場合は、画面設定を確認してください。",
         "游戏意外退出" => "ゲームが異常終了しました",
         "分组测试 Mod，不会更改原方案。" => "元のプロファイルを変更せず、Mod をグループ別にテストします。",
         "开始二分排查" => "Mod の切り分けを開始",
@@ -5723,6 +5728,7 @@ fn lookup_ja_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ko_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。" => "창을 표시할 수 없습니다. 그래픽 드라이버를 업데이트하거나 가상 머신의 디스플레이 설정을 확인하세요.",
         "游戏意外退出" => "게임이 예기치 않게 종료되었습니다",
         "分组测试 Mod，不会更改原方案。" => "기존 프로필을 변경하지 않고 모드를 그룹별로 테스트합니다.",
         "开始二分排查" => "모드 검사 시작",
@@ -6520,6 +6526,7 @@ fn lookup_ko_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_de_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。" => "Das Fenster kann nicht angezeigt werden. Aktualisiere den Grafiktreiber oder prüfe die Anzeigeeinstellungen deiner virtuellen Maschine.",
         "游戏意外退出" => "Spiel unerwartet beendet",
         "分组测试 Mod，不会更改原方案。" => "Teste Mods in Gruppen, ohne dein Profil zu ändern.",
         "开始二分排查" => "Mod-Prüfung starten",
@@ -7317,6 +7324,7 @@ fn lookup_de_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_pt_br_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。" => "Não foi possível exibir a janela. Atualize o driver de vídeo ou verifique as configurações de tela da máquina virtual.",
         "游戏意外退出" => "O jogo fechou inesperadamente",
         "分组测试 Mod，不会更改原方案。" => "Teste mods em grupos sem alterar o perfil.",
         "开始二分排查" => "Testar mods",
