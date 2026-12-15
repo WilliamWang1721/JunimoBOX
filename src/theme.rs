@@ -2184,59 +2184,58 @@ fn format_money_commas(v: i64) -> String {
     out.chars().rev().collect()
 }
 
-/// Stardew-style recessed wooden trough with blocky pixel bar chart for live CPU / Memory telemetry.
+/// A small, time-ordered history. Never stretch a single sample across an empty
+/// window: the right edge is now, and every earlier sample has its own slot.
 pub fn pixel_perf_bars(
-    ui: &mut Ui,
+    p: &egui::Painter,
+    rect: Rect,
     points: &std::collections::VecDeque<f32>,
     max_val: f32,
-    bar_color: Color32,
-    height: f32,
+    color: Color32,
+    trace: bool,
 ) {
-    let width = ui.available_width().max(110.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
-    let p = ui.painter();
-
-    // Recessed dark wooden trough + crisp 2px pixel outline
-    p.rect_filled(rect, 0.0, WOOD_BAR_BG);
-    p.rect_stroke(rect, 0.0, Stroke::new(2.0_f32, WOOD_OUTLINE), egui::StrokeKind::Inside);
-
-    // Subtle horizontal pixel reference lines (50% and 75%)
-    for frac in [0.5_f32, 0.75_f32] {
-        let y = rect.bottom() - 3.0 - (rect.height() - 6.0) * frac;
-        p.line_segment(
-            [Pos2::new(rect.left() + 3.0, y), Pos2::new(rect.right() - 3.0, y)],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(245, 224, 180, 32)),
-        );
+    if rect.width() < 10.0 || rect.height() < 7.0 {
+        return;
     }
-
-    let slots = 36usize;
-    let inner = rect.shrink(4.0);
-    let step = inner.width() / slots as f32;
-    let bar_w = (step - 1.5).max(2.0);
-    let denom = max_val.max(1.0);
-    let start_slot = slots.saturating_sub(points.len());
-
-    let hi_color = Color32::from_rgb(
-        bar_color.r().saturating_add(36),
-        bar_color.g().saturating_add(36),
-        bar_color.b().saturating_add(36),
-    );
-
-    for (idx, val) in points.iter().enumerate() {
-        let slot = start_slot + idx;
-        let ratio = (*val / denom).clamp(0.04, 1.0);
-        let bh = (inner.height() * ratio).max(3.0);
-        let x0 = inner.left() + slot as f32 * step;
-        let bar_rect = egui::Rect::from_min_max(
-            Pos2::new(x0, inner.bottom() - bh),
-            Pos2::new((x0 + bar_w).min(inner.right()), inner.bottom()),
-        );
-        p.rect_filled(bar_rect, 0.0, bar_color);
-        let cap = egui::Rect::from_min_max(
-            bar_rect.min,
-            Pos2::new(bar_rect.right(), (bar_rect.top() + 2.0).min(bar_rect.bottom())),
-        );
-        p.rect_filled(cap, 0.0, hi_color);
+    let p = p.with_clip_rect(rect);
+    let plot = rect.shrink(3.0);
+    let grid = mix(PARCHMENT_CARD, WOOD_MID, 0.20);
+    for y in [plot.top(), plot.center().y, plot.bottom()] {
+        p.hline(plot.x_range(), y, Stroke::new(1.0_f32, grid));
+    }
+    let slots = crate::perf::HISTORY_LEN;
+    let step = plot.width() / slots as f32;
+    let mut previous = None;
+    let ink = mix(color, WOOD_OUTLINE, 0.27);
+    let wash = mix(PARCHMENT_CARD, color, 0.33);
+    // Walk oldest to newest. The latest point is always visible, even on a
+    // 1-column tile. Multi-core CPU samples can legitimately exceed 100%.
+    for (age, sample) in points.iter().rev().take(slots).enumerate().rev() {
+        if !sample.is_finite() || *sample < 0.0 {
+            previous = None;
+            continue;
+        }
+        let right = plot.right() - age as f32 * step;
+        let left = right - step;
+        let y = plot.bottom() - plot.height() * (*sample / max_val.max(1.0)).clamp(0.0, 1.0);
+        let x = right - if trace { 0.0 } else { step.min(6.0) * 0.18 };
+        let start = left + if trace { 0.0 } else { step.min(6.0) * 0.18 };
+        if y < plot.bottom() {
+            p.rect_filled(
+                Rect::from_min_max(Pos2::new(start, y), Pos2::new(x, plot.bottom())),
+                0.0,
+                if trace { wash } else { mix(color, PARCHMENT_CARD, 0.23) },
+            );
+        }
+        let stroke = Stroke::new(if trace { 2.0_f32 } else { 1.5_f32 }, ink);
+        if let Some(prev) = previous.filter(|_| trace) {
+            p.line_segment([Pos2::new(start, prev), Pos2::new(start, y)], stroke);
+        }
+        p.hline(start..=x, y, stroke);
+        if age == 0 {
+            p.rect_filled(Rect::from_center_size(Pos2::new(x, y), Vec2::splat(5.0)), 0.0, ink);
+        }
+        previous = Some(y);
     }
 }
 

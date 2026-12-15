@@ -4,6 +4,8 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
+pub const HISTORY_LEN: usize = 36;
+
 #[derive(Debug, Clone, Default)]
 pub struct PerfSample {
     pub cpu_percent: f32,
@@ -24,12 +26,14 @@ impl PerfHistory {
         if s.mem_mb > self.peak_mem_mb {
             self.peak_mem_mb = s.mem_mb;
         }
-        self.cpu_points.push_back(s.cpu_percent);
-        self.mem_points.push_back(s.mem_mb);
-        if self.cpu_points.len() > 36 {
+        // Preserve the gap when the process tree could not be sampled; it isn't a 0% reading.
+        let present = s.process_count > 0;
+        self.cpu_points.push_back(if present { s.cpu_percent } else { f32::NAN });
+        self.mem_points.push_back(if present { s.mem_mb } else { f32::NAN });
+        if self.cpu_points.len() > HISTORY_LEN {
             self.cpu_points.pop_front();
         }
-        if self.mem_points.len() > 36 {
+        if self.mem_points.len() > HISTORY_LEN {
             self.mem_points.pop_front();
         }
         self.latest = s;
