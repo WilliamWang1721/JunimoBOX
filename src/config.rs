@@ -340,6 +340,9 @@ pub struct AppConfig {
     /// Last app version whose changelog modal the user has acknowledged.
     #[serde(default)]
     pub last_seen_changelog_version: String,
+    /// Kept separate from changelog and update-channel choices.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub acknowledged_companion_notice_version: String,
     /// User-configured default output directory for screenshots and exported files.
     #[serde(default)]
     pub default_save_dir: Option<PathBuf>,

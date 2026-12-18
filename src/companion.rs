@@ -1381,6 +1381,21 @@ pub fn companion_payload_available() -> bool {
         || find_compatible_companion(&companion_source_candidates()).is_some()
 }
 
+// A carry-forward Nightly must not undo a newer, working installation just
+// because its intentionally older embedded DLL has different bytes.
+fn keep_newer_for_transition(current: Option<&DiskCompanion<'_>>, tag: Option<&str>, version: &str) -> bool {
+    tag == Some("v4.3.5-nightly.20261218")
+        && version == "4.3.5-nightly.20261218"
+        && current.is_some_and(|installed| {
+            semver::Version::parse(COMPANION_VERSION)
+                .is_ok_and(|bundled| installed.version.cmp_precedence(&bundled).is_gt())
+        })
+}
+
+fn transition_carries_older(current: Option<&DiskCompanion<'_>>) -> bool {
+    keep_newer_for_transition(current, option_env!("JUNIMO_TRANSITION_NIGHTLY"), env!("CARGO_PKG_VERSION"))
+}
+
 fn companion_needs_sync(
     embedded: Option<&[u8]>,
     candidates: &[PathBuf],
@@ -1388,6 +1403,7 @@ fn companion_needs_sync(
 ) -> bool {
     let installed = read_disk_companion(installed_dir, false);
     if let Some(bytes) = embedded {
+        if transition_carries_older(installed.as_ref()) { return false; }
         return installed.is_none_or(|current| {
             current.version.to_string() != COMPANION_VERSION || current.dll != bytes
         });
@@ -1658,8 +1674,15 @@ fn install_selected_companion(
     embedded: Option<&[u8]>,
     candidates: &[PathBuf],
 ) -> Result<CompanionInstallStatus, String> {
-    // Do not fall back to an on-disk DLL when an official release contains one.
+    // Do not fall back to an unrelated on-disk DLL. A compatible newer
+    // installation in this game's own Mods folder is preserved on this Nightly.
     if let Some(bytes) = embedded {
+        if option_env!("JUNIMO_TRANSITION_NIGHTLY") == Some("v4.3.5-nightly.20261218") {
+            let dst = game_dir.join("Mods").join(COMPANION_MOD_FOLDER);
+            if transition_carries_older(read_disk_companion(&dst, false).as_ref()) {
+                return Ok(inspect_companion_status(Some(game_dir)));
+            }
+        }
         return install_companion_from_source(game_dir, mode, CompanionSource::Embedded(bytes));
     }
 
@@ -3262,6 +3285,26 @@ mod companion_diagnosis_tests {
         g.companion_errors = vec!["gateway failed: address in use"];
         assert_eq!(diagnose_companion(&g), CompanionDiagnosis::CompanionError("gateway failed: address in use".into()));
         assert_eq!(diagnose_companion(&facts()), CompanionDiagnosis::Unreachable);
+    }
+
+    #[test]
+    fn transitional_build_keeps_only_compatible_strictly_newer_installations() {
+        let root = crate::util::TempPathGuard::new(crate::util::unique_temp_path("junimobox_carry_forward", ""));
+        fs::create_dir_all(root.path()).unwrap();
+        let tag = Some("v4.3.5-nightly.20261218");
+        let app = "4.3.5-nightly.20261218";
+        for (version, should_keep) in [(COMPANION_VERSION, false), ("4.3.2", false), ("4.3.6", true)] {
+            let mut dll = super::tests::companion_dll_fixture();
+            dll.extend(version.encode_utf16().flat_map(u16::to_le_bytes));
+            fs::write(root.path().join(COMPANION_DLL), &dll).unwrap();
+            fs::write(root.path().join("manifest.json"), COMPANION_MANIFEST_JSON.replace(COMPANION_VERSION, version)).unwrap();
+            let disk = read_disk_companion(root.path(), false).unwrap();
+            assert_eq!(keep_newer_for_transition(Some(&disk), tag, app), should_keep);
+            assert!(!keep_newer_for_transition(Some(&disk), None, app));
+            assert!(!keep_newer_for_transition(Some(&disk), tag, "4.3.5"));
+        }
+        fs::write(root.path().join(COMPANION_DLL), b"unusable").unwrap();
+        assert!(!keep_newer_for_transition(read_disk_companion(root.path(), false).as_ref(), tag, app));
     }
 
     #[test]

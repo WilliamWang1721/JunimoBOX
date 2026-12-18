@@ -232,6 +232,8 @@ fn lookup_en_exact(s: &str) -> Option<&'static str> {
     static EN_MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     let map = EN_MAP.get_or_init(|| {
         const ENTRIES: &[(&str, &str)] = &[
+        ("伴生模组更新说明", "Companion Mod update"),
+        ("此 Nightly 沿用上一版伴生模组。新版伴生模组请等待下一次更新。", "This nightly includes the previous Companion Mod. The updated mod will come in the next release."),
         ("无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。", "Cannot display the window. Update the graphics driver or check your virtual machine’s display settings."),
         ("游戏意外退出", "Game closed unexpectedly"),
         ("分组测试 Mod，不会更改原方案。", "Test mods in groups without changing your profile."),
@@ -2495,6 +2497,8 @@ fn lookup_regional_exact(lang: AppLang, s: &str) -> Option<&'static str> {
 
 fn lookup_fr_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "伴生模组更新说明" => "Mise à jour du mod compagnon",
+        "此 Nightly 沿用上一版伴生模组。新版伴生模组请等待下一次更新。" => "Cette version nightly inclut la version précédente du mod compagnon. Sa mise à jour arrivera avec la prochaine version.",
         "无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。" => "Impossible d’afficher la fenêtre. Mettez à jour le pilote graphique ou vérifiez les paramètres d’affichage de votre machine virtuelle.",
         "游戏意外退出" => "Arrêt inattendu du jeu",
         "分组测试 Mod，不会更改原方案。" => "Testez les mods par groupes sans modifier votre profil.",
@@ -3352,6 +3356,8 @@ fn lookup_fr_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ru_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "伴生模组更新说明" => "Обновление мода-компаньона",
+        "此 Nightly 沿用上一版伴生模组。新版伴生模组请等待下一次更新。" => "В этой ночной сборке используется предыдущая версия мода-компаньона. Обновлённый мод появится в следующем выпуске.",
         "无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。" => "Не удалось отобразить окно. Обновите видеодрайвер или проверьте настройки экрана виртуальной машины.",
         "游戏意外退出" => "Игра аварийно завершилась",
         "分组测试 Mod，不会更改原方案。" => "Проверяйте моды по группам, не меняя профиль.",
@@ -4209,6 +4215,8 @@ fn lookup_ru_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_es_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "伴生模组更新说明" => "Actualización del mod complementario",
+        "此 Nightly 沿用上一版伴生模组。新版伴生模组请等待下一次更新。" => "Esta compilación nocturna incluye la versión anterior del mod complementario. El mod actualizado llegará con la próxima versión.",
         "无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。" => "No se pudo mostrar la ventana. Actualiza el controlador de gráficos o revisa los ajustes de pantalla de la máquina virtual.",
         "游戏意外退出" => "El juego se cerró inesperadamente",
         "分组测试 Mod，不会更改原方案。" => "Prueba mods por grupos sin cambiar tu perfil.",
@@ -5066,6 +5074,8 @@ fn lookup_es_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ja_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "伴生模组更新说明" => "連携Modの更新について",
+        "此 Nightly 沿用上一版伴生模组。新版伴生模组请等待下一次更新。" => "このNightlyには前回と同じ連携Modが同梱されています。連携Modの更新は次のリリースをお待ちください。",
         "无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。" => "ウィンドウを表示できません。グラフィックドライバーを更新してください。仮想マシンを使用している場合は、画面設定を確認してください。",
         "游戏意外退出" => "ゲームが異常終了しました",
         "分组测试 Mod，不会更改原方案。" => "元のプロファイルを変更せず、Mod をグループ別にテストします。",
@@ -5901,6 +5911,8 @@ fn lookup_ja_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_ko_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "伴生模组更新说明" => "동반 모드 업데이트",
+        "此 Nightly 沿用上一版伴生模组。新版伴生模组请等待下一次更新。" => "이번 나이틀리 빌드에는 이전 버전의 동반 모드가 포함되어 있습니다. 새 모드는 다음 릴리스에서 제공됩니다.",
         "无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。" => "창을 표시할 수 없습니다. 그래픽 드라이버를 업데이트하거나 가상 머신의 디스플레이 설정을 확인하세요.",
         "游戏意外退出" => "게임이 예기치 않게 종료되었습니다",
         "分组测试 Mod，不会更改原方案。" => "기존 프로필을 변경하지 않고 모드를 그룹별로 테스트합니다.",
@@ -6736,6 +6748,8 @@ fn lookup_ko_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_de_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "伴生模组更新说明" => "Update für die Begleit-Mod",
+        "此 Nightly 沿用上一版伴生模组。新版伴生模组请等待下一次更新。" => "Dieser Nightly-Build enthält die bisherige Begleit-Mod. Die aktualisierte Mod folgt mit der nächsten Version.",
         "无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。" => "Das Fenster kann nicht angezeigt werden. Aktualisiere den Grafiktreiber oder prüfe die Anzeigeeinstellungen deiner virtuellen Maschine.",
         "游戏意外退出" => "Spiel unerwartet beendet",
         "分组测试 Mod，不会更改原方案。" => "Teste Mods in Gruppen, ohne dein Profil zu ändern.",
@@ -7571,6 +7585,8 @@ fn lookup_de_exact(s: &str) -> Option<&'static str> {
 
 fn lookup_pt_br_exact(s: &str) -> Option<&'static str> {
     Some(match s {
+        "伴生模组更新说明" => "Atualização do mod complementar",
+        "此 Nightly 沿用上一版伴生模组。新版伴生模组请等待下一次更新。" => "Esta versão nightly inclui a versão anterior do mod complementar. A atualização do mod virá na próxima versão.",
         "无法显示窗口。请更新显卡驱动；如果使用虚拟机，请检查显示设置。" => "Não foi possível exibir a janela. Atualize o driver de vídeo ou verifique as configurações de tela da máquina virtual.",
         "游戏意外退出" => "O jogo fechou inesperadamente",
         "分组测试 Mod，不会更改原方案。" => "Teste mods em grupos sem alterar o perfil.",
