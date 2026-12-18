@@ -65,11 +65,13 @@ END
 fn configure_embedded_companion(out_dir: &Path) {
     for var in [
         "JUNIMO_REQUIRE_FRESH_COMPANION",
+        "JUNIMO_TRANSITION_NIGHTLY",
         "JUNIMO_COMPANION_ARTIFACT_DIR",
         "JUNIMO_COMPANION_EXPECTED_COMMIT",
     ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
+    println!("cargo:rerun-if-changed=scripts/transition_companion.py");
     println!("cargo:rerun-if-changed=scripts/release_companion.py");
     println!("cargo:rerun-if-changed=scripts/check_companion_dll.py");
     println!("cargo:rerun-if-changed=companion_mod/manifest.json");
@@ -85,7 +87,8 @@ fn configure_embedded_companion(out_dir: &Path) {
     let commit = env::var("JUNIMO_COMPANION_EXPECTED_COMMIT").expect("missing Companion source commit");
     let dll = artifact.join("JunimoBox.Companion.dll");
     println!("cargo:rerun-if-changed={}", dll.display());
-    println!("cargo:rerun-if-changed={}", artifact.join("build.json").display());
+    let provenance = if env::var("JUNIMO_TRANSITION_NIGHTLY").is_ok_and(|s| !s.is_empty()) { "origin.json" } else { "build.json" };
+    println!("cargo:rerun-if-changed={}", artifact.join(provenance).display());
     let checkout = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .output()

@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -49,6 +50,11 @@ def main() -> int:
     parser.add_argument("commit")
     args = parser.parse_args()
     try:
+        if args.action == "verify" and os.environ.get("JUNIMO_TRANSITION_NIGHTLY"):
+            from transition_companion import verify
+            verify(args.artifact, args.commit)
+            print("Verified carried-forward Companion (not rebuilt)")
+            return 0
         expected = metadata(args.artifact, args.commit)
         path = args.artifact / METADATA
         if args.action == "record":

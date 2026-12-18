@@ -157,6 +157,7 @@ pub(crate) mod mac_chrome;
 use exit_guard::{ExitGate, ExitIntent};
 mod editor_view;
 mod modals;
+mod transition_notice;
 mod classic_menu;
 mod mods_view;
 mod mod_setting_controls;
@@ -447,6 +448,7 @@ pub struct JunimoApp {
     // Bundled Changelog, About App Icon, Categorized Settings, Default Save Dir
     changelog_entries: Vec<ChangelogEntry>,
     show_changelog_modal: bool,
+    transition_notice_open: bool,
     #[cfg(target_os = "macos")]
     classic_titlebar_active: bool,
     app_icon_texture: Option<egui::TextureHandle>,
@@ -1106,6 +1108,7 @@ impl JunimoApp {
             p2p_connected_hint: None,
             changelog_entries: load_bundled_changelog(),
             show_changelog_modal: false,
+            transition_notice_open: false,
             #[cfg(target_os = "macos")]
             classic_titlebar_active,
             app_icon_texture: None,
@@ -2523,7 +2526,12 @@ impl eframe::App for JunimoApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Leave the first paint, first-run setup and higher-priority prompts alone.
+        self.transition_notice_open = self.transition_notice_due(_frame.info().cpu_usage.is_some());
         self.update_desk(ctx);
+        if self.transition_notice_open && self.transition_notice_due(true) {
+            self.render_transition_notice(ctx);
+        }
         #[cfg(any(windows, target_os = "linux"))]
         if !self.exit_gate.closing {
             crate::self_update::automatic::acknowledge_frame(ctx, _frame.info().cpu_usage.is_some());
@@ -3775,6 +3783,10 @@ impl JunimoApp {
     // The palette owns its own key handling, including its global toggle.
     // Other overlays must not start background actions or change page focus.
     fn has_blocking_dialog(&self) -> bool {
+        self.transition_notice_open || self.has_other_blocking_dialog()
+    }
+
+    fn has_other_blocking_dialog(&self) -> bool {
         self.bisect_monitor.pending() || self.show_onboarding
             || self.tour.is_some()
             || self.show_add_mod_popup

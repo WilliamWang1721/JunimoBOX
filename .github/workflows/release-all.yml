@@ -20,6 +20,7 @@ on:
   push:
     branches:
       - "release/nightly/v4.3.5-nightly.20261214"
+      - "release/nightly/v4.3.5-nightly.20261218"
     tags:
       - "v*"
 
@@ -27,6 +28,9 @@ env:
   REQUIRE_COMPANION: "1"
   JUNIMO_REQUIRE_BUNDLED_FFMPEG: "1"
   JUNIMO_REQUIRE_FRESH_COMPANION: "1"
+  # No arbitrary dropdown/source URL. The exception cannot match Stable, Preview,
+  # normal tags or a different Nightly. The verifier also checks the Cargo version.
+  JUNIMO_TRANSITION_NIGHTLY: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/release/nightly/v4.3.5-nightly.20261218') || (github.event_name == 'workflow_dispatch' && inputs.nightly == true && inputs.tag_name == 'v4.3.5-nightly.20261218')) && 'v4.3.5-nightly.20261218' || '' }}
 
 permissions:
   contents: read
@@ -73,12 +77,12 @@ jobs:
           elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
             # The connector can create a branch, but cannot dispatch a workflow
             # or create a tag. Allow exactly this one reviewed release request.
-            if [[ "$GITHUB_REF" != refs/heads/release/nightly/v4.3.5-nightly.20261214 ]] \
+            if [[ "$GITHUB_REF" != refs/heads/release/nightly/v4.3.5-nightly.20261214 && "$GITHUB_REF" != refs/heads/release/nightly/v4.3.5-nightly.20261218 ]] \
               || ! jq -e '.created == true and .deleted == false and .forced == false' "$GITHUB_EVENT_PATH" >/dev/null; then
               echo "::error::Only the initial creation of the explicitly named Nightly release branch is allowed."
               exit 1
             fi
-            REQUESTED_TAG=v4.3.5-nightly.20261214
+            REQUESTED_TAG="${GITHUB_REF##*/}"
             REQUESTED_NIGHTLY=true
           fi
           args=()
@@ -108,7 +112,7 @@ jobs:
     needs: preflight-release
     # This runner has a licensed local Stardew Valley + SMAPI install. Never
     # route pull requests or user input through this runner.
-    if: github.event_name == 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: needs.preflight-release.outputs.tag != 'v4.3.5-nightly.20261218' && (github.event_name == 'push' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: [self-hosted, Linux, X64, junimobox-companion]
     environment: companion-release-build
     timeout-minutes: 20
@@ -144,8 +148,47 @@ jobs:
           ARTIFACT_DIR: ${{ steps.build.outputs.artifact_dir }}
         run: rm -rf -- "$ARTIFACT_DIR"
 
+  carry-companion:
+    name: Verify prior published Companion (one Nightly only)
+    needs: preflight-release
+    if: needs.preflight-release.outputs.tag == 'v4.3.5-nightly.20261218' && needs.preflight-release.outputs.channel == 'nightly'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      artifact_name: ${{ steps.name.outputs.name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: name
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$JUNIMO_TRANSITION_NIGHTLY" = 'v4.3.5-nightly.20261218'
+          python3 scripts/test_transition_companion.py
+          gh release download v4.3.5-nightly.20261213 --repo "$GITHUB_REPOSITORY" \
+            --pattern JunimoBOX-Linux-x86_64.tar.gz --dir "$RUNNER_TEMP"
+          python3 scripts/transition_companion.py "$RUNNER_TEMP/JunimoBOX-Linux-x86_64.tar.gz" "$RUNNER_TEMP/carried" "$GITHUB_SHA"
+          python3 scripts/release_companion.py verify "$RUNNER_TEMP/carried" "$GITHUB_SHA"
+          echo "name=companion-carried-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: ${{ runner.temp }}/carried/
+          if-no-files-found: error
+          retention-days: 14
+
   build-macos:
-    needs: build-companion
+    needs: [preflight-release, build-companion, carry-companion]
+    if: >-
+      !cancelled() && needs.preflight-release.result == 'success' &&
+      ((needs.build-companion.result == 'success' && needs.carry-companion.result == 'skipped') ||
+       (needs.build-companion.result == 'skipped' && needs.carry-companion.result == 'success'))
     permissions:
       contents: read
       id-token: write
@@ -158,7 +201,7 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ needs.build-companion.outputs.artifact_name }}
+          name: ${{ needs.build-companion.outputs.artifact_name || needs.carry-companion.outputs.artifact_name }}
           path: ${{ runner.temp }}/fresh-companion
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -214,7 +257,11 @@ jobs:
             dist/RELEASE_NOTES.md
 
   build-windows:
-    needs: build-companion
+    needs: [preflight-release, build-companion, carry-companion]
+    if: >-
+      !cancelled() && needs.preflight-release.result == 'success' &&
+      ((needs.build-companion.result == 'success' && needs.carry-companion.result == 'skipped') ||
+       (needs.build-companion.result == 'skipped' && needs.carry-companion.result == 'success'))
     permissions:
       contents: read
       id-token: write
@@ -227,7 +274,7 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ needs.build-companion.outputs.artifact_name }}
+          name: ${{ needs.build-companion.outputs.artifact_name || needs.carry-companion.outputs.artifact_name }}
           path: ${{ runner.temp }}/fresh-companion
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -289,7 +336,11 @@ jobs:
             dist/JunimoBox-Windows-x64.zip
 
   build-linux:
-    needs: build-companion
+    needs: [preflight-release, build-companion, carry-companion]
+    if: >-
+      !cancelled() && needs.preflight-release.result == 'success' &&
+      ((needs.build-companion.result == 'success' && needs.carry-companion.result == 'skipped') ||
+       (needs.build-companion.result == 'skipped' && needs.carry-companion.result == 'success'))
     permissions:
       contents: read
       id-token: write
@@ -302,7 +353,7 @@ jobs:
           ref: ${{ github.sha }}
       - uses: actions/download-artifact@v4
         with:
-          name: ${{ needs.build-companion.outputs.artifact_name }}
+          name: ${{ needs.build-companion.outputs.artifact_name || needs.carry-companion.outputs.artifact_name }}
           path: ${{ runner.temp }}/fresh-companion
       - name: Install Linux GUI & packaging dependencies
         run: |
@@ -386,6 +437,9 @@ jobs:
 
   publish-release:
     needs: [preflight-release, build-macos, build-windows, build-linux]
+    if: >-
+      !cancelled() && needs.preflight-release.result == 'success' &&
+      needs.build-macos.result == 'success' && needs.build-windows.result == 'success' && needs.build-linux.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -448,6 +502,10 @@ jobs:
           {
             if [[ "$CHANNEL" == nightly ]]; then
               printf '> **Nightly test build.** May be unstable. Back up your saves before use. Older Preview clients may also offer this prerelease.\n\n'
+            fi
+            if [[ "$JUNIMO_TRANSITION_NIGHTLY" == 'v4.3.5-nightly.20261218' ]]; then
+              printf '> 本版沿用上一版伴生模组（4.3.5-nightly.20261213），并未重新编译。请等待下个版本的伴生模组更新。\n'
+              printf '> This build bundles the previously published Companion from v4.3.5-nightly.20261213; it was not rebuilt. Please wait for the next Companion update.\n\n'
             fi
             printf '## Downloads / 下载\n\n'
             printf -- '- **Windows x64**: `JunimoBOX-Setup.exe` for installation or portable extraction. The Windows ZIP remains the in-app update package.\n'
