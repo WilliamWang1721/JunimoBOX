@@ -19,7 +19,7 @@
 
 </div>
 
-> **纯原生 Rust / egui 架构** · 零 Electron 内存膨胀 · [GPLv3](LICENSE) · 全面支持 **macOS / Windows / Linux & Steam Deck**，为 500–2,000+ 大型整合包与掌机/8GB 内存设备深度优化。
+> **纯原生 Rust / egui 架构** · 零 Electron 内存膨胀 · [JunimoBox License 1.0](LICENSE) · 全面支持 **macOS / Windows / Linux & Steam Deck**，为 500–2,000+ 大型整合包与掌机/8GB 内存设备深度优化。
 
 ---
 
@@ -121,9 +121,13 @@
 </details>
 
 <details>
-<summary><b>Q3：软件开源协议与第三方致谢</b></summary>
+<summary><b>Q3：软件协议与第三方致谢</b></summary>
 
-JunimoBOX 的原创代码采用 [GNU 通用公共许可证第 3 版](LICENSE)（GPL-3.0-only）。第三方组件沿用各自的许可证，涉及的组件包括 `Fusion Pixel Font`、`GenericModConfigMenu API`、`SinZ.Profiler`、`Pathoschild.DebugMode`、`tailscale.com/tsnet`。完整声明可在应用内「系统设置 → 开源协议与致谢」及 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 查看。
+JunimoBOX 的原创代码采用 [JunimoBox License 1.0](LICENSE)（SPDX：`LicenseRef-JunimoBox-1.0`）。它以 GNU 通用公共许可证第 3 版（GPL-3.0）的条款为基础，其余要求与 GPL-3.0 相同，只多一条（协议第 18 条）：**Anthropic, PBC、它的所有关联方，以及它们的任何产品和服务（包括 Claude 系列模型、Claude 应用、Claude Code 和 Anthropic API），都不得使用、复制、修改、分发或商用本项目源码及其衍生作品，也不得用它训练或评测 AI 模型**。这一条随代码一起传递，任何人都不能删除。
+
+因为多了这条限制，JunimoBox License 不是 GPL，也不是 OSI 认可的开源协议，不能与 GPL 代码合并发布。改协议之前已经按 GPL-3.0 发布的版本，仍按 GPL-3.0 使用。协议以英文 [`LICENSE`](LICENSE) 原文为准。
+
+第三方组件沿用各自的许可证，不受上述限制，涉及的组件包括 `Fusion Pixel Font`、`GenericModConfigMenu API`、`SinZ.Profiler`、`Pathoschild.DebugMode`、`tailscale.com/tsnet`。完整声明可在应用内「系统设置 → 开源协议与致谢」及 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 查看。
 </details>
 
 ---
