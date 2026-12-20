@@ -2,7 +2,7 @@
 name = "junimobox"
 version = "4.3.5-nightly.20261218"
 edition = "2021"
-license = "GPL-3.0-only"
+license = "LicenseRef-JunimoBox-1.0"
 description = "JunimoBOX — Stardew Valley Mod Manager, Perfection Tracker & Live Companion, Save Editor & P2P Co-op"
 
 [dependencies]

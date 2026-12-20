@@ -1638,7 +1638,11 @@ impl JunimoApp {
                 body_height: 360.0,
             },
             |ui| {
+                let own_desc = i18n::localize_str(
+                    "JunimoBOX 原创代码 · 以 GPL-3.0 条款为基础，禁止 Anthropic 及其关联方和产品使用",
+                );
                 let items = [
+                    ("JunimoBOX", "JunimoBox License 1.0", own_desc.as_ref()),
                     ("Generic Mod Config Menu (GMCM API)", "MIT License", "spacechase0 · 游戏内模组参数控制桥接接口"),
                     ("Profiler (SinZ.Profiler)", "MIT License", "SinZ163 · 游戏运行期 Mod 性能耗时采样与分析"),
                     ("Debug Mode (Pathoschild.DebugMode)", "MIT License", "Pathoschild · 游戏内调试信息与 SMAPI 终端技术报告联动"),

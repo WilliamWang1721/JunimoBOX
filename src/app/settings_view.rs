@@ -1186,7 +1186,7 @@ impl JunimoApp {
                                 ui.add_space(6.0);
                                 let ver_badge = format!("{} v{}", crate::i18n::tr("版本", "版本", "Version"), env!("CARGO_PKG_VERSION"));
                                 let b2 = crate::i18n::tr("Rust 原生", "Rust 原生", "Rust Native");
-                                let b3 = "GPLv3";
+                                let b3 = "JunimoBox License";
                                 let spacing_x = ui.spacing().item_spacing.x;
                                 let measure_badge = |ui: &egui::Ui, txt: &str| -> f32 {
                                     let g = ui.painter().layout_no_wrap(
