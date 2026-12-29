@@ -139,9 +139,12 @@ impl JunimoApp {
         if self.keybind_map.timed_out() {
             self.set_status(i18n::localize_str("未确认更改，请刷新后重试。"), true);
         }
+        self.keybind_map
+            .set_live_photo_hotkey(&self.config.live_photo_hotkey);
         if self.keybind_map.ensure(&self.mods) && self.gmcm_connected {
             self.companion.request_gmcm_mods();
         }
+        let mut set_lp_hotkey: Option<String> = None;
         let mut intent = None;
         let protected = self.profiles.is_active_protected();
         let live_ok = self.companion.connected
@@ -186,13 +189,29 @@ impl JunimoApp {
                 }
                 let slots = map.caps.get(cap).cloned().unwrap_or_default();
                 ui.add_space(5.);
+                let lp_current = self.config.live_photo_hotkey.clone();
                 stardew_panel(ui, |ui| {
-                    pixel_bold_label(
-                        ui,
-                        &format!("{cap} · {}", i18n::localize_str("按键占用与冲突")),
-                        15.,
-                        INK_PRIMARY,
-                    );
+                    ui.horizontal_wrapped(|ui| {
+                        pixel_bold_label(
+                            ui,
+                            &format!("{cap} · {}", i18n::localize_str("按键占用与冲突")),
+                            15.,
+                            INK_PRIMARY,
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if lp_current.eq_ignore_ascii_case(button) {
+                                pixel_badge(ui, "● 当前 Live Photo 快捷键", JUNIMO_SOFT, JUNIMO_LO);
+                            } else if pixel_chip_button(
+                                ui,
+                                &format!("设为 Live Photo 快捷键 ({button})"),
+                                PixelBtnStyle::Gold,
+                            )
+                            .clicked()
+                            {
+                                set_lp_hotkey = Some(button.to_string());
+                            }
+                        });
+                    });
                     if slots.is_empty() {
                         ui.weak(i18n::localize_str("未发现已启用的绑定").as_ref());
                     }
@@ -326,6 +345,16 @@ impl JunimoApp {
         });
         if blocked {
             return;
+        }
+        if let Some(new_key) = set_lp_hotkey {
+            self.config.live_photo_hotkey = new_key.clone();
+            self.config.save();
+            self.keybind_map.set_live_photo_hotkey(&new_key);
+            self.sync_live_photo_config_to_companion();
+            self.set_status(
+                format!("已将 Live Photo 快捷键设为 {new_key}（单击倒计时 / 双击立即录制）"),
+                false,
+            );
         }
         match intent {
             Some(Intent::Open(dir)) => self.open_unified_mod_settings(&dir),

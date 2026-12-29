@@ -395,6 +395,12 @@ pub struct AppConfig {
     pub live_photo_default_format: crate::live_photo::LivePhotoDefaultFormat,
     #[serde(default = "default_true")]
     pub live_photo_add_frame: bool,
+    /// When false (default), capturing jumps to JunimoBOX with a fullscreen live preview so the user can inspect and pick a save location; when true, exports silently without jumping.
+    #[serde(default)]
+    pub live_photo_auto_save: bool,
+    /// Dedicated default export directory for Live Photos (falls back to default_save_dir / Desktop).
+    #[serde(default)]
+    pub live_photo_export_dir: Option<PathBuf>,
     /// Revealing an export may focus the file manager, so never do it without opting in.
     #[serde(default)]
     pub live_photo_reveal_after_export: bool,

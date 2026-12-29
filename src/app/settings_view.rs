@@ -1842,101 +1842,373 @@ impl JunimoApp {
 
     pub(super) fn render_live_photo_settings_modal(&mut self, ctx: &egui::Context) {
         if !self.show_live_photo_settings_modal {
+            self.live_photo_capturing_hotkey = false;
             return;
         }
+        let mut dirty = false;
+        let mut desktop_dirty = false;
+
+        // Capture any single keyboard key when listening for a new Live Photo hotkey
+        if self.live_photo_capturing_hotkey {
+            let captured: Option<String> = ctx.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                    return Some(String::new());
+                }
+                for ev in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } = ev
+                    {
+                        let cap = key.name();
+                        if let Some(btn) = crate::hotkey_mapping::cap_button(cap) {
+                            return Some(btn.to_string());
+                        }
+                    }
+                }
+                None
+            });
+            if let Some(key_str) = captured {
+                self.live_photo_capturing_hotkey = false;
+                if !key_str.is_empty() {
+                    self.config.live_photo_hotkey = key_str.clone();
+                    self.keybind_map.set_live_photo_hotkey(&key_str);
+                    dirty = true;
+                }
+            }
+        }
+
         if stardew_modal_backdrop(ctx, "lp_settings_dim", 170) {
             self.show_live_photo_settings_modal = false;
+            self.live_photo_capturing_hotkey = false;
         }
         egui::Area::new(egui::Id::new("lp_settings_modal_card"))
             .sense(modal_pointer_sense())
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_width(480.0);
+                ui.set_width(472.0);
                 stardew_panel(ui, |ui| {
                     ui.horizontal(|ui| {
                         draw_pixel_icon(ui, PixelIcon::Camera, 2.2);
-                        pixel_bold_label(ui, "Live Photo 实况截图设置", 16.5, INK_PRIMARY);
+                        pixel_bold_label(ui, "Live Photo 设置", 16.0, INK_PRIMARY);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if pixel_chip_button(ui, "完成", PixelBtnStyle::Gold).clicked() {
                                 self.show_live_photo_settings_modal = false;
+                                self.live_photo_capturing_hotkey = false;
                             }
                         });
                     });
                     ui.add_space(10.0);
-                    let mut dirty = false;
 
+                    // 1. Hotkey row (Keycap visual + icon actions)
                     stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                        pixel_bold_label(ui, "游戏内触发快捷键", 13.0, INK_PRIMARY);
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            for key in ["F6", "F8", "F9", "F10", "F11", "F12"] {
-                                let sel = self.config.live_photo_hotkey.eq_ignore_ascii_case(key);
-                                if pixel_chip_button(
-                                    ui,
-                                    key,
-                                    if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
-                                )
-                                .clicked()
-                                {
-                                    self.config.live_photo_hotkey = key.to_string();
-                                    dirty = true;
-                                }
-                            }
-                        });
-
-                        ui.add_space(12.0);
-                        pixel_bold_label(ui, "默认导出格式", 13.0, INK_PRIMARY);
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            for fmt in [
-                                crate::live_photo::LivePhotoDefaultFormat::AllPlatforms,
-                                crate::live_photo::LivePhotoDefaultFormat::IosLivePhoto,
-                                crate::live_photo::LivePhotoDefaultFormat::AndroidMotionPhoto,
-                                crate::live_photo::LivePhotoDefaultFormat::DesktopMp4,
-                            ] {
-                                let sel = self.config.live_photo_default_format == fmt;
-                                if pixel_chip_button(
-                                    ui,
-                                    fmt.label(),
-                                    if sel { PixelBtnStyle::Gold } else { PixelBtnStyle::Parchment },
-                                )
-                                .clicked()
-                                {
-                                    self.config.live_photo_default_format = fmt;
-                                    dirty = true;
-                                }
-                            }
-                        });
-
-                        ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            pixel_bold_label(ui, "默认叠加 JunimoBOX 边框", 13.0, INK_PRIMARY);
+                            draw_pixel_icon(ui, PixelIcon::Keyboard, 1.8);
+                            pixel_bold_label(ui, "快捷键", 13.0, INK_PRIMARY);
+                            pixel_badge(ui, &self.config.live_photo_hotkey, GOLD_COIN, WOOD_DARK);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if toggle_switch(ui, self.config.live_photo_add_frame).clicked() {
-                                    self.config.live_photo_add_frame = !self.config.live_photo_add_frame;
-                                    dirty = true;
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if pixel_chip_button(ui, "热力图", PixelBtnStyle::Parchment)
+                                    .on_hover_text(i18n::localize_str("在键盘热力图中查看冲突并选键"))
+                                    .clicked()
+                                {
+                                    self.show_live_photo_settings_modal = false;
+                                    self.live_photo_capturing_hotkey = false;
+                                    self.selected_keybind_cap = crate::keybinds::normalize_key_cap(
+                                        &self.config.live_photo_hotkey,
+                                    )
+                                    .into_iter()
+                                    .next();
+                                    self.view = ActiveView::Keybinds;
+                                }
+                                let cap_lbl = if self.live_photo_capturing_hotkey {
+                                    "按键中…"
+                                } else {
+                                    "改键"
+                                };
+                                if pixel_chip_button(
+                                    ui,
+                                    cap_lbl,
+                                    if self.live_photo_capturing_hotkey {
+                                        PixelBtnStyle::Red
+                                    } else {
+                                        PixelBtnStyle::Gold
+                                    },
+                                )
+                                .on_hover_text(i18n::localize_str("点击后按下键盘任意键绑定（Esc 取消）"))
+                                .clicked()
+                                {
+                                    self.live_photo_capturing_hotkey = !self.live_photo_capturing_hotkey;
                                 }
                             });
                         });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(i18n::localize_str("单击：倒计时开录  ·  双击：立即开录"))
+                                .size(11.0)
+                                .color(INK_MUTED),
+                        );
                     });
 
-                    ui.add_space(6.0);
-                    let mut desktop_dirty = false;
+                    ui.add_space(8.0);
+
+                    // 2. Post-capture behavior (2 visual icon cards)
                     stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            pixel_bold_label(ui, "导出后立即定位文件", 13.0, INK_PRIMARY);
+                        pixel_bold_label(ui, "拍后动作", 13.0, INK_PRIMARY);
+                        ui.add_space(6.0);
+                        let cw = ((ui.available_width() - 8.0) / 2.0).max(120.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            for (is_auto, title, sub, hover_tip) in [
+                                (
+                                    false,
+                                    "全屏预览",
+                                    "查看后选目录保存",
+                                    "拍摄完成后自动切回 JunimoBOX 全屏播放实况，再选择位置保存",
+                                ),
+                                (
+                                    true,
+                                    "自动保存",
+                                    "后台静默落盘",
+                                    "拍摄完成后按默认格式直接保存到导出目录，不切出游戏",
+                                ),
+                            ] {
+                                let sel = self.config.live_photo_auto_save == is_auto;
+                                let (r, resp) = ui.allocate_exact_size(Vec2::new(cw, 64.0), egui::Sense::click());
+                                let resp = resp
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(i18n::localize_str(hover_tip));
+                                let mut sh = crate::theme::PixelShapes::new();
+                                let fill = if sel { JUNIMO_SOFT } else { crate::theme::PARCHMENT_CARD };
+                                let border = if sel {
+                                    JUNIMO_GREEN
+                                } else if resp.hovered() {
+                                    GOLD_COIN
+                                } else {
+                                    WOOD_OUTLINE
+                                };
+                                crate::theme::slot_frame(&mut sh, r, fill, border, 2.0);
+                                sh.paint(ui.painter());
+
+                                let p = ui.painter();
+                                let ic = egui::Pos2::new(r.left() + 26.0, r.center().y);
+                                let icon_col = if sel { JUNIMO_LO } else { WOOD_DARK };
+                                if !is_auto {
+                                    // Mini fullscreen viewfinder monitor glyph
+                                    let scr = egui::Rect::from_center_size(ic, Vec2::new(26.0, 20.0));
+                                    p.rect_stroke(scr, 2.0, Stroke::new(2.0_f32, icon_col), egui::StrokeKind::Inside);
+                                    p.circle_filled(ic, 4.0, Color32::from_rgb(220, 68, 62));
+                                    p.line_segment(
+                                        [egui::Pos2::new(ic.x - 6.0, scr.bottom() + 4.0), egui::Pos2::new(ic.x + 6.0, scr.bottom() + 4.0)],
+                                        Stroke::new(2.0_f32, icon_col),
+                                    );
+                                } else {
+                                    // Mini floppy / auto-save disk glyph
+                                    let dsk = egui::Rect::from_center_size(ic, Vec2::new(22.0, 22.0));
+                                    p.rect_stroke(dsk, 2.0, Stroke::new(2.0_f32, icon_col), egui::StrokeKind::Inside);
+                                    p.rect_filled(
+                                        egui::Rect::from_min_size(dsk.min + Vec2::new(5.0, 2.0), Vec2::new(12.0, 6.0)),
+                                        1.0,
+                                        icon_col,
+                                    );
+                                    p.rect_filled(
+                                        egui::Rect::from_min_size(dsk.min + Vec2::new(5.0, 12.0), Vec2::new(12.0, 7.0)),
+                                        1.0,
+                                        GOLD_COIN,
+                                    );
+                                }
+
+                                p.text(
+                                    egui::Pos2::new(r.left() + 48.0, r.center().y - 8.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    i18n::localize_str(title).as_ref(),
+                                    egui::FontId::new(13.5, egui::FontFamily::Proportional),
+                                    if sel { JUNIMO_LO } else { INK_PRIMARY },
+                                );
+                                p.text(
+                                    egui::Pos2::new(r.left() + 48.0, r.center().y + 10.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    i18n::localize_str(sub).as_ref(),
+                                    egui::FontId::new(10.5, egui::FontFamily::Proportional),
+                                    INK_MUTED,
+                                );
+
+                                if resp.clicked() && !sel {
+                                    self.config.live_photo_auto_save = is_auto;
+                                    desktop_dirty = true;
+                                }
+                            }
+                        });
+
+                        if self.config.live_photo_auto_save {
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(i18n::localize_str("保存后定位文件")).size(12.0).color(INK_MUTED));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if toggle_switch(ui, self.config.live_photo_reveal_after_export).clicked() {
+                                        self.config.live_photo_reveal_after_export =
+                                            !self.config.live_photo_reveal_after_export;
+                                        desktop_dirty = true;
+                                    }
+                                });
+                            });
+                        }
+                    });
+
+                    ui.add_space(8.0);
+
+                    // 3. Default Export Format (4 compact visual platform icon cards)
+                    stardew_card(ui, CREAM_CARD, WOOD_BORDER, |ui| {
+                        pixel_bold_label(ui, "默认格式", 13.0, INK_PRIMARY);
+                        ui.add_space(6.0);
+                        let fw = ((ui.available_width() - 18.0) / 4.0).max(86.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (fmt, name, ext, accent) in [
+                                (
+                                    crate::live_photo::LivePhotoDefaultFormat::DesktopMp4,
+                                    "MP4",
+                                    "视频",
+                                    WOOD_DARK,
+                                ),
+                                (
+                                    crate::live_photo::LivePhotoDefaultFormat::IosLivePhoto,
+                                    "iOS",
+                                    "JPG+MOV",
+                                    Color32::from_rgb(56, 128, 214),
+                                ),
+                                (
+                                    crate::live_photo::LivePhotoDefaultFormat::AndroidMotionPhoto,
+                                    "Android",
+                                    "单图JPG",
+                                    Color32::from_rgb(58, 156, 84),
+                                ),
+                                (
+                                    crate::live_photo::LivePhotoDefaultFormat::AllPlatforms,
+                                    "全平台",
+                                    "三端打包",
+                                    Color32::from_rgb(196, 126, 36),
+                                ),
+                            ] {
+                                let sel = self.config.live_photo_default_format == fmt;
+                                let (r, resp) = ui.allocate_exact_size(Vec2::new(fw, 72.0), egui::Sense::click());
+                                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                let mut sh = crate::theme::PixelShapes::new();
+                                let fill = if sel { HONEY_SOFT } else { crate::theme::PARCHMENT_CARD };
+                                let border = if sel {
+                                    GOLD_COIN
+                                } else if resp.hovered() {
+                                    WOOD_DARK
+                                } else {
+                                    WOOD_OUTLINE
+                                };
+                                crate::theme::slot_frame(&mut sh, r, fill, border, 2.0);
+                                sh.paint(ui.painter());
+
+                                let p = ui.painter();
+                                let ic = egui::Pos2::new(r.center().x, r.top() + 22.0);
+                                let ic_col = if sel { accent } else { INK_MUTED };
+                                match fmt {
+                                    crate::live_photo::LivePhotoDefaultFormat::DesktopMp4 => {
+                                        let m = egui::Rect::from_center_size(ic, Vec2::new(22.0, 15.0));
+                                        p.rect_stroke(m, 1.5, Stroke::new(2.0_f32, ic_col), egui::StrokeKind::Inside);
+                                        p.line_segment(
+                                            [egui::Pos2::new(ic.x - 5.0, m.bottom() + 3.0), egui::Pos2::new(ic.x + 5.0, m.bottom() + 3.0)],
+                                            Stroke::new(2.0_f32, ic_col),
+                                        );
+                                    }
+                                    crate::live_photo::LivePhotoDefaultFormat::IosLivePhoto => {
+                                        // Concentric Apple Live Photo rings
+                                        p.circle_stroke(ic, 9.5, Stroke::new(1.5_f32, ic_col));
+                                        p.circle_stroke(ic, 5.5, Stroke::new(1.8_f32, ic_col));
+                                        p.circle_filled(ic, 2.2, ic_col);
+                                    }
+                                    crate::live_photo::LivePhotoDefaultFormat::AndroidMotionPhoto => {
+                                        // Compact mobile phone silhouette
+                                        let ph = egui::Rect::from_center_size(ic, Vec2::new(14.0, 21.0));
+                                        p.rect_stroke(ph, 2.0, Stroke::new(2.0_f32, ic_col), egui::StrokeKind::Inside);
+                                        p.circle_filled(egui::Pos2::new(ic.x, ph.bottom() - 4.0), 1.5, ic_col);
+                                    }
+                                    crate::live_photo::LivePhotoDefaultFormat::AllPlatforms => {
+                                        // Stacked 3-layer cards
+                                        for (dx, dy) in [(-4.0_f32, -3.0_f32), (0.0, 0.0), (4.0, 3.0)] {
+                                            let c = egui::Rect::from_center_size(ic + Vec2::new(dx, dy), Vec2::new(14.0, 11.0));
+                                            p.rect_filled(c, 1.5, fill);
+                                            p.rect_stroke(c, 1.5, Stroke::new(1.6_f32, ic_col), egui::StrokeKind::Inside);
+                                        }
+                                    }
+                                }
+
+                                p.text(
+                                    egui::Pos2::new(r.center().x, r.top() + 45.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    i18n::localize_str(name).as_ref(),
+                                    egui::FontId::new(12.5, egui::FontFamily::Proportional),
+                                    if sel { INK_PRIMARY } else { WOOD_DARK },
+                                );
+                                p.text(
+                                    egui::Pos2::new(r.center().x, r.top() + 60.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    i18n::localize_str(ext).as_ref(),
+                                    egui::FontId::new(10.0, egui::FontFamily::Proportional),
+                                    INK_MUTED,
+                                );
+
+                                if resp.clicked() && !sel {
+                                    self.config.live_photo_default_format = fmt;
+                                    desktop_dirty = true;
+                                }
+                            }
+                        });
+
+                        ui.add_space(10.0);
+                        let resolved_dir = crate::live_photo::resolve_live_photo_output_dir(
+                            self.config.live_photo_export_dir.as_deref(),
+                            self.config.default_save_dir.as_deref(),
+                        );
+                        ui.horizontal(|ui| {
+                            draw_pixel_icon(ui, PixelIcon::SaveBox, 1.7);
+                            pixel_bold_label(ui, "导出目录", 12.5, INK_PRIMARY);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if toggle_switch(ui, self.config.live_photo_reveal_after_export).clicked() {
-                                    self.config.live_photo_reveal_after_export =
-                                        !self.config.live_photo_reveal_after_export;
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if pixel_chip_button(ui, "打开", PixelBtnStyle::Parchment).clicked() {
+                                    let _ = std::fs::create_dir_all(&resolved_dir);
+                                    Self::open_in_finder(&resolved_dir);
+                                }
+                                if pixel_chip_button(ui, "更改", PixelBtnStyle::Gold).clicked() {
+                                    if let Some(dir) = rfd::FileDialog::new()
+                                        .set_title(i18n::localize_str("选择 Live Photo 默认导出目录").as_ref())
+                                        .pick_folder()
+                                    {
+                                        self.config.live_photo_export_dir = Some(dir);
+                                        desktop_dirty = true;
+                                    }
+                                }
+                            });
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(resolved_dir.display().to_string())
+                                    .size(10.5)
+                                    .color(INK_MUTED),
+                            )
+                            .truncate(),
+                        );
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            draw_pixel_icon(ui, PixelIcon::Sparkle, 1.6);
+                            pixel_bold_label(ui, "默认相框", 12.5, INK_PRIMARY);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if toggle_switch(ui, self.config.live_photo_add_frame).clicked() {
+                                    self.config.live_photo_add_frame = !self.config.live_photo_add_frame;
                                     desktop_dirty = true;
                                 }
                             });
                         });
-                        ui.label(RichText::new(i18n::localize_str("关闭时静默保存，可在 Live Photo 页面手动查看。")).size(11.5).color(INK_MUTED));
                     });
 
                     if dirty || desktop_dirty {

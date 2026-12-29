@@ -1031,6 +1031,47 @@ impl JunimoApp {
             }
         }
 
+        // Drain background Live Photo fullscreen preview frame loader
+        if let Some(rx) = &self.live_photo_fullscreen_frames_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.live_photo_fullscreen_frames_rx = None;
+                    match res {
+                        Ok((job_id, raw_frames)) => {
+                            let mut handles = Vec::with_capacity(raw_frames.len());
+                            for (i, (w, h, rgba)) in raw_frames.into_iter().enumerate() {
+                                let ci = egui::ColorImage::from_rgba_unmultiplied(
+                                    [w as usize, h as usize],
+                                    &rgba,
+                                );
+                                let tex = ctx.load_texture(
+                                    format!("lp_live_{job_id}_{i}"),
+                                    ci,
+                                    egui::TextureOptions::LINEAR,
+                                );
+                                handles.push(tex);
+                            }
+                            if let Some(first) = handles.first() {
+                                self.live_photo_preview_tex = Some(first.clone());
+                            }
+                            self.live_photo_fullscreen_frames = handles;
+                            self.live_photo_fullscreen_frame_idx = 0;
+                            self.live_photo_fullscreen_last_tick = Instant::now();
+                            self.live_photo_fullscreen_job_id = job_id;
+                        }
+                        Err(e) => {
+                            self.live_photo_last_msg = format!("预览加载失败：{e}");
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.live_photo_fullscreen_frames_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         // Drain background Live Photo export result
         if let Some(rx) = &self.live_photo_export_rx {
             match rx.try_recv() {
@@ -1248,7 +1289,15 @@ impl JunimoApp {
                             if !job.job_id.is_empty() && job.job_id != self.live_photo_handled_job_id {
                                 self.live_photo_handled_job_id = job.job_id.clone();
                                 self.companion.ack_live_photo_job(job.job_id.clone());
-                                self.spawn_live_photo_export(job);
+                                if self.config.live_photo_auto_save {
+                                    self.spawn_live_photo_export(job, None);
+                                } else {
+                                    self.view = ActiveView::LivePhoto;
+                                    self.open_live_photo_fullscreen_review(job);
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                                }
                             }
                         }
                     }

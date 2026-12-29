@@ -730,6 +730,17 @@ pub struct JunimoApp {
     live_photo_custom_android: bool,
     live_photo_custom_mp4: bool,
     live_photo_custom_caption: String,
+    live_photo_advanced_open: bool,
+    live_photo_fullscreen_open: bool,
+    live_photo_fullscreen_playing: bool,
+    live_photo_fullscreen_frame_idx: usize,
+    live_photo_fullscreen_last_tick: Instant,
+    live_photo_fullscreen_frames: Vec<egui::TextureHandle>,
+    live_photo_fullscreen_frames_rx: Option<Receiver<Result<(String, Vec<(u32, u32, Vec<u8>)>), String>>>,
+    live_photo_fullscreen_job_id: String,
+    live_photo_fullscreen_framed: bool,
+    live_photo_fullscreen_save_dir: Option<PathBuf>,
+    live_photo_capturing_hotkey: bool,
     show_live_photo_settings_modal: bool,
     show_notify_settings_modal: bool,
 }
@@ -1342,6 +1353,17 @@ impl JunimoApp {
             live_photo_custom_android: true,
             live_photo_custom_mp4: true,
             live_photo_custom_caption: String::new(),
+            live_photo_advanced_open: false,
+            live_photo_fullscreen_open: false,
+            live_photo_fullscreen_playing: true,
+            live_photo_fullscreen_frame_idx: 0,
+            live_photo_fullscreen_last_tick: Instant::now(),
+            live_photo_fullscreen_frames: Vec::new(),
+            live_photo_fullscreen_frames_rx: None,
+            live_photo_fullscreen_job_id: String::new(),
+            live_photo_fullscreen_framed: true,
+            live_photo_fullscreen_save_dir: None,
+            live_photo_capturing_hotkey: false,
             show_live_photo_settings_modal: false,
             show_notify_settings_modal: false,
         };
@@ -2721,13 +2743,12 @@ impl JunimoApp {
                         self.sidebar_profile_button(ui);
                     });
 
-                egui::CentralPanel::default()
+                // Fixed top header: brand + quick search + divider stay pinned; only tabs below scroll.
+                egui::TopBottomPanel::top("sidebar_brand_header")
                     .frame(Frame::new())
+                    .show_separator_line(false)
+                    .resizable(false)
                     .show_inside(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("sidebar_nav_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
                         if !integrated_title {
                         ui.horizontal(|ui| {
                             draw_pixel_junimo(ui, 3.0);
@@ -2860,11 +2881,19 @@ impl JunimoApp {
                             paint_custom_shortcut_badge_right(ctx, search_resp.rect, cmd_k_key);
                         }
 
-                        ui.add_space(14.0);
+                        ui.add_space(12.0);
                         let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), egui::Sense::hover());
-                        ui.painter().rect_filled(sep_rect, 0.0, Color32::from_rgba_unmultiplied(245, 224, 184, 38));
-                        ui.add_space(10.0);
+                        ui.painter().rect_filled(sep_rect, 0.0, Color32::from_rgba_unmultiplied(245, 224, 184, 48));
+                        ui.add_space(8.0);
+                    });
 
+                egui::CentralPanel::default()
+                    .frame(Frame::new())
+                    .show_inside(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("sidebar_nav_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
                         let unresolved_cnt = self
                             .smart_alerts
                             .iter()
@@ -2991,6 +3020,7 @@ impl JunimoApp {
         self.render_bg_tasks_modal(ctx);
         self.render_coop_recovery_modal(ctx);
         self.render_changelog_modal(ctx);
+        self.render_live_photo_fullscreen_modal(ctx);
         self.render_live_photo_settings_modal(ctx);
         self.render_notify_settings_modal(ctx);
         self.render_save_dir_modal(ctx);
@@ -3820,6 +3850,7 @@ impl JunimoApp {
             || self.show_web_log_modal
             || self.show_god_mode_confirm_modal
             || self.show_live_photo_settings_modal
+            || self.live_photo_fullscreen_open
             || self.show_notify_settings_modal
             || self.conflict_gallery_idx.is_some()
             || self.config_bridge_dialog_needed()

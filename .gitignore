@@ -1,5 +1,7 @@
 target/
 dist/
+companion_mod/obj/
+companion_mod/bin/
 .DS_Store
 *.dmg
 

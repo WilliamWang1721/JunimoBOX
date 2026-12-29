@@ -37,10 +37,10 @@ impl LivePhotoTriggerMode {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LivePhotoDefaultFormat {
-    #[default]
     AllPlatforms,
     IosLivePhoto,
     AndroidMotionPhoto,
+    #[default]
     DesktopMp4,
 }
 
@@ -240,33 +240,42 @@ pub fn inject_apple_live_photo_exif(jpeg: &[u8], asset_id: &str) -> Vec<u8> {
     maker.extend_from_slice(&0u32.to_be_bytes()); // next IFD = 0
     maker.extend_from_slice(&id_bytes);
 
-    // Build little-endian TIFF container:
+    // Build little-endian TIFF container with IFD0 Make="Apple" + ExifIFD -> MakerNote (tag 0x0011):
     // [0..8]   TIFF Header ("II", 42, IFD0 offset = 8)
-    // [8..26]  IFD0: 1 entry (0x8769 ExifIFD -> offset 26) + next_ifd(0)
-    // [26..44] ExifIFD: 1 entry (0x927C MakerNote -> offset 44) + next_ifd(0)
-    // [44..]   MakerNote bytes
-    let mut tiff = Vec::with_capacity(44 + maker.len());
+    // [8..38]  IFD0: 2 entries (0x010F Make="Apple\0" -> offset 38, 0x8769 ExifIFD -> offset 44) + next_ifd(0)
+    // [38..44] "Apple\0" (6 bytes)
+    // [44..62] ExifIFD: 1 entry (0x927C MakerNote -> offset 62) + next_ifd(0)
+    // [62..]   MakerNote bytes
+    let make_bytes = b"Apple\0";
+    let mut tiff = Vec::with_capacity(62 + maker.len());
     tiff.extend_from_slice(b"II");
     tiff.extend_from_slice(&42u16.to_le_bytes());
     tiff.extend_from_slice(&8u32.to_le_bytes());
 
-    // IFD0 at offset 8
-    tiff.extend_from_slice(&1u16.to_le_bytes());
+    // IFD0 at offset 8 (2 entries, sorted ascending by tag)
+    tiff.extend_from_slice(&2u16.to_le_bytes());
+    tiff.extend_from_slice(&0x010Fu16.to_le_bytes()); // Make
+    tiff.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+    tiff.extend_from_slice(&(make_bytes.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&38u32.to_le_bytes());
     tiff.extend_from_slice(&0x8769u16.to_le_bytes()); // ExifIFDPointer
     tiff.extend_from_slice(&4u16.to_le_bytes()); // LONG
     tiff.extend_from_slice(&1u32.to_le_bytes());
-    tiff.extend_from_slice(&26u32.to_le_bytes());
-    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff.extend_from_slice(&44u32.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
 
-    // ExifIFD at offset 26
+    // Make string at offset 38
+    tiff.extend_from_slice(make_bytes);
+
+    // ExifIFD at offset 44
     tiff.extend_from_slice(&1u16.to_le_bytes());
     tiff.extend_from_slice(&0x927Cu16.to_le_bytes()); // MakerNote
     tiff.extend_from_slice(&7u16.to_le_bytes()); // UNDEFINED
     tiff.extend_from_slice(&(maker.len() as u32).to_le_bytes());
-    tiff.extend_from_slice(&44u32.to_le_bytes());
+    tiff.extend_from_slice(&62u32.to_le_bytes());
     tiff.extend_from_slice(&0u32.to_le_bytes());
 
-    // MakerNote payload at offset 44
+    // MakerNote payload at offset 62
     tiff.extend_from_slice(&maker);
 
     let mut payload = Vec::with_capacity(6 + tiff.len());
@@ -789,6 +798,101 @@ fn glyph_5x7(c: char) -> Option<[&'static str; 7]> {
     })
 }
 
+pub fn resolve_live_photo_output_dir(
+    live_photo_dir: Option<&Path>,
+    default_save_dir: Option<&Path>,
+) -> PathBuf {
+    resolve_output_dir(live_photo_dir.or(default_save_dir))
+}
+
+/// Loads captured `frames.rgba` into scaled RGBA frames for smooth in-app Live Photo playback,
+/// optionally compositing the JunimoBOX wooden frame or custom PNG overlay.
+pub fn load_live_photo_preview_frames(
+    job: &LivePhotoReadyJob,
+    add_frame: bool,
+    caption: &str,
+    custom_frame_path: Option<&Path>,
+    max_long_edge: u32,
+) -> Result<Vec<(u32, u32, Vec<u8>)>, String> {
+    let raw_path = Path::new(&job.temp_dir).join("frames.rgba");
+    let frame_bytes = (job.width as usize)
+        .saturating_mul(job.height as usize)
+        .saturating_mul(4);
+    const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+    if frame_bytes == 0 || frame_bytes > MAX_FRAME_BYTES {
+        return Err("实况帧尺寸无效".into());
+    }
+    let mut file = fs::File::open(&raw_path).map_err(|e| format!("读取实况预览帧失败: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("读取实况帧元信息失败: {e}"))?
+        .len() as usize;
+    let total_frames = (file_len / frame_bytes).min(job.frame_count.max(1) as usize);
+    if total_frames == 0 {
+        return Err("实况帧文件为空".into());
+    }
+    let max_preview_frames = 48usize;
+    let stride = (total_frames + max_preview_frames - 1) / max_preview_frames;
+
+    let effective_caption = if caption.trim().is_empty() {
+        if job.game_date.trim().is_empty() {
+            "STARDEW LIVE".to_string()
+        } else {
+            job.game_date.replace('_', " ")
+        }
+    } else {
+        caption.trim().to_string()
+    };
+
+    let overlay: Option<(RgbaImage, bool)> = if add_frame {
+        if let Some(cf) = custom_frame_path.filter(|p| p.is_file()) {
+            Some((load_custom_frame_overlay(cf, job.width, job.height)?, false))
+        } else {
+            Some((
+                generate_transparent_frame_overlay(job.width, job.height, &effective_caption),
+                true,
+            ))
+        }
+    } else {
+        None
+    };
+
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; frame_bytes];
+    for idx in (0..total_frames).step_by(stride.max(1)) {
+        file.seek(SeekFrom::Start((idx * frame_bytes) as u64))
+            .map_err(|e| format!("定位预览帧失败: {e}"))?;
+        file.read_exact(&mut buf)
+            .map_err(|e| format!("读取预览帧失败: {e}"))?;
+        let mut rgb = RgbImage::new(job.width, job.height);
+        for (px, chunk) in rgb.pixels_mut().zip(buf.chunks_exact(4)) {
+            *px = Rgb([chunk[0], chunk[1], chunk[2]]);
+        }
+        let composited = match &overlay {
+            Some((ov, true)) => composite_live_frame_with_overlay(&rgb, ov),
+            Some((ov, false)) => composite_custom_overlay_on_rgb(&rgb, ov),
+            None => rgb,
+        };
+        let (cw, ch) = composited.dimensions();
+        let long_edge = cw.max(ch);
+        let final_rgb = if max_long_edge > 0 && long_edge > max_long_edge {
+            let scale = max_long_edge as f32 / long_edge as f32;
+            let nw = ((cw as f32 * scale).round() as u32).max(2);
+            let nh = ((ch as f32 * scale).round() as u32).max(2);
+            image::imageops::resize(&composited, nw, nh, image::imageops::FilterType::Triangle)
+        } else {
+            composited
+        };
+        let (fw, fh) = final_rgb.dimensions();
+        let mut rgba_bytes = Vec::with_capacity((fw * fh * 4) as usize);
+        for p in final_rgb.pixels() {
+            rgba_bytes.extend_from_slice(&[p[0], p[1], p[2], 255]);
+        }
+        out.push((fw, fh, rgba_bytes));
+    }
+    Ok(out)
+}
+
 pub(crate) fn resolve_output_dir(custom_out_dir: Option<&Path>) -> PathBuf {
     let dir = if let Some(cd) = custom_out_dir {
         cd.to_path_buf()
@@ -941,10 +1045,10 @@ fn run_ffmpeg_encode(p: &FfmpegEncodeParams<'_>) -> Result<(), String> {
         let filter = if p.overlay_uses_pad {
             let (_, border, _, out_w, out_h) = live_frame_metrics(p.width, p.height);
             format!(
-                "[0:v]pad={out_w}:{out_h}:{border}:{border}:color=#34160a[bg];[bg][1:v]overlay=0:0,scale=trunc(iw/2)*2:trunc(ih/2)*2"
+                "[0:v]pad={out_w}:{out_h}:{border}:{border}:color=#34160a[bg];[bg][1:v]overlay=0:0,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1"
             )
         } else {
-            "[0:v][1:v]overlay=0:0,scale=trunc(iw/2)*2:trunc(ih/2)*2".to_string()
+            "[0:v][1:v]overlay=0:0,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1".to_string()
         };
         // Rust already decoded the optional PNG to RGBA; pass one raw frame
         // rather than encoding/decoding another PNG in the helper.
@@ -953,7 +1057,7 @@ fn run_ffmpeg_encode(p: &FfmpegEncodeParams<'_>) -> Result<(), String> {
             .arg(ov)
             .args(["-filter_complex", &filter]);
     } else {
-        cmd.args(["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"]);
+        cmd.args(["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1"]);
     }
 
     cmd.args(["-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p"]);
@@ -970,6 +1074,311 @@ fn run_ffmpeg_encode(p: &FfmpegEncodeParams<'_>) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+
+fn qt_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let size = (8 + payload.len()) as u32;
+    let mut out = Vec::with_capacity(size as usize);
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn qt_full_box(fourcc: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+    let size = (12 + payload.len()) as u32;
+    let mut out = Vec::with_capacity(size as usize);
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.push(version);
+    out.push(((flags >> 16) & 0xFF) as u8);
+    out.push(((flags >> 8) & 0xFF) as u8);
+    out.push((flags & 0xFF) as u8);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn parse_top_level_boxes(data: &[u8]) -> Result<Vec<([u8; 4], usize, usize)>, String> {
+    let mut boxes = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let size32 = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        let fourcc: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
+        let size = if size32 == 1 {
+            if pos + 16 > data.len() {
+                return Err("QuickTime 64-bit box truncated".into());
+            }
+            u64::from_be_bytes(data[pos + 8..pos + 16].try_into().unwrap()) as usize
+        } else if size32 == 0 {
+            data.len() - pos
+        } else {
+            size32
+        };
+        if size < 8 || pos + size > data.len() {
+            return Err("QuickTime box size invalid".into());
+        }
+        boxes.push((fourcc, pos, size));
+        pos += size;
+    }
+    Ok(boxes)
+}
+
+/// Recursively shifts every `stco` / `co64` chunk offset inside `moov` by `delta` bytes.
+fn shift_chunk_offsets_in_place(buf: &mut [u8], delta: i64) {
+    let mut pos = 0usize;
+    while pos + 8 <= buf.len() {
+        let size = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+        if size < 8 || pos + size > buf.len() {
+            break;
+        }
+        let fourcc: [u8; 4] = buf[pos + 4..pos + 8].try_into().unwrap();
+        match &fourcc {
+            b"trak" | b"mdia" | b"minf" | b"stbl" | b"edts" => {
+                shift_chunk_offsets_in_place(&mut buf[pos + 8..pos + size], delta);
+            }
+            b"stco" if size >= 16 => {
+                let count = u32::from_be_bytes(buf[pos + 12..pos + 16].try_into().unwrap()) as usize;
+                for i in 0..count {
+                    let off = pos + 16 + i * 4;
+                    if off + 4 > pos + size {
+                        break;
+                    }
+                    let val = u32::from_be_bytes(buf[off..off + 4].try_into().unwrap()) as i64;
+                    let next = (val + delta).max(0) as u32;
+                    buf[off..off + 4].copy_from_slice(&next.to_be_bytes());
+                }
+            }
+            b"co64" if size >= 16 => {
+                let count = u32::from_be_bytes(buf[pos + 12..pos + 16].try_into().unwrap()) as usize;
+                for i in 0..count {
+                    let off = pos + 16 + i * 8;
+                    if off + 8 > pos + size {
+                        break;
+                    }
+                    let val = u64::from_be_bytes(buf[off..off + 8].try_into().unwrap()) as i64;
+                    let next = (val + delta).max(0) as u64;
+                    buf[off..off + 8].copy_from_slice(&next.to_be_bytes());
+                }
+            }
+            _ => {}
+        }
+        pos += size;
+    }
+}
+
+/// Builds a canonical Apple QuickTime `mebx` timed metadata track declaring
+/// `com.apple.quicktime.still-image-time` (dtyp = 65, signed 8-bit integer = 0)
+/// so iOS / macOS Photos pairs the `.mov` with its sibling `.jpg` as a native Live Photo.
+fn build_still_image_time_trak(
+    track_id: u32,
+    mvhd_timescale: u32,
+    mvhd_duration: u32,
+    sample_file_offset: u32,
+    sample_len: u32,
+) -> Vec<u8> {
+    // 1. tkhd (version 0, flags = 0x0000000F: enabled | in_movie | in_preview | in_poster)
+    let mut tkhd_body = vec![0u8; 80];
+    tkhd_body[8..12].copy_from_slice(&track_id.to_be_bytes());
+    tkhd_body[16..20].copy_from_slice(&mvhd_duration.to_be_bytes());
+    // Identity 3x3 matrix at offset 36 (1.0, 0, 0, 0, 1.0, 0, 0, 0, 0x40000000)
+    tkhd_body[36..40].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd_body[52..56].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd_body[68..72].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    let tkhd = qt_full_box(b"tkhd", 0, 0x0000_000F, &tkhd_body);
+
+    // 2. mdhd (version 0, timescale = 600)
+    let mdia_ts: u32 = 600;
+    let mdia_dur: u32 = if mvhd_timescale > 0 {
+        ((mvhd_duration as u64 * mdia_ts as u64) / mvhd_timescale as u64).max(1) as u32
+    } else {
+        1800
+    };
+    let mut mdhd_body = vec![0u8; 20];
+    mdhd_body[8..12].copy_from_slice(&mdia_ts.to_be_bytes());
+    mdhd_body[12..16].copy_from_slice(&mdia_dur.to_be_bytes());
+    mdhd_body[16..18].copy_from_slice(&0x55C4u16.to_be_bytes()); // und language
+    let mdhd = qt_full_box(b"mdhd", 0, 0, &mdhd_body);
+
+    // 3. hdlr (QuickTime metadata handler: mhlr / meta)
+    let mut hdlr_body = Vec::with_capacity(48);
+    hdlr_body.extend_from_slice(b"mhlr");
+    hdlr_body.extend_from_slice(b"meta");
+    hdlr_body.extend_from_slice(&[0u8; 12]); // manufacturer + flags + mask
+    let hdlr_name = b"Core Media Metadata";
+    hdlr_body.push(hdlr_name.len() as u8);
+    hdlr_body.extend_from_slice(hdlr_name);
+    let hdlr = qt_full_box(b"hdlr", 0, 0, &hdlr_body);
+
+    // 4. nmhd (null media header) + dinf/dref
+    let nmhd = qt_full_box(b"nmhd", 0, 0, &[]);
+    let url_box = qt_full_box(b"url ", 0, 1, &[]);
+    let mut dref_body = Vec::with_capacity(4 + url_box.len());
+    dref_body.extend_from_slice(&1u32.to_be_bytes());
+    dref_body.extend_from_slice(&url_box);
+    let dref = qt_full_box(b"dref", 0, 0, &dref_body);
+    let dinf = qt_box(b"dinf", &dref);
+
+    // 5. stsd -> mebx sample entry with local key 1:
+    //    keyd = "mdta" + "com.apple.quicktime.still-image-time"
+    //    dtyp = namespace(0) + BE Signed Int8 (65 / 0x41)
+    let mut keyd_payload = Vec::with_capacity(4 + 36);
+    keyd_payload.extend_from_slice(b"mdta");
+    keyd_payload.extend_from_slice(b"com.apple.quicktime.still-image-time");
+    let keyd = qt_box(b"keyd", &keyd_payload);
+
+    let mut dtyp_payload = [0u8; 8];
+    dtyp_payload[0..4].copy_from_slice(&0u32.to_be_bytes()); // well-known namespace
+    dtyp_payload[4..8].copy_from_slice(&65u32.to_be_bytes()); // BE signed 8-bit integer
+    let dtyp = qt_box(b"dtyp", &dtyp_payload);
+
+    let mut local_key_payload = Vec::with_capacity(keyd.len() + dtyp.len());
+    local_key_payload.extend_from_slice(&keyd);
+    local_key_payload.extend_from_slice(&dtyp);
+    let local_key_box = qt_box(&1u32.to_be_bytes(), &local_key_payload);
+
+    let mut mebx_payload = Vec::with_capacity(8 + local_key_box.len());
+    mebx_payload.extend_from_slice(&[0u8; 6]); // reserved
+    mebx_payload.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index = 1
+    mebx_payload.extend_from_slice(&local_key_box);
+    let mebx = qt_box(b"mebx", &mebx_payload);
+
+    let mut stsd_body = Vec::with_capacity(4 + mebx.len());
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
+    stsd_body.extend_from_slice(&mebx);
+    let stsd = qt_full_box(b"stsd", 0, 0, &stsd_body);
+
+    // 6. stts: 1 sample spanning the clip duration at t = 0
+    let mut stts_body = [0u8; 12];
+    stts_body[0..4].copy_from_slice(&1u32.to_be_bytes());
+    stts_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stts_body[8..12].copy_from_slice(&mdia_dur.to_be_bytes());
+    let stts = qt_full_box(b"stts", 0, 0, &stts_body);
+
+    // 7. stsc: 1 chunk with 1 sample using sample description 1
+    let mut stsc_body = [0u8; 16];
+    stsc_body[0..4].copy_from_slice(&1u32.to_be_bytes());
+    stsc_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsc_body[8..12].copy_from_slice(&1u32.to_be_bytes());
+    stsc_body[12..16].copy_from_slice(&1u32.to_be_bytes());
+    let stsc = qt_full_box(b"stsc", 0, 0, &stsc_body);
+
+    // 8. stsz: 1 sample of `sample_len` bytes
+    let mut stsz_body = [0u8; 12];
+    stsz_body[0..4].copy_from_slice(&0u32.to_be_bytes());
+    stsz_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsz_body[8..12].copy_from_slice(&sample_len.to_be_bytes());
+    let stsz = qt_full_box(b"stsz", 0, 0, &stsz_body);
+
+    // 9. stco: 1 chunk pointing to `sample_file_offset`
+    let mut stco_body = [0u8; 8];
+    stco_body[0..4].copy_from_slice(&1u32.to_be_bytes());
+    stco_body[4..8].copy_from_slice(&sample_file_offset.to_be_bytes());
+    let stco = qt_full_box(b"stco", 0, 0, &stco_body);
+
+    let mut stbl_payload = Vec::new();
+    stbl_payload.extend_from_slice(&stsd);
+    stbl_payload.extend_from_slice(&stts);
+    stbl_payload.extend_from_slice(&stsc);
+    stbl_payload.extend_from_slice(&stsz);
+    stbl_payload.extend_from_slice(&stco);
+    let stbl = qt_box(b"stbl", &stbl_payload);
+
+    let mut minf_payload = Vec::new();
+    minf_payload.extend_from_slice(&nmhd);
+    minf_payload.extend_from_slice(&dinf);
+    minf_payload.extend_from_slice(&stbl);
+    let minf = qt_box(b"minf", &minf_payload);
+
+    let mut mdia_payload = Vec::new();
+    mdia_payload.extend_from_slice(&mdhd);
+    mdia_payload.extend_from_slice(&hdlr);
+    mdia_payload.extend_from_slice(&minf);
+    let mdia = qt_box(b"mdia", &mdia_payload);
+
+    let mut trak_payload = Vec::new();
+    trak_payload.extend_from_slice(&tkhd);
+    trak_payload.extend_from_slice(&mdia);
+    qt_box(b"trak", &trak_payload)
+}
+
+/// Post-processes an ffmpeg-encoded QuickTime `.mov` file to append Apple's required
+/// `mebx` timed metadata track (`com.apple.quicktime.still-image-time`) and its canonical
+/// 9-byte sample payload so iOS / macOS Photos recognizes the JPG+MOV pair as a Live Photo.
+pub fn inject_apple_live_photo_still_image_time_track(mov_path: &Path) -> Result<(), String> {
+    let data = fs::read(mov_path).map_err(|e| format!("读取 iOS MOV 文件失败: {e}"))?;
+    let boxes = parse_top_level_boxes(&data)?;
+    let Some((_, moov_pos, moov_size)) = boxes.iter().copied().find(|(cc, _, _)| cc == b"moov") else {
+        return Err("QuickTime MOV 缺少 moov 原子".into());
+    };
+    let mdat_pos = boxes
+        .iter()
+        .find(|(cc, _, _)| cc == b"mdat")
+        .map(|(_, p, _)| *p)
+        .unwrap_or(data.len());
+
+    let mut moov_inner = data[moov_pos + 8..moov_pos + moov_size].to_vec();
+
+    // Locate mvhd to read timescale, duration, and next_track_ID
+    let mut mvhd_ts = 1000u32;
+    let mut mvhd_dur = 3000u32;
+    let mut next_track_id = 2u32;
+    let mut p = 0usize;
+    while p + 8 <= moov_inner.len() {
+        let sz = u32::from_be_bytes(moov_inner[p..p + 4].try_into().unwrap()) as usize;
+        if sz < 8 || p + sz > moov_inner.len() {
+            break;
+        }
+        if &moov_inner[p + 4..p + 8] == b"mvhd" && sz >= 108 {
+            let ver = moov_inner[p + 8];
+            if ver == 0 {
+                mvhd_ts = u32::from_be_bytes(moov_inner[p + 20..p + 24].try_into().unwrap());
+                mvhd_dur = u32::from_be_bytes(moov_inner[p + 24..p + 28].try_into().unwrap());
+                let cur_next = u32::from_be_bytes(moov_inner[p + 104..p + 108].try_into().unwrap());
+                next_track_id = cur_next.max(2);
+                moov_inner[p + 104..p + 108].copy_from_slice(&(next_track_id + 1).to_be_bytes());
+            } else if ver == 1 && sz >= 120 {
+                mvhd_ts = u32::from_be_bytes(moov_inner[p + 28..p + 32].try_into().unwrap());
+                mvhd_dur = u64::from_be_bytes(moov_inner[p + 32..p + 40].try_into().unwrap()) as u32;
+                let cur_next = u32::from_be_bytes(moov_inner[p + 116..p + 120].try_into().unwrap());
+                next_track_id = cur_next.max(2);
+                moov_inner[p + 116..p + 120].copy_from_slice(&(next_track_id + 1).to_be_bytes());
+            }
+            break;
+        }
+        p += sz;
+    }
+
+    // Canonical 9-byte mebx sample payload: [size=9 (u32 BE), local_key_id=1 (u32 BE), value=0i8]
+    let sample_payload: [u8; 9] = [0, 0, 0, 9, 0, 0, 0, 1, 0];
+    let appended_mdat = qt_box(b"mdat", &sample_payload);
+
+    // Compute exact new_moov size via dry-run so we know the exact sample offset at EOF
+    let dummy_trak = build_still_image_time_trak(next_track_id, mvhd_ts, mvhd_dur, 0, sample_payload.len() as u32);
+    let delta = dummy_trak.len() as i64;
+    if moov_pos < mdat_pos {
+        shift_chunk_offsets_in_place(&mut moov_inner, delta);
+    }
+    let final_sample_offset = (data.len() + dummy_trak.len() + 8) as u32;
+    let final_trak = build_still_image_time_trak(
+        next_track_id,
+        mvhd_ts,
+        mvhd_dur,
+        final_sample_offset,
+        sample_payload.len() as u32,
+    );
+    debug_assert_eq!(dummy_trak.len(), final_trak.len());
+
+    moov_inner.extend_from_slice(&final_trak);
+    let new_moov = qt_box(b"moov", &moov_inner);
+
+    let mut out = Vec::with_capacity(data.len() + final_trak.len() + appended_mdat.len());
+    out.extend_from_slice(&data[..moov_pos]);
+    out.extend_from_slice(&new_moov);
+    out.extend_from_slice(&data[moov_pos + moov_size..]);
+    out.extend_from_slice(&appended_mdat);
+
+    fs::write(mov_path, &out).map_err(|e| format!("写入 iOS Live Photo MOV 元数据失败: {e}"))
 }
 
 /// Exports a captured Live Photo raw frame job into iOS Live Photo, Android Motion Photo,
@@ -1018,6 +1427,16 @@ pub fn export_live_photo_job(
         (key_raw, None, false)
     };
 
+    // Ensure keyframe JPEG matches the even dimensions produced by H.264 (trunc(w/2)*2)
+    // so iOS Photos never rejects Live Photo pairing due to a 1px aspect mismatch.
+    let (kw, kh) = key_final.dimensions();
+    let even_w = (kw & !1).max(2);
+    let even_h = (kh & !1).max(2);
+    let key_final = if even_w != kw || even_h != kh {
+        image::imageops::crop_imm(&key_final, 0, 0, even_w, even_h).to_image()
+    } else {
+        key_final
+    };
     let preview_path = Path::new(&job.temp_dir).join("preview.png");
     let _ = key_final.save(&preview_path);
     let base_jpeg = encode_jpeg_bytes(&key_final)?;
@@ -1048,17 +1467,24 @@ pub fn export_live_photo_job(
                 .map(|(path, w, h)| (path.as_path(), *w, *h)),
             overlay_uses_pad,
             extra_args: &[
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
                 "-movflags",
                 "+faststart+use_metadata_tags",
                 "-metadata:g",
                 &meta_id,
                 "-metadata:g",
-                "com.apple.quicktime.still-image-time=0",
+                "com.apple.quicktime.make=Apple",
             ],
             out_path: &ios_mov,
         });
         match mov_res {
             Ok(()) => {
+                inject_apple_live_photo_still_image_time_track(&ios_mov)?;
                 fs::write(&ios_jpg, &tagged_jpg)
                     .map_err(|e| format!("保存 iOS Live Photo 静态图失败: {e}"))?;
                 outputs.push(LivePhotoOutputFile {
@@ -1234,6 +1660,32 @@ mod tests {
             for o in &res.outputs {
                 assert!(o.path.is_file(), "missing output {}", o.path.display());
                 assert!(fs::metadata(&o.path).unwrap().len() > 1000);
+            }
+            // Verify iOS Live Photo pair has Apple MakerNote Make/UUID and QuickTime mebx timed metadata track
+            let ios_jpg = res.outputs.iter().find(|o| o.path.extension().and_then(|e| e.to_str()) == Some("jpg") && o.path.to_string_lossy().contains("iOS")).expect("ios jpg");
+            let ios_mov = res.outputs.iter().find(|o| o.path.extension().and_then(|e| e.to_str()) == Some("mov")).expect("ios mov");
+            let jpg_bytes = fs::read(&ios_jpg.path).unwrap();
+            let mov_bytes = fs::read(&ios_mov.path).unwrap();
+            assert!(jpg_bytes.windows(6).any(|w| w == b"Apple\0"), "missing EXIF Make=Apple");
+            assert!(jpg_bytes.windows(14).any(|w| w == b"Apple iOS\0\0\x01MM"), "missing Apple MakerNote header");
+            assert!(mov_bytes.windows(4).any(|w| w == b"mebx"), "missing mebx timed metadata track");
+            assert!(mov_bytes.windows(36).any(|w| w == b"com.apple.quicktime.still-image-time"), "missing still-image-time key");
+            assert!(mov_bytes.windows(38).any(|w| w == b"com.apple.quicktime.content.identifier"), "missing content.identifier key");
+            // Optional ffprobe structural verification when ffprobe is on PATH
+            if let Ok(out) = std::process::Command::new("ffprobe")
+                .args(["-v", "error", "-show_format", "-show_streams"])
+                .arg(&ios_mov.path)
+                .output()
+            {
+                assert!(out.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&out.stderr));
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(stdout.contains("codec_tag_string=mebx"), "ffprobe did not detect mebx track:\n{}", stdout);
+                assert!(stdout.contains("com.apple.quicktime.content.identifier="), "missing content.identifier in ffprobe:\n{}", stdout);
+                assert!(stdout.contains("sample_aspect_ratio=1:1"), "expected SAR 1:1:\n{}", stdout);
+                assert!(stdout.contains("color_space=bt709"), "expected bt709:\n{}", stdout);
+                if std::env::var("JUNIMOBOX_PRINT_FFPROBE").is_ok() {
+                    eprintln!("=== FFPROBE iOS MOV ===\n{}", stdout);
+                }
             }
         }
         let _ = fs::remove_dir_all(&base);

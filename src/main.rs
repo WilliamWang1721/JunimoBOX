@@ -139,7 +139,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("JunimoBOX")
         .with_inner_size([1120.0, 760.0])
-        .with_min_inner_size([860.0, 580.0])
+        .with_min_inner_size([920.0, 680.0])
         .with_transparent(false)
         .with_drag_and_drop(true);
     #[cfg(target_os = "macos")]

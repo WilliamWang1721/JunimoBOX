@@ -102,6 +102,7 @@ pub enum Overlap {
 pub struct Heatmap {
     scanned: bool,
     received_live: Option<Instant>,
+    live_photo_hotkey: String,
     disk: Vec<KeybindEntry>,
     pub rows: Vec<KeybindEntry>,
     pub caps: HashMap<String, Vec<Slot>>,
@@ -261,6 +262,41 @@ impl Heatmap {
         self.disk.clear();
     }
 
+    pub fn set_live_photo_hotkey(&mut self, hotkey: &str) {
+        let next = if hotkey.trim().is_empty() { "F8" } else { hotkey.trim() };
+        if self.live_photo_hotkey.eq_ignore_ascii_case(next) {
+            return;
+        }
+        self.live_photo_hotkey = next.to_string();
+        if self.scanned {
+            if let Some(row) = self.rows.iter_mut().find(|r| {
+                r.kind == KeybindOwnerKind::System && r.action.starts_with("Live Photo")
+            }) {
+                row.key = self.live_photo_hotkey.clone();
+            } else {
+                self.rows.insert(
+                    0,
+                    KeybindEntry {
+                        key: self.live_photo_hotkey.clone(),
+                        owner: "JunimoBOX 系统".into(),
+                        action: "Live Photo 实况截图（单击倒计时 / 双击直录）".into(),
+                        dir: String::new(),
+                        kind: KeybindOwnerKind::System,
+                        source: Source::Fixed,
+                    },
+                );
+            }
+            self.caps.clear();
+            for (row, e) in self.rows.iter().enumerate() {
+                for (alt, chord) in e.key.split(',').enumerate() {
+                    for cap in normalize_key_cap(chord) {
+                        self.caps.entry(cap).or_default().push(Slot { row, alt });
+                    }
+                }
+            }
+        }
+    }
+
     /// Important: gmcm_mods may contain optimistic edits from the details panel.
     /// Build from disk, then request a new getter snapshot instead of copying drafts.
     pub fn ensure(&mut self, mods: &[ModEntry]) -> bool {
@@ -330,6 +366,22 @@ impl Heatmap {
 
     fn reindex(&mut self, mods: &[ModEntry], live: &[GmcmModSchema], loaded: bool) {
         self.rows = fixed();
+        let lp_key = if self.live_photo_hotkey.trim().is_empty() {
+            "F8"
+        } else {
+            self.live_photo_hotkey.as_str()
+        };
+        self.rows.insert(
+            0,
+            KeybindEntry {
+                key: lp_key.to_string(),
+                owner: "JunimoBOX 系统".into(),
+                action: "Live Photo 实况截图（单击倒计时 / 双击直录）".into(),
+                dir: String::new(),
+                kind: KeybindOwnerKind::System,
+                source: Source::Fixed,
+            },
+        );
         let mut shadow = HashSet::new();
         let mut owners: HashMap<String, Option<&ModEntry>> = HashMap::new();
         for m in mods

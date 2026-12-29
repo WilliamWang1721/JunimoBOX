@@ -36,7 +36,7 @@ namespace JunimoBox.Companion
     public sealed class ModEntry : Mod
     {
         private const int GatewayPort = 24649;
-        private const string ModVersion = "4.3.5-nightly.20261213";
+        private const string ModVersion = "4.3.5-nightly.20261229";
         private const int GatewayProtocolVersion = 2;
         private static readonly string[] SupportedCapabilities =
         {
@@ -121,6 +121,8 @@ namespace JunimoBox.Companion
         private bool _lpHideHud = true;
 
         private string _lpPhase = "idle"; // idle | countdown | recording | saving | ready | error
+        private DateTime _lpLastHotkeyPressUtc = DateTime.MinValue;
+        private const double LpDoubleTapWindowMs = 450.0;
         private DateTime _lpCountdownEndUtc;
         private int _lpCountdownTotalMs;
         private DateTime _lpRecStartUtc;
@@ -342,16 +344,40 @@ namespace JunimoBox.Companion
             }
             else if (_lpEnabled && e.Button == _lpHotkey)
             {
+                var now = DateTime.UtcNow;
+                bool startInstant = false;
                 lock (_lpLock)
                 {
-                    if (_lpPhase == "countdown" || _lpPhase == "recording")
+                    if (_lpPhase == "countdown")
                     {
+                        if ((now - _lpLastHotkeyPressUtc).TotalMilliseconds <= LpDoubleTapWindowMs)
+                        {
+                            _lpLastHotkeyPressUtc = DateTime.MinValue;
+                            startInstant = true;
+                        }
+                        else
+                        {
+                            CancelLivePhotoLocked();
+                            Game1.addHUDMessage(new HUDMessage("JunimoBox: 已取消 Live Photo 拍摄", HUDMessage.error_type));
+                            return;
+                        }
+                    }
+                    else if (_lpPhase == "recording")
+                    {
+                        _lpLastHotkeyPressUtc = DateTime.MinValue;
                         CancelLivePhotoLocked();
                         Game1.addHUDMessage(new HUDMessage("JunimoBox: 已取消 Live Photo 拍摄", HUDMessage.error_type));
                         return;
                     }
+                    else
+                    {
+                        _lpLastHotkeyPressUtc = now;
+                    }
                 }
-                StartLivePhotoCapture(_lpCountdownSec, _lpDurationSec, _lpFps, _lpMode, _lpHideHud);
+                if (startInstant)
+                    StartLivePhotoCapture(0f, _lpDurationSec, _lpFps, "start_after_countdown", _lpHideHud);
+                else
+                    StartLivePhotoCapture(_lpCountdownSec, _lpDurationSec, _lpFps, _lpMode, _lpHideHud);
             }
         }
 
@@ -832,9 +858,9 @@ namespace JunimoBox.Companion
             int width = (int)Math.Ceiling(size.X * scale) + 2 * pad;
             int height = (int)Math.Ceiling(size.Y * scale) + 16;
             int x = (viewport.Width - width) / 2;
-            int y = 12;
+            int y = Math.Max(84, (int)(viewport.Height * 0.11f));
             if (statusBounds is Rectangle status && status.Intersects(new Rectangle(x, y, width, height)))
-                y = status.Bottom + 6;
+                y = status.Bottom + 8;
             if (y + height > viewport.Height) return;
 
             batch.Draw(Game1.staminaRect, new Rectangle(x, y, width, height), new Color(232, 172, 95, 255));
@@ -868,66 +894,117 @@ namespace JunimoBox.Companion
 
             var vp = Game1.uiViewport;
             var font = Game1.smallFont;
+            int bannerY = Math.Max(84, (int)(vp.Height * 0.11f));
+            double pulse = 0.55 + 0.45 * Math.Sin(DateTime.UtcNow.Ticks / 1_200_000.0);
 
             if (phase == "countdown")
             {
                 int sec = Math.Max(1, (int)Math.Ceiling(remMs / 1000.0));
-                string title = mode == "stop_at_countdown"
+                bool isStopMode = mode == "stop_at_countdown";
+                string title = isStopMode
                     ? $"● LIVE 录制中 · {sec} 秒后定格"
-                    : $"LIVE 倒计时  {sec}";
-                string sub = mode == "stop_at_countdown"
-                    ? "倒计时结束自动停止录制"
-                    : "倒计时结束自动开始录制";
-                var s1 = font.MeasureString(title);
+                    : $"◎ LIVE 倒计时  {sec}";
+                string sub = isStopMode
+                    ? "倒计时结束自动定格"
+                    : $"倒计时结束开始录制 · 双击 {_lpHotkey} 立即开录";
+                const float titleScale = 1.28f;
+                var s1 = font.MeasureString(title) * titleScale;
                 var s2 = font.MeasureString(sub);
-                int padX = 20, padY = 12;
+                int padX = 26, padY = 14;
                 int w = (int)Math.Ceiling(Math.Max(s1.X, s2.X)) + padX * 2;
-                int h = (int)Math.Ceiling(s1.Y + s2.Y) + padY * 2 + 16;
+                int h = (int)Math.Ceiling(s1.Y + s2.Y) + padY * 2 + 20;
                 int x = (vp.Width - w) / 2;
-                int y = 26;
+                int y = bannerY;
 
-                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, h), new Color(42, 20, 10, 228));
-                var border = mode == "stop_at_countdown" ? new Color(230, 82, 74, 250) : new Color(242, 196, 72, 250);
-                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, 3), border);
-                sb.Draw(Game1.staminaRect, new Rectangle(x, y + h - 3, w, 3), border);
-                sb.Draw(Game1.staminaRect, new Rectangle(x, y, 3, h), border);
-                sb.Draw(Game1.staminaRect, new Rectangle(x + w - 3, y, 3, h), border);
+                sb.Draw(Game1.staminaRect, new Rectangle(x - 3, y - 3, w + 6, h + 6), new Color(18, 8, 5, 165));
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, h), new Color(42, 20, 10, 240));
+                var border = isStopMode
+                    ? new Color(242, 76, 68, (int)(205 + 50 * pulse))
+                    : new Color(248, 202, 74, 255);
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, 4), border);
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y + h - 4, w, 4), border);
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, 4, h), border);
+                sb.Draw(Game1.staminaRect, new Rectangle(x + w - 4, y, 4, h), border);
 
-                sb.DrawString(font, title, new Vector2(x + (w - s1.X) / 2f, y + padY), new Color(255, 246, 212));
-                sb.DrawString(font, sub, new Vector2(x + (w - s2.X) / 2f, y + padY + s1.Y + 2), new Color(236, 200, 134));
+                sb.DrawString(font, title, new Vector2(x + (w - s1.X) / 2f, y + padY), new Color(255, 248, 218),
+                    0f, Vector2.Zero, titleScale, SpriteEffects.None, 1f);
+                sb.DrawString(font, sub, new Vector2(x + (w - s2.X) / 2f, y + padY + s1.Y + 4), new Color(242, 206, 140));
 
                 float pct = (float)Math.Clamp(remMs / totalCdMs, 0.0, 1.0);
                 int barW = w - padX * 2;
-                int barY = y + h - 12;
-                sb.Draw(Game1.staminaRect, new Rectangle(x + padX, barY, barW, 5), new Color(82, 46, 26, 220));
-                sb.Draw(Game1.staminaRect, new Rectangle(x + padX, barY, (int)(barW * pct), 5), border);
+                int barY = y + h - 14;
+                sb.Draw(Game1.staminaRect, new Rectangle(x + padX, barY, barW, 7), new Color(82, 46, 26, 230));
+                sb.Draw(Game1.staminaRect, new Rectangle(x + padX, barY, (int)(barW * pct), 7), border);
             }
             else if (phase == "recording")
             {
-                string txt = $"● LIVE REC  {recElapsedMs / 1000.0:0.0}s / {recTotalMs / 1000.0:0.0}s";
-                var sz = font.MeasureString(txt);
-                int w = (int)Math.Ceiling(sz.X) + 28;
-                int h = (int)Math.Ceiling(sz.Y) + 16;
-                int x = vp.Width - w - 18;
-                int y = 18;
-                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, h), new Color(46, 16, 14, 220));
-                var red = new Color(235, 76, 68, 250);
-                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, 2), red);
-                sb.Draw(Game1.staminaRect, new Rectangle(x, y + h - 2, w, 2), red);
-                sb.Draw(Game1.staminaRect, new Rectangle(x, y, 2, h), red);
-                sb.Draw(Game1.staminaRect, new Rectangle(x + w - 2, y, 2, h), red);
-                sb.DrawString(font, txt, new Vector2(x + 14, y + 8), new Color(255, 232, 228));
+                // Prominent pulsing corner viewfinder brackets around the game screen (drawn after frame capture)
+                var frameRed = new Color(242, 62, 54, (int)(165 + 90 * pulse));
+                const int m = 20;
+                const int arm = 46;
+                const int thick = 6;
+                sb.Draw(Game1.staminaRect, new Rectangle(m, m, arm, thick), frameRed);
+                sb.Draw(Game1.staminaRect, new Rectangle(m, m, thick, arm), frameRed);
+                sb.Draw(Game1.staminaRect, new Rectangle(vp.Width - m - arm, m, arm, thick), frameRed);
+                sb.Draw(Game1.staminaRect, new Rectangle(vp.Width - m - thick, m, thick, arm), frameRed);
+                sb.Draw(Game1.staminaRect, new Rectangle(m, vp.Height - m - thick, arm, thick), frameRed);
+                sb.Draw(Game1.staminaRect, new Rectangle(m, vp.Height - m - arm, thick, arm), frameRed);
+                sb.Draw(Game1.staminaRect, new Rectangle(vp.Width - m - arm, vp.Height - m - thick, arm, thick), frameRed);
+                sb.Draw(Game1.staminaRect, new Rectangle(vp.Width - m - thick, vp.Height - m - arm, thick, arm), frameRed);
+
+                string title = $"LIVE 正在录制  {recElapsedMs / 1000.0:0.0}s / {recTotalMs / 1000.0:0.0}s";
+                string sub = $"按 {_lpHotkey} 可随时取消";
+                const float titleScale = 1.24f;
+                var s1 = font.MeasureString(title) * titleScale;
+                var s2 = font.MeasureString(sub);
+                int dotSpace = 24;
+                int padX = 24, padY = 13;
+                int w = (int)Math.Ceiling(Math.Max(s1.X + dotSpace, s2.X)) + padX * 2;
+                int h = (int)Math.Ceiling(s1.Y + s2.Y) + padY * 2 + 18;
+                int x = (vp.Width - w) / 2;
+                int y = bannerY;
+
+                sb.Draw(Game1.staminaRect, new Rectangle(x - 3, y - 3, w + 6, h + 6), new Color(24, 6, 6, 175));
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, h), new Color(56, 14, 12, 242));
+                var red = new Color(248, 74, 64, 255);
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, 4), red);
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y + h - 4, w, 4), red);
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, 4, h), red);
+                sb.Draw(Game1.staminaRect, new Rectangle(x + w - 4, y, 4, h), red);
+
+                // Pulsing red REC indicator block
+                float rowStartX = x + (w - (s1.X + dotSpace)) / 2f;
+                int dotSize = 14;
+                int dotY = y + padY + (int)((s1.Y - dotSize) / 2f);
+                sb.Draw(Game1.staminaRect, new Rectangle((int)rowStartX, dotY, dotSize, dotSize),
+                    new Color(255, 68, 58, (int)(130 + 125 * pulse)));
+
+                sb.DrawString(font, title, new Vector2(rowStartX + dotSpace, y + padY), new Color(255, 244, 240),
+                    0f, Vector2.Zero, titleScale, SpriteEffects.None, 1f);
+                sb.DrawString(font, sub, new Vector2(x + (w - s2.X) / 2f, y + padY + s1.Y + 3), new Color(255, 198, 190));
+
+                float pct = (float)Math.Clamp(recElapsedMs / recTotalMs, 0.0, 1.0);
+                int barW = w - padX * 2;
+                int barY = y + h - 13;
+                sb.Draw(Game1.staminaRect, new Rectangle(x + padX, barY, barW, 6), new Color(102, 28, 24, 235));
+                sb.Draw(Game1.staminaRect, new Rectangle(x + padX, barY, (int)(barW * pct), 6), red);
             }
             else if (phase == "saving")
             {
-                string txt = "JunimoBox: 正在保存实况帧…";
+                string txt = "◎ JunimoBOX 正在处理实况画面…";
                 var sz = font.MeasureString(txt);
-                int w = (int)Math.Ceiling(sz.X) + 24;
-                int h = (int)Math.Ceiling(sz.Y) + 14;
-                int x = vp.Width - w - 18;
-                int y = 18;
-                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, h), new Color(36, 18, 10, 210));
-                sb.DrawString(font, txt, new Vector2(x + 12, y + 7), new Color(250, 214, 118));
+                int padX = 22, padY = 12;
+                int w = (int)Math.Ceiling(sz.X) + padX * 2;
+                int h = (int)Math.Ceiling(sz.Y) + padY * 2;
+                int x = (vp.Width - w) / 2;
+                int y = bannerY;
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, h), new Color(40, 22, 12, 238));
+                var gold = new Color(242, 196, 72, 250);
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, w, 3), gold);
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y + h - 3, w, 3), gold);
+                sb.Draw(Game1.staminaRect, new Rectangle(x, y, 3, h), gold);
+                sb.Draw(Game1.staminaRect, new Rectangle(x + w - 3, y, 3, h), gold);
+                sb.DrawString(font, txt, new Vector2(x + padX, y + padY), new Color(255, 236, 178));
             }
         }
 

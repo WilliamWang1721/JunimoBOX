@@ -1,6 +1,10 @@
 //! Extracted view/controller submodule `wiki_view` from `src/app.rs`.
 
 use super::*;
+use crate::pixel_icons::paint_pixel_icon_at;
+use crate::theme::{mix, GOLD_LO, WOOD_MID};
+use egui::{Align2, Pos2, Rect};
+const WIKI_BLUE: Color32 = Color32::from_rgb(64, 142, 204);
 
 const WIKI_HEADER_TITLE: &str = "百科";
 
@@ -36,12 +40,38 @@ fn wiki_header_actions(lang: WikiLang, back: bool, forward: bool, can_switch_lan
     actions
 }
 
+fn wiki_source_visual(source_id: &str) -> (PixelIcon, Color32, &'static str, &'static str) {
+    match source_id {
+        "stardew_zh" => (PixelIcon::Book, JUNIMO_GREEN, "官方中文", "官方权威中文词条与数据"),
+        "stardew_en" => (PixelIcon::Book, GOLD_LO, "官方英文", "更新最快的英文原版百科"),
+        "bwiki_zh" => (PixelIcon::Scroll, WIKI_BLUE, "国内镜像", "BWIKI 中文镜像，国内直连"),
+        "stardew_modding" => (PixelIcon::Gear, Color32::from_rgb(122, 92, 168), "模组开发", "SMAPI、模组制作与技术文档"),
+        "stardew_fandom" => (PixelIcon::Sparkle, Color32::from_rgb(186, 112, 54), "社区百科", "Fandom 社区整理与攻略"),
+        "sve_wiki_gg" => (PixelIcon::Sparkle, JUNIMO_LO, "扩展模组", "Stardew Valley Expanded 专属"),
+        "ridgeside_wiki_gg" => (PixelIcon::Sparkle, WIKI_BLUE, "扩展模组", "Ridgeside Village 专属"),
+        _ => (PixelIcon::Book, WOOD_MID, "自定义源", "自定义 MediaWiki 百科站点"),
+    }
+}
+
+#[cfg(test)]
 fn render_wiki_header(
     ui: &mut egui::Ui,
     actions: &[WikiActionSpec],
-    mut observe: impl FnMut(WikiHeaderAction, egui::Rect),
+    observe: impl FnMut(WikiHeaderAction, egui::Rect),
 ) -> Option<WikiHeaderAction> {
+    render_wiki_header_with_sources(ui, actions, None, observe).0
+}
+
+/// Renders the wiki header; when `source_picker` is provided, clicking the top-left
+/// `百科 ▾` title opens an in-place dropdown menu instead of jumping back to the full-screen source picker.
+fn render_wiki_header_with_sources(
+    ui: &mut egui::Ui,
+    actions: &[WikiActionSpec],
+    source_picker: Option<(&[crate::wiki::WikiSource], Option<&str>)>,
+    mut observe: impl FnMut(WikiHeaderAction, egui::Rect),
+) -> (Option<WikiHeaderAction>, Option<Option<String>>) {
     let mut clicked = None;
+    let mut picked_source: Option<Option<String>> = None;
     stardew_panel(ui, |ui| {
         const GAP: f32 = 8.0;
         const ICON: f32 = 26.0;
@@ -62,10 +92,9 @@ fn render_wiki_header(
         }).collect();
         let toolbar_width = action_widths.iter().sum::<f32>()
             + GAP * actions.len().saturating_sub(1) as f32;
-        // Measure the translated labels, not the English widths. When the
-        // two groups no longer fit together, wrap only the action row.
         let inline = title_width + GAP * 2.0 + toolbar_width <= width;
         let mut sources_clicked = false;
+        let mut title_trigger: Option<egui::Response> = None;
         let mut render_title = |ui: &mut egui::Ui| {
             ui.horizontal(|ui| {
                 if width >= ICON * 2.0 {
@@ -73,9 +102,11 @@ fn render_wiki_header(
                 }
                 let title = ui.add(egui::Label::new(RichText::new(i18n::localize_str(WIKI_HEADER_TITLE).as_ref())
                     .size(TITLE_SIZE).color(INK_PRIMARY)).truncate().sense(egui::Sense::click()));
-                let arrow = ui.add(egui::Label::new("▾").sense(egui::Sense::click()));
-                sources_clicked = title.union(arrow).on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(i18n::localize_str("百科来源").as_ref()).clicked();
+                let arrow = ui.add(egui::Label::new(RichText::new("▾").size(15.0).color(WOOD_MID)).sense(egui::Sense::click()));
+                let resp = title.union(arrow).on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(i18n::localize_str("切换百科来源").as_ref());
+                sources_clicked = resp.clicked();
+                title_trigger = Some(resp);
             });
         };
         let mut render_button = |ui: &mut egui::Ui, index: usize| {
@@ -105,10 +136,106 @@ fn render_wiki_header(
                 }
             });
         }
-        if sources_clicked {clicked = Some(WikiHeaderAction::Sources);}
+        if let (Some((sources, active_single)), Some(trigger)) = (source_picker, title_trigger) {
+            let popup_id = egui::Id::new("wiki_header_source_popup");
+            if sources_clicked {
+                ui.memory_mut(|mem| mem.toggle_popup(popup_id));
+            }
+            egui::popup_below_widget(ui, popup_id, &trigger, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                ui.set_min_width(248.0);
+                ui.set_max_width(300.0);
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(RichText::new(i18n::localize_str("切换百科来源").as_ref()).size(11.5).strong().color(INK_MUTED));
+                ui.add_space(2.0);
+                for source in sources {
+                    let is_cur = active_single == Some(source.id.as_str());
+                    let (icon, accent, tag, _) = wiki_source_visual(&source.id);
+                    let row_w = ui.available_width();
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 34.0), egui::Sense::click());
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let bg = if is_cur {
+                        JUNIMO_SOFT
+                    } else if resp.hovered() {
+                        PARCHMENT_HI
+                    } else {
+                        CREAM_CARD
+                    };
+                    let border = if is_cur {
+                        JUNIMO_GREEN
+                    } else if resp.hovered() {
+                        accent
+                    } else {
+                        WOOD_BORDER
+                    };
+                    let p = ui.painter();
+                    let mut sh = PixelShapes::new();
+                    pixel_box(&mut sh, rect, bg, border, 1.5, 1.0);
+                    sh.paint(p);
+                    paint_pixel_icon_at(p, icon, Pos2::new(rect.left() + 8.0, rect.center().y - 8.0), 1.6);
+                    p.text(
+                        Pos2::new(rect.left() + 30.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        source_label(source),
+                        egui::FontId::proportional(13.0),
+                        INK_PRIMARY,
+                    );
+                    if is_cur {
+                        p.circle_filled(Pos2::new(rect.right() - 12.0, rect.center().y), 4.0, JUNIMO_GREEN);
+                    } else {
+                        p.text(
+                            Pos2::new(rect.right() - 8.0, rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            i18n::localize_str(tag).as_ref(),
+                            egui::FontId::proportional(10.5),
+                            INK_MUTED,
+                        );
+                    }
+                    if resp.clicked() {
+                        picked_source = Some(Some(source.id.clone()));
+                        ui.memory_mut(|mem| mem.close_popup());
+                    }
+                }
+                if sources.len() > 1 {
+                    ui.separator();
+                    let is_all = active_single.is_none();
+                    let row_w = ui.available_width();
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(row_w, 34.0), egui::Sense::click());
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let bg = if is_all {
+                        HONEY_SOFT
+                    } else if resp.hovered() {
+                        PARCHMENT_HI
+                    } else {
+                        CREAM_CARD
+                    };
+                    let border = if is_all { GOLD_COIN } else if resp.hovered() { GOLD_LO } else { WOOD_BORDER };
+                    let p = ui.painter();
+                    let mut sh = PixelShapes::new();
+                    pixel_box(&mut sh, rect, bg, border, 1.5, 1.0);
+                    sh.paint(p);
+                    paint_pixel_icon_at(p, PixelIcon::Stardrop, Pos2::new(rect.left() + 8.0, rect.center().y - 8.0), 1.6);
+                    p.text(
+                        Pos2::new(rect.left() + 30.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        i18n::localize_str("全部来源").as_ref(),
+                        egui::FontId::proportional(13.0),
+                        INK_PRIMARY,
+                    );
+                    if is_all {
+                        p.circle_filled(Pos2::new(rect.right() - 12.0, rect.center().y), 4.0, GOLD_COIN);
+                    }
+                    if resp.clicked() {
+                        picked_source = Some(None);
+                        ui.memory_mut(|mem| mem.close_popup());
+                    }
+                }
+            });
+        } else if sources_clicked {
+            clicked = Some(WikiHeaderAction::Sources);
+        }
     });
     ui.add_space(6.0);
-    clicked
+    (clicked, picked_source)
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -200,33 +327,290 @@ fn wiki_result_button(
     response.on_hover_text(label)
 }
 
+fn wiki_home_card(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    icon: PixelIcon,
+    accent: Color32,
+    title: &str,
+    tag: &str,
+    subtitle: &str,
+    highlight_gold: bool,
+    compact: bool,
+    hover_tip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hover_tip);
+    let hot = resp.hovered() || resp.has_focus();
+    let base_fill = if highlight_gold { HONEY_SOFT } else { CREAM_CARD };
+    let fill = if hot { mix(base_fill, accent, 0.12) } else { base_fill };
+    let border = if hot { accent } else if highlight_gold { GOLD_COIN } else { WOOD_BORDER };
+    let body = if hot { rect.translate(Vec2::new(0.0, -1.0)) } else { rect };
+
+    let p = ui.painter();
+    let mut sh = PixelShapes::new();
+    pixel_box(&mut sh, body, fill, border, 2.0, 2.0);
+    // Crisp left accent stripe inside card
+    sh.xywh(body.left() + 3.0, body.top() + 5.0, 3.0, (body.height() - 10.0).max(4.0), accent);
+    sh.paint(p);
+
+    let badge_sz = if compact { 28.0 } else { 36.0 };
+    let badge_rect = Rect::from_min_size(
+        Pos2::new(body.left() + 12.0, body.center().y - badge_sz * 0.5),
+        Vec2::splat(badge_sz),
+    );
+    let mut bsh = PixelShapes::new();
+    pixel_box(&mut bsh, badge_rect, mix(PARCHMENT_BG, accent, 0.18), mix(border, accent, 0.45), 1.5, 1.0);
+    bsh.paint(p);
+    let icon_scale = if compact { 1.7 } else { 2.2 };
+    let icon_px = 10.0 * icon_scale;
+    paint_pixel_icon_at(
+        p,
+        icon,
+        Pos2::new(badge_rect.center().x - icon_px * 0.5, badge_rect.center().y - icon_px * 0.5),
+        icon_scale,
+    );
+
+    let text_left = badge_rect.right() + 10.0;
+    let arrow_x = body.right() - if hot { 11.0 } else { 13.0 };
+    let text_right = (arrow_x - 10.0).max(text_left + 20.0);
+    let cp = p.with_clip_rect(Rect::from_min_max(
+        Pos2::new(text_left, body.top() + 4.0),
+        Pos2::new(text_right, body.bottom() - 4.0),
+    ));
+
+    if compact {
+        cp.text(
+            Pos2::new(text_left, body.center().y),
+            Align2::LEFT_CENTER,
+            title,
+            egui::FontId::proportional(13.5),
+            INK_PRIMARY,
+        );
+    } else {
+        let title_y = body.top() + 21.0;
+        let title_galley = cp.layout_no_wrap(
+            title.to_owned(),
+            egui::FontId::proportional(14.5),
+            INK_PRIMARY,
+        );
+        let title_w = title_galley.size().x;
+        cp.galley(Pos2::new(text_left, title_y - title_galley.size().y * 0.5), title_galley, INK_PRIMARY);
+
+        // Concise colored tag pill next to title if space permits
+        let tag_str = i18n::localize_str(tag);
+        let tag_galley = cp.layout_no_wrap(tag_str.into_owned(), egui::FontId::proportional(10.5), accent);
+        let pill_w = tag_galley.size().x + 10.0;
+        let pill_x = text_left + title_w + 8.0;
+        if pill_x + pill_w <= text_right {
+            let pill_r = Rect::from_min_size(Pos2::new(pill_x, title_y - 9.0), Vec2::new(pill_w, 18.0));
+            let mut psh = PixelShapes::new();
+            pixel_box(&mut psh, pill_r, mix(CREAM_CARD, accent, 0.16), mix(WOOD_BORDER, accent, 0.55), 1.0, 1.0);
+            psh.paint(&cp);
+            cp.galley(
+                Pos2::new(pill_r.center().x - tag_galley.size().x * 0.5, pill_r.center().y - tag_galley.size().y * 0.5),
+                tag_galley,
+                accent,
+            );
+        }
+
+        cp.text(
+            Pos2::new(text_left, body.bottom() - 18.0),
+            Align2::LEFT_CENTER,
+            i18n::localize_str(subtitle).as_ref(),
+            egui::FontId::proportional(11.5),
+            INK_MUTED,
+        );
+    }
+
+    p.text(
+        Pos2::new(arrow_x, body.center().y),
+        Align2::RIGHT_CENTER,
+        "▸",
+        egui::FontId::proportional(14.0),
+        if hot { accent } else { INK_MUTED },
+    );
+    resp
+}
+
 fn wiki_home(
     ui: &mut egui::Ui,
     wiki: &mut WikiManager,
     mut observe: impl FnMut(Option<&str>, egui::Rect),
 ) {
-    let mut picked = None;
+    let mut picked: Option<Option<String>> = None;
+    let sources: Vec<crate::wiki::WikiSource> = wiki.active_sources().to_vec();
+    let show_all = sources.len() > 1;
+    let avail_w = ui.available_width().max(1.0);
+    let two_col = avail_w >= 520.0;
+    let content_w = if two_col { avail_w.min(680.0) } else { avail_w.min(390.0) }.max(1.0);
+
     egui::ScrollArea::vertical().id_salt("wiki_source_home").show(ui, |ui| {
         ui.vertical_centered(|ui| {
-            let width = ui.available_width().min(390.0).max(1.0);
-            ui.add_space((ui.clip_rect().height() * 0.07).min(44.0));
-            draw_pixel_icon(ui, PixelIcon::Book, 3.0);
-            ui.add_space(8.0);
-            ui.label(RichText::new(i18n::localize_str("百科来源").as_ref())
-                .size(20.0).strong().color(INK_PRIMARY));
-            ui.add_space(12.0);
-            for source in wiki.active_sources() {
-                let button = pixel_button_sized(ui, source_label(source), PixelBtnStyle::Parchment,
-                    Vec2::new(width, 40.0)).on_hover_text(&source.name);
-                observe(Some(&source.id), button.rect);
-                if button.clicked() {picked = Some(Some(source.id.clone()));}
-                ui.add_space(6.0);
-            }
-            if wiki.active_sources().len() > 1 {
-                let all = pixel_button_sized(ui, "全部来源", PixelBtnStyle::Gold, Vec2::new(width, 36.0));
-                observe(None, all.rect);
-                if all.clicked() {picked = Some(None);}
-            }
+            ui.add_space((ui.clip_rect().height() * 0.05).clamp(10.0, 32.0));
+            ui.allocate_ui_with_layout(
+                Vec2::new(content_w, 0.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(content_w);
+                    // Framed hero header
+                    stardew_panel(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            draw_pixel_icon(ui, PixelIcon::Book, if two_col { 2.8 } else { 2.2 });
+                            ui.add_space(6.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(i18n::localize_str("百科来源").as_ref())
+                                        .size(if two_col { 20.0 } else { 17.5 })
+                                        .strong()
+                                        .color(INK_PRIMARY),
+                                );
+                                if two_col {
+                                    ui.label(
+                                        RichText::new(i18n::localize_str("选择单个权威站点精准查阅，或一键跨站聚合检索").as_ref())
+                                            .size(12.0)
+                                            .color(INK_MUTED),
+                                    );
+                                }
+                            });
+                        });
+                    });
+
+                    ui.add_space(12.0);
+
+                    // Build card entries: if sources count is odd, pair All Sources into the 2-col grid;
+                    // if even (e.g. 4 default sources), render All Sources as a full-width golden banner below.
+                    enum Entry<'a> {
+                        One(&'a crate::wiki::WikiSource),
+                        All,
+                    }
+                    let all_full_width = two_col && show_all && sources.len() % 2 == 0;
+                    let mut entries: Vec<Entry<'_>> = sources.iter().map(Entry::One).collect();
+                    if show_all && !all_full_width {
+                        entries.push(Entry::All);
+                    }
+
+                    if two_col {
+                        let gap = 10.0;
+                        let card_w = ((content_w - gap) * 0.5).floor().max(180.0);
+                        let card_h = 68.0;
+                        for row in entries.chunks(2) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for entry in row {
+                                    match entry {
+                                        Entry::One(source) => {
+                                            let (icon, accent, tag, sub) = wiki_source_visual(&source.id);
+                                            let r = wiki_home_card(
+                                                ui,
+                                                Vec2::new(card_w, card_h),
+                                                icon,
+                                                accent,
+                                                source_label(source),
+                                                tag,
+                                                sub,
+                                                false,
+                                                false,
+                                                &source.name,
+                                            );
+                                            observe(Some(&source.id), r.rect);
+                                            if r.clicked() {
+                                                picked = Some(Some(source.id.clone()));
+                                            }
+                                        }
+                                        Entry::All => {
+                                            let all_lbl = i18n::localize_str("全部来源");
+                                            let r = wiki_home_card(
+                                                ui,
+                                                Vec2::new(card_w, card_h),
+                                                PixelIcon::Stardrop,
+                                                GOLD_LO,
+                                                all_lbl.as_ref(),
+                                                "跨站聚合",
+                                                "同时检索全部已启用百科来源",
+                                                true,
+                                                false,
+                                                all_lbl.as_ref(),
+                                            );
+                                            observe(None, r.rect);
+                                            if r.clicked() {
+                                                picked = Some(None);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(10.0);
+                        }
+                        if all_full_width {
+                            let all_lbl = i18n::localize_str("全部来源");
+                            let r = wiki_home_card(
+                                ui,
+                                Vec2::new(content_w, 60.0),
+                                PixelIcon::Stardrop,
+                                GOLD_LO,
+                                all_lbl.as_ref(),
+                                "跨站聚合",
+                                "同时检索全部已启用百科来源，自动汇总最相关词条",
+                                true,
+                                false,
+                                all_lbl.as_ref(),
+                            );
+                            observe(None, r.rect);
+                            if r.clicked() {
+                                picked = Some(None);
+                            }
+                            ui.add_space(10.0);
+                        }
+                    } else {
+                        let card_h = 46.0;
+                        for entry in &entries {
+                            match entry {
+                                Entry::One(source) => {
+                                    let (icon, accent, tag, sub) = wiki_source_visual(&source.id);
+                                    let r = wiki_home_card(
+                                        ui,
+                                        Vec2::new(content_w, card_h),
+                                        icon,
+                                        accent,
+                                        source_label(source),
+                                        tag,
+                                        sub,
+                                        false,
+                                        true,
+                                        &source.name,
+                                    );
+                                    observe(Some(&source.id), r.rect);
+                                    if r.clicked() {
+                                        picked = Some(Some(source.id.clone()));
+                                    }
+                                }
+                                Entry::All => {
+                                    let all_lbl = i18n::localize_str("全部来源");
+                                    let r = wiki_home_card(
+                                        ui,
+                                        Vec2::new(content_w, card_h),
+                                        PixelIcon::Stardrop,
+                                        GOLD_LO,
+                                        all_lbl.as_ref(),
+                                        "跨站聚合",
+                                        "同时检索全部已启用百科来源",
+                                        true,
+                                        true,
+                                        all_lbl.as_ref(),
+                                    );
+                                    observe(None, r.rect);
+                                    if r.clicked() {
+                                        picked = Some(None);
+                                    }
+                                }
+                            }
+                            ui.add_space(6.0);
+                        }
+                    }
+                },
+            );
         });
     });
     if let Some(id) = picked {
@@ -252,12 +636,26 @@ impl JunimoApp {
             self.wiki.can_go_forward(),
             can_switch_lang,
         );
-        match render_wiki_header(ui, &actions, |_, _| {}) {
-            Some(WikiHeaderAction::Sources) => {
-                self.wiki.show_sources();
-                self.wiki_scroll_target = None;
-                return;
+        let active_sources_snapshot: Vec<crate::wiki::WikiSource> = self.wiki.active_sources().to_vec();
+        let active_single = if selected { Some(current_source.id.as_str()) } else { None };
+        let (header_action, switched_source) = render_wiki_header_with_sources(
+            ui,
+            &actions,
+            Some((&active_sources_snapshot, active_single)),
+            |_, _| {},
+        );
+        if let Some(choice) = switched_source {
+            self.wiki.choose_source(choice.as_deref());
+            if let Some(id) = choice {
+                if self.config.wiki_display_mode == WikiDisplayMode::Selected {
+                    self.config.wiki_selected_source_id = Some(id);
+                    self.config.save();
+                }
             }
+            ui.ctx().request_repaint();
+        }
+        match header_action {
+            Some(WikiHeaderAction::Sources) => {}
             Some(WikiHeaderAction::SwitchLanguage) => {
                 self.wiki.switch_language();
                 self.config.wiki_lang = self.wiki.lang.code().to_string();
